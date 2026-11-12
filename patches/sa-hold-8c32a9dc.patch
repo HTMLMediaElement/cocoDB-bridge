@@ -1,0 +1,254 @@
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index 26234f3..cbd389c 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
+ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ import { mkdir, rmdir, stat } from 'node:fs/promises'
++import { readFileSync } from 'node:fs'
+ import { dirname, join } from 'node:path'
+ import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+@@ -55,8 +56,28 @@ export function transient(error: unknown): boolean {
+ }
+ /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
+ const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
++/** External ticket hold, independent of processing pause and waitsForPerson. */
++export interface TaskHold { held(ticketId: string): boolean }
++/** Reads the hold file on every check; missing configuration/file is open, invalid or unreadable state is closed. */
++export const environmentTaskHold: TaskHold = {
++  held(ticketId) {
++    const file = process.env.COCODB_SA_HOLD_FILE
++    if (!file) return false
++    let text: string
++    try { text = readFileSync(file, 'utf8') } catch (error) {
++      return (error as NodeJS.ErrnoException).code !== 'ENOENT'
++    }
++    try {
++      const value: unknown = JSON.parse(text)
++      const tickets = value && typeof value === 'object' && 'held_tickets' in value ? value.held_tickets : undefined
++      return !Array.isArray(tickets) || !tickets.every(id => typeof id === 'string') || tickets.includes(ticketId)
++    } catch { return true }
++  },
++}
+ /** Host dependencies used by `DshExecutor`. */
+ export interface ExecutorHost {
++  /** Optional external hold provider; defaults to COCODB_SA_HOLD_FILE. */
++  readonly taskHold?: TaskHold
+   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
+   readonly context: Context
+   /** Where the Executor reports what happened to Assignments and Inputs. */
+@@ -234,6 +255,10 @@ export class DshExecutor implements Executor {
+     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
+     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
+   }
++  /** Defers managed delivery without consuming its effect or pending input. */
++  private unheld(ticketId: string): void {
++    if ((this.host.taskHold ?? environmentTaskHold).held(ticketId)) throw new Later('The ticket is externally held')
++  }
+   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
+   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
+     return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
+@@ -331,6 +356,7 @@ export class DshExecutor implements Executor {
+     const live = () => {
+       const current = this.host.store.tickets.get(ticket.id)
+       if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
++      this.unheld(ticket.id)
+       // A stop of the worker's background work that started meanwhile ends with a cancel, which would drop the Input.
+       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
+     }
+@@ -425,6 +451,7 @@ export class DshExecutor implements Executor {
+     const current = () => {
+       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
+       if (this.host.paused()) throw new Later('Processing is paused')
++      this.unheld(ticket.id)
+       const stored = this.host.store.tickets.get(ticket.id)
+       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
+     }
+@@ -564,13 +591,15 @@ export class DshExecutor implements Executor {
+       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
+       const sessionId = workerSessionId(ticketId)
+       const waking = !this.running(ticket)
+-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
++      try { this.unheld(ticketId); if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+         if (!(failure instanceof Later)) throw failure
+         this.after(SLOT_WAIT_MS, go); return
+       }
+-      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
+-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
+-        .catch(failure => { this.failed(ticketId, String(failure)) }))
++      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue', () => this.unheld(ticketId))
++      void this.background(sent.then(() => { this.resuming.delete(assignmentId) }, failure => {
++        if (failure instanceof Later) { this.after(SLOT_WAIT_MS, go); return }
++        this.resuming.delete(assignmentId); this.failed(ticketId, String(failure))
++      }).finally(() => { if (waking) this.slots.free(ticketId) }))
+     }
+     this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+   }
+diff --git a/tests/runtime-concurrency.spec.ts b/tests/runtime-concurrency.spec.ts
+index 1a7eac3..9e5b320 100644
+--- a/tests/runtime-concurrency.spec.ts
++++ b/tests/runtime-concurrency.spec.ts
+@@ -1,9 +1,11 @@
+ /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { writeFileSync } from 'node:fs'
++import { join } from 'node:path'
+ import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+ import { Later } from '../src/app/effects.ts'
+ import { reportRelay } from '../src/app/notices.ts'
+-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
++import { DshExecutor, environmentTaskHold, type ExecutorHost, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+ import { SettingsSchema } from '../src/policy.ts'
+ import { Commands } from '../src/infra/commands.ts'
+ import { deferred, waitUntil } from './fixtures/async.ts'
+@@ -941,3 +943,148 @@ describe('the Executor\'s parts', () => {
+     expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
+   })
+ })
++
++/** External managed-delivery holds; the DSH host above is entirely mocked. */
++describe('external task hold', () => {
++  let file: string
++  beforeEach(async () => {
++    vi.stubEnv('COCODB_SA_HOLD_FILE', '')
++    file = join(h.directory, 'hold.json')
++  })
++  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
++  const hold = (ids: string[]) => {
++    writeFileSync(file, JSON.stringify({ held_tickets: ids }))
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++  }
++  const sent = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
++  const retryEffects = async () => {
++    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
++    try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
++  }
++  const followup = () => feishu('2', 'Follow up', { mentions: [], root_id: 'om_1' })
++  const passingFailure = (sessionId: string) => h.ctx.emit('agent/error', {
++    agent: h.agents.get(sessionId), turn: 1, step: 1, error: Object.assign(new Error('Service Unavailable'), { status: 503 }),
++  } as never)
++
++  it('preserves default launch and input delivery when no hold file is configured', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.state).toBe('running')
++    h.runtime.receive(followup()); await h.runtime.idle()
++    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
++    expect(sent(one.sessionId)).toHaveLength(2)
++  })
++
++  it.each(['during ensure', 'at final authorization'])('defers launch %s, keeps effect and input, then delivers once', async when => {
++    let resolutions = 0
++    h.controller.resolveAgent.mockImplementation(async id => {
++      if (id.startsWith('worker-') && ++resolutions >= (when === 'during ensure' ? 1 : 3)) hold([id.slice('worker-'.length)])
++      return h.resolveDefault(id)
++    })
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++    expect(latestAssignment(ticket())?.state).toBe('pending')
++    expect(h.runtime.effects.pending('launch', latestAssignment(ticket())!.id)).toBe(true)
++    expect(sent(one.sessionId)).toEqual([])
++    h.runtime.receive(followup()); await h.runtime.idle()
++    expect(ticket().undelivered).toHaveLength(1)
++    h.controller.resolveAgent.mockImplementation(h.resolveDefault)
++    hold([]); await retryEffects()
++    expect(latestAssignment(ticket())?.state).toBe('running')
++    expect(ticket().undelivered).toEqual([])
++    expect(sent(one.sessionId)).toHaveLength(2)
++    await retryEffects()
++    expect(sent(one.sessionId)).toHaveLength(2)
++    expect(h.runtime.effects.pending('launch')).toBe(false)
++  })
++
++  it.each(['before delivery', 'during session resolution'])('keeps held input and effect %s, then delivers once', async when => {
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    if (when === 'before delivery') hold([one.ticket.id])
++    else h.controller.resolveAgent.mockImplementation(async id => {
++      if (id === one.sessionId) hold([one.ticket.id])
++      return h.resolveDefault(id)
++    })
++    h.runtime.receive(followup()); await h.runtime.idle()
++    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++    const pending = [...ticket().undelivered]
++    expect(pending).toHaveLength(1)
++    expect(ticket()).not.toHaveProperty('delivery')
++    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(true)
++    expect(sent(one.sessionId)).toHaveLength(1)
++    h.controller.resolveAgent.mockImplementation(h.resolveDefault)
++    hold([]); await retryEffects()
++    expect(ticket().undelivered).toEqual([])
++    expect(sent(one.sessionId)).toHaveLength(2)
++    await retryEffects()
++    expect(sent(one.sessionId)).toHaveLength(2)
++    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(false)
++  })
++
++  it('fails closed for a damaged hold file without losing input, and recovers after repair', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    writeFileSync(file, '{broken')
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    h.runtime.receive(followup()); await h.runtime.idle()
++    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
++    expect(sent(one.sessionId)).toHaveLength(1)
++    hold([]); await retryEffects()
++    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
++    expect(sent(one.sessionId)).toHaveLength(2)
++  })
++
++  it.each(['{', 'null', '{}', '{"held_tickets":[1]}'])('fails closed for malformed state %s', text => {
++    writeFileSync(file, text)
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    expect(environmentTaskHold.held('any-ticket')).toBe(true)
++  })
++
++  it('opens for a missing file and only holds listed tickets in valid state', () => {
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    expect(environmentTaskHold.held('one')).toBe(false)
++    hold(['one'])
++    expect(environmentTaskHold.held('one')).toBe(true)
++    expect(environmentTaskHold.held('two')).toBe(false)
++    vi.stubEnv('COCODB_SA_HOLD_FILE', h.directory)
++    expect(environmentTaskHold.held('one')).toBe(true)
++  })
++
++  it.each(['before retry', 'during session resolution'])('defers resume %s without failing the assignment, then sends once', async when => {
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    if (when === 'before retry') hold([one.ticket.id])
++    else h.controller.resolveAgent.mockImplementation(async id => {
++      if (id === one.sessionId) hold([one.ticket.id])
++      return h.resolveDefault(id)
++    })
++    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
++    passingFailure(one.sessionId)
++    await vi.advanceTimersByTimeAsync(15_000)
++    expect(sent(one.sessionId)).toHaveLength(1)
++    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
++    await vi.advanceTimersByTimeAsync(5000)
++    expect(sent(one.sessionId)).toHaveLength(1)
++    h.controller.resolveAgent.mockImplementation(h.resolveDefault)
++    hold([])
++    await vi.advanceTimersByTimeAsync(5000)
++    expect(sent(one.sessionId)).toHaveLength(2)
++    expect(sent(one.sessionId).at(-1)!.text).toContain('Your last turn failed for a passing reason')
++    await vi.advanceTimersByTimeAsync(10_000)
++    expect(sent(one.sessionId)).toHaveLength(2)
++  })
++
++  it('accepts an injected hold provider instead of the environment default', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    const ticket = { ...one.ticket, assignments: [{ ...latestAssignment(one.ticket)!, state: 'pending' as const }] }
++    let launch!: (payload: { ticketId: string; assignmentId: string }) => Promise<void>
++    const held = vi.fn(() => true)
++    const executor = new DshExecutor({
++      taskHold: { held }, store: { tickets: { get: () => ticket, open: () => [] }, triggers: { get: () => undefined },
++        settings: () => h.runtime.store.settings() },
++      effects: { handle: (kind: string, run: typeof launch) => { if (kind === 'launch') launch = run } },
++      paused: () => false, closing: () => false,
++    } as unknown as ExecutorHost)
++    try {
++      await expect(launch({ ticketId: ticket.id, assignmentId: latestAssignment(ticket)!.id })).rejects.toBeInstanceOf(Later)
++      expect(held).toHaveBeenCalledWith(ticket.id)
++    } finally { executor.dispose() }
++  })
++})
