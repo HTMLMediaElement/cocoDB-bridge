@@ -1,0 +1,47 @@
+# cocodb bridge hold gate
+
+This local gate parks Claude Code sessions bound as `managed` to a task and work item.
+It records held user prompts in SQLite before blocking them. Other modes and unknown
+sessions pass through. It does not start HAPI or Claude.
+
+Set `COCODB_JOURNAL` to a writable SQLite path. Control it with:
+
+```sh
+bin/cocodb-bridge bind CLAUDE_NATIVE_SESSION_ID TASK_REF WORK_ITEM_ID --mode managed
+bin/cocodb-bridge park TASK_REF WORK_ITEM_ID CONTROL_SEQ SOURCE_EVENT_ID
+bin/cocodb-bridge held-inputs
+bin/cocodb-bridge continue TASK_REF WORK_ITEM_ID NEXT_CONTROL_SEQ SOURCE_EVENT_ID
+bin/cocodb-bridge status
+bin/cocodb-bridge unbind CLAUDE_NATIVE_SESSION_ID
+```
+
+`bind` uses Claude's native `session_id`, including when a caller knows a separate
+HAPI session ID. `owner_epoch` defaults to 0 and can be passed with `--owner-epoch`.
+Repeated identical controls are idempotent; older or conflicting sequence numbers fail.
+`held-inputs` lists retained entries; this version has no processed flag. A managed
+session marker beside the journal preserves fail-closed behavior if SQLite is unreadable.
+Use `COCODB_READONLY_TOOLS` (comma-separated exact MCP tool names) for read-only MCP tools.
+
+`bin/cocodb-claude-wrapper` appends `--settings bridge/settings/hold-hooks.json` and
+execs `COCODB_UPSTREAM_CLAUDE` (default `/home/cclt/.local/bin/claude-hapi-wrapper`).
+The settings only add `UserPromptSubmit` and `PreToolUse` command hooks. P0-a found
+HAPI's settings use `SessionStart` and `PreCompact`, so these event arrays do not
+conflict. The upstream wrapper replaces, rather than appends, arrays for the same
+event; adding another hook to either event needs explicit array composition.
+
+Hook protocol assumptions: Claude Code documentation defines command-hook JSON
+input fields `hook_event_name`, `session_id`, `prompt`, `tool_name`, `tool_input`,
+and `cwd`; `UserPromptSubmit` blocking uses JSON `decision: block` plus `reason`,
+and `PreToolUse` denial uses `hookSpecificOutput` with `hookEventName`,
+`permissionDecision: deny`, and `permissionDecisionReason`. P0-c must confirm the
+actual hooks fire and reject in the HAPI stream-JSON/steer path, including retries.
+
+Known residuals: Web Terminal, already running shells/background jobs, and
+non-Claude flavors are outside these hooks. If SQLite cannot record a held prompt,
+the gate blocks and reports the failure on stderr; that prompt is not durable.
+
+Run `python3 -m unittest discover -s tests -v` to verify the local contract.
+
+## park 对当前 turn 的语义（main review 补充）
+
+hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。

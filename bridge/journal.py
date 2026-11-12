@@ -1,0 +1,124 @@
+"""SQLite journal and a conservative managed-session recovery index."""
+
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS bindings (
+    session_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('direct','managed','linked_history')),
+    owner_epoch INTEGER NOT NULL, bound_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holds (
+    task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
+    held INTEGER NOT NULL CHECK(held IN (0,1)), control_seq INTEGER NOT NULL,
+    applied_at REAL NOT NULL, source_event_id TEXT NOT NULL,
+    PRIMARY KEY(task_ref, work_item_id)
+);
+CREATE TABLE IF NOT EXISTS held_inputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+    task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, received_at REAL NOT NULL,
+    hook_event TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, prompt_text TEXT NOT NULL,
+    control_seq INTEGER NOT NULL
+);
+"""
+
+
+def journal_path():
+    value = os.environ.get("COCODB_JOURNAL")
+    if not value:
+        raise ValueError("COCODB_JOURNAL is required")
+    return Path(value)
+
+
+def marker(path, session_id):
+    return Path(str(path) + ".managed") / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def was_managed(path, session_id):
+    return marker(path, session_id).exists()
+
+
+def connect(path, write=False, writable=False):
+    if write:
+        conn = sqlite3.connect(str(path), timeout=5)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
+    else:
+        mode = "rw" if writable else "ro"
+        conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch):
+    if mode not in ("direct", "managed", "linked_history"):
+        raise ValueError("invalid mode")
+    mark = marker(path, session_id)
+    if mode == "managed":
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""INSERT INTO bindings VALUES (?,?,?,?,?,?)
+            ON CONFLICT(session_id) DO UPDATE SET task_ref=excluded.task_ref,
+            work_item_id=excluded.work_item_id, mode=excluded.mode,
+            owner_epoch=excluded.owner_epoch, bound_at=excluded.bound_at""",
+            (session_id, task_ref, work_item_id, mode, owner_epoch, time.time()))
+    if mode != "managed":
+        mark.unlink(missing_ok=True)
+
+
+def unbind(path, session_id):
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM bindings WHERE session_id=?", (session_id,))
+    marker(path, session_id).unlink(missing_ok=True)
+
+
+def set_hold(path, task_ref, work_item_id, held, control_seq, source_event_id):
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT held,control_seq,source_event_id FROM holds "
+                           "WHERE task_ref=? AND work_item_id=?",
+                           (task_ref, work_item_id)).fetchone()
+        if row and control_seq <= row["control_seq"]:
+            if (control_seq == row["control_seq"] and held == bool(row["held"])
+                    and source_event_id == row["source_event_id"]):
+                return False
+            raise ValueError("stale or conflicting control_seq")
+        conn.execute("""INSERT INTO holds VALUES (?,?,?,?,?,?)
+            ON CONFLICT(task_ref,work_item_id) DO UPDATE SET
+            held=excluded.held, control_seq=excluded.control_seq,
+            applied_at=excluded.applied_at, source_event_id=excluded.source_event_id""",
+            (task_ref, work_item_id, int(held), control_seq, time.time(), source_event_id))
+    return True
+
+
+def binding_and_hold(conn, session_id):
+    binding = conn.execute("SELECT * FROM bindings WHERE session_id=?", (session_id,)).fetchone()
+    if not binding or binding["mode"] != "managed":
+        return binding, None
+    hold = conn.execute("SELECT * FROM holds WHERE task_ref=? AND work_item_id=?",
+                        (binding["task_ref"], binding["work_item_id"])).fetchone()
+    return binding, hold
+
+
+def record_input(conn, binding, event, prompt, control_seq):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current_binding, current_hold = binding_and_hold(conn, binding["session_id"])
+        if not current_binding or not current_hold or not current_hold["held"]:
+            return None
+        control_seq = current_hold["control_seq"]
+        cursor = conn.execute("""INSERT INTO held_inputs
+            (session_id,task_ref,work_item_id,received_at,hook_event,prompt_sha256,prompt_text,control_seq)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (binding["session_id"], binding["task_ref"], binding["work_item_id"],
+             time.time(), event, hashlib.sha256(prompt.encode()).hexdigest(), prompt,
+             control_seq))
+    return cursor.lastrowid

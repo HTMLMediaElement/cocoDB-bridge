@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${COCODB_UPSTREAM_CLAUDE:-/home/cclt/.local/bin/claude-hapi-wrapper}" "$@" \
+  --settings /home/cclt/soft/cocodb-bridge/bridge/settings/hold-hooks.json

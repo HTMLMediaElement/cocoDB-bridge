@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "/home/cclt/soft/cocodb-bridge/bin/cocodb-hold-gate", "timeout": 10}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "/home/cclt/soft/cocodb-bridge/bin/cocodb-hold-gate", "timeout": 10}]}
+    ]
+  }
+}

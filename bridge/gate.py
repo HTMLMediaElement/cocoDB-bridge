@@ -1,0 +1,81 @@
+"""Claude command-hook decision logic."""
+
+import json
+import os
+import sys
+
+from bridge import journal
+
+
+READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch"}
+
+
+def denied_tool(tool):
+    """Fail closed: while held, only known read-only tools (plus the env allowlist) run."""
+    if not isinstance(tool, str) or not tool:
+        return True
+    allowed = {name.strip() for name in os.environ.get("COCODB_READONLY_TOOLS", "").split(",") if name.strip()}
+    return tool not in READ_ONLY and tool not in allowed
+
+
+def block(event, reason):
+    if event == "PreToolUse":
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                "permissionDecision": "deny", "permissionDecisionReason": reason}}
+    return {"decision": "block", "reason": reason}
+
+
+def decide(payload):
+    event = payload.get("hook_event_name", "")
+    session_id = payload.get("session_id", "")
+    if not session_id:
+        print("hold gate: missing Claude session_id; allowing unknown session", file=sys.stderr)
+        return None
+    try:
+        path = journal.journal_path()
+        with journal.connect(path) as conn:
+            binding, hold = journal.binding_and_hold(conn, session_id)
+            if not binding or binding["mode"] != "managed" or not hold or not hold["held"]:
+                return None
+            if event == "UserPromptSubmit":
+                try:
+                    prompt = payload.get("prompt", "")
+                    if not isinstance(prompt, str):
+                        raise ValueError("prompt must be string")
+                    with journal.connect(path, writable=True) as writer:
+                        input_id = journal.record_input(writer, binding, event, prompt,
+                                                        hold["control_seq"])
+                    if input_id is None:
+                        return None
+                    return block(event, f"任务已 park，消息已入账 id={input_id}，等待 continue")
+                except Exception as exc:
+                    print(f"hold gate: input journal failed: {exc}", file=sys.stderr)
+                    return block(event, "任务已 park，但消息入账失败；等待 continue 后人工核对")
+            if event == "PreToolUse" and denied_tool(payload.get("tool_name", "")):
+                return block(event, "任务已 park，禁止执行会改状态的工具，等待 continue")
+            return None
+    except Exception as exc:
+        print(f"hold gate: journal unavailable: {exc}", file=sys.stderr)
+        try:
+            known = journal.was_managed(journal.journal_path(), session_id)
+        except Exception as marker_exc:
+            print(f"hold gate: managed index unavailable: {marker_exc}", file=sys.stderr)
+            known = True
+        if known and (event == "UserPromptSubmit" or
+                      (event == "PreToolUse" and denied_tool(payload.get("tool_name", "")))):
+            return block(event, "托管会话状态不可读取，已阻断；等待 journal 恢复")
+        return None
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+        if not isinstance(payload, dict):
+            raise ValueError("hook JSON must be object")
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"hold gate: invalid hook JSON: {exc}", file=sys.stderr)
+        return 0
+    result = decide(payload)
+    if result is not None:
+        print(json.dumps(result, ensure_ascii=False))
+    return 0
