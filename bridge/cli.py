@@ -2,10 +2,13 @@
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
 from bridge import journal
 from bridge import hapi
+from bridge import handoff
+from bridge import message
 
 
 def parser():
@@ -25,6 +28,13 @@ def parser():
         command.add_argument("work_item_id")
         command.add_argument("control_seq", type=int)
         command.add_argument("source_event_id")
+        if name == "continue":
+            command.add_argument("--handoff", choices=("hapi", "issue"))
+            command.add_argument("--operation-id")
+            command.add_argument("--repo")
+            command.add_argument("--issue", type=int)
+            command.add_argument("--hapi-url")
+            command.add_argument("--access-token")
     commands.add_parser("held-inputs")
     commands.add_parser("status")
     def connection_args(command):
@@ -61,6 +71,24 @@ def parser():
                                help="bind the native session ID HAPI already recorded")
     sync.add_argument("operation_id")
     connection_args(sync)
+    result = commands.add_parser("result")
+    result.add_argument("operation_id")
+    result.add_argument("--outcome", choices=tuple(journal.RESULT_STATES), required=True)
+    result.add_argument("--summary-file")
+    result.add_argument("--evidence-ref", action="append", default=[])
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("operation_id")
+    cancel.add_argument("--reason", required=True)
+    commands.add_parser("init-key")
+    verify = commands.add_parser("verify")
+    verify.add_argument("--body-file", required=True)
+    task_message = commands.add_parser("task-message")
+    task_message.add_argument("--repo", required=True)
+    task_message.add_argument("--issue", type=int, required=True)
+    task_message.add_argument("--role", choices=message.ROLES, required=True)
+    task_message.add_argument("--kind", choices=message.KINDS, required=True)
+    task_message.add_argument("--body-file", required=True)
+    task_message.add_argument("--operation-id")
     return root
 
 
@@ -71,6 +99,12 @@ def rows(conn, query):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "init-key":
+            print(message.init_key())
+            return 0
+        if args.command == "verify":
+            print(json.dumps(message.verify(Path(args.body_file).read_text(encoding="utf-8"))))
+            return 0
         path = journal.journal_path()
         if args.command == "bind":
             journal.bind(path, args.session_id, args.task_ref, args.work_item_id,
@@ -78,8 +112,19 @@ def main(argv=None):
         elif args.command == "unbind":
             journal.unbind(path, args.session_id)
         elif args.command in ("park", "continue"):
+            if args.command == "continue" and args.handoff:
+                if args.handoff == "hapi" and not args.operation_id:
+                    raise ValueError("hapi handoff requires --operation-id")
+                if args.handoff == "issue" and (not args.repo or not args.issue):
+                    raise ValueError("issue handoff requires --repo and --issue")
             journal.set_hold(path, args.task_ref, args.work_item_id,
                              args.command == "park", args.control_seq, args.source_event_id)
+            if args.command == "continue" and args.handoff:
+                client = (hapi.Client(args.hapi_url, args.access_token)
+                          if args.handoff == "hapi" else None)
+                print(json.dumps(handoff.deliver(path, args.task_ref, args.work_item_id,
+                    args.handoff, args.operation_id, args.repo, args.issue, client),
+                    ensure_ascii=False))
         elif args.command == "held-inputs":
             with journal.connect(path) as conn:
                 print(json.dumps(rows(conn, "SELECT * FROM held_inputs ORDER BY id"), ensure_ascii=False))
@@ -90,6 +135,19 @@ def main(argv=None):
                                  ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
+        elif args.command == "result":
+            summary = (Path(args.summary_file).read_text(encoding="utf-8")
+                       if args.summary_file else None)
+            print(json.dumps(journal.finish_operation(path, args.operation_id,
+                outcome=args.outcome, summary=summary, evidence_refs=args.evidence_ref),
+                ensure_ascii=False))
+        elif args.command == "cancel":
+            print(json.dumps(journal.finish_operation(path, args.operation_id,
+                reason=args.reason), ensure_ascii=False))
+        elif args.command == "task-message":
+            body = Path(args.body_file).read_text(encoding="utf-8")
+            print(json.dumps(message.send(path, args.repo, args.issue, args.role,
+                args.kind, body, args.operation_id), ensure_ascii=False))
         elif args.command == "bind-native":
             print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
                              ensure_ascii=False))

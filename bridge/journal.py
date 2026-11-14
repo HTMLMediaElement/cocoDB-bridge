@@ -1,6 +1,7 @@
 """SQLite journal and a conservative managed-session recovery index."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -25,6 +26,12 @@ CREATE TABLE IF NOT EXISTS held_inputs (
     hook_event TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, prompt_text TEXT NOT NULL,
     control_seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS messages_out (
+    repo TEXT NOT NULL, issue INTEGER NOT NULL, seq INTEGER NOT NULL,
+    role TEXT NOT NULL, kind TEXT NOT NULL, op TEXT NOT NULL,
+    body_sha TEXT NOT NULL, comment_id TEXT, created_at REAL NOT NULL,
+    PRIMARY KEY(repo, issue, seq)
+);
 CREATE TABLE IF NOT EXISTS operations (
     operation_id TEXT PRIMARY KEY, slot_id TEXT NOT NULL,
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
@@ -32,7 +39,8 @@ CREATE TABLE IF NOT EXISTS operations (
     state TEXT NOT NULL, request_fingerprint TEXT NOT NULL,
     machine_id TEXT NOT NULL, hapi_session_id TEXT, native_session_id TEXT,
     local_id TEXT, hapi_url TEXT, last_error TEXT,
-    created_at REAL NOT NULL, updated_at REAL NOT NULL
+    created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    outcome TEXT, result_summary_sha TEXT, evidence_refs TEXT, finished_at REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
     WHERE state IN ('intent','spawning','spawn_unknown','delivering',
@@ -60,6 +68,15 @@ def connect(path, write=False, writable=False):
         conn = sqlite3.connect(str(path), timeout=5)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
+        for table, columns in {
+            "operations": {"outcome": "TEXT", "result_summary_sha": "TEXT",
+                           "evidence_refs": "TEXT", "finished_at": "REAL"},
+            "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
+        }.items():
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
     else:
         mode = "rw" if writable else "ro"
         conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5)
@@ -138,6 +155,58 @@ def record_input(conn, binding, event, prompt, control_seq):
 
 LIVE_STATES = ("intent", "spawning", "spawn_unknown", "delivering",
                "delivery_unknown", "running")
+RESULT_STATES = {"interrupted": "cancelled", "error": "failed",
+                 "finished_no_report": "completed", "result_received": "completed"}
+TERMINAL_STATES = ("completed", "failed", "cancelled", "spawn_failed", "delivery_failed")
+
+
+def finish_operation(path, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
+    if outcome is not None and outcome not in RESULT_STATES:
+        raise ValueError("invalid outcome")
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown operation_id")
+        if row["state"] in TERMINAL_STATES:
+            if outcome and row["outcome"] == outcome:
+                return dict(row)
+            raise ValueError("operation already terminal")
+        if row["state"] not in LIVE_STATES:
+            raise ValueError("operation is not live")
+        if outcome is None and not reason:
+            raise ValueError("cancel reason is required")
+        state = RESULT_STATES[outcome] if outcome else "cancelled"
+        digest = hashlib.sha256(summary.encode()).hexdigest() if summary is not None else None
+        refs = json.dumps(list(evidence_refs), ensure_ascii=False)
+        now = time.time()
+        conn.execute("""UPDATE operations SET state=?, outcome=?, result_summary_sha=?,
+            evidence_refs=?, finished_at=?, updated_at=?, last_error=? WHERE operation_id=?""",
+            (state, outcome, digest, refs, now, now,
+             f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
+        return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                                 (operation_id,)).fetchone())
+
+
+def pending_inputs(path, task_ref, work_item_id):
+    with connect(path, write=True) as conn:
+        hold = conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
+                            (task_ref, work_item_id)).fetchone()
+        if not hold or hold["held"]:
+            raise ValueError("continue requires released hold")
+        return [dict(row) for row in conn.execute("""SELECT * FROM held_inputs
+            WHERE task_ref=? AND work_item_id=? AND delivered_at IS NULL ORDER BY id""",
+            (task_ref, work_item_id))]
+
+
+def mark_delivered(path, ids, delivery_ref):
+    if not ids:
+        return
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany("""UPDATE held_inputs SET delivered_at=?, delivery_ref=?
+            WHERE id=? AND delivered_at IS NULL""",
+            [(time.time(), delivery_ref, item_id) for item_id in ids])
 
 
 def operation(path, operation_id):
