@@ -222,6 +222,39 @@ def redeliver(path, operation_id, prompt_file, client):
     except HapiError:
         pass
     return _send(path, client, op, prompt)
+def inspect(path, operation_id, client):
+    op = journal.operation(path, operation_id)
+    if not op["hapi_session_id"]:
+        raise ValueError("operation has no HAPI session ID")
+    endpoint = session_path(op["hapi_session_id"])
+    session = client.get(endpoint)["session"]
+    latest, completed = None, False
+    for item in sorted(client.get(endpoint + "/messages").get("messages", []),
+                       key=lambda item: item.get("seq", 0)):
+        content = item.get("content", {})
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                continue
+        if isinstance(content, dict) and content.get("role") == "user": completed = False
+        data = content.get("content", {}) if isinstance(content, dict) else {}
+        if not isinstance(data, dict):
+            continue
+        if data.get("type") in ("output", "event"):
+            data = data.get("data", {})
+        if not isinstance(data, dict):
+            continue
+        if data.get("type") in ("user", "assistant"):
+            completed = False
+        if data.get("type") == "assistant":
+            text = "\n".join(v.get("text", "") for v in data.get("message", {}).get("content", []) if v.get("type") == "text")
+            if text:
+                latest = client.safe(text)
+        if data.get("type") == "result" or data.get("type") == "ready":
+            completed = True
+    return {"operation_id": operation_id, "assistant_text": latest,
+            "completed": completed and session.get("thinking") is False}
 
 
 NATIVE_ID_FIELD = "claudeSessionId"

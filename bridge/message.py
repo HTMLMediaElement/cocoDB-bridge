@@ -102,6 +102,31 @@ def gh_send(repo, issue, body):
         raise RuntimeError("GitHub comment response missing id") from None
     return str(comment_id)
 
+def reconcile_comment(path, repo, issue, seq):
+    with journal.connect(path) as conn:
+        row = conn.execute("SELECT * FROM messages_out WHERE repo=? AND issue=? AND seq=?",
+                           (repo, issue, seq)).fetchone()
+    if row is None:
+        raise ValueError("unknown comment sequence")
+    result = subprocess.run([os.environ.get("COCODB_GH", "gh-cocodb-agent"), "api",
+        f"repos/{repo}/issues/{issue}/comments", "--paginate", "--slurp"],
+        text=True, capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError("GitHub comment list failed")
+    for page in json.loads(result.stdout):
+        for comment in page:
+            body = comment.get("body", "")
+            verified = verify(body)
+            match = MARKER.fullmatch(body)
+            if (verified["valid"] and verified["seq"] == seq and
+                (verified["role"], verified["kind"], verified["op"], body_hash(match[1])) ==
+                (row["role"], row["kind"], row["op"], row["body_sha"])):
+                with journal.connect(path, write=True) as conn:
+                    conn.execute("UPDATE messages_out SET comment_id=? WHERE repo=? AND issue=? AND seq=?",
+                                 (str(comment["id"]), repo, issue, seq))
+                return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
+    return {"status": "unknown", "seq": seq, "comment_id": None}
+
 
 def send(path, repo, issue, role, kind, body, op=None, sender=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):

@@ -89,6 +89,13 @@ def parser():
     task_message.add_argument("--kind", choices=message.KINDS, required=True)
     task_message.add_argument("--body-file", required=True)
     task_message.add_argument("--operation-id")
+    inspect = commands.add_parser("inspect")
+    inspect.add_argument("operation_id")
+    connection_args(inspect)
+    comment = commands.add_parser("reconcile-comment")
+    comment.add_argument("--repo", required=True)
+    comment.add_argument("--issue", type=int, required=True)
+    comment.add_argument("--seq", type=int, required=True)
     return root
 
 
@@ -148,6 +155,11 @@ def main(argv=None):
             body = Path(args.body_file).read_text(encoding="utf-8")
             print(json.dumps(message.send(path, args.repo, args.issue, args.role,
                 args.kind, body, args.operation_id), ensure_ascii=False))
+        elif args.command == "reconcile-comment":
+            print(json.dumps(message.reconcile_comment(path, args.repo, args.issue, args.seq)))
+        elif args.command == "inspect":
+            print(json.dumps(hapi.inspect(path, args.operation_id,
+                hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
         elif args.command == "bind-native":
             print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
                              ensure_ascii=False))
