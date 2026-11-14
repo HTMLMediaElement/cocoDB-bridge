@@ -1,0 +1,2 @@
+#!/bin/sh
+GH_CONFIG_DIR=/home/cclt/.config/gh-cocodb-agent exec /home/cclt/.local/bin/gh "$@"
