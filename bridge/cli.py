@@ -57,6 +57,10 @@ def parser():
     native = commands.add_parser("bind-native")
     native.add_argument("operation_id")
     native.add_argument("native_session_id")
+    sync = commands.add_parser("sync-native",
+                               help="bind the native session ID HAPI already recorded")
+    sync.add_argument("operation_id")
+    connection_args(sync)
     return root
 
 
@@ -89,7 +93,7 @@ def main(argv=None):
         elif args.command == "bind-native":
             print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
                              ensure_ascii=False))
-        elif args.command in ("dispatch", "retry", "reconcile", "redeliver"):
+        elif args.command in ("dispatch", "retry", "reconcile", "redeliver", "sync-native"):
             if args.command == "retry":
                 previous = journal.operation(path, args.operation_id)
                 if previous["state"] in journal.LIVE_STATES:
@@ -106,6 +110,8 @@ def main(argv=None):
                     None if previous is None else previous["operation_id"])
             elif args.command == "reconcile":
                 result = hapi.reconcile(path, args.operation_id, client)
+            elif args.command == "sync-native":
+                result = hapi.sync_native(path, args.operation_id, client)
             else:
                 result = hapi.redeliver(path, args.operation_id, args.prompt_file, client)
             print(json.dumps(result, ensure_ascii=False))

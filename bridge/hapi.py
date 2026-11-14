@@ -217,6 +217,42 @@ def redeliver(path, operation_id, prompt_file, client):
     return _send(path, client, op, prompt)
 
 
+NATIVE_ID_FIELD = "claudeSessionId"
+
+
+def native_id(client, hapi_session_id):
+    """Read Claude's native session ID from HAPI session metadata.
+
+    HAPI registers ``metadata.claudeSessionId`` at SessionStart, i.e. only after the
+    first prompt starts the SDK query, so an unspawned session legitimately has none.
+    """
+    body = client.get(session_path(hapi_session_id))
+    session = body.get("session", body) if isinstance(body, dict) else None
+    metadata = session.get("metadata") if isinstance(session, dict) else None
+    value = metadata.get(NATIVE_ID_FIELD) if isinstance(metadata, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def sync_native(path, operation_id, client):
+    """Bind the operation to the native session ID HAPI already knows."""
+    op = journal.operation(path, operation_id)
+    if not op["hapi_session_id"]:
+        raise ValueError("operation has no HAPI session ID")
+    value = native_id(client, op["hapi_session_id"])
+    if value is None:
+        raise ValueError("HAPI session metadata has no " + NATIVE_ID_FIELD)
+    bound = bind_native(path, operation_id, value)
+    if bound["state"] in ("spawning", "delivering"):
+        # Binding happened after delivery: re-read the queued state so the journal
+        # reflects the session instead of the last known transitional state.
+        try:
+            journal.update_operation(path, operation_id, queued_state(client, bound))
+        except HapiError:
+            pass
+        return journal.operation(path, operation_id)
+    return bound
+
+
 def bind_native(path, operation_id, native_session_id):
     required(native_session_id, "native_session_id")
     op = journal.operation(path, operation_id)

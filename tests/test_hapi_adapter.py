@@ -67,6 +67,13 @@ class FakeHapi(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.state["gets"].append(self.path)
+        state = self.server.state
+        if self.path.startswith("/api/sessions/"):
+            # Session detail: HAPI registers metadata.claudeSessionId at SessionStart.
+            session = {"id": "hapi-1", "metadata": {"path": "/work"}}
+            if state.get("native"):
+                session["metadata"]["claudeSessionId"] = state["native"]
+            return self.answer(200, {"session": session})
         self.answer(200, {"sessions": [{"id": "hapi-1"}]})
 
 
@@ -97,7 +104,7 @@ class AdapterTests(unittest.TestCase):
         self.prompt = self.path / "prompt.txt"
         self.prompt.write_text("answer OK", encoding="utf-8")
         self.state = {"mode": "success", "spawns": [], "messages": [], "queued": [],
-                      "auth": [], "gets": []}
+                      "auth": [], "gets": [], "native": None}
         try:
             self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHapi)
         except PermissionError:
@@ -233,6 +240,30 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(retry["parent_operation_id"], other["operation_id"])
         self.assertEqual(retry["attempt_no"], 2)
         self.assertEqual(retry["state"], "running")
+
+    def test_sync_native_reads_metadata_and_rebinds(self):
+        op = self.dispatch()
+        # SessionStart has not run yet: the field is legitimately absent.
+        self.cli("sync-native", op["operation_id"], ok=False)
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual([row[0] for row in conn.execute("SELECT session_id FROM bindings")],
+                             ["hapi-1"])
+        self.state["native"] = "native-9"
+        synced = self.cli("sync-native", op["operation_id"])
+        self.assertEqual(synced["native_session_id"], "native-9")
+        self.assertEqual(synced["hapi_session_id"], "hapi-1")
+        self.assertEqual(synced["state"], "running")
+        self.assertEqual(synced["local_id"], op["local_id"])
+        self.assertIn("/api/sessions/hapi-1", self.state["gets"])
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("SELECT session_id FROM bindings").fetchall(),
+                             [("native-9",)])
+            self.assertEqual(conn.execute(
+                "SELECT mode FROM bindings WHERE session_id='native-9'").fetchone()[0], "managed")
+        # A second sync is idempotent and stays on the same native binding.
+        self.assertEqual(self.cli("sync-native", op["operation_id"])["native_session_id"],
+                         "native-9")
+        self.assertEqual(len(self.state["spawns"]), 1)
 
 
 if __name__ == "__main__":
