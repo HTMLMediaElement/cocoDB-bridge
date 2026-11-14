@@ -42,6 +42,32 @@ the gate blocks and reports the failure on stderr; that prompt is not durable.
 
 Run `python3 -m unittest discover -s tests -v` to verify the local contract.
 
+## HAPI adapter (two-step dispatch)
+
+Set `COCODB_JOURNAL`, `HAPI_PUBLIC_URL`, and `HAPI_ACCESS_TOKEN` (or
+`CLI_API_TOKEN`). The token is exchanged at `/api/auth`; it is never stored.
+
+```sh
+bin/cocodb-bridge dispatch --task T --work-item W --machine MACHINE_ID \
+  --agent claude --model MODEL --permission-mode bypassPermissions \
+  --dir /absolute/workdir --prompt-file /path/prompt.txt \
+  --contract-revision REVISION --role code
+bin/cocodb-bridge operation OPERATION_ID
+bin/cocodb-bridge reconcile OPERATION_ID
+bin/cocodb-bridge redeliver OPERATION_ID --prompt-file /path/prompt.txt
+bin/cocodb-bridge bind-native OPERATION_ID CLAUDE_NATIVE_SESSION_ID
+```
+
+The stable slot is `(task, work-item)`. A live operation attaches across role/model
+changes; no second spawn occurs. `intent → spawning → delivering → running` is the
+success path. Spawn network uncertainty becomes `spawn_unknown`; delivery uncertainty
+becomes `delivery_unknown`. `reconcile` only queries HAPI and retains unknown if it
+cannot prove delivery. `redeliver` explicitly resends the same localId after a
+delivery timeout. A terminal `spawn_failed` or `delivery_failed` requires `retry
+OPERATION_ID` with the same dispatch options except task, work-item, and machine;
+retry creates a successor attempt. `bind-native` replaces the temporary HAPI-ID
+binding after the caller learns Claude's native session ID.
+
 ## park 对当前 turn 的语义（main review 补充）
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。

@@ -1,0 +1,239 @@
+import json
+import contextlib
+import http.client
+import io
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest import mock
+from urllib.parse import urlsplit
+import unittest
+
+from bridge.cli import main
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin" / "cocodb-bridge"
+SECRET = "secret-access-token-never-journal"
+JWT = "secret-jwt-never-journal"
+
+
+class FakeHapi(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def answer(self, code, body):
+        raw = json.dumps(body).encode()
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except BrokenPipeError:
+            pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        state = self.server.state
+        if self.path == "/api/auth":
+            state["auth"].append(body)
+            return self.answer(200, {"token": JWT})
+        if self.path.endswith("/spawn"):
+            state["spawns"].append(body)
+            if state["mode"] == "spawn_timeout":
+                time.sleep(0.2)
+            if state["mode"] == "spawn_error":
+                return self.answer(200, {"type": "error", "message": "agent unavailable"})
+            return self.answer(200, {"type": "success", "sessionId": "hapi-1"})
+        if self.path.endswith("/messages/queued-state"):
+            state["queued"].append(body)
+            if state["mode"] == "delivery_timeout_once" and len(state["messages"]) < 2:
+                return self.answer(200, {"queuedLocalIds": [], "invokedLocalMessages": []})
+            return self.answer(200, {"queuedLocalIds": [], "invokedLocalMessages": [
+                {"localId": body["localIds"][0], "invokedAt": 1}]})
+        if self.path.endswith("/messages"):
+            state["messages"].append(body)
+            if state["mode"] == "delivery_timeout_once" and len(state["messages"]) == 1:
+                time.sleep(0.2)
+            return self.answer(200, {"ok": True})
+        return self.answer(404, {})
+
+    def do_GET(self):
+        self.server.state["gets"].append(self.path)
+        self.answer(200, {"sessions": [{"id": "hapi-1"}]})
+
+
+class MemoryConnection:
+    def __init__(self, data):
+        self.data = data
+        self.output = bytearray()
+
+    def makefile(self, *_):
+        return io.BytesIO(self.data)
+
+    def sendall(self, data):
+        self.output.extend(data)
+
+    def shutdown(self, *_):
+        pass
+
+    def close(self):
+        pass
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name)
+        self.journal = self.path / "journal.sqlite"
+        self.prompt = self.path / "prompt.txt"
+        self.prompt.write_text("answer OK", encoding="utf-8")
+        self.state = {"mode": "success", "spawns": [], "messages": [], "queued": [],
+                      "auth": [], "gets": []}
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHapi)
+        except PermissionError:
+            # Some CI sandboxes forbid all socket I/O. Exercise the same
+            # http.server handler in memory, without opening a network socket.
+            self.server = None
+            self.base = "http://fake.local"
+        else:
+            self.server.daemon_threads = True
+            self.server.state = self.state
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+            self.addCleanup(self.server.server_close)
+            self.addCleanup(self.server.shutdown)
+            self.base = "http://127.0.0.1:" + str(self.server.server_port)
+        self.env = {**os.environ, "COCODB_JOURNAL": str(self.journal),
+                    "HAPI_PUBLIC_URL": self.base + "/", "HAPI_ACCESS_TOKEN": SECRET,
+                    "HAPI_HTTP_TIMEOUT": "0.05"}
+
+    def cli(self, *args, ok=True):
+        if self.server is None:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, self.env, clear=True), \
+                 mock.patch("urllib.request.urlopen", self.memory_urlopen), \
+                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                try:
+                    code = main(list(map(str, args)))
+                except SystemExit as exc:
+                    code = exc.code
+            self.assertEqual(code == 0, ok, stderr.getvalue())
+            return json.loads(stdout.getvalue()) if ok and stdout.getvalue() else stderr.getvalue()
+        result = subprocess.run([str(CLI), *map(str, args)], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        return json.loads(result.stdout) if ok and result.stdout else result.stderr
+
+    def memory_urlopen(self, request, timeout):
+        body = request.data or b""
+        headers = {**dict(request.header_items()), "Host": "fake.local",
+                   "Content-Length": str(len(body))}
+        head = (f"{request.get_method()} {urlsplit(request.full_url).path} HTTP/1.1\r\n" +
+                "".join(f"{key}: {value}\r\n" for key, value in headers.items()) + "\r\n")
+        connection = MemoryConnection(head.encode() + body)
+        started = time.monotonic()
+        FakeHapi(connection, ("local", 0), SimpleNamespace(state=self.state))
+        if time.monotonic() - started > timeout:
+            raise TimeoutError("fake HTTP timeout")
+        response = http.client.HTTPResponse(MemoryConnection(bytes(connection.output)))
+        response.begin()
+        return response
+
+    def dispatch(self, *extra):
+        return self.cli("dispatch", "--task", "T", "--work-item", "W",
+                        "--machine", "machine-1", "--agent", "claude", "--model", "m1",
+                        "--permission-mode", "bypassPermissions", "--dir", str(self.path),
+                        "--prompt-file", self.prompt, "--contract-revision", "v3",
+                        "--role", "code", *extra)
+
+    def test_success_two_step_binding_url_and_secrets(self):
+        op = self.dispatch()
+        self.assertEqual(op["state"], "running")
+        self.assertEqual(len(self.state["spawns"]), 1)
+        self.assertEqual(self.state["spawns"][0], {"directory": str(self.path),
+            "agent": "claude", "model": "m1", "permissionMode": "bypassPermissions"})
+        self.assertEqual(self.state["messages"][0],
+                         {"text": "answer OK", "localId": op["local_id"]})
+        self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
+        self.assertNotIn(SECRET, self.journal.read_bytes().decode("latin1"))
+        self.assertNotIn(JWT, self.journal.read_bytes().decode("latin1"))
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("SELECT mode FROM bindings WHERE session_id='hapi-1'").fetchone()[0], "managed")
+        self.cli("bind-native", op["operation_id"], "native-1")
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("SELECT session_id FROM bindings").fetchone()[0], "native-1")
+
+    def test_spawn_business_error_terminal_and_no_repeat(self):
+        self.state["mode"] = "spawn_error"
+        op = self.dispatch()
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertIn("agent unavailable", op["last_error"])
+        self.cli("operation", op["operation_id"])
+        self.cli("dispatch", "--task", "T", "--work-item", "W", "--machine", "machine-1",
+                 "--agent", "claude", "--model", "m1", "--permission-mode", "bypassPermissions",
+                 "--dir", self.path, "--prompt-file", self.prompt, "--contract-revision", "v3",
+                 "--role", "code", ok=False)
+        self.assertEqual(len(self.state["spawns"]), 1)
+
+    def test_spawn_timeout_attach_even_if_role_and_model_change(self):
+        self.state["mode"] = "spawn_timeout"
+        op = self.dispatch()
+        self.assertEqual(op["state"], "spawn_unknown")
+        attached = self.dispatch("--role", "review", "--model", "m2")
+        self.assertEqual(attached["operation_id"], op["operation_id"])
+        self.assertEqual(len(self.state["spawns"]), 1)
+        self.assertEqual(self.cli("reconcile", op["operation_id"])["state"], "spawn_unknown")
+
+    def test_delivery_timeout_same_local_id_redelivery(self):
+        self.state["mode"] = "delivery_timeout_once"
+        op = self.dispatch()
+        self.assertEqual(op["state"], "delivery_unknown")
+        self.assertEqual(self.dispatch()["operation_id"], op["operation_id"])
+        self.assertEqual(len(self.state["spawns"]), 1)
+        again = self.cli("redeliver", op["operation_id"], "--prompt-file", self.prompt)
+        self.assertEqual(again["state"], "running")
+        self.assertEqual([m["localId"] for m in self.state["messages"]], [op["local_id"]] * 2)
+
+    def test_reconcile_delivery_unknown_is_read_only(self):
+        self.state["mode"] = "delivery_timeout_once"
+        op = self.dispatch()
+        self.assertEqual(self.cli("reconcile", op["operation_id"])["state"], "delivery_unknown")
+        self.assertEqual(len(self.state["messages"]), 1)
+
+    def test_missing_permission_mode_rejected_before_spawn(self):
+        self.cli("dispatch", "--task", "T", "--work-item", "W", "--machine", "m",
+                 "--agent", "claude", "--model", "m1", "--dir", self.path,
+                 "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code",
+                 ok=False)
+        self.assertEqual(self.state["spawns"], [])
+
+    def test_retry_only_terminal_and_records_parent(self):
+        running = self.dispatch()
+        self.cli("retry", running["operation_id"], ok=False)
+        self.state["mode"] = "spawn_error"
+        other = self.cli("dispatch", "--task", "T2", "--work-item", "W",
+            "--machine", "machine-1", "--agent", "claude", "--model", "m1",
+            "--permission-mode", "bypassPermissions", "--dir", self.path,
+            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
+        self.assertEqual(other["state"], "spawn_failed")
+        self.state["mode"] = "success"
+        retry = self.cli("retry", other["operation_id"], "--agent", "claude", "--model", "m1",
+            "--permission-mode", "bypassPermissions", "--dir", self.path,
+            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
+        self.assertEqual(retry["parent_operation_id"], other["operation_id"])
+        self.assertEqual(retry["attempt_no"], 2)
+        self.assertEqual(retry["state"], "running")
+
+
+if __name__ == "__main__":
+    unittest.main()

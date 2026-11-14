@@ -5,6 +5,7 @@ import json
 import sys
 
 from bridge import journal
+from bridge import hapi
 
 
 def parser():
@@ -26,6 +27,36 @@ def parser():
         command.add_argument("source_event_id")
     commands.add_parser("held-inputs")
     commands.add_parser("status")
+    def connection_args(command):
+        command.add_argument("--hapi-url")
+        command.add_argument("--access-token")
+
+    def dispatch_args(command, first):
+        if first:
+            command.add_argument("--task", required=True)
+            command.add_argument("--work-item", required=True)
+            command.add_argument("--machine", required=True)
+        else:
+            command.add_argument("operation_id")
+        for name in ("agent", "model", "permission-mode", "dir", "prompt-file",
+                     "contract-revision", "role"):
+            command.add_argument("--" + name, required=True)
+        connection_args(command)
+
+    dispatch_args(commands.add_parser("dispatch"), True)
+    dispatch_args(commands.add_parser("retry"), False)
+    reconcile = commands.add_parser("reconcile")
+    reconcile.add_argument("operation_id")
+    connection_args(reconcile)
+    show = commands.add_parser("operation")
+    show.add_argument("operation_id")
+    redeliver = commands.add_parser("redeliver", help="retry a timed-out delivery with its localId")
+    redeliver.add_argument("operation_id")
+    redeliver.add_argument("--prompt-file", required=True)
+    connection_args(redeliver)
+    native = commands.add_parser("bind-native")
+    native.add_argument("operation_id")
+    native.add_argument("native_session_id")
     return root
 
 
@@ -53,6 +84,31 @@ def main(argv=None):
                 print(json.dumps({"bindings": rows(conn, "SELECT * FROM bindings ORDER BY session_id"),
                                   "holds": rows(conn, "SELECT * FROM holds ORDER BY task_ref,work_item_id")},
                                  ensure_ascii=False))
+        elif args.command == "operation":
+            print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
+        elif args.command == "bind-native":
+            print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
+                             ensure_ascii=False))
+        elif args.command in ("dispatch", "retry", "reconcile", "redeliver"):
+            if args.command == "retry":
+                previous = journal.operation(path, args.operation_id)
+                if previous["state"] in journal.LIVE_STATES:
+                    raise ValueError("retry requires a terminal operation")
+            client = hapi.Client(args.hapi_url, args.access_token)
+            if args.command in ("dispatch", "retry"):
+                previous = None if args.command == "dispatch" else previous
+                result = hapi.dispatch(path,
+                    args.task if previous is None else previous["task_ref"],
+                    args.work_item if previous is None else previous["work_item_id"],
+                    args.machine if previous is None else previous["machine_id"],
+                    args.agent, args.model, args.permission_mode, args.dir,
+                    args.prompt_file, args.contract_revision, args.role, client,
+                    None if previous is None else previous["operation_id"])
+            elif args.command == "reconcile":
+                result = hapi.reconcile(path, args.operation_id, client)
+            else:
+                result = hapi.redeliver(path, args.operation_id, args.prompt_file, client)
+            print(json.dumps(result, ensure_ascii=False))
         return 0
     except Exception as exc:
         print(f"cocodb-bridge: {exc}", file=sys.stderr)

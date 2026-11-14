@@ -25,6 +25,18 @@ CREATE TABLE IF NOT EXISTS held_inputs (
     hook_event TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, prompt_text TEXT NOT NULL,
     control_seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS operations (
+    operation_id TEXT PRIMARY KEY, slot_id TEXT NOT NULL,
+    task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL, parent_operation_id TEXT,
+    state TEXT NOT NULL, request_fingerprint TEXT NOT NULL,
+    machine_id TEXT NOT NULL, hapi_session_id TEXT, native_session_id TEXT,
+    local_id TEXT, hapi_url TEXT, last_error TEXT,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
+    WHERE state IN ('intent','spawning','spawn_unknown','delivering',
+                    'delivery_unknown','running');
 """
 
 
@@ -122,3 +134,61 @@ def record_input(conn, binding, event, prompt, control_seq):
              time.time(), event, hashlib.sha256(prompt.encode()).hexdigest(), prompt,
              control_seq))
     return cursor.lastrowid
+
+
+LIVE_STATES = ("intent", "spawning", "spawn_unknown", "delivering",
+               "delivery_unknown", "running")
+
+
+def operation(path, operation_id):
+    with connect(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+    if row is None:
+        raise ValueError("unknown operation_id")
+    return dict(row)
+
+
+def start_operation(path, values, parent_operation_id=None):
+    """Atomically attach to a live slot or persist a new spawn intent."""
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM operations WHERE slot_id=? AND state IN "
+                           "('intent','spawning','spawn_unknown','delivering',"
+                           "'delivery_unknown','running')", (values["slot_id"],)).fetchone()
+        if row:
+            if parent_operation_id:
+                raise ValueError("slot already has a live operation")
+            return dict(row), False
+        previous = conn.execute("SELECT * FROM operations WHERE slot_id=? "
+                                "ORDER BY attempt_no DESC LIMIT 1", (values["slot_id"],)).fetchone()
+        if parent_operation_id:
+            if not previous or previous["operation_id"] != parent_operation_id:
+                raise ValueError("retry requires the latest terminal operation")
+        elif previous:
+            raise ValueError("terminal slot requires explicit retry")
+        now = time.time()
+        conn.execute("""INSERT INTO operations
+            (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
+             state,request_fingerprint,machine_id,local_id,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (values["operation_id"], values["slot_id"], values["task_ref"],
+             values["work_item_id"], 1 if not previous else previous["attempt_no"] + 1,
+             parent_operation_id, "intent", values["request_fingerprint"],
+             values["machine_id"], values["local_id"], now, now))
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                           (values["operation_id"],)).fetchone()
+        return dict(row), True
+
+
+def update_operation(path, operation_id, state=None, **fields):
+    allowed = {"hapi_session_id", "native_session_id", "local_id", "hapi_url", "last_error"}
+    if set(fields) - allowed:
+        raise ValueError("invalid operation field")
+    if state is not None:
+        fields["state"] = state
+    fields["updated_at"] = time.time()
+    columns = ",".join(f"{name}=?" for name in fields)
+    with connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=?",
+                     (*fields.values(), operation_id))

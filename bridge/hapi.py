@@ -1,0 +1,229 @@
+"""Journal-first, two-step HAPI dispatch. No HAPI process is started here."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+from bridge import journal
+
+
+class HapiError(Exception):
+    def __init__(self, message, unknown=False):
+        super().__init__(message)
+        self.unknown = unknown
+
+
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def slot_id(task_ref, work_item_id):
+    return digest(task_ref + "\0" + work_item_id)
+
+
+def fingerprint(revision, role, agent, model, permission_mode, directory, prompt):
+    parts = (revision, role, agent, model, permission_mode, directory, digest(prompt))
+    return digest("\0".join(parts))
+
+
+def required(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} is required")
+    return value
+
+
+class Client:
+    def __init__(self, base_url=None, access_token=None, timeout=None):
+        self.base = required(base_url or os.environ.get("HAPI_PUBLIC_URL"), "HAPI_PUBLIC_URL").rstrip("/")
+        parsed = urllib.parse.urlsplit(self.base)
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc or
+                parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError("HAPI_PUBLIC_URL must be an HTTP(S) URL without credentials or query")
+        self.token = required(access_token or os.environ.get("HAPI_ACCESS_TOKEN") or
+                              os.environ.get("CLI_API_TOKEN"), "HAPI access token")
+        self.timeout = float(timeout or os.environ.get("HAPI_HTTP_TIMEOUT", "5"))
+        self.jwt = None
+
+    def _request(self, method, path, body=None, authorized=True):
+        url = self.base + path
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if authorized:
+            if self.jwt is None:
+                self.authenticate()
+            headers["Authorization"] = "Bearer " + self.jwt
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read().decode("utf-8")
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            # Never copy arbitrary HTTP error bodies: they may echo credentials.
+            raise HapiError(f"HTTP {exc.code} at {path}", unknown=exc.code >= 500) from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            raise HapiError(f"transport failure at {path}: {type(exc).__name__}",
+                            unknown=True) from None
+        try:
+            return status, json.loads(raw), raw
+        except (ValueError, TypeError):
+            raise HapiError(f"invalid JSON at {path}", unknown=True) from None
+
+    def authenticate(self):
+        _, body, _ = self._request("POST", "/api/auth", {"accessToken": self.token}, False)
+        # HAPI auth responses use token; accept jwt for compatible test doubles.
+        jwt = body.get("token") or body.get("jwt") if isinstance(body, dict) else None
+        if not isinstance(jwt, str) or not jwt:
+            raise HapiError("auth response missing JWT")
+        self.jwt = jwt
+
+    def post(self, path, body):
+        return self._request("POST", path, body)[1]
+
+    def post_with_raw(self, path, body):
+        _, parsed, raw = self._request("POST", path, body)
+        return parsed, raw
+
+    def get(self, path):
+        return self._request("GET", path)[1]
+
+    def safe(self, value):
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        for secret in (self.token, self.jwt):
+            if secret:
+                text = text.replace(secret, "[REDACTED]")
+        return text
+
+
+def session_path(session_id):
+    return "/api/sessions/" + urllib.parse.quote(session_id, safe="")
+
+
+def queued_state(client, op):
+    path = session_path(op["hapi_session_id"]) + "/messages/queued-state"
+    body = client.post(path, {"localIds": [op["local_id"]]})
+    if not isinstance(body, dict):
+        raise HapiError("invalid queued-state response", unknown=True)
+    local_id = op["local_id"]
+    invoked = body.get("invokedLocalMessages", [])
+    if any(isinstance(item, dict) and item.get("localId") == local_id for item in invoked):
+        return "running"
+    if local_id in body.get("indeterminateLocalIds", []):
+        return "delivery_unknown"
+    if local_id in body.get("queuedLocalIds", []) or local_id in body.get("dispatchingLocalIds", []):
+        return "delivering"
+    return "delivery_unknown"
+
+
+def _send(path, client, op, prompt):
+    journal.update_operation(path, op["operation_id"], "delivering")
+    endpoint = session_path(op["hapi_session_id"]) + "/messages"
+    try:
+        response = client.post(endpoint, {"text": prompt, "localId": op["local_id"]})
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            journal.update_operation(path, op["operation_id"], "delivery_failed",
+                                     last_error=client.safe(response))
+            return journal.operation(path, op["operation_id"])
+    except HapiError as exc:
+        state = "delivery_unknown" if exc.unknown else "delivery_failed"
+        journal.update_operation(path, op["operation_id"], state, last_error=str(exc))
+        return journal.operation(path, op["operation_id"])
+    try:
+        state = queued_state(client, op)
+        journal.update_operation(path, op["operation_id"], state, last_error=None)
+    except HapiError as exc:
+        journal.update_operation(path, op["operation_id"], "delivery_unknown",
+                                 last_error=str(exc))
+    return journal.operation(path, op["operation_id"])
+
+
+def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
+             permission_mode, directory, prompt_file, contract_revision, role,
+             client, parent_operation_id=None):
+    for name, value in (("task", task_ref), ("work-item", work_item_id),
+                        ("machine", machine_id), ("agent", agent), ("model", model),
+                        ("permissionMode", permission_mode), ("directory", directory),
+                        ("contract-revision", contract_revision), ("role", role)):
+        required(value, name)
+    prompt = Path(prompt_file).read_text(encoding="utf-8")
+    required(prompt, "prompt")
+    operation_id = str(uuid.uuid4())
+    values = {"operation_id": operation_id, "slot_id": slot_id(task_ref, work_item_id),
+              "task_ref": task_ref, "work_item_id": work_item_id, "machine_id": machine_id,
+              "local_id": "cocodb-" + operation_id,
+              "request_fingerprint": fingerprint(contract_revision, role, agent, model,
+                                                 permission_mode, directory, prompt)}
+    op, created = journal.start_operation(path, values, parent_operation_id)
+    if not created:
+        return op
+    journal.update_operation(path, operation_id, "spawning")
+    endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
+    try:
+        result, raw = client.post_with_raw(endpoint, {"directory": directory, "agent": agent,
+                                                   "model": model, "permissionMode": permission_mode})
+    except HapiError as exc:
+        state = "spawn_unknown" if exc.unknown else "spawn_failed"
+        journal.update_operation(path, operation_id, state, last_error=str(exc))
+        return journal.operation(path, operation_id)
+    if not isinstance(result, dict) or result.get("type") != "success" or not result.get("sessionId"):
+        journal.update_operation(path, operation_id, "spawn_failed",
+                                 last_error=client.safe(raw))
+        return journal.operation(path, operation_id)
+    session_id = result["sessionId"]
+    url = client.base + "/sessions/" + urllib.parse.quote(session_id, safe="")
+    journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
+    journal.bind(path, session_id, task_ref, work_item_id, "managed", 0)
+    return _send(path, client, journal.operation(path, operation_id), prompt)
+
+
+def reconcile(path, operation_id, client):
+    op = journal.operation(path, operation_id)
+    if op["state"] == "spawn_unknown" and op["hapi_session_id"]:
+        try:
+            sessions = client.get("/api/sessions")
+            candidates = sessions if isinstance(sessions, list) else sessions.get("sessions", [])
+            if any(isinstance(item, dict) and item.get("id") == op["hapi_session_id"]
+                   for item in candidates):
+                journal.update_operation(path, operation_id, "delivering")
+        except HapiError:
+            pass
+    elif op["state"] in ("delivery_unknown", "delivering"):
+        try:
+            journal.update_operation(path, operation_id, queued_state(client, op))
+        except HapiError:
+            pass
+    return journal.operation(path, operation_id)
+
+
+def redeliver(path, operation_id, prompt_file, client):
+    op = journal.operation(path, operation_id)
+    if op["state"] != "delivery_unknown" or not op["hapi_session_id"]:
+        raise ValueError("redeliver requires delivery_unknown with a session ID")
+    prompt = Path(prompt_file).read_text(encoding="utf-8")
+    required(prompt, "prompt")
+    # A retry must carry the original text; the journal intentionally stores only its hash.
+    # The fingerprint also includes other fields, so callers supply the same prompt file.
+    try:
+        state = queued_state(client, op)
+        if state != "delivery_unknown":
+            journal.update_operation(path, operation_id, state)
+            return journal.operation(path, operation_id)
+    except HapiError:
+        pass
+    return _send(path, client, op, prompt)
+
+
+def bind_native(path, operation_id, native_session_id):
+    required(native_session_id, "native_session_id")
+    op = journal.operation(path, operation_id)
+    if not op["hapi_session_id"]:
+        raise ValueError("operation has no HAPI session ID")
+    journal.bind(path, native_session_id, op["task_ref"], op["work_item_id"], "managed", 0)
+    journal.update_operation(path, operation_id, native_session_id=native_session_id)
+    if native_session_id != op["hapi_session_id"]:
+        journal.unbind(path, op["hapi_session_id"])
+    return journal.operation(path, operation_id)
