@@ -61,7 +61,8 @@ def sign(body, role, kind, op, seq, ts, key):
 
 
 def verify(body):
-    match = MARKER.fullmatch(body)
+    # Whitespace after the marker is outside the signed content (gh/jq append a newline).
+    match = MARKER.fullmatch(body.rstrip())
     invalid = {"valid": False, "role": None, "kind": None, "op": None, "seq": None}
     if not match:
         return invalid
@@ -117,7 +118,7 @@ def reconcile_comment(path, repo, issue, seq):
         for comment in page:
             body = comment.get("body", "")
             verified = verify(body)
-            match = MARKER.fullmatch(body)
+            match = MARKER.fullmatch(body.rstrip())
             if (verified["valid"] and verified["seq"] == seq and
                 (verified["role"], verified["kind"], verified["op"], body_hash(match[1])) ==
                 (row["role"], row["kind"], row["op"], row["body_sha"])):

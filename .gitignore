@@ -1,3 +1,5 @@
 upstream/
 node_modules/
 .g0/
+__pycache__/
+*.pyc

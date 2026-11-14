@@ -60,7 +60,7 @@ class OwnerBridgeTests(unittest.TestCase):
         for key, value in {'HAPI_PUBLIC_URL': 'http://127.0.0.1:33061',
             'HAPI_ACCESS_TOKEN': 'isolated-token', 'COCODB_JOURNAL': str(root / '.g0/journal.sqlite'),
             'COCODB_GH': str(root / 'bin/gh-cocodb-agent'),
-            'COCODB_HMAC_KEY_FILE': str(self.root / '.config/cocodb-bridge/hmac.key')}.items():
+            'COCODB_HMAC_KEY_FILE': '/home/cclt/.config/cocodb-bridge/hmac.key'}.items():
             self.assertEqual(captured['env'][key], value)
         settings.write_text('{}')
         failed = subprocess.run([str(wrapper), 'status'], env=env, capture_output=True, text=True)
@@ -91,3 +91,21 @@ class OwnerBridgeTests(unittest.TestCase):
                 message.reconcile_comment(self.path, 'a/b', 4, 1)
         self.assertEqual(message.send(self.path, 'a/b', 4, 'owner', 'brief', 'answer',
                          op='op-W', sender=lambda *_: self.fail('duplicate'))['comment_id'], '99')
+
+
+class VerifyTrailingWhitespaceTests(unittest.TestCase):
+    def test_verify_ignores_whitespace_after_marker_but_not_body_edits(self):
+        import tempfile
+        from bridge import message
+        with tempfile.TemporaryDirectory() as d:
+            key = os.path.join(d, "hmac.key")
+            os.environ["COCODB_HMAC_KEY_FILE"] = key
+            try:
+                message.init_key(key)
+                signed = message.sign("hello", "owner", "brief", "op1", 1, 10, message.read_key())
+                self.assertTrue(message.verify(signed + "\n")["valid"])
+                self.assertTrue(message.verify(signed + "\r\n  ")["valid"])
+                self.assertFalse(message.verify(signed.replace("hello", "hellO"))["valid"])
+            finally:
+                os.environ.pop("COCODB_HMAC_KEY_FILE", None)
+
