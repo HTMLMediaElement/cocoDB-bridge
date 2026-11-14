@@ -187,6 +187,31 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     return _send(path, client, journal.operation(path, operation_id), prompt)
 
 
+def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client):
+    for name, value in (("hapi-session", hapi_session_id), ("task", task_ref),
+                        ("work-item", work_item_id)):
+        required(value, name)
+    body = client.get(session_path(hapi_session_id))
+    session = body.get("session", body) if isinstance(body, dict) else None
+    if not isinstance(session, dict) or session.get("id") != hapi_session_id:
+        raise ValueError("HAPI session does not exist")
+    operation_id = str(uuid.uuid4())
+    values = {"operation_id": operation_id, "slot_id": slot_id(task_ref, work_item_id),
+              "task_ref": task_ref, "work_item_id": work_item_id,
+              "machine_id": machine_id or "unknown", "local_id": None,
+              "request_fingerprint": digest("adopt\0" + hapi_session_id)}
+    journal.start_operation(path, values, adopt=True)
+    journal.update_operation(path, operation_id, "running", hapi_session_id=hapi_session_id,
+        hapi_url=client.base + "/sessions/" + urllib.parse.quote(hapi_session_id, safe=""),
+        last_error="adopted=1; source=direct")
+    try:
+        return sync_native(path, operation_id, client)
+    except (HapiError, ValueError) as exc:
+        warning = "linked_history: native ID not bound; " + client.safe(str(exc))
+        journal.update_operation(path, operation_id, last_error="adopted=1; " + warning)
+        return {**journal.operation(path, operation_id), "warning": warning}
+
+
 def reconcile(path, operation_id, client):
     op = journal.operation(path, operation_id)
     if op["state"] == "spawn_unknown" and op["hapi_session_id"]:

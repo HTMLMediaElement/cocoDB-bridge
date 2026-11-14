@@ -53,6 +53,11 @@ def parser():
             command.add_argument("--" + name, required=True)
         connection_args(command)
 
+    adopt = commands.add_parser("adopt", help="manage an existing direct HAPI session")
+    for name in ("hapi-session", "task", "work-item"):
+        adopt.add_argument("--" + name, required=True)
+    adopt.add_argument("--machine")
+    connection_args(adopt)
     dispatch_args(commands.add_parser("dispatch"), True)
     dispatch_args(commands.add_parser("retry"), False)
     reconcile = commands.add_parser("reconcile")
@@ -160,6 +165,9 @@ def main(argv=None):
         elif args.command == "inspect":
             print(json.dumps(hapi.inspect(path, args.operation_id,
                 hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
+        elif args.command == "adopt":
+            print(json.dumps(hapi.adopt(path, args.hapi_session, args.task, args.work_item,
+                args.machine, hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
         elif args.command == "bind-native":
             print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
                              ensure_ascii=False))

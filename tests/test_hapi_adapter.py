@@ -69,6 +69,8 @@ class FakeHapi(BaseHTTPRequestHandler):
         self.server.state["gets"].append(self.path)
         state = self.server.state
         if self.path.startswith("/api/sessions/"):
+            if state.get("missing_session"):
+                return self.answer(404, {})
             # Session detail: HAPI registers metadata.claudeSessionId at SessionStart.
             session = {"id": "hapi-1", "metadata": {"path": "/work"}}
             if state.get("native"):
@@ -240,6 +242,69 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(retry["parent_operation_id"], other["operation_id"])
         self.assertEqual(retry["attempt_no"], 2)
         self.assertEqual(retry["state"], "running")
+
+    def adopt(self, *extra, ok=True):
+        return self.cli("adopt", "--hapi-session", "hapi-1", "--task", "T",
+                        "--work-item", "W", *extra, ok=ok)
+
+    def test_adopt_binds_native_without_spawn_message_or_history(self):
+        self.state["native"] = "native-direct"
+        op = self.adopt("--machine", "machine-direct")
+        self.assertEqual(op["state"], "running")
+        self.assertEqual(op["machine_id"], "machine-direct")
+        self.assertEqual(op["native_session_id"], "native-direct")
+        self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
+        self.assertIn("adopted=1", op["last_error"])
+        self.assertIsNone(op["local_id"])
+        self.assertEqual(self.state["spawns"], [])
+        self.assertEqual(self.state["messages"], [])
+        self.assertEqual(self.state["queued"], [])
+        self.assertEqual(set(self.state["gets"]), {"/api/sessions/hapi-1"})
+        self.assertEqual(self.cli("status")["bindings"][0]["mode"], "managed")
+        self.assertEqual(self.cli("status")["bindings"][0]["session_id"], "native-direct")
+
+    def test_adopt_missing_native_keeps_operation_without_managed_binding(self):
+        op = self.adopt()
+        self.assertEqual(op["state"], "running")
+        self.assertIsNone(op["native_session_id"])
+        self.assertIn("linked_history", op["warning"])
+        self.assertEqual(self.cli("status")["bindings"], [])
+        self.state["native"] = "native-later"
+        self.assertEqual(self.cli("sync-native", op["operation_id"])["native_session_id"],
+                         "native-later")
+
+    def test_adopt_rejects_live_slot_and_allows_terminal_slot(self):
+        op = self.adopt()
+        self.assertIn("live operation", self.adopt(ok=False))
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        self.cli("result", op["operation_id"], "--outcome", "result_received")
+        next_op = self.adopt()
+        self.assertEqual(next_op["attempt_no"], 2)
+        self.assertEqual(next_op["parent_operation_id"], op["operation_id"])
+        self.assertEqual(next_op["state"], "running")
+        self.assertEqual(self.state["spawns"], [])
+        self.assertEqual(self.state["messages"], [])
+
+    def test_adopt_missing_session_does_not_create_operation(self):
+        self.state["missing_session"] = True
+        self.adopt(ok=False)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.state["spawns"], [])
+        self.assertEqual(self.state["messages"], [])
+
+    def test_adopt_native_lookup_transport_failure_keeps_running(self):
+        from bridge import hapi, journal
+        client = mock.Mock(base=self.base)
+        client.get.side_effect = [{"session": {"id": "hapi-1"}},
+                                  hapi.HapiError("metadata unavailable", unknown=True)]
+        client.safe.side_effect = lambda text: text
+        op = hapi.adopt(self.journal, "hapi-1", "T", "W", None, client)
+        self.assertEqual(journal.operation(self.journal, op["operation_id"])["state"], "running")
+        self.assertIn("linked_history", op["warning"])
+        self.assertEqual(self.cli("status")["bindings"], [])
+        client.post.assert_not_called()
+        client.post_with_raw.assert_not_called()
 
     def test_sync_native_reads_metadata_and_rebinds(self):
         op = self.dispatch()

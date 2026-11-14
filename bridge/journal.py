@@ -217,7 +217,7 @@ def operation(path, operation_id):
     return dict(row)
 
 
-def start_operation(path, values, parent_operation_id=None):
+def start_operation(path, values, parent_operation_id=None, adopt=False):
     """Atomically attach to a live slot or persist a new spawn intent."""
     with connect(path, write=True) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -225,7 +225,7 @@ def start_operation(path, values, parent_operation_id=None):
                            "('intent','spawning','spawn_unknown','delivering',"
                            "'delivery_unknown','running')", (values["slot_id"],)).fetchone()
         if row:
-            if parent_operation_id:
+            if parent_operation_id or adopt:
                 raise ValueError("slot already has a live operation")
             return dict(row), False
         previous = conn.execute("SELECT * FROM operations WHERE slot_id=? "
@@ -234,7 +234,9 @@ def start_operation(path, values, parent_operation_id=None):
             if not previous or previous["operation_id"] != parent_operation_id:
                 raise ValueError("retry requires the latest terminal operation")
         elif previous:
-            raise ValueError("terminal slot requires explicit retry")
+            if not adopt:
+                raise ValueError("terminal slot requires explicit retry")
+            parent_operation_id = previous["operation_id"]
         now = time.time()
         conn.execute("""INSERT INTO operations
             (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
