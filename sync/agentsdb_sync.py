@@ -221,6 +221,14 @@ def main():
         removed.update(links)
         counts = Counter()
         tree = {p: (k, redact(d.decode('utf-8', 'surrogateescape'), counts).encode('utf-8', 'surrogateescape'), m) for p, (k, d, m) in source.items() if p not in removed}
+        # Known original values can appear in forms the regexes miss; replace them literally too.
+        for p, (k, d, m) in list(tree.items()):
+            literal = sum(d.count(v) for v in values)
+            if literal:
+                counts['known-value'] += literal
+                for v in values:
+                    d = d.replace(v, b'[REDACTED]')
+                tree[p] = (k, d, m)
         broken = references(tree, removed)
         tree.update(retained())
         tree['SYNC.md'] = ('file', (f'# AGENTSDB mirror\n\nSource: vault main@{sha}\nUTC: {datetime.now(timezone.utc).isoformat()}\nExclusions: {", ".join(EXCLUDES)}; absolute/outside symlinks discarded.\nRedaction: value-only [REDACTED] for {", ".join(n for n, _ in RULES)}; placeholders preserved.\n由 agentsdb_sync 生成，勿直接编辑镜像内容\n').encode(), 0o644)
