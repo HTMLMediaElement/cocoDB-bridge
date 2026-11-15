@@ -60,12 +60,14 @@ def parser():
         for name in ("agent", "model", "permission-mode", "dir", "prompt-file",
                      "contract-revision", "role"):
             command.add_argument("--" + name, required=True)
+        command.add_argument("--session-name")
         connection_args(command)
 
     adopt = commands.add_parser("adopt", help="manage an existing direct HAPI session")
     for name in ("hapi-session", "task", "work-item"):
         adopt.add_argument("--" + name, required=True)
     adopt.add_argument("--machine")
+    adopt.add_argument("--session-name")
     connection_args(adopt)
     dispatch_args(commands.add_parser("dispatch"), True)
     dispatch_args(commands.add_parser("retry"), False)
@@ -126,7 +128,9 @@ def parser():
     execution = commands.add_parser("verify-execution")
     execution.add_argument("--text", required=True)
     publish = commands.add_parser("publish-md")
-    for name in ("results-repo", "task", "work-item", "file", "message"):
+    publish.add_argument("--results-repo")
+    publish.add_argument("--push", action="store_true")
+    for name in ("task", "work-item", "file", "message"):
         publish.add_argument("--" + name, required=True)
     return root
 
@@ -208,13 +212,14 @@ def main(argv=None):
                 args.issue, args.hold == "true", args.active_turn), ensure_ascii=False))
         elif args.command == "publish-md":
             print(json.dumps(issue_tree.publish_md(path, args.results_repo, args.task,
-                args.work_item, args.file, args.message), ensure_ascii=False))
+                args.work_item, args.file, args.message, push=args.push), ensure_ascii=False))
         elif args.command == "inspect":
             print(json.dumps(hapi.inspect(path, args.operation_id,
                 hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
         elif args.command == "adopt":
             print(json.dumps(hapi.adopt(path, args.hapi_session, args.task, args.work_item,
-                args.machine, hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
+                args.machine, hapi.Client(args.hapi_url, args.access_token),
+                args.session_name), ensure_ascii=False))
         elif args.command == "bind-native":
             print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
                              ensure_ascii=False))
@@ -232,7 +237,7 @@ def main(argv=None):
                     args.machine if previous is None else previous["machine_id"],
                     args.agent, args.model, args.permission_mode, args.dir,
                     args.prompt_file, args.contract_revision, args.role, client,
-                    None if previous is None else previous["operation_id"])
+                    None if previous is None else previous["operation_id"], args.session_name)
             elif args.command == "reconcile":
                 result = hapi.reconcile(path, args.operation_id, client)
             elif args.command == "sync-native":

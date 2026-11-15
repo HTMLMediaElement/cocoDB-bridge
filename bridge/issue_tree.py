@@ -210,8 +210,12 @@ def git(directory, *args):
     return result.stdout.strip()
 
 
-def publish_md(path, results_repo, task, work_item, source, commit_message):
-    root = Path(results_repo).resolve()
+def publish_md(path, results_repo, task, work_item, source, commit_message, push=False):
+    configured = os.environ.get("COCODB_RESULTS_REPO")
+    root = Path(results_repo or configured or "").resolve()
+    if not results_repo and not configured:
+        raise ValueError("results-repo or COCODB_RESULTS_REPO is required")
+    push = push or bool(configured and root == Path(configured).resolve())
     if git(root, "rev-parse", "--show-toplevel") != str(root):
         raise ValueError("results directory must be a git repository root")
     source = Path(source)
@@ -222,16 +226,33 @@ def publish_md(path, results_repo, task, work_item, source, commit_message):
                              (task, work_item)).fetchone()
     if known is None:
         raise ValueError("work item is not registered")
-    relative = Path(safe_name(task)) / (safe_name(work_item) + ".md")
+    relative = Path("results") / safe_name(task) / (safe_name(work_item) + ".md")
     target = root / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.parent.resolve().is_relative_to(root) or target.is_symlink():
         raise ValueError("result path escapes repository")
     shutil.copyfile(source, target)
     git(root, "add", "--", str(relative))
-    git(root, "commit", "--only", "-m", commit_message, "--", str(relative))
+    git(root, "-c", "user.name=cocoDB-bot",
+        "-c", "user.email=cocoDB-bot@users.noreply.github.com",
+        "commit", "--only", "-m", commit_message, "--", str(relative))
     sha = git(root, "rev-parse", "HEAD")
     ref = f"git:{sha}:{relative.as_posix()}"
+    result = {"commit_sha": sha, "path": relative.as_posix(), "evidence_ref": ref}
+    if push:
+        try:
+            origin = git(root, "remote", "get-url", "origin")
+            repo = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", origin)
+            if repo is None:
+                raise ValueError("origin must be a GitHub repository")
+            result["url"] = f"https://github.com/{repo[1]}/blob/{sha}/{relative.as_posix()}"
+            helper = str(Path(__file__).resolve().parents[1] / "bin/gh-cocodb-agent")
+            git(root, "-c", "credential.helper=",
+                "-c", f"credential.helper=!{helper} auth git-credential",
+                "push", "origin", "HEAD:main")
+        except (RuntimeError, ValueError):
+            result["status"] = "unknown"
+            return result
     with journal.transaction(path) as conn:
         row = conn.execute("SELECT rowid,evidence_refs FROM work_items WHERE task_ref=? AND work_item_id=?",
                            (task, work_item)).fetchone()
@@ -242,4 +263,5 @@ def publish_md(path, results_repo, task, work_item, source, commit_message):
             refs.append(ref)
         conn.execute("UPDATE work_items SET evidence_refs=? WHERE rowid=?",
                      (json.dumps(refs), row["rowid"]))
-    return {"commit_sha": sha, "path": relative.as_posix(), "evidence_ref": ref}
+    result["status"] = "published" if push else "local"
+    return result

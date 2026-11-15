@@ -43,7 +43,7 @@ the gate blocks and reports the failure on stderr; that prompt is not durable.
 ## GitHub task tree and results
 
 Set `COCODB_JOURNAL` and `COCODB_HMAC_KEY_FILE`; GitHub commands use `COCODB_GH`
-(default `gh-cocodb-agent`). No command below pushes a git repository.
+(default `gh-cocodb-agent`). `publish-md --push` pushes to `origin/main`.
 
 ```sh
 bin/cocodb-bridge work-item create --repo OWNER/NAME --parent 7 --key plan --title Plan --body-file brief.md --role owner
@@ -56,7 +56,9 @@ bin/cocodb-bridge publish-md --results-repo /path/to/results --task 'OWNER/NAME#
 The work item command records intent before creating an Issue. An uncertain create
 returns `unknown`; rerun to reconcile by signed marker. Project execution reads
 the work item's journal control state and updates only the Execution text field.
-`publish-md` commits only its result path and records `git:<sha>:<path>` evidence.
+`publish-md` commits only `results/<task>/<work_item>.md` and records
+`git:<sha>:<path>` evidence. Set `COCODB_RESULTS_REPO` to default the repository
+and enable push; the sync pipeline retains `results/` across snapshots.
 Set `EXECUTION_TEXT` to the `text` value returned by `project-execution` to verify it.
 
 Run `python3 -m unittest discover -s tests -v` to verify the local contract.
@@ -78,6 +80,7 @@ bin/cocodb-bridge dispatch --task T --work-item W --machine MACHINE_ID \
   --agent claude --model MODEL --permission-mode bypassPermissions \
   --dir /absolute/workdir --prompt-file /path/prompt.txt \
   --contract-revision REVISION --role code
+bin/cocodb-bridge adopt --hapi-session SESSION_ID --task T --work-item W
 bin/cocodb-bridge operation OPERATION_ID
 bin/cocodb-bridge reconcile OPERATION_ID
 bin/cocodb-bridge redeliver OPERATION_ID --prompt-file /path/prompt.txt
@@ -93,6 +96,13 @@ delivery timeout. A terminal `spawn_failed` or `delivery_failed` requires `retry
 OPERATION_ID` with the same dispatch options except task, work-item, and machine;
 retry creates a successor attempt. `bind-native` replaces the temporary HAPI-ID
 binding after the caller learns Claude's native session ID.
+Dispatch and adopt name the HAPI session after the task and work item;
+`--session-name` overrides the generated name. A name conflict or API failure
+is recorded in the operation without stopping dispatch.
+
+`bin/cocodb-bridge-prod` loads the local HAPI token and production paths.
+`bin/cocodb-hapi-prod.env` documents the two runner environment lines needed
+for the hold gate to read the same journal.
 
 ## park 对当前 turn 的语义（main review 补充）
 

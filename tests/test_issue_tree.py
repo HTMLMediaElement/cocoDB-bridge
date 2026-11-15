@@ -155,3 +155,68 @@ class IssueTreeTests(unittest.TestCase):
     def test_publish_rejects_non_git_directory(self):
         with self.assertRaises(RuntimeError):
             issue_tree.publish_md(self.path, self.root, "T", "W", self.root / "x.md", "x")
+
+    def test_publish_push_uses_agent_credential_and_returns_link(self):
+        repo = self.root / "assets"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                        "git@github.com:OWNER/assets.git"], check=True)
+        source = self.root / "result.md"
+        source.write_text("# Done\n")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("""INSERT INTO work_items
+                (task_ref,logical_key,work_item_id,issue_number,issue_node_id,title,created_at)
+                VALUES ('OWNER/NAME#7','plan','issue:12',12,'NODE','Plan',1)""")
+        original = issue_tree.git
+        calls = []
+        def fake_git(root, *args):
+            calls.append(args)
+            if "push" in args:
+                return ""
+            return original(root, *args)
+        with mock.patch.object(issue_tree, "git", side_effect=fake_git):
+            result = issue_tree.publish_md(self.path, repo, "OWNER/NAME#7", "issue:12",
+                                           source, "Result", push=True)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(result["path"], "results/OWNER-NAME-7/issue-12.md")
+        self.assertEqual(result["evidence_ref"],
+                         f"git:{result['commit_sha']}:{result['path']}")
+        self.assertEqual(result["url"],
+                         f"https://github.com/OWNER/assets/blob/{result['commit_sha']}/{result['path']}")
+        push = next(args for args in calls if "push" in args)
+        self.assertEqual(push[-3:], ("push", "origin", "HEAD:main"))
+        self.assertIn("credential.helper=!" + str(Path(__file__).resolve().parents[1]
+                         / "bin/gh-cocodb-agent") + " auth git-credential", push)
+        self.assertIn("user.name=cocoDB-bot", next(args for args in calls if "commit" in args))
+        source.write_text("# Updated\n")
+        calls.clear()
+        with mock.patch.dict(os.environ, {"COCODB_RESULTS_REPO": str(repo)}), \
+             mock.patch.object(issue_tree, "git", side_effect=fake_git):
+            automatic = issue_tree.publish_md(self.path, None, "OWNER/NAME#7",
+                                              "issue:12", source, "Update")
+        self.assertEqual(automatic["status"], "published")
+        self.assertEqual(sum("push" in args for args in calls), 1)
+
+    def test_publish_push_failure_is_unknown_and_keeps_commit(self):
+        repo = self.root / "assets"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                        "https://github.com/OWNER/assets.git"], check=True)
+        source = self.root / "result.md"
+        source.write_text("# Done\n")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("""INSERT INTO work_items
+                (task_ref,logical_key,work_item_id,issue_number,issue_node_id,title,created_at)
+                VALUES ('OWNER/NAME#7','plan','issue:12',12,'NODE','Plan',1)""")
+        original = issue_tree.git
+        def fake_git(root, *args):
+            if "push" in args:
+                raise RuntimeError("git command failed")
+            return original(root, *args)
+        with mock.patch.object(issue_tree, "git", side_effect=fake_git):
+            result = issue_tree.publish_md(self.path, repo, "OWNER/NAME#7", "issue:12",
+                                           source, "Result", push=True)
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(original(repo, "rev-parse", "HEAD"), result["commit_sha"])

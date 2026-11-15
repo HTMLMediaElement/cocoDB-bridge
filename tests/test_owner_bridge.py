@@ -67,6 +67,13 @@ class OwnerBridgeTests(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(failed.stdout, '')
 
+    def test_prod_wrapper_never_prints_token(self):
+        wrapper = Path(__file__).resolve().parents[1] / 'bin/cocodb-bridge-prod'
+        found = subprocess.run(['grep', '-En', r'(echo|printf).*HAPI_ACCESS_TOKEN|set -x',
+                                str(wrapper)], capture_output=True, text=True)
+        self.assertEqual(found.returncode, 1, found.stdout)
+        self.assertIn('/home/cclt/.hapi/settings.json', wrapper.read_text())
+
     def test_reconcile_comment_unknown_invalid_wrong_body_then_valid(self):
         signed = []
         def uncertain(_repo, _issue, body):

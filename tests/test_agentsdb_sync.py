@@ -118,7 +118,9 @@ class SyncTests(unittest.TestCase):
             root = Path(temp) / 'results'
             root.mkdir()
             (root / 'bad.md').write_text('ghp_' + 'a' * 36)
-            self.assertTrue(sync.scan(sync.retained(), set()))
+            retained = sync.retained()
+            self.assertIn('results/bad.md', retained)
+            self.assertTrue(sync.scan(retained, set()))
 
 
 if __name__ == '__main__':

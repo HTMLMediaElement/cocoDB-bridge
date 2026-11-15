@@ -12,6 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest import mock
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import unittest
 
@@ -65,6 +66,11 @@ class FakeHapi(BaseHTTPRequestHandler):
             return self.answer(200, {"ok": True})
         return self.answer(404, {})
 
+    def do_PATCH(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        self.server.state["patches"].append((self.path, body))
+        return self.answer(self.server.state.get("patch_status", 200), {"ok": True})
+
     def do_GET(self):
         self.server.state["gets"].append(self.path)
         state = self.server.state
@@ -105,7 +111,7 @@ class AdapterTests(unittest.TestCase):
         self.journal = self.path / "journal.sqlite"
         self.prompt = self.path / "prompt.txt"
         self.prompt.write_text("answer OK", encoding="utf-8")
-        self.state = {"mode": "success", "spawns": [], "messages": [], "queued": [],
+        self.state = {"mode": "success", "spawns": [], "messages": [], "queued": [], "patches": [],
                       "auth": [], "gets": [], "native": None}
         try:
             self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHapi)
@@ -156,6 +162,8 @@ class AdapterTests(unittest.TestCase):
             raise TimeoutError("fake HTTP timeout")
         response = http.client.HTTPResponse(MemoryConnection(bytes(connection.output)))
         response.begin()
+        if response.status >= 400:
+            raise HTTPError(request.full_url, response.status, "fake HTTP error", {}, response)
         return response
 
     def dispatch(self, *extra):
@@ -174,6 +182,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.state["messages"][0],
                          {"text": "answer OK", "localId": op["local_id"]})
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
+        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "[T] W"})])
         self.assertNotIn(SECRET, self.journal.read_bytes().decode("latin1"))
         self.assertNotIn(JWT, self.journal.read_bytes().decode("latin1"))
         with sqlite3.connect(self.journal) as conn:
@@ -181,6 +190,22 @@ class AdapterTests(unittest.TestCase):
         self.cli("bind-native", op["operation_id"], "native-1")
         with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("SELECT session_id FROM bindings").fetchone()[0], "native-1")
+
+    def test_session_name_override_and_conflict_once(self):
+        self.state["patch_status"] = 409
+        op = self.dispatch("--session-name", "custom " + "x" * 300)
+        self.assertEqual(op["state"], "running")
+        self.assertEqual(self.state["patches"], [
+            ("/api/sessions/hapi-1", {"name": ("custom " + "x" * 300)[:255]})])
+        self.assertIn("HTTP 409", op["last_error"])
+        self.assertEqual(len(self.state["messages"]), 1)
+
+    def test_session_name_transport_failure_does_not_block_dispatch(self):
+        self.state["patch_status"] = 503
+        op = self.dispatch("--task", "OWNER/NAME#7", "--work-item", "issue:12")
+        self.assertEqual(op["state"], "running")
+        self.assertIn("session_name: HTTP 503", op["last_error"])
+        self.assertEqual(self.state["patches"][0][1], {"name": "[NAME#7] #12"})
 
     def test_spawn_business_error_terminal_and_no_repeat(self):
         self.state["mode"] = "spawn_error"
@@ -254,6 +279,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(op["machine_id"], "machine-direct")
         self.assertEqual(op["native_session_id"], "native-direct")
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
+        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "[T] W"})])
         self.assertIn("adopted=1", op["last_error"])
         self.assertIsNone(op["local_id"])
         self.assertEqual(self.state["spawns"], [])
@@ -262,6 +288,14 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(set(self.state["gets"]), {"/api/sessions/hapi-1"})
         self.assertEqual(self.cli("status")["bindings"][0]["mode"], "managed")
         self.assertEqual(self.cli("status")["bindings"][0]["session_id"], "native-direct")
+
+    def test_adopt_name_failure_keeps_running(self):
+        self.state["patch_status"] = 409
+        op = self.adopt("--session-name", "Adopted session")
+        self.assertEqual(op["state"], "running")
+        self.assertIn("session_name: HTTP 409", op["last_error"])
+        self.assertEqual(self.state["patches"], [
+            ("/api/sessions/hapi-1", {"name": "Adopted session"})])
 
     def test_adopt_missing_native_keeps_operation_without_managed_binding(self):
         op = self.adopt()

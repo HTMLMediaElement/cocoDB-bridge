@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,6 +92,9 @@ class Client:
     def get(self, path):
         return self._request("GET", path)[1]
 
+    def patch(self, path, body):
+        return self._request("PATCH", path, body)[1]
+
     def safe(self, value):
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         for secret in (self.token, self.jwt):
@@ -101,6 +105,34 @@ class Client:
 
 def session_path(session_id):
     return "/api/sessions/" + urllib.parse.quote(session_id, safe="")
+
+
+def session_name(task_ref, work_item_id, override=None):
+    if override is not None:
+        return required(override, "session-name")[:255]
+    task = re.fullmatch(r"[^/]+/([^/#]+)#(\d+)", task_ref)
+    short_task = f"{task[1]}#{task[2]}" if task else task_ref
+    item = re.fullmatch(r"issue:(\d+)", work_item_id)
+    short_item = f"#{item[1]}" if item else work_item_id
+    return f"[{short_task}] {short_item}"[:255]
+
+
+def name_warning(client, session_id, task_ref, work_item_id, override):
+    try:
+        client.patch(session_path(session_id),
+                     {"name": session_name(task_ref, work_item_id, override)})
+    except Exception as exc:
+        return "session_name: " + client.safe(str(exc))
+    return None
+
+
+def record_warning(path, operation_id, warning):
+    if warning:
+        op = journal.operation(path, operation_id)
+        previous = op["last_error"]
+        journal.update_operation(path, operation_id, last_error=
+                                 f"{previous}; {warning}" if previous else warning)
+    return journal.operation(path, operation_id)
 
 
 def queued_state(client, op):
@@ -149,7 +181,7 @@ def _send(path, client, op, prompt, handoff=False):
 
 def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
-             client, parent_operation_id=None):
+             client, parent_operation_id=None, session_name_override=None):
     for name, value in (("task", task_ref), ("work-item", work_item_id),
                         ("machine", machine_id), ("agent", agent), ("model", model),
                         ("permissionMode", permission_mode), ("directory", directory),
@@ -183,10 +215,13 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     url = client.base + "/sessions/" + urllib.parse.quote(session_id, safe="")
     journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
     journal.bind(path, session_id, task_ref, work_item_id, "managed", 0)
-    return _send(path, client, journal.operation(path, operation_id), prompt)
+    warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
+    _send(path, client, journal.operation(path, operation_id), prompt)
+    return record_warning(path, operation_id, warning)
 
 
-def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client):
+def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
+          session_name_override=None):
     for name, value in (("hapi-session", hapi_session_id), ("task", task_ref),
                         ("work-item", work_item_id)):
         required(value, name)
@@ -203,12 +238,15 @@ def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client):
     journal.update_operation(path, operation_id, "running", hapi_session_id=hapi_session_id,
         hapi_url=client.base + "/sessions/" + urllib.parse.quote(hapi_session_id, safe=""),
         last_error="adopted=1; source=direct")
+    name_error = name_warning(client, hapi_session_id, task_ref, work_item_id,
+                              session_name_override)
     try:
-        return sync_native(path, operation_id, client)
+        sync_native(path, operation_id, client)
     except (HapiError, ValueError) as exc:
         warning = "linked_history: native ID not bound; " + client.safe(str(exc))
         journal.update_operation(path, operation_id, last_error="adopted=1; " + warning)
-        return {**journal.operation(path, operation_id), "warning": warning}
+        return {**record_warning(path, operation_id, name_error), "warning": warning}
+    return record_warning(path, operation_id, name_error)
 
 
 def reconcile(path, operation_id, client):
