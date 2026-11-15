@@ -232,7 +232,7 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
     if not target.parent.resolve().is_relative_to(root) or target.is_symlink():
         raise ValueError("result path escapes repository")
     shutil.copyfile(source, target)
-    git(root, "add", "--", str(relative))
+    git(root, "add", "-f", "--", str(relative))  # mirrored vault .gitignore whitelists /*, which hides results/
     git(root, "-c", "user.name=cocoDB-bot",
         "-c", "user.email=cocoDB-bot@users.noreply.github.com",
         "commit", "--only", "-m", commit_message, "--", str(relative))
