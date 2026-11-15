@@ -24,6 +24,7 @@ class NewContractTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {
             "COCODB_JOURNAL": str(self.path), "COCODB_HMAC_KEY_FILE": str(self.key),
             "COCODB_HUMAN": "owner", "HAPI_ACCESS_TOKEN": "secret-access-token",
+            "COCODB_SYNC_ON_FINISH": "0",
         })
         self.env.start()
         self.addCleanup(self.env.stop)

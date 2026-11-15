@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import fnmatch
+import fcntl
 import io
 import json
 import os
@@ -12,11 +13,13 @@ import posixpath
 import re
 import subprocess
 import tarfile
+import tempfile
 from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 VAULT = Path('/home/cclt/ObsNotes/cc_notes/AGENTS')
 MIRROR = Path('/home/cclt/soft/cocodb-bridge/assets')
+STATE = Path('/home/cclt/soft/cocodb-bridge/state')
 GH = '/home/cclt/soft/cocodb-bridge/bin/gh-cocodb-agent'
 URL = 'https://github.com/HTMLMediaElement/cocoDB.git'
 GIT = ['git', '-c', 'credential.helper=', '-c', f'credential.helper=!{GH} auth git-credential']
@@ -206,14 +209,30 @@ def push(tree, values, sha):
     run(GIT + ['-C', str(MIRROR), 'push', 'origin', 'HEAD:main'])
     return run(GIT + ['-C', str(MIRROR), 'rev-parse', 'HEAD']).decode().strip()
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--dry-run', action='store_true')
     group.add_argument('--push', action='store_true')
-    args = parser.parse_args()
+    group.add_argument('--if-changed', action='store_true')
+    args = parser.parse_args(argv)
     report = {'gate': 'FAIL'}
+    lock = None
     try:
+        if args.if_changed:
+            STATE.mkdir(parents=True, exist_ok=True)
+            lock = (STATE / 'sync.lock').open('a+')
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({'status': 'busy'}))
+                return 0
+            current = run(['git', '-C', str(VAULT), 'rev-parse', 'main']).decode().strip()
+            cursor_path = STATE / 'last_sync_sha'
+            previous = cursor_path.read_text().strip() if cursor_path.exists() else ''
+            if previous == current:
+                print(json.dumps({'status': 'unchanged', 'sha': current}))
+                return 0
         sha, source = export()
         values = originals(source)
         removed = {p for p in source if excluded(p)}
@@ -237,10 +256,20 @@ def main():
         if hits or any(not safe_link(p, tree) for p, e in tree.items() if e[0] == 'link'):
             raise GateError('candidate-tree-gate-failed')
         report['gate'] = 'PASS'
-        if args.push:
+        if args.push or args.if_changed:
             report['push_sha'] = push(tree, values, sha)
+            if args.if_changed:
+                with tempfile.NamedTemporaryFile(mode='w', dir=STATE, prefix='last_sync_sha.', delete=False) as cursor:
+                    cursor.write(sha + '\n')
+                try:
+                    os.replace(cursor.name, cursor_path)
+                finally:
+                    Path(cursor.name).unlink(missing_ok=True)
     except Exception as exc:
         report.update(gate='FAIL', error=str(exc) if isinstance(exc, GateError) else type(exc).__name__)
+    finally:
+        if lock is not None:
+            lock.close()
     print(json.dumps(report, ensure_ascii=True, indent=2))
     return 0 if report['gate'] == 'PASS' else 1
 

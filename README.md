@@ -59,6 +59,13 @@ the work item's journal control state and updates only the Execution text field.
 `publish-md` commits only `results/<task>/<work_item>.md` and records
 `git:<sha>:<path>` evidence. Set `COCODB_RESULTS_REPO` to default the repository
 and enable push; the sync pipeline retains `results/` across snapshots.
+After a successful `publish-md` push or a terminal `result`, the bridge runs
+`python3 sync/agentsdb_sync.py --if-changed` and includes its report in `sync`.
+Set `COCODB_SYNC_ON_FINISH=0` to disable this trigger. Sync failure is reported
+without changing the bridge command's success. The sync cursor is
+`state/last_sync_sha`; initialize it from the already pushed vault SHA with
+`printf '%s\n' 881023985a29c63ff253898dfedc372b42de96c3 > state/last_sync_sha`
+before enabling the trigger. This initialization does not push.
 Set `EXECUTION_TEXT` to the `text` value returned by `project-execution` to verify it.
 
 Run `python3 -m unittest discover -s tests -v` to verify the local contract.

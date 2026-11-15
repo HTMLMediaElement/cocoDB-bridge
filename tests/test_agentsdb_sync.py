@@ -1,4 +1,6 @@
 from collections import Counter
+import contextlib
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -11,6 +13,71 @@ from sync import agentsdb_sync as sync
 
 
 class SyncTests(unittest.TestCase):
+    def if_changed(self, state, sha='a' * 40, source=None, push_result='b' * 40):
+        output = io.StringIO()
+        with mock.patch.object(sync, 'STATE', state), \
+             mock.patch.object(sync, 'run', return_value=(sha + '\n').encode()) as runner, \
+             mock.patch.object(sync, 'export', return_value=(sha, source or {'a.md': ('file', b'ok', 0o644)})) as export, \
+             mock.patch.object(sync, 'originals', return_value=set()), \
+             mock.patch.object(sync, 'retained', return_value={}), \
+             mock.patch.object(sync, 'push', return_value=push_result,
+                               side_effect=push_result if isinstance(push_result, Exception) else None) as push, \
+             contextlib.redirect_stdout(output):
+            code = sync.main(['--if-changed'])
+        return code, json.loads(output.getvalue()), runner, export, push
+
+    def test_if_changed_unchanged_skips_scan_and_push(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            (state / 'last_sync_sha').write_text('a' * 40 + '\n')
+            code, report, runner, export, push = self.if_changed(state)
+            self.assertEqual((code, report), (0, {'status': 'unchanged', 'sha': 'a' * 40}))
+            runner.assert_called_once_with(['git', '-C', str(sync.VAULT), 'rev-parse', 'main'])
+            export.assert_not_called()
+            push.assert_not_called()
+
+    def test_if_changed_pushes_then_writes_cursor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            code, report, _, _, push = self.if_changed(state)
+            self.assertEqual(code, 0)
+            self.assertEqual(report['push_sha'], 'b' * 40)
+            self.assertEqual((state / 'last_sync_sha').read_text(), 'a' * 40 + '\n')
+            push.assert_called_once()
+            self.assertEqual(list(state.glob('last_sync_sha.*')), [])
+
+    def test_if_changed_push_failure_preserves_cursor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            cursor = state / 'last_sync_sha'
+            cursor.write_text('c' * 40 + '\n')
+            code, report, _, _, push = self.if_changed(state, push_result=sync.GateError('push-failed'))
+            self.assertEqual(code, 1)
+            self.assertEqual(report['gate'], 'FAIL')
+            self.assertEqual(cursor.read_text(), 'c' * 40 + '\n')
+            push.assert_called_once()
+
+    def test_if_changed_gate_failure_keeps_cursor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            source = {'a.md': ('file', ('ghp_' + 'a' * 36).encode(), 0o644)}
+            code, report, _, _, push = self.if_changed(state, source=source)
+            self.assertEqual(code, 1)
+            self.assertEqual(report['gate'], 'FAIL')
+            self.assertFalse((state / 'last_sync_sha').exists())
+            push.assert_not_called()
+
+    def test_if_changed_busy_skips_commands(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            with (state / 'sync.lock').open('a+') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                code, report, runner, export, push = self.if_changed(state)
+            self.assertEqual((code, report), (0, {'status': 'busy'}))
+            runner.assert_not_called()
+            export.assert_not_called()
+            push.assert_not_called()
+
     def test_exclude_rules_at_root_and_nested(self):
         for path in ['trial-kandev/a', 'a/trial-loopx/b', 'note_Conflict.md',
                      'a/file.orig', 'a/file.bak2026', '.obsidian/config.json',

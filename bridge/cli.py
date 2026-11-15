@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 from bridge import journal
@@ -139,6 +141,26 @@ def rows(conn, query):
     return [dict(row) for row in conn.execute(query)]
 
 
+def finish_sync(runner=None):
+    if os.environ.get("COCODB_SYNC_ON_FINISH") == "0":
+        return {"status": "disabled"}
+    runner = runner or subprocess.run
+    script = Path(__file__).resolve().parents[1] / "sync/agentsdb_sync.py"
+    try:
+        completed = runner(["python3", str(script), "--if-changed"],
+                           capture_output=True, text=True, timeout=300, check=False)
+        report = json.loads(completed.stdout)
+        if not isinstance(report, dict):
+            raise ValueError("invalid sync output")
+        if completed.returncode:
+            report["status"] = "failed"
+        return report
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout"}
+    except Exception:
+        return {"status": "failed", "error": "sync-command-or-output"}
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -188,9 +210,10 @@ def main(argv=None):
         elif args.command == "result":
             summary = (Path(args.summary_file).read_text(encoding="utf-8")
                        if args.summary_file else None)
-            print(json.dumps(journal.finish_operation(path, args.operation_id,
-                outcome=args.outcome, summary=summary, evidence_refs=args.evidence_ref),
-                ensure_ascii=False))
+            result = journal.finish_operation(path, args.operation_id,
+                outcome=args.outcome, summary=summary, evidence_refs=args.evidence_ref)
+            result["sync"] = finish_sync()
+            print(json.dumps(result, ensure_ascii=False))
         elif args.command == "cancel":
             print(json.dumps(journal.finish_operation(path, args.operation_id,
                 reason=args.reason), ensure_ascii=False))
@@ -211,8 +234,11 @@ def main(argv=None):
             print(json.dumps(issue_tree.project_execution(path, args.org, args.project, args.repo,
                 args.issue, args.hold == "true", args.active_turn), ensure_ascii=False))
         elif args.command == "publish-md":
-            print(json.dumps(issue_tree.publish_md(path, args.results_repo, args.task,
-                args.work_item, args.file, args.message, push=args.push), ensure_ascii=False))
+            result = issue_tree.publish_md(path, args.results_repo, args.task,
+                args.work_item, args.file, args.message, push=args.push)
+            if result["status"] == "published":
+                result["sync"] = finish_sync()
+            print(json.dumps(result, ensure_ascii=False))
         elif args.command == "inspect":
             print(json.dumps(hapi.inspect(path, args.operation_id,
                 hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))

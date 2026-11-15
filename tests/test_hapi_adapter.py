@@ -130,7 +130,7 @@ class AdapterTests(unittest.TestCase):
             self.base = "http://127.0.0.1:" + str(self.server.server_port)
         self.env = {**os.environ, "COCODB_JOURNAL": str(self.journal),
                     "HAPI_PUBLIC_URL": self.base + "/", "HAPI_ACCESS_TOKEN": SECRET,
-                    "HAPI_HTTP_TIMEOUT": "0.05"}
+                    "HAPI_HTTP_TIMEOUT": "0.05", "COCODB_SYNC_ON_FINISH": "0"}
 
     def cli(self, *args, ok=True):
         if self.server is None:
