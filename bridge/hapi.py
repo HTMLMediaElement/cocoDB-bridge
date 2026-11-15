@@ -13,31 +13,25 @@ import uuid
 
 from bridge import journal
 
-
 class HapiError(Exception):
     def __init__(self, message, unknown=False):
         super().__init__(message)
         self.unknown = unknown
 
-
 def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-
 def slot_id(task_ref, work_item_id):
     return digest(task_ref + "\0" + work_item_id)
-
 
 def fingerprint(revision, role, agent, model, permission_mode, directory, prompt):
     parts = (revision, role, agent, model, permission_mode, directory, digest(prompt))
     return digest("\0".join(parts))
 
-
 def required(value, name):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} is required")
     return value
-
 
 class Client:
     def __init__(self, base_url=None, access_token=None, timeout=None):
@@ -112,10 +106,8 @@ class Client:
                 text = text.replace(secret, "[REDACTED]")
         return text
 
-
 def session_path(session_id):
     return "/api/sessions/" + urllib.parse.quote(session_id, safe="")
-
 
 def register_session(path, tag, role, name, summary_file, directory, client):
     required(tag, "tag")
@@ -173,7 +165,6 @@ def register_session(path, tag, role, name, summary_file, directory, client):
         result.update(asset_note_status="not_updated", asset_note_warning=client.safe(str(exc)))
     return result
 
-
 def session_name(task_ref, work_item_id, override=None):
     if override is not None:
         return required(override, "session-name")[:255]
@@ -183,7 +174,6 @@ def session_name(task_ref, work_item_id, override=None):
     short_item = f"#{item[1]}" if item else work_item_id
     return f"[{short_task}] {short_item}"[:255]
 
-
 def name_warning(client, session_id, task_ref, work_item_id, override):
     try:
         client.patch(session_path(session_id),
@@ -192,7 +182,6 @@ def name_warning(client, session_id, task_ref, work_item_id, override):
         return "session_name: " + client.safe(str(exc))
     return None
 
-
 def record_warning(path, operation_id, warning):
     if warning:
         op = journal.operation(path, operation_id)
@@ -200,7 +189,6 @@ def record_warning(path, operation_id, warning):
         journal.update_operation(path, operation_id, last_error=
                                  f"{previous}; {warning}" if previous else warning)
     return journal.operation(path, operation_id)
-
 
 def queued_state(client, op):
     path = session_path(op["hapi_session_id"]) + "/messages/queued-state"
@@ -216,7 +204,6 @@ def queued_state(client, op):
     if local_id in body.get("queuedLocalIds", []) or local_id in body.get("dispatchingLocalIds", []):
         return "delivering"
     return "delivery_unknown"
-
 
 def _send(path, client, op, prompt, handoff=False):
     endpoint = session_path(op["hapi_session_id"]) + "/messages"
@@ -244,7 +231,6 @@ def _send(path, client, op, prompt, handoff=False):
         journal.update_operation(path, op["operation_id"], "delivery_unknown",
                                  last_error=str(exc))
     return journal.operation(path, op["operation_id"])
-
 
 def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
@@ -286,7 +272,6 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     _send(path, client, journal.operation(path, operation_id), prompt)
     return record_warning(path, operation_id, warning)
 
-
 def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
           session_name_override=None):
     for name, value in (("hapi-session", hapi_session_id), ("task", task_ref),
@@ -315,7 +300,6 @@ def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
         return {**record_warning(path, operation_id, name_error), "warning": warning}
     return record_warning(path, operation_id, name_error)
 
-
 def reconcile(path, operation_id, client):
     op = journal.operation(path, operation_id)
     if op["state"] == "spawn_unknown" and op["hapi_session_id"]:
@@ -333,7 +317,6 @@ def reconcile(path, operation_id, client):
         except HapiError:
             pass
     return journal.operation(path, operation_id)
-
 
 def redeliver(path, operation_id, prompt_file, client):
     op = journal.operation(path, operation_id)
@@ -384,9 +367,7 @@ def inspect(path, operation_id, client):
     return {"operation_id": operation_id, "assistant_text": latest,
             "completed": completed and session.get("thinking") is False}
 
-
 NATIVE_ID_FIELD = "claudeSessionId"
-
 
 def native_id(client, hapi_session_id):
     """Read claudeSessionId (absent until SessionStart starts the first SDK query)."""
@@ -395,7 +376,6 @@ def native_id(client, hapi_session_id):
     metadata = session.get("metadata") if isinstance(session, dict) else None
     value = metadata.get(NATIVE_ID_FIELD) if isinstance(metadata, dict) else None
     return value if isinstance(value, str) and value.strip() else None
-
 
 def sync_native(path, operation_id, client):
     """Bind the operation to the native session ID HAPI already knows."""
@@ -415,7 +395,6 @@ def sync_native(path, operation_id, client):
             pass
         return journal.operation(path, operation_id)
     return bound
-
 
 def bind_native(path, operation_id, native_session_id):
     required(native_session_id, "native_session_id")

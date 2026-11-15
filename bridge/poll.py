@@ -8,7 +8,6 @@ import tempfile
 
 from bridge import handoff, hapi, issue_tree, journal, message
 
-
 def update_sa_hold(file, thread, held):
     target = Path(file)
     state = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
@@ -23,7 +22,6 @@ def update_sa_hold(file, thread, held):
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)
-
 
 def poll_commands(path, repo, issue, task, work_item, hold_file=None,
                   channel=None, operation_id=None, runner=None):

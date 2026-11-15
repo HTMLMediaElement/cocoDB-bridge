@@ -5,7 +5,6 @@ import hashlib
 
 from bridge import hapi, journal, message
 
-
 def handoff_text(inputs):
     lines = ["继续执行后待转交的消息："]
     for item in inputs:
@@ -16,7 +15,6 @@ def handoff_text(inputs):
         lines.append(f"\n- 消息：`{item['id']}`；时间：`{at}`；来源：`{item['hook_event']}`；"
                      f"会话：`{item['session_id']}`；控制序号：`{item['control_seq']}`\n{prompt}")
     return "\n".join(lines)
-
 
 def deliver(path, task_ref, work_item_id, channel, operation_id=None,
             repo=None, issue=None, client=None, sender=None):

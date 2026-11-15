@@ -4,11 +4,9 @@ import json
 import os
 import sys
 
-from bridge import journal
-
+from bridge import journal, journal_guard
 
 READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch"}
-
 
 def denied_tool(tool):
     """Fail closed: while held, only known read-only tools (plus the env allowlist) run."""
@@ -17,13 +15,11 @@ def denied_tool(tool):
     allowed = {name.strip() for name in os.environ.get("COCODB_READONLY_TOOLS", "").split(",") if name.strip()}
     return tool not in READ_ONLY and tool not in allowed
 
-
 def block(event, reason):
     if event == "PreToolUse":
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                 "permissionDecision": "deny", "permissionDecisionReason": reason}}
     return {"decision": "block", "reason": reason}
-
 
 def decide(payload):
     event = payload.get("hook_event_name", "")
@@ -34,6 +30,7 @@ def decide(payload):
     try:
         path = journal.journal_path()
         with journal.connect(path) as conn:
+            journal_guard.verify(path, conn)
             binding, hold = journal.binding_and_hold(conn, session_id)
             if not binding or binding["mode"] != "managed" or not hold or not hold["held"]:
                 return None
@@ -58,6 +55,8 @@ def decide(payload):
         print(f"hold gate: journal unavailable: {exc}", file=sys.stderr)
         try:
             known = journal.was_managed(journal.journal_path(), session_id)
+            if record := journal_guard.read_registry():
+                known |= journal.was_managed(record["path"], session_id)
         except Exception as marker_exc:
             print(f"hold gate: managed index unavailable: {marker_exc}", file=sys.stderr)
             known = True
@@ -65,7 +64,6 @@ def decide(payload):
                       (event == "PreToolUse" and denied_tool(payload.get("tool_name", "")))):
             return block(event, "托管会话状态不可读取，已阻断；等待 journal 恢复")
         return None
-
 
 def main():
     try:

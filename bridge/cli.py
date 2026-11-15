@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from bridge import journal
+from bridge import journal_guard
 from bridge import hapi
 from bridge import handoff
 from bridge import message
@@ -17,6 +18,9 @@ from bridge import poll
 def parser():
     root = argparse.ArgumentParser(prog="cocodb-bridge")
     commands = root.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init-journal")
+    init.add_argument("--force-empty", action="store_true")
+    init.add_argument("--reason")
     bind = commands.add_parser("bind", help="bind a Claude native session ID")
     bind.add_argument("session_id")
     bind.add_argument("task_ref")
@@ -169,7 +173,6 @@ def finish_sync(runner=None):
     except Exception:
         return {"status": "failed", "error": "sync-command-or-output"}
 
-
 def operation_project(path, operation, **fields):
     task, item = operation["task_ref"], operation["work_item_id"]
     if "#" not in task or not item.startswith("issue:"):
@@ -179,7 +182,6 @@ def operation_project(path, operation, **fields):
                                              int(item.removeprefix("issue:")), **fields)
     except ValueError:
         return {"status": "skipped"}
-
 
 def main(argv=None):
     args = parser().parse_args(argv)
@@ -199,6 +201,10 @@ def main(argv=None):
             print(json.dumps(issue_tree.verify_execution(args.text)))
             return 0
         path = journal.journal_path()
+        if args.command == "init-journal":
+            result = journal_guard.init_journal(path, force=args.force_empty, reason=args.reason)
+            print(json.dumps(result, ensure_ascii=False))
+            return 1 if result["status"] == "refused" else 0
         if args.command == "bind":
             journal.bind(path, args.session_id, args.task_ref, args.work_item_id,
                          args.mode, args.owner_epoch)

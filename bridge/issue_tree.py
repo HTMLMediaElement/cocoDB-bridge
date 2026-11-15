@@ -131,7 +131,6 @@ def _created_project(path, repo, parent, child, runner):
 
 EXECUTION = re.compile(r"\Aseq=([0-9]+) observed_at=([^ ]+) hold=(true|false) active_turn=([^ ]+) sig=([0-9a-f]{16})\Z")
 
-
 def execution_text(seq, held, active_turn, observed_at=None):
     if not re.fullmatch(r"[^\s]+", active_turn):
         raise ValueError("active turn must be one token")
@@ -139,7 +138,6 @@ def execution_text(seq, held, active_turn, observed_at=None):
     unsigned = f"seq={seq} observed_at={stamp} hold={str(bool(held)).lower()} active_turn={active_turn}"
     sig = hmac.new(message.read_key(), unsigned.encode(), hashlib.sha256).hexdigest()[:16]
     return f"{unsigned} sig={sig}"
-
 
 def verify_execution(text):
     match = EXECUTION.fullmatch(text)
@@ -155,16 +153,18 @@ def verify_execution(text):
     except (OSError, ValueError):
         return {"valid": False}
 
+def project_items(org, project, runner=None):
+    owner = [str(project), "--owner", org]
+    return gh(["project", "item-list", *owner, "--format", "json", "--limit", "1000"],
+              runner=runner)["items"]
 
 def _project_item(org, project, repo, issue, runner):
     owner = [str(project), "--owner", org]
-    items = gh(["project", "item-list", *owner, "--format", "json", "--limit", "1000"], runner=runner)
-    item = next((entry for entry in items["items"] if entry.get("content", {}).get("number") == issue
+    item = next((entry for entry in project_items(org, project, runner) if entry.get("content", {}).get("number") == issue
                  and entry.get("content", {}).get("repository") == repo), None)
     return item or gh(["project", "item-add", *owner,
                        "--url", f"https://github.com/{repo}/issues/{issue}",
                        "--format", "json"], runner=runner)
-
 
 def _project_fields(path, org, project, names, runner):
     with journal.connect(path, write=True) as conn:
@@ -183,7 +183,6 @@ def _project_fields(path, org, project, names, runner):
                              [(org, project, name, ident) for name, ident in found.items()])
         cached.update(found)
     return cached, fields
-
 
 def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
                  next_action=None, contract_ref=None, runner=None):
@@ -209,7 +208,6 @@ def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
                 "--field-id", fields[name], *option], runner=runner)
     return {"status": "synced", "item_id": item["id"]}
 
-
 def configured_project(path, repo, issue, runner=None, **fields):
     org, number = os.environ.get("COCODB_PROJECT_ORG"), os.environ.get("COCODB_PROJECT_NUMBER")
     if not org or not number:
@@ -218,7 +216,6 @@ def configured_project(path, repo, issue, runner=None, **fields):
         return project_sync(path, org, int(number), repo, issue, runner=runner, **fields)
     except Exception:
         return {"status": "failed"}
-
 
 def project_execution(path, org, project, repo, issue, hold, active_turn, runner=None):
     task_ref(repo, issue)
@@ -240,13 +237,11 @@ def project_execution(path, org, project, repo, issue, hold, active_turn, runner
         "--field-id", field_id, "--text", value], runner=runner)
     return {"text": value, "item_id": item["id"], "field_id": field_id}
 
-
 def safe_name(value):
     name = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip(".-")
     if not name or name in (".", ".."):
         raise ValueError("unsafe task or work item")
     return name
-
 
 def git(directory, *args):
     result = subprocess.run(["git", "-C", str(directory), *args], text=True,
@@ -254,7 +249,6 @@ def git(directory, *args):
     if result.returncode:
         raise RuntimeError("git command failed")
     return result.stdout.strip()
-
 
 def publish_md(path, results_repo, task, work_item, source, commit_message, push=False):
     configured = os.environ.get("COCODB_RESULTS_REPO")

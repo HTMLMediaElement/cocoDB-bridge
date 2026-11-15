@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from bridge import journal, journal_guard
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin" / "cocodb-bridge"
@@ -110,6 +112,43 @@ class HoldGateTests(unittest.TestCase):
         self.assertIn("journal unavailable", warning)
         result, warning = self.gate("UserPromptSubmit", session="unknown", prompt="hello")
         self.assertIsNone(result)
+        self.assertIn("journal unavailable", warning)
+
+    def test_registry_id_mismatch_keeps_managed_session_blocked(self):
+        self.bind_and_park()
+        registry = Path(self.temp.name) / ".config/cocodb-bridge/journal-registry.json"
+        with journal.connect(self.journal, write=True):
+            pass
+        journal_guard.init_journal(self.journal, registry=registry,
+                                   state_dir=Path(self.temp.name))
+        record = json.loads(registry.read_text())
+        record["journal_id"] = "different-id"
+        registry.write_text(json.dumps(record))
+        self.env["HOME"] = self.temp.name
+        result, warning = self.gate("UserPromptSubmit", prompt="hello")
+        self.assertEqual(result["decision"], "block")
+        self.assertIn("journal_id differs", warning)
+
+    def test_missing_registered_journal_keeps_managed_session_blocked(self):
+        self.bind_and_park()
+        registry = Path(self.temp.name) / ".config/cocodb-bridge/journal-registry.json"
+        journal_guard.init_journal(self.journal, registry=registry,
+                                   state_dir=Path(self.temp.name))
+        self.env["HOME"] = self.temp.name
+        self.journal.unlink()
+        result, warning = self.gate("UserPromptSubmit", prompt="hello")
+        self.assertEqual(result["decision"], "block")
+        self.assertIn("journal unavailable", warning)
+
+    def test_changed_path_checks_registered_managed_marker(self):
+        self.bind_and_park()
+        registry = Path(self.temp.name) / ".config/cocodb-bridge/journal-registry.json"
+        journal_guard.init_journal(self.journal, registry=registry,
+                                   state_dir=Path(self.temp.name))
+        self.env["HOME"] = self.temp.name
+        self.env["COCODB_JOURNAL"] = str(Path(self.temp.name) / "wrong.sqlite")
+        result, warning = self.gate("UserPromptSubmit", prompt="hello")
+        self.assertEqual(result["decision"], "block")
         self.assertIn("journal unavailable", warning)
 
     def test_continue_allows_and_keeps_inputs(self):

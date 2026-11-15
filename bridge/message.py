@@ -45,12 +45,10 @@ def signature(key, role, kind, op, seq, ts, body):
     canonical = f"v1|{role}|{kind}|{op}|{seq}|{ts}|{body_hash(body)}"
     return hmac.new(key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
-
 def sign(body, role, kind, op, seq, ts, key):
     sig = signature(key, role, kind, op, seq, ts, body)
     return (f"{body}\n\n<!-- cocodb:v1 role={role} kind={kind} op={op} "
             f"seq={seq} ts={ts} sig={sig} -->")
-
 
 def verify(body):
     # Whitespace after the marker is outside the signed content (gh/jq append a newline).
@@ -68,7 +66,6 @@ def verify(body):
         return invalid
     return {"valid": True, "role": role, "kind": kind,
             "op": op, "seq": int(seq)}
-
 
 def resign(repo, body, comment_id=None, issue=None, title=None, runner=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
@@ -94,7 +91,6 @@ def resign(repo, body, comment_id=None, issue=None, title=None, runner=None):
     return {"status": "updated", "id": updated.get("id", number),
             "signature": verify(signed)}
 
-
 def parse_command(comment_body, author_login):
     if author_login != os.environ.get("COCODB_HUMAN", "oodavy41"):
         return None
@@ -104,7 +100,6 @@ def parse_command(comment_body, author_login):
         return None
     action = match.group(1).split(" ", 1)[0]
     return {"action": action, "target": match.group(2) or match.group(3)}
-
 
 def gh_send(repo, issue, body, runner=None):
     try:
@@ -135,7 +130,6 @@ def reconcile_comment(path, repo, issue, seq):
                              (str(comment["id"]), repo, issue, seq))
             return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
     return {"status": "unknown", "seq": seq, "comment_id": None}
-
 
 def send(path, repo, issue, role, kind, body, op=None, sender=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):

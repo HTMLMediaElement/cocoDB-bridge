@@ -8,8 +8,8 @@ from pathlib import Path
 import sqlite3
 import time
 
-
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (journal_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, force_reason TEXT);
 CREATE TABLE IF NOT EXISTS sa_sessions (
     hapi_base TEXT NOT NULL, tag TEXT NOT NULL, hapi_session_id TEXT NOT NULL,
     role TEXT NOT NULL, PRIMARY KEY(hapi_base, tag)
@@ -70,21 +70,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
                     'delivery_unknown','running');
 """
 
-
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
     if not value:
         raise ValueError("COCODB_JOURNAL is required")
     return Path(value)
 
-
 def marker(path, session_id):
     return Path(str(path) + ".managed") / hashlib.sha256(session_id.encode()).hexdigest()
 
-
 def was_managed(path, session_id):
     return marker(path, session_id).exists()
-
 
 def connect(path, write=False, writable=False):
     if write:
@@ -106,13 +102,11 @@ def connect(path, write=False, writable=False):
     conn.row_factory = sqlite3.Row
     return conn
 
-
 @contextmanager
 def transaction(path):
     with connect(path, write=True) as conn:
         conn.execute("BEGIN IMMEDIATE")
         yield conn
-
 
 def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch):
     if mode not in ("direct", "managed", "linked_history"):
@@ -130,12 +124,10 @@ def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch):
     if mode != "managed":
         mark.unlink(missing_ok=True)
 
-
 def unbind(path, session_id):
     with transaction(path) as conn:
         conn.execute("DELETE FROM bindings WHERE session_id=?", (session_id,))
     marker(path, session_id).unlink(missing_ok=True)
-
 
 def set_hold(path, task_ref, work_item_id, held, control_seq, source_event_id):
     with transaction(path) as conn:
@@ -159,7 +151,6 @@ def set_hold(path, task_ref, work_item_id, held, control_seq, source_event_id):
                      (task_ref, work_item_id, source_event_id))
     return True
 
-
 def binding_and_hold(conn, session_id):
     binding = conn.execute("SELECT * FROM bindings WHERE session_id=?", (session_id,)).fetchone()
     if not binding or binding["mode"] != "managed":
@@ -167,7 +158,6 @@ def binding_and_hold(conn, session_id):
     hold = conn.execute("SELECT * FROM holds WHERE task_ref=? AND work_item_id=?",
                         (binding["task_ref"], binding["work_item_id"])).fetchone()
     return binding, hold
-
 
 def record_input(conn, binding, event, prompt, control_seq):
     with conn:
@@ -184,13 +174,11 @@ def record_input(conn, binding, event, prompt, control_seq):
              control_seq))
     return cursor.lastrowid
 
-
 LIVE_STATES = ("intent", "spawning", "spawn_unknown", "delivering",
                "delivery_unknown", "running")
 RESULT_STATES = {"interrupted": "cancelled", "error": "failed",
                  "finished_no_report": "completed", "result_received": "completed"}
 TERMINAL_STATES = ("completed", "failed", "cancelled", "spawn_failed", "delivery_failed")
-
 
 def finish_operation(path, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
     if outcome is not None and outcome not in RESULT_STATES:
@@ -218,7 +206,6 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
         return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
                                  (operation_id,)).fetchone())
 
-
 def pending_inputs(path, task_ref, work_item_id):
     with connect(path, write=True) as conn:
         hold = conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
@@ -229,7 +216,6 @@ def pending_inputs(path, task_ref, work_item_id):
             WHERE task_ref=? AND work_item_id=? AND delivered_at IS NULL ORDER BY id""",
             (task_ref, work_item_id))]
 
-
 def mark_delivered(path, ids, delivery_ref):
     if not ids:
         return
@@ -238,14 +224,12 @@ def mark_delivered(path, ids, delivery_ref):
             WHERE id=? AND delivered_at IS NULL""",
             [(time.time(), delivery_ref, item_id) for item_id in ids])
 
-
 def operation(path, operation_id):
     with connect(path) as conn:
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
     if row is None:
         raise ValueError("unknown operation_id")
     return dict(row)
-
 
 def start_operation(path, values, parent_operation_id=None, adopt=False):
     """Atomically attach to a live slot or persist a new spawn intent."""
@@ -278,7 +262,6 @@ def start_operation(path, values, parent_operation_id=None, adopt=False):
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
         return dict(row), True
-
 
 def update_operation(path, operation_id, state=None, **fields):
     allowed = {"hapi_session_id", "native_session_id", "local_id", "hapi_url", "last_error"}
