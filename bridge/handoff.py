@@ -7,14 +7,14 @@ from bridge import hapi, journal, message
 
 
 def handoff_text(inputs):
-    lines = ["Held inputs after continue:"]
+    lines = ["继续执行后待转交的消息："]
     for item in inputs:
         at = datetime.fromtimestamp(item["received_at"], timezone.utc).isoformat()
         prompt = item["prompt_text"]
         if len(prompt) > 2000:
-            prompt = prompt[:2000] + f"… [truncated sha256={item['prompt_sha256']}]"
-        lines.append(f"\n- id={item['id']} time={at} source={item['hook_event']} "
-                     f"session={item['session_id']} control_seq={item['control_seq']}\n{prompt}")
+            prompt = prompt[:2000] + f"…（内容已截断，`sha256={item['prompt_sha256']}`）"
+        lines.append(f"\n- 消息：`{item['id']}`；时间：`{at}`；来源：`{item['hook_event']}`；"
+                     f"会话：`{item['session_id']}`；控制序号：`{item['control_seq']}`\n{prompt}")
     return "\n".join(lines)
 
 

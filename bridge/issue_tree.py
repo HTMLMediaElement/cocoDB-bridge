@@ -13,7 +13,6 @@ import time
 
 from bridge import journal, message
 
-
 def gh(args, payload=None, runner=None, failure="GitHub command failed",
        invalid="GitHub response is not JSON"):
     command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), *args]
@@ -28,7 +27,6 @@ def gh(args, payload=None, runner=None, failure="GitHub command failed",
     except ValueError:
         raise RuntimeError(invalid) from None
 
-
 def api(endpoint, method=None, payload=None, paginate=False, **kwargs):
     args = ["api", endpoint]
     if method:
@@ -37,7 +35,6 @@ def api(endpoint, method=None, payload=None, paginate=False, **kwargs):
         args += ["--paginate", "--slurp"]
     return gh(args, payload, **kwargs)
 
-
 def pages(value):
     if isinstance(value, dict):
         return value.get("items", value.get("issues", []))
@@ -45,18 +42,15 @@ def pages(value):
         return [item for page in value for item in page]
     return value
 
-
 def task_ref(repo, parent):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or parent <= 0:
         raise ValueError("invalid repo or parent issue")
     return f"{repo}#{parent}"
 
-
 def work_item_list(path, task):
     with journal.connect(path, write=True) as conn:
         return [dict(row) for row in conn.execute(
             "SELECT * FROM work_items WHERE task_ref=? ORDER BY created_at,logical_key", (task,))]
-
 
 def _matches(issue, row, key):
     body = issue.get("body") or ""
@@ -66,7 +60,6 @@ def _matches(issue, row, key):
             and found["op"] == f"work-item:{key}" and found["seq"] == row["rowid"]
             and match is not None and int(match[6]) == int(row["created_at"]))
 
-
 def _find(repo, parent, row, key, runner):
     for endpoint in (f"repos/{repo}/issues/{parent}/sub_issues",
                      f"repos/{repo}/issues?state=all&per_page=100"):
@@ -74,7 +67,6 @@ def _find(repo, parent, row, key, runner):
             if _matches(issue, row, key):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
-
 
 def create_work_item(path, repo, parent, key, title, body, role, runner=None):
     task = task_ref(repo, parent)
@@ -94,7 +86,8 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None):
                                     (task, key)).fetchone()
         row = dict(existing)
     if row["issue_number"]:
-        return {"status": "created", **{k: v for k, v in row.items() if k != "rowid"}}
+        return {"status": "created", **{k: v for k, v in row.items() if k != "rowid"},
+                "project": _created_project(path, repo, parent, row["issue_number"], runner)}
     # An existing intent means a previous create might have reached GitHub.
     if row["title"] != title:
         raise ValueError("unresolved work item requires original title")
@@ -111,7 +104,8 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None):
         signed = message.sign(body, "owner", "brief", f"work-item:{key}",
                               row["rowid"], int(row["created_at"]), message.read_key())
         try:
-            issue = api(f"repos/{repo}/issues", "POST", {"title": title, "body": signed}, runner=runner)
+            issue = api(f"repos/{repo}/issues", "POST",
+                        {"title": title, "body": signed, "type": "Task"}, runner=runner)
         except Exception:
             return {"status": "unknown", "task_ref": task, "logical_key": key}
         attached = False
@@ -127,8 +121,13 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None):
                      "WHERE task_ref=? AND logical_key=?",
                      (f"issue:{number}", number, node_id, task, key))
     return {"status": "created", "task_ref": task, "logical_key": key,
-            "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id}
+            "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
+            "project": _created_project(path, repo, parent, number, runner)}
 
+def _created_project(path, repo, parent, child, runner):
+    return {"parent": configured_project(path, repo, parent, runner=runner),
+            "child": configured_project(path, repo, child,
+                contract_ref=os.environ.get("COCODB_CONTRACT_REF"), runner=runner)}
 
 EXECUTION = re.compile(r"\Aseq=([0-9]+) observed_at=([^ ]+) hold=(true|false) active_turn=([^ ]+) sig=([0-9a-f]{16})\Z")
 
@@ -157,6 +156,70 @@ def verify_execution(text):
         return {"valid": False}
 
 
+def _project_item(org, project, repo, issue, runner):
+    owner = [str(project), "--owner", org]
+    items = gh(["project", "item-list", *owner, "--format", "json", "--limit", "1000"], runner=runner)
+    item = next((entry for entry in items["items"] if entry.get("content", {}).get("number") == issue
+                 and entry.get("content", {}).get("repository") == repo), None)
+    return item or gh(["project", "item-add", *owner,
+                       "--url", f"https://github.com/{repo}/issues/{issue}",
+                       "--format", "json"], runner=runner)
+
+
+def _project_fields(path, org, project, names, runner):
+    with journal.connect(path, write=True) as conn:
+        cached = {row["field_name"]: row["field_id"] for row in conn.execute(
+            "SELECT field_name,field_id FROM project_fields WHERE org=? AND project=?", (org, project))}
+    missing = names - cached.keys()
+    fields = (gh(["project", "field-list", str(project), "--owner", org,
+                  "--format", "json"], runner=runner)["fields"]
+              if missing or "Status" in names else None)
+    found = {field["name"]: field["id"] for field in fields or [] if field["name"] in missing}
+    if missing - found.keys():
+        raise ValueError(f"{next(iter(missing - found.keys()))} field is missing")
+    if found:
+        with journal.connect(path, write=True) as conn:
+            conn.executemany("INSERT OR REPLACE INTO project_fields VALUES (?,?,?,?)",
+                             [(org, project, name, ident) for name, ident in found.items()])
+        cached.update(found)
+    return cached, fields
+
+
+def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
+                 next_action=None, contract_ref=None, runner=None):
+    task_ref(repo, issue)
+    item = _project_item(org, project, repo, issue, runner)
+    values = {"Status": status, "WaitingOn": waiting_on,
+              "NextAction": next_action, "ContractRef": contract_ref}
+    values = {name: value for name, value in values.items() if value}
+    if values:
+        fields, definitions = _project_fields(path, org, project, values.keys(), runner)
+        view = gh(["project", "view", str(project), "--owner", org, "--format", "json"], runner=runner)
+        for name, value in values.items():
+            option = ["--text", value]
+            if name == "Status":
+                field = next((entry for entry in definitions if entry["name"] == "Status"), None)
+                if field is None:
+                    raise ValueError("Status field is missing")
+                chosen = next((entry["id"] for entry in field["options"] if entry["name"] == value), None)
+                if chosen is None:
+                    raise ValueError(f"Status option is missing: {value}")
+                option = ["--single-select-option-id", chosen]
+            gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
+                "--field-id", fields[name], *option], runner=runner)
+    return {"status": "synced", "item_id": item["id"]}
+
+
+def configured_project(path, repo, issue, runner=None, **fields):
+    org, number = os.environ.get("COCODB_PROJECT_ORG"), os.environ.get("COCODB_PROJECT_NUMBER")
+    if not org or not number:
+        return {"status": "skipped"}
+    try:
+        return project_sync(path, org, int(number), repo, issue, runner=runner, **fields)
+    except Exception:
+        return {"status": "failed"}
+
+
 def project_execution(path, org, project, repo, issue, hold, active_turn, runner=None):
     task_ref(repo, issue)
     with journal.connect(path, write=True) as conn:
@@ -165,30 +228,13 @@ def project_execution(path, org, project, repo, issue, hold, active_turn, runner
                 COALESCE(h.control_seq,0) AS control_seq,COALESCE(h.held,0) AS held
             FROM work_items w LEFT JOIN holds h ON h.task_ref=w.task_ref AND h.work_item_id=w.work_item_id
             WHERE w.task_ref LIKE ? AND w.issue_number=?""", (f"{repo}#%", issue)).fetchone()
-        field = conn.execute("SELECT field_id FROM project_fields WHERE org=? AND project=? AND field_name='Execution'",
-                             (org, project)).fetchone()
     if row is None:
         raise ValueError("work item control state is missing")
     if bool(row["held"]) != hold:
         raise ValueError("hold differs from journal")
-    if field is None:
-        fields = gh(["project", "field-list", str(project), "--owner", org, "--format", "json"], runner=runner)
-        field_id = next((item["id"] for item in fields["fields"] if item["name"] == "Execution"), None)
-        if not field_id:
-            raise ValueError("Execution field is missing")
-        with journal.connect(path, write=True) as conn:
-            conn.execute("INSERT OR REPLACE INTO project_fields VALUES (?,?,?,?)",
-                         (org, project, "Execution", field_id))
-    else:
-        field_id = field[0]
+    field_id = _project_fields(path, org, project, {"Execution"}, runner)[0]["Execution"]
     view = gh(["project", "view", str(project), "--owner", org, "--format", "json"], runner=runner)
-    items = gh(["project", "item-list", str(project), "--owner", org,
-                "--format", "json", "--limit", "1000"], runner=runner)
-    item = next((entry for entry in items["items"] if entry.get("content", {}).get("number") == issue
-                 and entry.get("content", {}).get("repository") == repo), None)
-    if item is None:
-        item = gh(["project", "item-add", str(project), "--owner", org,
-                   "--url", f"https://github.com/{repo}/issues/{issue}", "--format", "json"], runner=runner)
+    item = _project_item(org, project, repo, issue, runner)
     value = execution_text(row["control_seq"], hold, active_turn)
     gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
         "--field-id", field_id, "--text", value], runner=runner)

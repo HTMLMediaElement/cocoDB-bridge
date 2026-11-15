@@ -59,11 +59,11 @@ class PollCommandsTests(unittest.TestCase):
                          {"held_tickets": ["legacy-ticket"], "held_threads": ["a/b#7", "other/repo#9"]})
         self.assertEqual(result[-1]["sa_thread"], "a/b#7")
         self.assertNotIn("warning", result[-1])
-        self.assertIn("SA thread=a/b#7", self.sent[0])
+        self.assertIn("任务线程：`a/b#7`", self.sent[0])
         self.assertEqual(replace.call_count, 1)
         self.assertNotEqual(str(replace.call_args.args[0]), str(self.hold_file))
         self.assertTrue(message.verify(self.sent[0])["valid"])
-        self.assertIn("当前 turn 不被终止", self.sent[0])
+        self.assertIn("当前轮次继续运行", self.sent[0])
         self.assertEqual(self.poll(), [])
         self.assertEqual(len(self.sent), 1)
 
@@ -96,8 +96,30 @@ class PollCommandsTests(unittest.TestCase):
         self.assertEqual(self.hold()["held"], 0)
         self.assertEqual(json.loads(self.hold_file.read_text()),
                          {"held_tickets": ["legacy-ticket"], "held_threads": ["other/repo#9"]})
-        self.assertIn("SA thread=a/b#7", self.sent[-1])
+        self.assertIn("任务线程：`a/b#7`", self.sent[-1])
         deliver.assert_called_once()
+
+    def test_park_continue_project_values_and_failure_does_not_block(self):
+        self.comment(1, "@cocoDB-bot /agent park")
+        self.comment(2, "@cocoDB-bot /agent continue")
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "org",
+                                        "COCODB_PROJECT_NUMBER": "3",
+                                        "COCODB_PROJECT_PAUSED_OPTION": "已暂停"}), \
+             mock.patch("bridge.issue_tree.project_sync", side_effect=RuntimeError("offline")) as sync:
+            events = self.poll()
+        self.assertEqual([entry["project"] for entry in events],
+                         [{"status": "failed"}, {"status": "failed"}])
+        self.assertEqual([call.kwargs["status"] for call in sync.call_args_list[1:]],
+                         ["已暂停", "In Progress"])
+        self.assertEqual([call.kwargs["waiting_on"] for call in sync.call_args_list[1:]],
+                         ["人类", "Owner"])
+        self.assertEqual([entry["status"] for entry in events], ["applied", "applied"])
+
+    def test_empty_poll_adds_parent_to_project(self):
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "org", "COCODB_PROJECT_NUMBER": "3"}), \
+             mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}) as sync:
+            self.assertEqual(self.poll(), [])
+        self.assertEqual(sync.call_args.args[3:5], ("a/b", 7))
 
     def test_marker_free_thread_and_receipt_unknown_keep_hold(self):
         self.comment(1, "@cocoDB-bot /agent park")

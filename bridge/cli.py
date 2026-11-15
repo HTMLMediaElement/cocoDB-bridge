@@ -14,7 +14,6 @@ from bridge import message
 from bridge import issue_tree
 from bridge import poll
 
-
 def parser():
     root = argparse.ArgumentParser(prog="cocodb-bridge")
     commands = root.add_subparsers(dest="command", required=True)
@@ -100,6 +99,13 @@ def parser():
     commands.add_parser("init-key")
     verify = commands.add_parser("verify")
     verify.add_argument("--body-file", required=True)
+    resign = commands.add_parser("resign")
+    resign.add_argument("--repo", required=True)
+    target = resign.add_mutually_exclusive_group(required=True)
+    target.add_argument("--comment-id", type=int)
+    target.add_argument("--issue", type=int)
+    resign.add_argument("--file", required=True)
+    resign.add_argument("--title")
     task_message = commands.add_parser("task-message")
     task_message.add_argument("--repo", required=True)
     task_message.add_argument("--issue", type=int, required=True)
@@ -136,10 +142,8 @@ def parser():
         publish.add_argument("--" + name, required=True)
     return root
 
-
 def rows(conn, query):
     return [dict(row) for row in conn.execute(query)]
-
 
 def finish_sync(runner=None):
     if os.environ.get("COCODB_SYNC_ON_FINISH") == "0":
@@ -161,6 +165,17 @@ def finish_sync(runner=None):
         return {"status": "failed", "error": "sync-command-or-output"}
 
 
+def operation_project(path, operation, **fields):
+    task, item = operation["task_ref"], operation["work_item_id"]
+    if "#" not in task or not item.startswith("issue:"):
+        return {"status": "skipped"}
+    try:
+        return issue_tree.configured_project(path, task.rsplit("#", 1)[0],
+                                             int(item.removeprefix("issue:")), **fields)
+    except ValueError:
+        return {"status": "skipped"}
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -169,6 +184,11 @@ def main(argv=None):
             return 0
         if args.command == "verify":
             print(json.dumps(message.verify(Path(args.body_file).read_text(encoding="utf-8"))))
+            return 0
+        if args.command == "resign":
+            print(json.dumps(message.resign(args.repo,
+                Path(args.file).read_text(encoding="utf-8"), args.comment_id,
+                args.issue, args.title), ensure_ascii=False))
             return 0
         if args.command == "verify-execution":
             print(json.dumps(issue_tree.verify_execution(args.text)))
@@ -213,6 +233,8 @@ def main(argv=None):
             result = journal.finish_operation(path, args.operation_id,
                 outcome=args.outcome, summary=summary, evidence_refs=args.evidence_ref)
             result["sync"] = finish_sync()
+            result["project"] = operation_project(path, result, waiting_on="Owner",
+                                                   next_action="审阅成果")
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "cancel":
             print(json.dumps(journal.finish_operation(path, args.operation_id,
@@ -264,6 +286,9 @@ def main(argv=None):
                     args.agent, args.model, args.permission_mode, args.dir,
                     args.prompt_file, args.contract_revision, args.role, client,
                     None if previous is None else previous["operation_id"], args.session_name)
+                if result["state"] in ("running", "delivering"):
+                    result["project"] = operation_project(path, result, status="In Progress",
+                                                           waiting_on="Worker")
             elif args.command == "reconcile":
                 result = hapi.reconcile(path, args.operation_id, client)
             elif args.command == "sync-native":

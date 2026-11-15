@@ -132,6 +132,66 @@ class NewContractTests(unittest.TestCase):
         self.assertEqual(second["seq"], 2)
         self.assertEqual(len(sent), 2)
 
+    def test_resign_preserves_marker_fields_and_rejects_bad_original(self):
+        original = message.sign("旧正文", "owner", "brief", "work-item:p3", 4, 123,
+                                message.read_key())
+        calls = []
+        def runner(command, **kwargs):
+            calls.append((command, kwargs))
+            if "--method" not in command:
+                return mock.Mock(returncode=0, stdout=json.dumps({"body": original}))
+            payload = json.loads(kwargs["input"])
+            self.assertEqual(payload.get("title"), "新标题")
+            self.assertTrue(message.verify(payload["body"])["valid"])
+            self.assertIn("ts=123", payload["body"])
+            return mock.Mock(returncode=0, stdout=json.dumps({"id": 18}))
+        result = message.resign("a/b", "新正文", issue=7, title="新标题", runner=runner)
+        self.assertEqual(result["signature"], message.verify(original))
+        self.assertEqual(calls[1][0][2:5], ["repos/a/b/issues/7", "--method", "PATCH"])
+        with mock.patch("bridge.issue_tree.api", return_value={"body": "未签名"}) as api:
+            with self.assertRaisesRegex(ValueError, "valid signature"):
+                message.resign("a/b", "新正文", comment_id=18)
+            api.assert_called_once()
+        tampered = original.replace("旧正文", "被篡改")
+        with mock.patch("bridge.issue_tree.api", return_value={"body": tampered}) as api:
+            with self.assertRaisesRegex(ValueError, "valid signature"):
+                message.resign("a/b", "新正文", comment_id=18)
+            api.assert_called_once()
+
+    def test_resign_cli_comment_path(self):
+        source = self.root / "new.md"
+        source.write_text("更新后的评论", encoding="utf-8")
+        original = message.sign("原评论", "worker", "discussion", "op-1", 2, 456,
+                                message.read_key())
+        calls = []
+        def api(endpoint, method=None, payload=None, **_):
+            calls.append((endpoint, method, payload))
+            return {"body": original} if method is None else {"id": 18}
+        with mock.patch("bridge.issue_tree.api", side_effect=api):
+            result = self.cli("resign", "--repo", "a/b", "--comment-id", 18, "--file", source)
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(calls[0][0], "repos/a/b/issues/comments/18")
+        self.assertEqual(calls[1][1], "PATCH")
+        self.assertEqual(calls[1][2].keys(), {"body"})
+        self.assertEqual(result["signature"], message.verify(original))
+
+    def test_result_project_values_and_skipped(self):
+        values = {"operation_id": "op-project", "slot_id": hapi.slot_id("a/b#7", "issue:12"),
+                  "task_ref": "a/b#7", "work_item_id": "issue:12", "machine_id": "m",
+                  "local_id": "local-project", "request_fingerprint": "sha"}
+        journal.start_operation(self.path, values)
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "", "COCODB_PROJECT_NUMBER": ""}):
+            skipped = self.cli("result", "op-project", "--outcome", "result_received")
+        self.assertEqual(skipped["project"], {"status": "skipped"})
+        values["operation_id"] = "op-project-2"
+        journal.start_operation(self.path, values, "op-project")
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "org", "COCODB_PROJECT_NUMBER": "3"}), \
+             mock.patch("bridge.issue_tree.project_sync", side_effect=RuntimeError("offline")) as sync:
+            result = self.cli("result", "op-project-2", "--outcome", "result_received")
+        self.assertEqual(result["project"], {"status": "failed"})
+        self.assertEqual(sync.call_args.kwargs["waiting_on"], "Owner")
+        self.assertEqual(sync.call_args.kwargs["next_action"], "审阅成果")
+
     def test_message_unknown_reuses_sequence(self):
         def fail(*_):
             raise RuntimeError("secret-access-token")
@@ -215,7 +275,7 @@ class NewContractTests(unittest.TestCase):
         self.assertEqual(sent["status"], "sent")
         self.assertEqual(sender.calls[0][1]["localId"], sender.calls[1][1]["localId"])
         self.assertIn("original text", sender.calls[1][1]["text"])
-        self.assertIn("source=UserPromptSubmit", sender.calls[1][1]["text"])
+        self.assertIn("来源：`UserPromptSubmit`", sender.calls[1][1]["text"])
         self.assertEqual(handoff.deliver(self.path, "T", "W", "hapi", op["operation_id"], client=sender)["status"], "nothing_to_deliver")
         self.assertEqual(len(sender.calls), 2)
         with journal.connect(self.path) as conn:
@@ -232,7 +292,7 @@ class NewContractTests(unittest.TestCase):
         result = handoff.deliver(self.path, "T", "W", "issue", repo="a/b", issue=8,
             sender=lambda _, __, body: bodies.append(body) or 99)
         self.assertEqual(result["status"], "sent")
-        self.assertIn("truncated sha256=", bodies[0])
+        self.assertIn("内容已截断，`sha256=", bodies[0])
         self.assertEqual(handoff.deliver(self.path, "T", "W", "issue", repo="a/b", issue=8,
             sender=lambda *_: self.fail("duplicate send"))["status"], "nothing_to_deliver")
         with journal.connect(self.path) as conn:
@@ -246,7 +306,7 @@ class NewContractTests(unittest.TestCase):
         handoff.deliver(self.path, "T", "W", "issue", repo="a/b", issue=8,
             sender=lambda _, __, body: next_bodies.append(body) or 100)
         self.assertIn("only new", next_bodies[0])
-        self.assertNotIn("truncated sha256=", next_bodies[0])
+        self.assertNotIn("内容已截断，`sha256=", next_bodies[0])
 
 
 if __name__ == "__main__":

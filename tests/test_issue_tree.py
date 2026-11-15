@@ -45,6 +45,68 @@ class IssueTreeTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[1][1]["input"]), {"sub_issue_id": 987})
         self.assertEqual(issue_tree.work_item_list(self.path, "a/b#7")[0]["logical_key"], "plan")
 
+    def test_project_sync_add_once_resolves_option_and_caches_fields(self):
+        calls = []
+        added = False
+        def runner(command, **kwargs):
+            nonlocal added
+            calls.append(command)
+            if "item-list" in command:
+                entries = [{"id": "ITEM", "content": {"number": 12, "repository": "a/b"}}] if added else []
+                return self.response({"items": entries})
+            if "item-add" in command:
+                added = True
+                return self.response({"id": "ITEM"})
+            if "field-list" in command:
+                return self.response({"fields": [
+                    {"name": "Status", "id": "S", "options": [{"name": "Paused", "id": "P"}]},
+                    {"name": "WaitingOn", "id": "W"}, {"name": "NextAction", "id": "N"},
+                    {"name": "ContractRef", "id": "C"}]})
+            if "view" in command:
+                return self.response({"id": "PROJECT"})
+            return self.response({})
+        for _ in range(2):
+            result = issue_tree.project_sync(self.path, "org", 3, "a/b", 12,
+                status="Paused", waiting_on="人类", next_action="审阅成果",
+                contract_ref="https://example.test/plan", runner=runner)
+            self.assertEqual(result["status"], "synced")
+        self.assertEqual(sum("item-add" in call for call in calls), 1)
+        self.assertEqual([call[call.index("--single-select-option-id") + 1]
+                          for call in calls if "--single-select-option-id" in call], ["P", "P"])
+        self.assertEqual(sum("field-list" in call for call in calls), 2)
+        with self.assertRaisesRegex(ValueError, "Status option"):
+            issue_tree.project_sync(self.path, "org", 3, "a/b", 12,
+                                    status="Unknown", runner=runner)
+
+    def test_create_task_and_project_parent_child_failure_is_reported(self):
+        calls = []
+        def runner(command, **kwargs):
+            calls.append((command, kwargs))
+            if command[1:3] == ["api", "repos/a/b/issues"]:
+                self.assertEqual(json.loads(kwargs["input"])["type"], "Task")
+                return self.response({"id": 987, "number": 12, "node_id": "NODE"})
+            return self.response({})
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "org", "COCODB_PROJECT_NUMBER": "3",
+                                        "COCODB_CONTRACT_REF": "plan"}), \
+             mock.patch("bridge.issue_tree.project_sync", side_effect=[{"status": "synced"},
+                 RuntimeError("offline"), {"status": "synced"}, {"status": "synced"}]) as sync:
+            first = issue_tree.create_work_item(self.path, "a/b", 7, "plan", "Plan", "brief",
+                                                "owner", runner)
+            again = issue_tree.create_work_item(self.path, "a/b", 7, "plan", "Plan", "brief",
+                                                "owner", runner)
+        self.assertEqual(first["project"]["parent"]["status"], "synced")
+        self.assertEqual(first["project"]["child"]["status"], "failed")
+        self.assertEqual(again["project"]["child"]["status"], "synced")
+        self.assertEqual(sync.call_args_list[1].kwargs["contract_ref"], "plan")
+        self.assertEqual(len(calls), 2)
+
+    def test_project_unconfigured_skips_without_network(self):
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "", "COCODB_PROJECT_NUMBER": ""}), \
+             mock.patch("bridge.issue_tree.project_sync") as sync:
+            result = issue_tree.configured_project(self.path, "a/b", 7)
+        self.assertEqual(result, {"status": "skipped"})
+        sync.assert_not_called()
+
     def test_unknown_intent_reconciles_without_second_create(self):
         calls = []
         signed = []

@@ -32,6 +32,7 @@ def poll_commands(path, repo, issue, task, work_item, hold_file=None,
         raise ValueError("hapi handoff requires --operation-id")
     endpoint = f"repos/{repo}/issues/{issue}/comments"
     comments = issue_tree.pages(issue_tree.api(endpoint, paginate=True, runner=runner))
+    issue_tree.configured_project(path, repo, issue, runner=runner)
     thread = f"{repo}#{issue}"
     with journal.connect(path, write=True) as conn:
         row = conn.execute("SELECT comment_id FROM command_cursors WHERE repo=? AND issue=?",
@@ -74,10 +75,13 @@ def poll_commands(path, repo, issue, task, work_item, hold_file=None,
                         client = hapi.Client() if channel == "hapi" else None
                         event["handoff"] = handoff.deliver(path, task, work_item, channel,
                             operation_id, repo, issue, client)
-                    receipt = (f"已应用 {command['action']}；control_seq={seq}；"
-                               f"源评论 id={comment_id}；SA thread={thread}")
+                    event["project"] = issue_tree.configured_project(path, repo, issue,
+                        status=os.environ.get("COCODB_PROJECT_PAUSED_OPTION") if held else "In Progress",
+                        waiting_on="人类" if held else "Owner", runner=runner)
+                    receipt = (f"已执行 `{command['action']}`；控制序号：`{seq}`；"
+                               f"来源评论：`{comment_id}`；任务线程：`{thread}`")
                     if held:
-                        receipt += "。当前 turn 不被终止，后续写工具被拒，新消息入账。"
+                        receipt += "。当前轮次继续运行；后续写入受阻，新消息已记录。"
                     event["receipt"] = message.send(path, repo, issue, "control",
                         "discussion", receipt, sender=partial(message.gh_send, runner=runner))["status"]
         results.append(event)

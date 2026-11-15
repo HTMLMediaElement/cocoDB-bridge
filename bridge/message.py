@@ -9,7 +9,6 @@ import time
 
 from bridge import issue_tree, journal
 
-
 ROLES = ("router", "owner", "worker", "control")
 KINDS = ("discussion", "brief")
 MARKER = re.compile(r"\A(.*)\n\n<!-- cocodb:v1 role=(router|owner|worker|control) "
@@ -18,10 +17,8 @@ MARKER = re.compile(r"\A(.*)\n\n<!-- cocodb:v1 role=(router|owner|worker|control
 COMMAND = re.compile(r"\A@(?i:cocoDB-bot) /agent (park|continue|accept|"
                      r"cancel-run ([^\s]+)|stop-ticket ([^\s]+))\Z")
 
-
 def key_path():
     return Path(os.environ.get("COCODB_HMAC_KEY_FILE", "~/.config/cocodb-bridge/hmac.key")).expanduser()
-
 
 def init_key(path=None):
     path = Path(path or key_path())
@@ -35,17 +32,14 @@ def init_key(path=None):
         raise
     return path
 
-
 def read_key():
     key = key_path().read_bytes()
     if len(key) != 32:
         raise ValueError("HMAC key must be 32 bytes")
     return key
 
-
 def body_hash(body):
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
-
 
 def signature(key, role, kind, op, seq, ts, body):
     canonical = f"v1|{role}|{kind}|{op}|{seq}|{ts}|{body_hash(body)}"
@@ -74,6 +68,31 @@ def verify(body):
         return invalid
     return {"valid": True, "role": role, "kind": kind,
             "op": op, "seq": int(seq)}
+
+
+def resign(repo, body, comment_id=None, issue=None, title=None, runner=None):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError("repo must be OWNER/NAME")
+    if (comment_id is None) == (issue is None) or title and issue is None:
+        raise ValueError("select one comment or issue")
+    number = comment_id if comment_id is not None else issue
+    if number <= 0:
+        raise ValueError("invalid comment or issue ID")
+    endpoint = (f"repos/{repo}/issues/comments/{number}" if comment_id is not None
+                else f"repos/{repo}/issues/{number}")
+    original = issue_tree.api(endpoint, runner=runner)["body"] or ""
+    verified = verify(original)
+    if not verified["valid"]:
+        raise ValueError("original body has no valid signature")
+    marker = MARKER.fullmatch(original.rstrip())
+    signed = sign(body, verified["role"], verified["kind"], verified["op"],
+                  verified["seq"], int(marker[6]), read_key())
+    payload = {"body": signed}
+    if title is not None:
+        payload["title"] = title
+    updated = issue_tree.api(endpoint, "PATCH", payload, runner=runner)
+    return {"status": "updated", "id": updated.get("id", number),
+            "signature": verify(signed)}
 
 
 def parse_command(comment_body, author_login):
