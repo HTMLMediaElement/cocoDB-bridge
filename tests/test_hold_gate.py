@@ -19,7 +19,8 @@ class HoldGateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.journal = Path(self.temp.name) / "journal.sqlite"
-        self.env = {**os.environ, "COCODB_JOURNAL": str(self.journal)}
+        # Isolated HOME: never read the host's real journal registry.
+        self.env = {**os.environ, "COCODB_JOURNAL": str(self.journal), "HOME": self.temp.name}
 
     def cli(self, *args, ok=True):
         result = subprocess.run([str(CLI), *map(str, args)], env=self.env,

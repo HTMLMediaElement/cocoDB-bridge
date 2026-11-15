@@ -10,7 +10,7 @@ export COCODB_GH="$ROOT/bin/gh-cocodb-agent"
 export COCODB_RESULTS_REPO=/home/cclt/soft/cocodb-bridge/assets
 export COCODB_PROJECT_ORG=HTMLMediaElement
 export COCODB_PROJECT_NUMBER=1
-export COCODB_CONTRACT_REF=https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/README.md
+export COCODB_CONTRACT_REF=https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
 if [[ ${1:-} != init-journal ]]; then
     if ! init_result=$("$ROOT/bin/cocodb-bridge" init-journal); then
         printf '%s\n' "$init_result" >&2

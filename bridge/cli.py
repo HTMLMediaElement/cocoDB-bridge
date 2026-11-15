@@ -45,12 +45,14 @@ def parser():
     commands.add_parser("held-inputs")
     commands.add_parser("status")
     command_poll = commands.add_parser("poll-commands")
-    for name in ("repo", "task", "work-item"):
-        command_poll.add_argument("--" + name, required=True)
+    command_poll.add_argument("--repo", required=True)
+    for name in ("task", "work-item"):
+        command_poll.add_argument("--" + name)
     command_poll.add_argument("--issue", type=int, required=True)
     command_poll.add_argument("--hold-file")
     command_poll.add_argument("--handoff", choices=("issue", "hapi"))
     command_poll.add_argument("--operation-id")
+    commands.add_parser("sweep")
     def connection_args(command):
         command.add_argument("--hapi-url")
         command.add_argument("--access-token")
@@ -236,6 +238,8 @@ def main(argv=None):
             print(json.dumps(poll.poll_commands(path, args.repo, args.issue, args.task,
                 args.work_item, args.hold_file, args.handoff, args.operation_id),
                 ensure_ascii=False))
+        elif args.command == "sweep":
+            print(json.dumps(poll.sweep(path), ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
         elif args.command == "result":

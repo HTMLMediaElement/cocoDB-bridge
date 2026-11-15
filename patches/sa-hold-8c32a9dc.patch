@@ -115,6 +115,123 @@ index 26234f3..a582198 100644
      }
      this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
    }
+diff --git a/src/sources/github.ts b/src/sources/github.ts
+index f9b80b6..a26b9b7 100644
+--- a/src/sources/github.ts
++++ b/src/sources/github.ts
+@@ -1,5 +1,10 @@
+ /** GitHub source kind definition, notification and repository polling loops, and Cordis plugin entry. */
+ import type { Context } from '@deepseek-ai/cordis'
++import type { Trigger } from '../core/index.ts'
++import { execFile } from 'node:child_process'
++import { readFileSync, writeFileSync } from 'node:fs'
++import { join } from 'node:path'
++import { promisify } from 'node:util'
+ import { key, type Thread } from '../core/index.ts'
+ import { sameName } from '../infra/text.ts'
+ import { GithubAccountsSchema } from '../deployment.ts'
+@@ -109,6 +114,43 @@ export const githubKind: SourceKind<GithubConfig> = {
+ }
+ export const name = 'dsh-superagent-github'
+ export const inject = ['orchestrator']
++const bridgeExec = promisify(execFile)
++type BridgeRunner = (file: string, args: string[], timeout: number) => Promise<unknown>
++const bridgeRunner: BridgeRunner = (file, args, timeout) => bridgeExec(file, args, { timeout })
++const bridgeIssues = new Map<string, Promise<void>>()
++/** An Issue trigger schedules one independent command poll; bridge failures never reach source cursors. */
++export function pollBridgeIssue(ctx: SourceContext, trigger: Trigger, run: BridgeRunner = bridgeRunner): void {
++  const bridge = process.env.COCODB_BRIDGE_SA
++  if (!bridge || trigger.meta.isPr !== false) return
++  const match = /^([1-9]\d*)$/.exec(trigger.threads.find(thread => thread.source === SOURCE)?.id ?? '')
++  const repo = ctx.deployment.repository
++  if (!match || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return
++  const ref = `${repo}#${match[1]}`
++  if (bridgeIssues.has(ref)) return
++  const work = (async () => {
++    await new Promise(resolve => setTimeout(resolve, 100))
++    try { await run(bridge, ['poll-commands', '--repo', repo, '--issue', match[1]!], 120_000) }
++    catch (error) { console.warn(`cocodb bridge poll ${ref}: ${String(error)}`) }
++    finally { bridgeIssues.delete(ref) }
++  })()
++  bridgeIssues.set(ref, work)
++}
++/** Persist the start time before launching so restarts never run the hourly sweep twice. */
++export async function sweepBridge(ctx: SourceContext, run: BridgeRunner = bridgeRunner, now = Date.now()): Promise<void> {
++  const file = process.env.COCODB_BRIDGE_SA
++  if (!file) return
++  const stamp = join(ctx.deployment.stateDir, 'cocodb-bridge-sweep-at')
++  let last = 0
++  try { last = Number(readFileSync(stamp, 'utf8')) || 0 }
++  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { console.warn(`cocodb bridge sweep stamp: ${String(error)}`); return } }
++  if (now - last < 3600_000) return
++  try { writeFileSync(stamp, String(now)); await run(file, ['sweep'], 120_000) }
++  catch (error) { console.warn(`cocodb bridge sweep: ${String(error)}`) }
++}
++async function receiveIssue(ctx: SourceContext, trigger: Trigger): Promise<void> {
++  await ctx.receive(trigger)
++  pollBridgeIssue(ctx, trigger)
++}
+ export function apply(ctx: Context): void {
+   ctx.effect(() => ctx.orchestrator.sources.register(githubKind), 'github: source kind')
+   ctx.effect(() => {
+@@ -119,6 +161,17 @@ export function apply(ctx: Context): void {
+       .catch((error: unknown) => { source.report('github', { state: 'error', detail: String(error) }) })
+     return async () => { controller.abort(); await running }
+   })
++  if (process.env.COCODB_BRIDGE_SA) ctx.effect(() => {
++    const source = sourceContext(ctx.orchestrator, githubKind)
++    let stopped = false
++    let timer: ReturnType<typeof setInterval> | undefined
++    void source.ready.then(() => {
++      if (stopped) return
++      void sweepBridge(source)
++      timer = setInterval(() => { void sweepBridge(source) }, 3600_000)
++    }).catch(error => console.warn(`cocodb bridge timer: ${String(error)}`))
++    return () => { stopped = true; if (timer) clearInterval(timer) }
++  })
+ }
+ /** Returns an error health once `failures` consecutive polls fail, or undefined so a single network interruption stays quiet. */
+ export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
+@@ -229,7 +282,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
+       const issue = IssueSchema.safeParse(item)
+       const pr = issue.success && !!issue.data.pull_request
+       if (!issue.success || !fresh(issue.data.created_at, pr ? 'pulls' : 'issues')) continue
+-      await ctx.receive(pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
++      await receiveIssue(ctx, pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
+       nameThread(ctx, issue.data.number, issue.data.title)
+       continue
+     }
+@@ -238,7 +291,11 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
+     const isPr = id === 'review-comments' || /\/pull\//.test(item.html_url ?? '')
+     const ref = { number, isPr, ...item.html_url ? { url: item.html_url } : {} }
+     const trigger = commentTrigger(item, ref, id === 'comments' ? 'conversation' : 'inline', login)
+-    if (trigger.text) await ctx.receive(trigger)
++    if (trigger.text) {
++      await ctx.receive(trigger)
++      // The repository comment stream does not identify PR conversation comments.
++      if (id !== 'comments' || ctx.threads.get(`github:${number}`)?.meta.isPr === false) pollBridgeIssue(ctx, trigger)
++    }
+   }
+   const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? '')).filter(Number.isFinite))
+   const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
+@@ -353,7 +410,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
+       // A mention added by a later edit to the body is not read: only the author can be the actor of the body.
+       const { login } = ctx.deployment.github
+       const opened = Date.parse(issue.created_at) >= Date.parse(since) && !sameName(issue.user.login, login)
+-      if (opened) await ctx.receive(issueTrigger(issue, login))
++      if (opened) await receiveIssue(ctx, issueTrigger(issue, login))
+       await intakeComments(ctx, { number, isPr: false, url: issue.html_url }, since, round)
+       nameThread(ctx, number, issue.title)
+     }
+@@ -397,7 +454,7 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
+       if (sameName(comment.user.login, login)) continue
+       // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
+       const trigger = commentTrigger(comment, ref, kind, login)
+-      if (trigger.text) await ctx.receive(trigger)
++      if (trigger.text) await receiveIssue(ctx, trigger)
+     }
+   }
+ }
 diff --git a/src/sources/poll.ts b/src/sources/poll.ts
 index 1e402c8..40cfd55 100644
 --- a/src/sources/poll.ts
@@ -129,249 +246,3 @@ index 1e402c8..40cfd55 100644
  /** Polls each subscribed Thread of `source` within the horizon independently; records failures on the Thread as `pollError` (unless `stopped()`) and clears `pollError` on success. */
  export async function pollThreads(ctx: SourceContext, source: string, stopped: () => boolean, poll: (thread: Thread) => Promise<void>,
    skip: (thread: Thread) => boolean = () => false): Promise<void> {
-diff --git a/tests/runtime-concurrency.spec.ts b/tests/runtime-concurrency.spec.ts
-index 1a7eac3..fb4be0a 100644
---- a/tests/runtime-concurrency.spec.ts
-+++ b/tests/runtime-concurrency.spec.ts
-@@ -1,10 +1,13 @@
- /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
- import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-+import { writeFileSync } from 'node:fs'
-+import { join } from 'node:path'
- import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
- import { Later } from '../src/app/effects.ts'
- import { reportRelay } from '../src/app/notices.ts'
--import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
-+import { DshExecutor, environmentTaskHold, type ExecutorHost, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
- import { SettingsSchema } from '../src/policy.ts'
-+import { commentTrigger, issueTrigger } from '../src/sources/github-trigger.ts'
- import { Commands } from '../src/infra/commands.ts'
- import { deferred, waitUntil } from './fixtures/async.ts'
- import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
-@@ -941,3 +944,205 @@ describe('the Executor\'s parts', () => {
-     expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
-   })
- })
-+
-+/** External managed-delivery holds; the DSH host above is entirely mocked. */
-+describe('external task hold', () => {
-+  let file: string
-+  beforeEach(async () => {
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', '')
-+    file = join(h.directory, 'hold.json')
-+  })
-+  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
-+  const hold = (ids: string[]) => {
-+    writeFileSync(file, JSON.stringify({ held_tickets: ids }))
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+  }
-+  const sent = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
-+  const retryEffects = async () => {
-+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
-+    try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
-+  }
-+  const followup = () => feishu('2', 'Follow up', { mentions: [], root_id: 'om_1' })
-+  const passingFailure = (sessionId: string) => h.ctx.emit('agent/error', {
-+    agent: h.agents.get(sessionId), turn: 1, step: 1, error: Object.assign(new Error('Service Unavailable'), { status: 503 }),
-+  } as never)
-+
-+  it('preserves default launch and input delivery when no hold file is configured', async () => {
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.state).toBe('running')
-+    h.runtime.receive(followup()); await h.runtime.idle()
-+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+  })
-+
-+  it.each(['during ensure', 'at final authorization'])('defers launch %s, keeps effect and input, then delivers once', async when => {
-+    let resolutions = 0
-+    h.controller.resolveAgent.mockImplementation(async id => {
-+      if (id.startsWith('worker-') && ++resolutions >= (when === 'during ensure' ? 1 : 3)) hold([id.slice('worker-'.length)])
-+      return h.resolveDefault(id)
-+    })
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-+    expect(latestAssignment(ticket())?.state).toBe('pending')
-+    expect(h.runtime.effects.pending('launch', latestAssignment(ticket())!.id)).toBe(true)
-+    expect(sent(one.sessionId)).toEqual([])
-+    h.runtime.receive(followup()); await h.runtime.idle()
-+    expect(ticket().undelivered).toHaveLength(1)
-+    h.controller.resolveAgent.mockImplementation(h.resolveDefault)
-+    hold([]); await retryEffects()
-+    expect(latestAssignment(ticket())?.state).toBe('running')
-+    expect(ticket().undelivered).toEqual([])
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    await retryEffects()
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    expect(h.runtime.effects.pending('launch')).toBe(false)
-+  })
-+
-+  it.each(['before delivery', 'during session resolution'])('keeps held input and effect %s, then delivers once', async when => {
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    if (when === 'before delivery') hold([one.ticket.id])
-+    else h.controller.resolveAgent.mockImplementation(async id => {
-+      if (id === one.sessionId) hold([one.ticket.id])
-+      return h.resolveDefault(id)
-+    })
-+    h.runtime.receive(followup()); await h.runtime.idle()
-+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-+    const pending = [...ticket().undelivered]
-+    expect(pending).toHaveLength(1)
-+    expect(ticket()).not.toHaveProperty('delivery')
-+    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(true)
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+    h.controller.resolveAgent.mockImplementation(h.resolveDefault)
-+    hold([]); await retryEffects()
-+    expect(ticket().undelivered).toEqual([])
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    await retryEffects()
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(false)
-+  })
-+
-+  it('holds a GitHub launch before its ticket id is known, then launches once', async () => {
-+    writeFileSync(file, JSON.stringify({ held_threads: ['ACME/widgets#7'] }))
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+    const one = await h.acceptedTicket(issueTrigger({ number: 7, title: 'Fix', body: '@agent-bot Fix this',
-+      user: { login: 'alice' }, created_at: new Date().toISOString(),
-+      html_url: 'https://github.com/acme/widgets/issues/7' }, 'agent-bot'))
-+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-+    expect(latestAssignment(ticket())?.state).toBe('pending')
-+    expect(h.runtime.effects.pending('launch')).toBe(true)
-+    expect(sent(one.sessionId)).toEqual([])
-+    writeFileSync(file, '{}'); await retryEffects()
-+    expect(latestAssignment(ticket())?.state).toBe('running')
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+    await retryEffects()
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+  })
-+
-+  it.each(['origin', 'subscription', 'channel', 'follow'])('holds a GitHub %s thread case-insensitively, then delivers once', async binding => {
-+    const github = issueTrigger({ number: 7, title: 'Fix', body: '@agent-bot Fix this', user: { login: 'alice' },
-+      created_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/issues/7' }, 'agent-bot')
-+    const one = await h.acceptedTicket(binding === 'origin' ? github : feishu('1', '@bot Fix this'))
-+    const store = h.runtime.store
-+    if (binding === 'subscription') store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' },
-+      subscriptions: [one.ticket.id], correlated: [], pending: [], meta: {}, createdAt: new Date().toISOString() })
-+    if (binding === 'channel') store.tickets.save({ ...one.ticket,
-+      channels: [...one.ticket.channels, { source: 'github', thread: 'github:7', address: { number: '7' } }] })
-+    if (binding === 'follow') store.tickets.save({ ...one.ticket, follows: [{ thread: 'github:7', own: true }] })
-+    writeFileSync(file, JSON.stringify({ held_threads: ['ACME/Widgets#7'] }))
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+    const follow = binding === 'origin' ? commentTrigger({ id: 8, body: 'Follow up', user: { login: 'alice' },
-+      created_at: new Date().toISOString() }, { number: 7, isPr: false }, 'conversation', 'agent-bot') : followup()
-+    h.runtime.receive(follow); await h.runtime.idle()
-+    expect(store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
-+    expect(store.tickets.get(one.ticket.id)).not.toHaveProperty('delivery')
-+    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(true)
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+    writeFileSync(file, JSON.stringify({ held_threads: [] }))
-+    await retryEffects()
-+    expect(store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    await retryEffects()
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+  })
-+
-+  it('leaves non-GitHub tickets and other repositories or issue numbers unheld', async () => {
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    writeFileSync(file, JSON.stringify({ held_threads: ['acme/widgets#7'] }))
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+    h.runtime.receive(followup()); await h.runtime.idle()
-+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    expect(environmentTaskHold.held(one.ticket.id, ['other/widgets#7', 'acme/widgets#8'])).toBe(false)
-+  })
-+
-+  it('fails closed for a damaged hold file without losing input, and recovers after repair', async () => {
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    writeFileSync(file, '{broken')
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+    h.runtime.receive(followup()); await h.runtime.idle()
-+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+    hold([]); await retryEffects()
-+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+  })
-+
-+  it.each(['{', 'null', '[]', '{"held_tickets":[1]}', '{"held_threads":null}', '{"held_threads":[1]}',
-+    '{"held_threads":["github:7"]}', '{"held_threads":["acme/widgets#0"]}'])('fails closed for malformed state %s', text => {
-+    writeFileSync(file, text)
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+    expect(environmentTaskHold.held('any-ticket')).toBe(true)
-+  })
-+
-+  it('opens for a missing file and only holds listed tickets in valid state', () => {
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
-+    expect(environmentTaskHold.held('one')).toBe(false)
-+    writeFileSync(file, '{}')
-+    expect(environmentTaskHold.held('one')).toBe(false)
-+    hold(['one'])
-+    expect(environmentTaskHold.held('one')).toBe(true)
-+    expect(environmentTaskHold.held('two')).toBe(false)
-+    vi.stubEnv('COCODB_SA_HOLD_FILE', h.directory)
-+    expect(environmentTaskHold.held('one')).toBe(true)
-+  })
-+
-+  it.each(['before retry', 'during session resolution'])('defers resume %s without failing the assignment, then sends once', async when => {
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    if (when === 'before retry') hold([one.ticket.id])
-+    else h.controller.resolveAgent.mockImplementation(async id => {
-+      if (id === one.sessionId) hold([one.ticket.id])
-+      return h.resolveDefault(id)
-+    })
-+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-+    passingFailure(one.sessionId)
-+    await vi.advanceTimersByTimeAsync(15_000)
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
-+    await vi.advanceTimersByTimeAsync(5000)
-+    expect(sent(one.sessionId)).toHaveLength(1)
-+    h.controller.resolveAgent.mockImplementation(h.resolveDefault)
-+    hold([])
-+    await vi.advanceTimersByTimeAsync(5000)
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+    expect(sent(one.sessionId).at(-1)!.text).toContain('Your last turn failed for a passing reason')
-+    await vi.advanceTimersByTimeAsync(10_000)
-+    expect(sent(one.sessionId)).toHaveLength(2)
-+  })
-+
-+  it('accepts an injected hold provider instead of the environment default', async () => {
-+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
-+    const ticket = { ...one.ticket, assignments: [{ ...latestAssignment(one.ticket)!, state: 'pending' as const }] }
-+    let launch!: (payload: { ticketId: string; assignmentId: string }) => Promise<void>
-+    const held = vi.fn(() => true)
-+    const executor = new DshExecutor({
-+      taskHold: { held }, store: { tickets: { get: () => ticket, open: () => [] }, threads: { list: () => [] }, triggers: { get: () => undefined },
-+        settings: () => h.runtime.store.settings() },
-+      effects: { handle: (kind: string, run: typeof launch) => { if (kind === 'launch') launch = run } },
-+      paused: () => false, closing: () => false,
-+    } as unknown as ExecutorHost)
-+    try {
-+      await expect(launch({ ticketId: ticket.id, assignmentId: latestAssignment(ticket)!.id })).rejects.toBeInstanceOf(Later)
-+      expect(held).toHaveBeenCalledWith(ticket.id, [])
-+    } finally { executor.dispose() }
-+  })
-+})
-diff --git a/tests/sources.spec.ts b/tests/sources.spec.ts
-index f4d0332..8528d90 100644
---- a/tests/sources.spec.ts
-+++ b/tests/sources.spec.ts
-@@ -1334,14 +1334,14 @@ describe('observing the GitHub repository', () => {
-     expect(Object.keys(h.store.get<{ started: Record<string, string> }>('github-stream:issues')!.started)).toEqual(['pulls'])
-     h.store.close()
-   })
--  it('keeps a stream\'s cursor five seconds before its newest item, and a stale cursor on the hour, so the ETag is sent again', async () => {
-+  it('keeps a stream\'s cursor 120 seconds before its newest item, and a stale cursor on the hour, so the ETag is sent again', async () => {
-     const h = host()
-     observe(h, { observeIssues: true })
-     h.store.set('github-since', at(-24))
-     h.store.set('github-stream:issues', { since: at(0), started: { issues: at(0) } })
-     repository(h, { issues: [issue(6, { created_at: at(3), updated_at: at(3) })] })
-     await pollRound(h)
--    expect(h.store.get<{ since: string }>('github-stream:issues')!.since).toBe(new Date(Date.parse(at(3)) - 5000).toISOString())
-+    expect(h.store.get<{ since: string }>('github-stream:issues')!.since).toBe(new Date(Date.parse(at(3)) - 120_000).toISOString())
-     // A cursor behind the horizon reads from the horizon on the hour, the same in the next round, which sends the ETag.
-     const old = new Date(Date.now() - 20 * 86_400_000).toISOString()
-     h.store.set('github-stream:issues', { since: old, started: { issues: old } })

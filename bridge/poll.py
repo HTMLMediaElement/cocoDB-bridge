@@ -1,12 +1,75 @@
 """Deterministic GitHub issue control-command polling."""
-
 import json
 from functools import partial
 import os
 from pathlib import Path
 import tempfile
-
+from datetime import datetime, timezone
 from bridge import handoff, hapi, issue_tree, journal, message
+def targets(path, repo, issue, task=None, work_item=None):
+    with journal.connect(path, write=True) as conn:
+        rows = [dict(row) for row in conn.execute(
+            "SELECT task_ref,work_item_id,issue_number FROM work_items "
+            "WHERE task_ref LIKE ? AND issue_number=?", (f"{repo}#%", issue))]
+        if rows:
+            return rows
+        task = task or issue_tree.task_ref(repo, issue)
+        rows = [dict(row) for row in conn.execute(
+            "SELECT task_ref,work_item_id,issue_number FROM work_items WHERE task_ref=? "
+            "AND work_item_id IS NOT NULL", (task,))]
+    return rows or ([{"task_ref": task, "work_item_id": work_item, "issue_number": issue}]
+                    if task and work_item else [])
+
+def project_state(path, repo, issue, comments, runner=None, rows=None):
+    rows = targets(path, repo, issue) if rows is None else rows
+    with journal.connect(path, write=True) as conn:
+        held = any((conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
+                (row["task_ref"], row["work_item_id"])).fetchone() or [0])[0] for row in rows)
+        live = any(conn.execute("SELECT 1 FROM operations WHERE task_ref=? AND work_item_id=? "
+                "AND state IN ('intent','spawning','spawn_unknown','delivering','delivery_unknown','running')",
+                (row["task_ref"], row["work_item_id"])).fetchone() for row in rows)
+        result = any(conn.execute("SELECT 1 FROM operations WHERE task_ref=? AND work_item_id=? "
+                "AND state IN ('completed','failed','cancelled','spawn_failed','delivery_failed')",
+                (row["task_ref"], row["work_item_id"])).fetchone() for row in rows)
+        stale = conn.execute("SELECT human_comment_id FROM stale_issues WHERE repo=? AND issue=?",
+                             (repo, issue)).fetchone()
+    human = [item for item in comments if (item.get("user") or {}).get("login") ==
+             os.environ.get("COCODB_HUMAN", "oodavy41")]
+    latest_id = max((int(item["id"]) for item in human), default=0)
+    waiting = "人类" if held or result and not live else "Worker" if live else "Owner"
+    if stale and (latest_id > stale[0] or waiting != "人类"):
+        with journal.connect(path, write=True) as conn:
+            conn.execute("DELETE FROM stale_issues WHERE repo=? AND issue=?", (repo, issue))
+        stale = None
+    try:
+        issue_data = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner)
+    except Exception:
+        issue_data = {}
+    if not isinstance(issue_data, dict):
+        issue_data = {}
+    if issue_data.get("state") == "closed":
+        with journal.connect(path, write=True) as conn:
+            conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
+        return {"status": "closed"}
+    stamp = max(issue_data.get("updated_at") or issue_data.get("created_at") or "",
+                max((item.get("created_at", "") for item in human), default=""))
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).days
+    except (AttributeError, ValueError, TypeError):
+        age = 0
+    stale_days = int(os.environ.get("COCODB_STALE_DAYS", "14"))
+    overdue = waiting == "人类" and (stale is not None or age > stale_days)
+    if overdue and not stale:
+        receipt = message.send(path, repo, issue, "control", "discussion",
+            f"等待人类回复已超过 {stale_days} 天，已标记为暂缓。",
+            sender=partial(message.gh_send, runner=runner))
+        if receipt["status"] == "sent":
+            with journal.connect(path, write=True) as conn:
+                conn.execute("INSERT OR REPLACE INTO stale_issues VALUES (?,?,?)",
+                             (repo, issue, latest_id))
+    status = "Paused" if held or overdue else "In Progress"
+    return issue_tree.configured_project(path, repo, issue, status=status,
+        waiting_on=waiting, runner=runner)
 
 def update_sa_hold(file, thread, held):
     target = Path(file)
@@ -23,15 +86,15 @@ def update_sa_hold(file, thread, held):
     finally:
         Path(temporary).unlink(missing_ok=True)
 
-def poll_commands(path, repo, issue, task, work_item, hold_file=None,
+def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                   channel=None, operation_id=None, runner=None):
     issue_tree.task_ref(repo, issue)
     if channel == "hapi" and not operation_id:
         raise ValueError("hapi handoff requires --operation-id")
     endpoint = f"repos/{repo}/issues/{issue}/comments"
     comments = issue_tree.pages(issue_tree.api(endpoint, paginate=True, runner=runner))
-    issue_tree.configured_project(path, repo, issue, runner=runner)
     thread = f"{repo}#{issue}"
+    items = targets(path, repo, issue, task, work_item)
     with journal.connect(path, write=True) as conn:
         row = conn.execute("SELECT comment_id FROM command_cursors WHERE repo=? AND issue=?",
                            (repo, issue)).fetchone()
@@ -58,24 +121,34 @@ def poll_commands(path, repo, issue, task, work_item, hold_file=None,
             else:
                 held = command["action"] == "park"
                 source = f"gh-comment:{comment_id}"
-                with journal.connect(path, write=True) as conn:
-                    row = conn.execute("SELECT control_seq FROM holds WHERE task_ref=? AND work_item_id=?",
-                                       (task, work_item)).fetchone()
-                    seq = (row[0] if row else 0) + 1
-                applied = journal.set_hold(path, task, work_item, held, seq, source)
+                applied_items = []
+                for item in items:
+                    target, ident = item["task_ref"], item["work_item_id"]
+                    with journal.connect(path, write=True) as conn:
+                        row = conn.execute("SELECT control_seq FROM holds WHERE task_ref=? AND work_item_id=?",
+                                           (target, ident)).fetchone()
+                        seq = (row[0] if row else 0) + 1
+                    if journal.set_hold(path, target, ident, held, seq, source):
+                        applied_items.append(ident)
+                        if hold_file:
+                            update_sa_hold(hold_file, f"{repo}#{item['issue_number'] or issue}", held)
+                        if not held and channel:
+                            client = hapi.Client() if channel == "hapi" else None
+                            event["handoff"] = handoff.deliver(path, target, ident, channel,
+                                operation_id, repo, item["issue_number"] or issue, client)
+                applied = bool(applied_items)
                 event.update(status="applied" if applied else "duplicate", action=command["action"])
                 if applied:
                     event["control_seq"] = seq
+                    event["work_items"] = applied_items
                     event["sa_thread"] = thread
-                    if hold_file:
-                        update_sa_hold(hold_file, thread, held)
-                    if not held and channel:
-                        client = hapi.Client() if channel == "hapi" else None
-                        event["handoff"] = handoff.deliver(path, task, work_item, channel,
-                            operation_id, repo, issue, client)
-                    event["project"] = issue_tree.configured_project(path, repo, issue,
-                        status=os.environ.get("COCODB_PROJECT_PAUSED_OPTION") if held else "In Progress",
-                        waiting_on="人类" if held else "Owner", runner=runner)
+                    event["project"] = project_state(path, repo, issue, comments, runner, items)
+                    for item in items:
+                        child = item["issue_number"]
+                        if child and child != issue:
+                            replies = issue_tree.pages(issue_tree.api(
+                                f"repos/{repo}/issues/{child}/comments", paginate=True, runner=runner))
+                            project_state(path, repo, child, replies, runner)
                     receipt = (f"已执行 `{command['action']}`；控制序号：`{seq}`；"
                                f"来源评论：`{comment_id}`；任务线程：`{thread}`")
                     if held:
@@ -86,4 +159,38 @@ def poll_commands(path, repo, issue, task, work_item, hold_file=None,
         with journal.connect(path, write=True) as conn:
             conn.execute("INSERT INTO command_cursors VALUES (?,?,?) ON CONFLICT(repo,issue) "
                          "DO UPDATE SET comment_id=excluded.comment_id", (repo, issue, comment_id))
+    project_state(path, repo, issue, comments, runner, items)
+    with journal.connect(path, write=True) as conn:
+        pending = [(row["repo"], row["issue"]) for row in conn.execute(
+            "SELECT repo,issue FROM project_pending WHERE repo!=? OR issue!=?", (repo, issue))]
+    for other_repo, other_issue in pending:
+        try:
+            other_comments = issue_tree.pages(issue_tree.api(
+                f"repos/{other_repo}/issues/{other_issue}/comments", paginate=True, runner=runner))
+            project_state(path, other_repo, other_issue, other_comments, runner)
+        except Exception:
+            continue
     return results
+
+def sweep(path, runner=None):
+    with journal.connect(path, write=True) as conn:
+        rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
+        pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
+    refs = {(row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
+            for row in rows}
+    refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
+    refs.update((row["repo"], row["issue"]) for row in pending)
+    output = []
+    for repo, issue in sorted(refs):
+        try:
+            state = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner)
+            if isinstance(state, dict) and state.get("state") == "closed":
+                with journal.connect(path, write=True) as conn:
+                    conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
+                output.append({"repo": repo, "issue": issue, "status": "closed"})
+                continue
+            output.append({"repo": repo, "issue": issue,
+                           "events": poll_commands(path, repo, issue, runner=runner)})
+        except Exception as exc:
+            output.append({"repo": repo, "issue": issue, "error": str(exc)})
+    return output

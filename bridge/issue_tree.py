@@ -67,7 +67,6 @@ def _find(repo, parent, row, key, runner):
             if _matches(issue, row, key):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
-
 def create_work_item(path, repo, parent, key, title, body, role, runner=None):
     task = task_ref(repo, parent)
     if role != "owner" or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
@@ -123,14 +122,12 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None):
     return {"status": "created", "task_ref": task, "logical_key": key,
             "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
             "project": _created_project(path, repo, parent, number, runner)}
-
 def _created_project(path, repo, parent, child, runner):
     return {"parent": configured_project(path, repo, parent, runner=runner),
             "child": configured_project(path, repo, child,
                 contract_ref=os.environ.get("COCODB_CONTRACT_REF"), runner=runner)}
 
 EXECUTION = re.compile(r"\Aseq=([0-9]+) observed_at=([^ ]+) hold=(true|false) active_turn=([^ ]+) sig=([0-9a-f]{16})\Z")
-
 def execution_text(seq, held, active_turn, observed_at=None):
     if not re.fullmatch(r"[^\s]+", active_turn):
         raise ValueError("active turn must be one token")
@@ -138,7 +135,6 @@ def execution_text(seq, held, active_turn, observed_at=None):
     unsigned = f"seq={seq} observed_at={stamp} hold={str(bool(held)).lower()} active_turn={active_turn}"
     sig = hmac.new(message.read_key(), unsigned.encode(), hashlib.sha256).hexdigest()[:16]
     return f"{unsigned} sig={sig}"
-
 def verify_execution(text):
     match = EXECUTION.fullmatch(text)
     if not match:
@@ -152,12 +148,10 @@ def verify_execution(text):
         return {"valid": hmac.compare_digest(match[5], expected)}
     except (OSError, ValueError):
         return {"valid": False}
-
 def project_items(org, project, runner=None):
     owner = [str(project), "--owner", org]
     return gh(["project", "item-list", *owner, "--format", "json", "--limit", "1000"],
               runner=runner)["items"]
-
 def _project_item(org, project, repo, issue, runner):
     owner = [str(project), "--owner", org]
     item = next((entry for entry in project_items(org, project, runner) if entry.get("content", {}).get("number") == issue
@@ -165,7 +159,6 @@ def _project_item(org, project, repo, issue, runner):
     return item or gh(["project", "item-add", *owner,
                        "--url", f"https://github.com/{repo}/issues/{issue}",
                        "--format", "json"], runner=runner)
-
 def _project_fields(path, org, project, names, runner):
     with journal.connect(path, write=True) as conn:
         cached = {row["field_name"]: row["field_id"] for row in conn.execute(
@@ -183,7 +176,6 @@ def _project_fields(path, org, project, names, runner):
                              [(org, project, name, ident) for name, ident in found.items()])
         cached.update(found)
     return cached, fields
-
 def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
                  next_action=None, contract_ref=None, runner=None):
     task_ref(repo, issue)
@@ -207,16 +199,20 @@ def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
             gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
                 "--field-id", fields[name], *option], runner=runner)
     return {"status": "synced", "item_id": item["id"]}
-
 def configured_project(path, repo, issue, runner=None, **fields):
     org, number = os.environ.get("COCODB_PROJECT_ORG"), os.environ.get("COCODB_PROJECT_NUMBER")
     if not org or not number:
         return {"status": "skipped"}
     try:
-        return project_sync(path, org, int(number), repo, issue, runner=runner, **fields)
-    except Exception:
+        result = project_sync(path, org, int(number), repo, issue, runner=runner, **fields)
+        with journal.connect(path, write=True) as conn:
+            conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
+        return result
+    except Exception as exc:
+        with journal.connect(path, write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO project_pending VALUES (?,?,?)",
+                         (repo, issue, str(exc)))
         return {"status": "failed"}
-
 def project_execution(path, org, project, repo, issue, hold, active_turn, runner=None):
     task_ref(repo, issue)
     with journal.connect(path, write=True) as conn:
@@ -236,20 +232,17 @@ def project_execution(path, org, project, repo, issue, hold, active_turn, runner
     gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
         "--field-id", field_id, "--text", value], runner=runner)
     return {"text": value, "item_id": item["id"], "field_id": field_id}
-
 def safe_name(value):
     name = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip(".-")
     if not name or name in (".", ".."):
         raise ValueError("unsafe task or work item")
     return name
-
 def git(directory, *args):
     result = subprocess.run(["git", "-C", str(directory), *args], text=True,
                             capture_output=True, check=False)
     if result.returncode:
         raise RuntimeError("git command failed")
     return result.stdout.strip()
-
 def publish_md(path, results_repo, task, work_item, source, commit_message, push=False):
     configured = os.environ.get("COCODB_RESULTS_REPO")
     root = Path(results_repo or configured or "").resolve()

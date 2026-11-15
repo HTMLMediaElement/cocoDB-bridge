@@ -109,10 +109,10 @@ class PollCommandsTests(unittest.TestCase):
             events = self.poll()
         self.assertEqual([entry["project"] for entry in events],
                          [{"status": "failed"}, {"status": "failed"}])
-        self.assertEqual([call.kwargs["status"] for call in sync.call_args_list[1:]],
-                         ["已暂停", "In Progress"])
-        self.assertEqual([call.kwargs["waiting_on"] for call in sync.call_args_list[1:]],
-                         ["人类", "Owner"])
+        self.assertEqual([call.kwargs["status"] for call in sync.call_args_list],
+                         ["Paused", "In Progress", "In Progress"])
+        self.assertEqual([call.kwargs["waiting_on"] for call in sync.call_args_list],
+                         ["人类", "Owner", "Owner"])
         self.assertEqual([entry["status"] for entry in events], ["applied", "applied"])
 
     def test_empty_poll_adds_parent_to_project(self):
