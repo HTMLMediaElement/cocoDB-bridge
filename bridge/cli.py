@@ -9,6 +9,7 @@ from bridge import journal
 from bridge import hapi
 from bridge import handoff
 from bridge import message
+from bridge import issue_tree
 
 
 def parser():
@@ -101,6 +102,24 @@ def parser():
     comment.add_argument("--repo", required=True)
     comment.add_argument("--issue", type=int, required=True)
     comment.add_argument("--seq", type=int, required=True)
+    work_item = commands.add_parser("work-item")
+    work_commands = work_item.add_subparsers(dest="work_command", required=True)
+    create = work_commands.add_parser("create")
+    for name in ("repo", "key", "title", "body-file", "role"):
+        create.add_argument("--" + name, required=True)
+    create.add_argument("--parent", type=int, required=True)
+    work_commands.add_parser("list").add_argument("--task", required=True)
+    project = commands.add_parser("project-execution")
+    for name in ("org", "repo", "active-turn"):
+        project.add_argument("--" + name, required=True)
+    project.add_argument("--project", type=int, required=True)
+    project.add_argument("--issue", type=int, required=True)
+    project.add_argument("--hold", choices=("true", "false"), required=True)
+    execution = commands.add_parser("verify-execution")
+    execution.add_argument("--text", required=True)
+    publish = commands.add_parser("publish-md")
+    for name in ("results-repo", "task", "work-item", "file", "message"):
+        publish.add_argument("--" + name, required=True)
     return root
 
 
@@ -116,6 +135,9 @@ def main(argv=None):
             return 0
         if args.command == "verify":
             print(json.dumps(message.verify(Path(args.body_file).read_text(encoding="utf-8"))))
+            return 0
+        if args.command == "verify-execution":
+            print(json.dumps(issue_tree.verify_execution(args.text)))
             return 0
         path = journal.journal_path()
         if args.command == "bind":
@@ -162,6 +184,19 @@ def main(argv=None):
                 args.kind, body, args.operation_id), ensure_ascii=False))
         elif args.command == "reconcile-comment":
             print(json.dumps(message.reconcile_comment(path, args.repo, args.issue, args.seq)))
+        elif args.command == "work-item":
+            if args.work_command == "list":
+                result = issue_tree.work_item_list(path, args.task)
+            else:
+                result = issue_tree.create_work_item(path, args.repo, args.parent, args.key,
+                    args.title, Path(args.body_file).read_text(encoding="utf-8"), args.role)
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "project-execution":
+            print(json.dumps(issue_tree.project_execution(path, args.org, args.project, args.repo,
+                args.issue, args.hold == "true", args.active_turn), ensure_ascii=False))
+        elif args.command == "publish-md":
+            print(json.dumps(issue_tree.publish_md(path, args.results_repo, args.task,
+                args.work_item, args.file, args.message), ensure_ascii=False))
         elif args.command == "inspect":
             print(json.dumps(hapi.inspect(path, args.operation_id,
                 hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))

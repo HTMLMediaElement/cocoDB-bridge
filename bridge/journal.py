@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS messages_out (
     body_sha TEXT NOT NULL, comment_id TEXT, created_at REAL NOT NULL,
     PRIMARY KEY(repo, issue, seq)
 );
+CREATE TABLE IF NOT EXISTS work_items (
+    task_ref TEXT NOT NULL, work_item_id TEXT, logical_key TEXT NOT NULL,
+    issue_number INTEGER, issue_node_id TEXT, title TEXT NOT NULL,
+    created_at REAL NOT NULL, evidence_refs TEXT,
+    PRIMARY KEY(task_ref, logical_key)
+);
+CREATE TABLE IF NOT EXISTS project_fields (
+    org TEXT NOT NULL, project INTEGER NOT NULL, field_name TEXT NOT NULL,
+    field_id TEXT NOT NULL, PRIMARY KEY(org, project, field_name)
+);
 CREATE TABLE IF NOT EXISTS operations (
     operation_id TEXT PRIMARY KEY, slot_id TEXT NOT NULL,
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,

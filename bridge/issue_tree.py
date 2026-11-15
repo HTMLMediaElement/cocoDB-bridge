@@ -1,0 +1,244 @@
+"""GitHub work items, Project execution text, and local Markdown evidence."""
+
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+from bridge import journal, message
+
+
+def gh(args, payload=None, runner=None):
+    command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), *args]
+    result = (runner or subprocess.run)(command, input=json.dumps(payload) if payload is not None else None,
+                                        text=True, capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError("GitHub command failed")
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("GitHub response is not JSON") from None
+
+
+def api(endpoint, method=None, payload=None, paginate=False, runner=None):
+    args = ["api", endpoint]
+    if method:
+        args += ["--method", method, "--input", "-"]
+    if paginate:
+        args += ["--paginate", "--slurp"]
+    return gh(args, payload, runner)
+
+
+def pages(value):
+    if isinstance(value, dict):
+        return value.get("items", value.get("issues", []))
+    if value and isinstance(value[0], list):
+        return [item for page in value for item in page]
+    return value
+
+
+def task_ref(repo, parent):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or parent <= 0:
+        raise ValueError("invalid repo or parent issue")
+    return f"{repo}#{parent}"
+
+
+def work_item_list(path, task):
+    with journal.connect(path, write=True) as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM work_items WHERE task_ref=? ORDER BY created_at,logical_key", (task,))]
+
+
+def _matches(issue, row, key):
+    body = issue.get("body") or ""
+    found = message.verify(body)
+    match = message.MARKER.fullmatch(body.rstrip())
+    return (found["valid"] and found["role"] == "owner" and found["kind"] == "brief"
+            and found["op"] == f"work-item:{key}" and found["seq"] == row["rowid"]
+            and match is not None and int(match[6]) == int(row["created_at"]))
+
+
+def _find(repo, parent, row, key, runner):
+    for endpoint in (f"repos/{repo}/issues/{parent}/sub_issues",
+                     f"repos/{repo}/issues?state=all&per_page=100"):
+        for issue in pages(api(endpoint, paginate=True, runner=runner)):
+            if _matches(issue, row, key):
+                return issue, endpoint.endswith("/sub_issues")
+    return None, False
+
+
+def create_work_item(path, repo, parent, key, title, body, role, runner=None):
+    task = task_ref(repo, parent)
+    if role != "owner" or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+        raise ValueError("work item requires owner role and safe key")
+    if not title.strip():
+        raise ValueError("title is required")
+    with journal.connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
+                                (task, key)).fetchone()
+        fresh = existing is None
+        if existing is None:
+            conn.execute("""INSERT INTO work_items
+                (task_ref,logical_key,title,created_at,evidence_refs) VALUES (?,?,?,?,?)""",
+                (task, key, title, time.time(), "[]"))
+            existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
+                                    (task, key)).fetchone()
+        row = dict(existing)
+    if row["issue_number"]:
+        return {"status": "created", **{k: v for k, v in row.items() if k != "rowid"}}
+    # An existing intent means a previous create might have reached GitHub.
+    if row["title"] != title:
+        raise ValueError("unresolved work item requires original title")
+    issue, attached = None, False
+    if not fresh:
+        try:
+            issue, attached = _find(repo, parent, row, key, runner)
+        except Exception:
+            return {"status": "unknown", "task_ref": task, "logical_key": key}
+    if issue is None:
+        # A repeated intent may already have created an issue; never create twice.
+        if not fresh:
+            return {"status": "unknown", "task_ref": task, "logical_key": key}
+        signed = message.sign(body, "owner", "brief", f"work-item:{key}",
+                              row["rowid"], int(row["created_at"]), message.read_key())
+        try:
+            issue = api(f"repos/{repo}/issues", "POST", {"title": title, "body": signed}, runner=runner)
+        except Exception:
+            return {"status": "unknown", "task_ref": task, "logical_key": key}
+        attached = False
+    try:
+        if not attached:
+            api(f"repos/{repo}/issues/{parent}/sub_issues", "POST",
+                {"sub_issue_id": issue["id"]}, runner=runner)
+        number, node_id = int(issue["number"]), issue["node_id"]
+    except Exception:
+        return {"status": "unknown", "task_ref": task, "logical_key": key}
+    with journal.connect(path, write=True) as conn:
+        conn.execute("UPDATE work_items SET work_item_id=?,issue_number=?,issue_node_id=? "
+                     "WHERE task_ref=? AND logical_key=?",
+                     (f"issue:{number}", number, node_id, task, key))
+    return {"status": "created", "task_ref": task, "logical_key": key,
+            "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id}
+
+
+EXECUTION = re.compile(r"\Aseq=([0-9]+) observed_at=([^ ]+) hold=(true|false) active_turn=([^ ]+) sig=([0-9a-f]{16})\Z")
+
+
+def execution_text(seq, held, active_turn, observed_at=None):
+    if not re.fullmatch(r"[^\s]+", active_turn):
+        raise ValueError("active turn must be one token")
+    stamp = observed_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    unsigned = f"seq={seq} observed_at={stamp} hold={str(bool(held)).lower()} active_turn={active_turn}"
+    sig = hmac.new(message.read_key(), unsigned.encode(), hashlib.sha256).hexdigest()[:16]
+    return f"{unsigned} sig={sig}"
+
+
+def verify_execution(text):
+    match = EXECUTION.fullmatch(text)
+    if not match:
+        return {"valid": False}
+    try:
+        observed = datetime.fromisoformat(match[2].replace("Z", "+00:00"))
+        if observed.utcoffset() != timezone.utc.utcoffset(observed):
+            return {"valid": False}
+        expected = hmac.new(message.read_key(), text.rsplit(" sig=", 1)[0].encode(),
+                            hashlib.sha256).hexdigest()[:16]
+        return {"valid": hmac.compare_digest(match[5], expected)}
+    except (OSError, ValueError):
+        return {"valid": False}
+
+
+def project_execution(path, org, project, repo, issue, hold, active_turn, runner=None):
+    task_ref(repo, issue)
+    with journal.connect(path, write=True) as conn:
+        # A never-parked work item has no holds row: project it as seq=0, hold=false.
+        row = conn.execute("""SELECT w.task_ref,w.work_item_id,
+                COALESCE(h.control_seq,0) AS control_seq,COALESCE(h.held,0) AS held
+            FROM work_items w LEFT JOIN holds h ON h.task_ref=w.task_ref AND h.work_item_id=w.work_item_id
+            WHERE w.task_ref LIKE ? AND w.issue_number=?""", (f"{repo}#%", issue)).fetchone()
+        field = conn.execute("SELECT field_id FROM project_fields WHERE org=? AND project=? AND field_name='Execution'",
+                             (org, project)).fetchone()
+    if row is None:
+        raise ValueError("work item control state is missing")
+    if bool(row["held"]) != hold:
+        raise ValueError("hold differs from journal")
+    if field is None:
+        fields = gh(["project", "field-list", str(project), "--owner", org, "--format", "json"], runner=runner)
+        field_id = next((item["id"] for item in fields["fields"] if item["name"] == "Execution"), None)
+        if not field_id:
+            raise ValueError("Execution field is missing")
+        with journal.connect(path, write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO project_fields VALUES (?,?,?,?)",
+                         (org, project, "Execution", field_id))
+    else:
+        field_id = field[0]
+    view = gh(["project", "view", str(project), "--owner", org, "--format", "json"], runner=runner)
+    items = gh(["project", "item-list", str(project), "--owner", org,
+                "--format", "json", "--limit", "1000"], runner=runner)
+    item = next((entry for entry in items["items"] if entry.get("content", {}).get("number") == issue
+                 and entry.get("content", {}).get("repository") == repo), None)
+    if item is None:
+        item = gh(["project", "item-add", str(project), "--owner", org,
+                   "--url", f"https://github.com/{repo}/issues/{issue}", "--format", "json"], runner=runner)
+    value = execution_text(row["control_seq"], hold, active_turn)
+    gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
+        "--field-id", field_id, "--text", value], runner=runner)
+    return {"text": value, "item_id": item["id"], "field_id": field_id}
+
+
+def safe_name(value):
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip(".-")
+    if not name or name in (".", ".."):
+        raise ValueError("unsafe task or work item")
+    return name
+
+
+def git(directory, *args):
+    result = subprocess.run(["git", "-C", str(directory), *args], text=True,
+                            capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError("git command failed")
+    return result.stdout.strip()
+
+
+def publish_md(path, results_repo, task, work_item, source, commit_message):
+    root = Path(results_repo).resolve()
+    if git(root, "rev-parse", "--show-toplevel") != str(root):
+        raise ValueError("results directory must be a git repository root")
+    source = Path(source)
+    if source.suffix.lower() != ".md" or not source.is_file():
+        raise ValueError("source must be a Markdown file")
+    with journal.connect(path, write=True) as conn:
+        known = conn.execute("SELECT 1 FROM work_items WHERE task_ref=? AND work_item_id=?",
+                             (task, work_item)).fetchone()
+    if known is None:
+        raise ValueError("work item is not registered")
+    relative = Path(safe_name(task)) / (safe_name(work_item) + ".md")
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.parent.resolve().is_relative_to(root) or target.is_symlink():
+        raise ValueError("result path escapes repository")
+    shutil.copyfile(source, target)
+    git(root, "add", "--", str(relative))
+    git(root, "commit", "--only", "-m", commit_message, "--", str(relative))
+    sha = git(root, "rev-parse", "HEAD")
+    ref = f"git:{sha}:{relative.as_posix()}"
+    with journal.connect(path, write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT rowid,evidence_refs FROM work_items WHERE task_ref=? AND work_item_id=?",
+                           (task, work_item)).fetchone()
+        if row is None:
+            raise ValueError("work item is not registered")
+        refs = json.loads(row["evidence_refs"] or "[]")
+        if ref not in refs:
+            refs.append(ref)
+        conn.execute("UPDATE work_items SET evidence_refs=? WHERE rowid=?",
+                     (json.dumps(refs), row["rowid"]))
+    return {"commit_sha": sha, "path": relative.as_posix(), "evidence_ref": ref}

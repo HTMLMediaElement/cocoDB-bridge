@@ -40,6 +40,25 @@ Known residuals: Web Terminal, already running shells/background jobs, and
 non-Claude flavors are outside these hooks. If SQLite cannot record a held prompt,
 the gate blocks and reports the failure on stderr; that prompt is not durable.
 
+## GitHub task tree and results
+
+Set `COCODB_JOURNAL` and `COCODB_HMAC_KEY_FILE`; GitHub commands use `COCODB_GH`
+(default `gh-cocodb-agent`). No command below pushes a git repository.
+
+```sh
+bin/cocodb-bridge work-item create --repo OWNER/NAME --parent 7 --key plan --title Plan --body-file brief.md --role owner
+bin/cocodb-bridge work-item list --task 'OWNER/NAME#7'
+bin/cocodb-bridge project-execution --org OWNER --project 3 --repo OWNER/NAME --issue 12 --hold true --active-turn turn-9
+bin/cocodb-bridge verify-execution --text "$EXECUTION_TEXT"
+bin/cocodb-bridge publish-md --results-repo /path/to/results --task 'OWNER/NAME#7' --work-item issue:12 --file result.md --message 'Publish result'
+```
+
+The work item command records intent before creating an Issue. An uncertain create
+returns `unknown`; rerun to reconcile by signed marker. Project execution reads
+the work item's journal control state and updates only the Execution text field.
+`publish-md` commits only its result path and records `git:<sha>:<path>` evidence.
+Set `EXECUTION_TEXT` to the `text` value returned by `project-execution` to verify it.
+
 Run `python3 -m unittest discover -s tests -v` to verify the local contract.
 
 ## HAPI adapter (two-step dispatch)
