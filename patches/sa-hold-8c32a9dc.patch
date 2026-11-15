@@ -86,6 +86,20 @@ index 26234f3..cbd389c 100644
      }
      this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
    }
+diff --git a/src/sources/poll.ts b/src/sources/poll.ts
+index 1e402c8..40cfd55 100644
+--- a/src/sources/poll.ts
++++ b/src/sources/poll.ts
+@@ -13,7 +13,8 @@ export function polled(ctx: SourceContext, thread: Thread, now = Date.now()): bo
+   return now - Math.max(...times) < POLL_HORIZON_MS
+ }
+ /** Steps a poll start timestamp back by 5 seconds so late-arriving remote events are not missed; deterministic trigger IDs deduplicate overlaps. */
+-export const cursorAt = (started: string): string => new Date(Date.parse(started) - 5000).toISOString()
++// cocodb: 120s slack — GitHub notifications can become visible later than their updated_at; Trigger IDs dedupe re-reads.
++export const cursorAt = (started: string): string => new Date(Date.parse(started) - 120_000).toISOString()
+ /** Polls each subscribed Thread of `source` within the horizon independently; records failures on the Thread as `pollError` (unless `stopped()`) and clears `pollError` on success. */
+ export async function pollThreads(ctx: SourceContext, source: string, stopped: () => boolean, poll: (thread: Thread) => Promise<void>,
+   skip: (thread: Thread) => boolean = () => false): Promise<void> {
 diff --git a/tests/runtime-concurrency.spec.ts b/tests/runtime-concurrency.spec.ts
 index 1a7eac3..9e5b320 100644
 --- a/tests/runtime-concurrency.spec.ts

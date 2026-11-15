@@ -20,6 +20,8 @@ def gh(args, payload=None, runner=None):
                                         text=True, capture_output=True, check=False)
     if result.returncode:
         raise RuntimeError("GitHub command failed")
+    if not result.stdout.strip():
+        return {}  # e.g. `gh project item-edit` succeeds without printing anything
     try:
         return json.loads(result.stdout)
     except ValueError:
