@@ -1,0 +1,9 @@
+**/trial-kandev/**
+**/trial-loopx/**
+**/*_Conflict*
+**/*.orig
+**/*.bak*
+**/.obsidian/**
+**/statsig-cache.json
+**/__pycache__/**
+**/*.pyc

@@ -1,0 +1,8 @@
+[
+  {"name": "uuid-token", "pattern": "\\b(?:ONEKVM_)?TOKEN\\s*=\\s*[\"']?(?P<value>[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"},
+  {"name": "cli-env", "pattern": "\\bCLI_API_TOKEN\\s*=\\s*[\"']?(?P<value>\\$\\{[^}]*\\}|<[^>]*>|\\[REDACTED\\]|[^\\s\"'`;]+)"},
+  {"name": "cli-json", "pattern": "\\bcliApiToken[\"']?\\s*[:=]\\s*[\"'](?P<value>[^\"'\\r\\n]+)"},
+  {"name": "anthropic-env", "pattern": "\\bANTHROPIC_AUTH_TOKEN\\s*=\\s*[\"']?(?P<value>\\$\\{[^}]*\\}|<[^>]*>|\\[REDACTED\\]|[^\\s\"'`;]+)"},
+  {"name": "bearer", "pattern": "Authorization:\\s*Bearer\\s+(?P<value>\\$\\{[^}]*\\}|<[^>]*>|\\[REDACTED\\]|[^\\s\"'`;]{20,})"},
+  {"name": "generic", "pattern": "\\b(?:api[_-]?key|secret|password|passwd|token|accessToken|refresh_token)[\"']?\\s*[:=]\\s*[\"']?(?P<value>\\$\\{[^}]*\\}|<[^>]*>|\\[REDACTED\\]|[^\\s\"'`;]{16,})"}
+]
