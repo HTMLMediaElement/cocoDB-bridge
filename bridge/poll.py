@@ -4,23 +4,22 @@ import json
 from functools import partial
 import os
 from pathlib import Path
-import re
 import tempfile
 
 from bridge import handoff, hapi, issue_tree, journal, message
 
 
-SA_MARKER = re.compile(r"<!--\s*dsh-superagent:([^\s>]+)")
-
-
-def update_sa_hold(file, tickets, held):
+def update_sa_hold(file, thread, held):
     target = Path(file)
-    current = set(json.loads(target.read_text(encoding="utf-8"))["held_tickets"]) if target.exists() else set()
-    current = current | tickets if held else current - tickets
+    state = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    current = {ref for ref in state.get("held_threads", []) if ref.lower() != thread.lower()}
+    if held:
+        current.add(thread)
+    state["held_threads"] = sorted(current)
     fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".cocodb-hold-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump({"held_tickets": sorted(current)}, output)
+            json.dump(state, output)
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -33,9 +32,7 @@ def poll_commands(path, repo, issue, task, work_item, hold_file=None,
         raise ValueError("hapi handoff requires --operation-id")
     endpoint = f"repos/{repo}/issues/{issue}/comments"
     comments = issue_tree.pages(issue_tree.api(endpoint, paginate=True, runner=runner))
-    tickets = set()
-    for comment in comments:
-        tickets.update(SA_MARKER.findall(comment.get("body") or ""))
+    thread = f"{repo}#{issue}"
     with journal.connect(path, write=True) as conn:
         row = conn.execute("SELECT comment_id FROM command_cursors WHERE repo=? AND issue=?",
                            (repo, issue)).fetchone()
@@ -70,17 +67,15 @@ def poll_commands(path, repo, issue, task, work_item, hold_file=None,
                 event.update(status="applied" if applied else "duplicate", action=command["action"])
                 if applied:
                     event["control_seq"] = seq
-                    event["sa_tickets"] = sorted(tickets)
+                    event["sa_thread"] = thread
                     if hold_file:
-                        update_sa_hold(hold_file, tickets, held)
-                    if not tickets:
-                        event["warning"] = "no SA ticket marker found"
+                        update_sa_hold(hold_file, thread, held)
                     if not held and channel:
                         client = hapi.Client() if channel == "hapi" else None
                         event["handoff"] = handoff.deliver(path, task, work_item, channel,
                             operation_id, repo, issue, client)
                     receipt = (f"已应用 {command['action']}；control_seq={seq}；"
-                               f"源评论 id={comment_id}；SA tickets={sorted(tickets)}")
+                               f"源评论 id={comment_id}；SA thread={thread}")
                     if held:
                         receipt += "。当前 turn 不被终止，后续写工具被拒，新消息入账。"
                     event["receipt"] = message.send(path, repo, issue, "control",

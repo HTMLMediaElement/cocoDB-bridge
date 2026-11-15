@@ -46,14 +46,20 @@ class PollCommandsTests(unittest.TestCase):
             return dict(conn.execute("SELECT * FROM holds").fetchone())
 
     def test_park_receipt_sa_file_and_repeat(self):
-        self.comment(4, "SA ticket <!-- dsh-superagent:ticket-1 -->", login="bot")
+        self.hold_file.write_text(json.dumps({"held_tickets": ["legacy-ticket"],
+                                             "held_threads": ["other/repo#9", "A/B#7"]}))
+        self.comment(4, "SA outbox <!-- dsh-superagent:outbox-1 -->", login="bot")
         self.comment(5, "@cocoDB-bot /agent park")
         with mock.patch("bridge.poll.os.replace", wraps=os.replace) as replace:
             result = self.poll()
         self.assertEqual(result[-1]["status"], "applied")
         self.assertEqual(self.hold()["control_seq"], 1)
         self.assertEqual(self.hold()["source_event_id"], "gh-comment:5")
-        self.assertEqual(json.loads(self.hold_file.read_text()), {"held_tickets": ["ticket-1"]})
+        self.assertEqual(json.loads(self.hold_file.read_text()),
+                         {"held_tickets": ["legacy-ticket"], "held_threads": ["a/b#7", "other/repo#9"]})
+        self.assertEqual(result[-1]["sa_thread"], "a/b#7")
+        self.assertNotIn("warning", result[-1])
+        self.assertIn("SA thread=a/b#7", self.sent[0])
         self.assertEqual(replace.call_count, 1)
         self.assertNotEqual(str(replace.call_args.args[0]), str(self.hold_file))
         self.assertTrue(message.verify(self.sent[0])["valid"])
@@ -74,27 +80,35 @@ class PollCommandsTests(unittest.TestCase):
             self.assertIsNone(conn.execute("SELECT * FROM holds").fetchone())
 
     def test_continue_handoff_and_monotonic_sequence(self):
-        self.comment(1, "<!-- dsh-superagent:ticket-2 -->", login="bot")
+        self.hold_file.write_text(json.dumps({"held_tickets": ["legacy-ticket"],
+                                             "held_threads": ["other/repo#9"]}))
         self.comment(2, "@cocoDB-bot /agent park")
         self.poll()
+        state = json.loads(self.hold_file.read_text())
+        self.assertEqual(state["held_threads"], ["a/b#7", "other/repo#9"])
+        state["held_threads"][0] = "A/B#7"
+        self.hold_file.write_text(json.dumps(state))
         self.comment(3, "@cocoDB-bot /agent continue")
         with mock.patch("bridge.poll.handoff.deliver", return_value={"status": "sent"}) as deliver:
             result = self.poll(channel="issue", operation_id="op-1")
         self.assertEqual(result[0]["control_seq"], 2)
         self.assertEqual(result[0]["handoff"]["status"], "sent")
         self.assertEqual(self.hold()["held"], 0)
-        self.assertEqual(json.loads(self.hold_file.read_text()), {"held_tickets": []})
+        self.assertEqual(json.loads(self.hold_file.read_text()),
+                         {"held_tickets": ["legacy-ticket"], "held_threads": ["other/repo#9"]})
+        self.assertIn("SA thread=a/b#7", self.sent[-1])
         deliver.assert_called_once()
 
-    def test_missing_marker_and_receipt_unknown_keep_hold(self):
+    def test_marker_free_thread_and_receipt_unknown_keep_hold(self):
         self.comment(1, "@cocoDB-bot /agent park")
         def failure(command, **kwargs):
             if "--method" in command:
                 return mock.Mock(returncode=1, stdout="")
             return self.runner(command, **kwargs)
         result = poll.poll_commands(self.path, "a/b", 7, "T", "W",
-                                    runner=failure)
-        self.assertEqual(result[0]["warning"], "no SA ticket marker found")
+                                    self.hold_file, runner=failure)
+        self.assertNotIn("warning", result[0])
+        self.assertEqual(json.loads(self.hold_file.read_text()), {"held_threads": ["a/b#7"]})
         self.assertEqual(result[0]["receipt"], "unknown")
         self.assertEqual(self.hold()["held"], 1)
         self.assertEqual(self.poll(), [])

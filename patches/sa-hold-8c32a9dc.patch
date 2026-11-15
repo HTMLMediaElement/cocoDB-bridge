@@ -1,5 +1,5 @@
 diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
-index 26234f3..cbd389c 100644
+index 26234f3..a582198 100644
 --- a/src/executor/dsh.ts
 +++ b/src/executor/dsh.ts
 @@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
@@ -10,15 +10,15 @@ index 26234f3..cbd389c 100644
  import { dirname, join } from 'node:path'
  import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
  import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
-@@ -55,8 +56,28 @@ export function transient(error: unknown): boolean {
+@@ -55,14 +56,39 @@ export function transient(error: unknown): boolean {
  }
  /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
  const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 +/** External ticket hold, independent of processing pause and waitsForPerson. */
-+export interface TaskHold { held(ticketId: string): boolean }
++export interface TaskHold { held(ticketId: string, threads?: string[]): boolean }
 +/** Reads the hold file on every check; missing configuration/file is open, invalid or unreadable state is closed. */
 +export const environmentTaskHold: TaskHold = {
-+  held(ticketId) {
++  held(ticketId, threads = []) {
 +    const file = process.env.COCODB_SA_HOLD_FILE
 +    if (!file) return false
 +    let text: string
@@ -27,8 +27,13 @@ index 26234f3..cbd389c 100644
 +    }
 +    try {
 +      const value: unknown = JSON.parse(text)
-+      const tickets = value && typeof value === 'object' && 'held_tickets' in value ? value.held_tickets : undefined
-+      return !Array.isArray(tickets) || !tickets.every(id => typeof id === 'string') || tickets.includes(ticketId)
++      if (!value || typeof value !== 'object' || Array.isArray(value)) return true
++      const tickets = 'held_tickets' in value ? value.held_tickets : []
++      const heldThreads = 'held_threads' in value ? value.held_threads : []
++      if (!Array.isArray(tickets) || !tickets.every(id => typeof id === 'string')
++        || !Array.isArray(heldThreads) || !heldThreads.every(ref => typeof ref === 'string' && /^[^/#\s]+\/[^/#\s]+#[1-9]\d*$/.test(ref))) return true
++      const normalized = new Set(heldThreads.map(ref => ref.toLowerCase()))
++      return tickets.includes(ticketId) || threads.some(ref => normalized.has(ref.toLowerCase()))
 +    } catch { return true }
 +  },
 +}
@@ -39,18 +44,42 @@ index 26234f3..cbd389c 100644
    /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
    readonly context: Context
    /** Where the Executor reports what happened to Assignments and Inputs. */
-@@ -234,6 +255,10 @@ export class DshExecutor implements Executor {
+   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
+     | 'assignmentInterrupted'>
+-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
++  readonly store: Pick<Store, 'tickets' | 'threads' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+   /** Durable effect queue through which launches and input deliveries run. */
+   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+   /** The `worker` health entry, which reports whether background worker event handling failed. */
+@@ -234,6 +260,27 @@ export class DshExecutor implements Executor {
      // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
      host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
    }
 +  /** Defers managed delivery without consuming its effect or pending input. */
 +  private unheld(ticketId: string): void {
-+    if ((this.host.taskHold ?? environmentTaskHold).held(ticketId)) throw new Later('The ticket is externally held')
++    const { store } = this.host
++    const ticket = store.tickets.get(ticketId)
++    const repository = store.settings().sources.github?.config.repository
++    const threads: string[] = []
++    if (ticket && typeof repository === 'string') {
++      // GitHub is a single-repository source; issue and PR refs are numeric, branch CI refs are not.
++      const keys = new Set([
++        ...store.threads.list().filter(thread => thread.subscriptions.includes(ticketId)).map(thread => thread.key),
++        ...ticket.channels.filter(channel => channel.source === 'github').map(channel => channel.thread),
++        ...(ticket.follows ?? []).map(follow => follow.thread),
++        ...ticket.origin.triggerIds.flatMap(id => store.triggers.get(id)?.threads.map(threadKey) ?? []),
++      ])
++      for (const key of keys) {
++        const match = /^github:([1-9]\d*)$/.exec(key)
++        if (match) threads.push(`${repository}#${match[1]}`)
++      }
++    }
++    if ((this.host.taskHold ?? environmentTaskHold).held(ticketId, threads)) throw new Later('The ticket is externally held')
 +  }
    /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
    prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
      return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
-@@ -331,6 +356,7 @@ export class DshExecutor implements Executor {
+@@ -331,6 +378,7 @@ export class DshExecutor implements Executor {
      const live = () => {
        const current = this.host.store.tickets.get(ticket.id)
        if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
@@ -58,7 +87,7 @@ index 26234f3..cbd389c 100644
        // A stop of the worker's background work that started meanwhile ends with a cancel, which would drop the Input.
        if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
      }
-@@ -425,6 +451,7 @@ export class DshExecutor implements Executor {
+@@ -425,6 +473,7 @@ export class DshExecutor implements Executor {
      const current = () => {
        if (this.host.closing()) throw new Error('dsh-superagent is stopping')
        if (this.host.paused()) throw new Later('Processing is paused')
@@ -66,7 +95,7 @@ index 26234f3..cbd389c 100644
        const stored = this.host.store.tickets.get(ticket.id)
        return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
      }
-@@ -564,13 +591,15 @@ export class DshExecutor implements Executor {
+@@ -564,13 +613,15 @@ export class DshExecutor implements Executor {
        if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
        const sessionId = workerSessionId(ticketId)
        const waking = !this.running(ticket)
@@ -101,10 +130,10 @@ index 1e402c8..40cfd55 100644
  export async function pollThreads(ctx: SourceContext, source: string, stopped: () => boolean, poll: (thread: Thread) => Promise<void>,
    skip: (thread: Thread) => boolean = () => false): Promise<void> {
 diff --git a/tests/runtime-concurrency.spec.ts b/tests/runtime-concurrency.spec.ts
-index 1a7eac3..9e5b320 100644
+index 1a7eac3..fb4be0a 100644
 --- a/tests/runtime-concurrency.spec.ts
 +++ b/tests/runtime-concurrency.spec.ts
-@@ -1,9 +1,11 @@
+@@ -1,10 +1,13 @@
  /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
  import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 +import { writeFileSync } from 'node:fs'
@@ -115,9 +144,11 @@ index 1a7eac3..9e5b320 100644
 -import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 +import { DshExecutor, environmentTaskHold, type ExecutorHost, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
  import { SettingsSchema } from '../src/policy.ts'
++import { commentTrigger, issueTrigger } from '../src/sources/github-trigger.ts'
  import { Commands } from '../src/infra/commands.ts'
  import { deferred, waitUntil } from './fixtures/async.ts'
-@@ -941,3 +943,148 @@ describe('the Executor\'s parts', () => {
+ import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
+@@ -941,3 +944,205 @@ describe('the Executor\'s parts', () => {
      expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
    })
  })
@@ -198,6 +229,60 @@ index 1a7eac3..9e5b320 100644
 +    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(false)
 +  })
 +
++  it('holds a GitHub launch before its ticket id is known, then launches once', async () => {
++    writeFileSync(file, JSON.stringify({ held_threads: ['ACME/widgets#7'] }))
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    const one = await h.acceptedTicket(issueTrigger({ number: 7, title: 'Fix', body: '@agent-bot Fix this',
++      user: { login: 'alice' }, created_at: new Date().toISOString(),
++      html_url: 'https://github.com/acme/widgets/issues/7' }, 'agent-bot'))
++    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++    expect(latestAssignment(ticket())?.state).toBe('pending')
++    expect(h.runtime.effects.pending('launch')).toBe(true)
++    expect(sent(one.sessionId)).toEqual([])
++    writeFileSync(file, '{}'); await retryEffects()
++    expect(latestAssignment(ticket())?.state).toBe('running')
++    expect(sent(one.sessionId)).toHaveLength(1)
++    await retryEffects()
++    expect(sent(one.sessionId)).toHaveLength(1)
++  })
++
++  it.each(['origin', 'subscription', 'channel', 'follow'])('holds a GitHub %s thread case-insensitively, then delivers once', async binding => {
++    const github = issueTrigger({ number: 7, title: 'Fix', body: '@agent-bot Fix this', user: { login: 'alice' },
++      created_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/issues/7' }, 'agent-bot')
++    const one = await h.acceptedTicket(binding === 'origin' ? github : feishu('1', '@bot Fix this'))
++    const store = h.runtime.store
++    if (binding === 'subscription') store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' },
++      subscriptions: [one.ticket.id], correlated: [], pending: [], meta: {}, createdAt: new Date().toISOString() })
++    if (binding === 'channel') store.tickets.save({ ...one.ticket,
++      channels: [...one.ticket.channels, { source: 'github', thread: 'github:7', address: { number: '7' } }] })
++    if (binding === 'follow') store.tickets.save({ ...one.ticket, follows: [{ thread: 'github:7', own: true }] })
++    writeFileSync(file, JSON.stringify({ held_threads: ['ACME/Widgets#7'] }))
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    const follow = binding === 'origin' ? commentTrigger({ id: 8, body: 'Follow up', user: { login: 'alice' },
++      created_at: new Date().toISOString() }, { number: 7, isPr: false }, 'conversation', 'agent-bot') : followup()
++    h.runtime.receive(follow); await h.runtime.idle()
++    expect(store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
++    expect(store.tickets.get(one.ticket.id)).not.toHaveProperty('delivery')
++    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(true)
++    expect(sent(one.sessionId)).toHaveLength(1)
++    writeFileSync(file, JSON.stringify({ held_threads: [] }))
++    await retryEffects()
++    expect(store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
++    expect(sent(one.sessionId)).toHaveLength(2)
++    await retryEffects()
++    expect(sent(one.sessionId)).toHaveLength(2)
++  })
++
++  it('leaves non-GitHub tickets and other repositories or issue numbers unheld', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
++    writeFileSync(file, JSON.stringify({ held_threads: ['acme/widgets#7'] }))
++    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    h.runtime.receive(followup()); await h.runtime.idle()
++    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
++    expect(sent(one.sessionId)).toHaveLength(2)
++    expect(environmentTaskHold.held(one.ticket.id, ['other/widgets#7', 'acme/widgets#8'])).toBe(false)
++  })
++
 +  it('fails closed for a damaged hold file without losing input, and recovers after repair', async () => {
 +    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
 +    writeFileSync(file, '{broken')
@@ -210,7 +295,8 @@ index 1a7eac3..9e5b320 100644
 +    expect(sent(one.sessionId)).toHaveLength(2)
 +  })
 +
-+  it.each(['{', 'null', '{}', '{"held_tickets":[1]}'])('fails closed for malformed state %s', text => {
++  it.each(['{', 'null', '[]', '{"held_tickets":[1]}', '{"held_threads":null}', '{"held_threads":[1]}',
++    '{"held_threads":["github:7"]}', '{"held_threads":["acme/widgets#0"]}'])('fails closed for malformed state %s', text => {
 +    writeFileSync(file, text)
 +    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
 +    expect(environmentTaskHold.held('any-ticket')).toBe(true)
@@ -218,6 +304,8 @@ index 1a7eac3..9e5b320 100644
 +
 +  it('opens for a missing file and only holds listed tickets in valid state', () => {
 +    vi.stubEnv('COCODB_SA_HOLD_FILE', file)
++    expect(environmentTaskHold.held('one')).toBe(false)
++    writeFileSync(file, '{}')
 +    expect(environmentTaskHold.held('one')).toBe(false)
 +    hold(['one'])
 +    expect(environmentTaskHold.held('one')).toBe(true)
@@ -255,14 +343,35 @@ index 1a7eac3..9e5b320 100644
 +    let launch!: (payload: { ticketId: string; assignmentId: string }) => Promise<void>
 +    const held = vi.fn(() => true)
 +    const executor = new DshExecutor({
-+      taskHold: { held }, store: { tickets: { get: () => ticket, open: () => [] }, triggers: { get: () => undefined },
++      taskHold: { held }, store: { tickets: { get: () => ticket, open: () => [] }, threads: { list: () => [] }, triggers: { get: () => undefined },
 +        settings: () => h.runtime.store.settings() },
 +      effects: { handle: (kind: string, run: typeof launch) => { if (kind === 'launch') launch = run } },
 +      paused: () => false, closing: () => false,
 +    } as unknown as ExecutorHost)
 +    try {
 +      await expect(launch({ ticketId: ticket.id, assignmentId: latestAssignment(ticket)!.id })).rejects.toBeInstanceOf(Later)
-+      expect(held).toHaveBeenCalledWith(ticket.id)
++      expect(held).toHaveBeenCalledWith(ticket.id, [])
 +    } finally { executor.dispose() }
 +  })
 +})
+diff --git a/tests/sources.spec.ts b/tests/sources.spec.ts
+index f4d0332..8528d90 100644
+--- a/tests/sources.spec.ts
++++ b/tests/sources.spec.ts
+@@ -1334,14 +1334,14 @@ describe('observing the GitHub repository', () => {
+     expect(Object.keys(h.store.get<{ started: Record<string, string> }>('github-stream:issues')!.started)).toEqual(['pulls'])
+     h.store.close()
+   })
+-  it('keeps a stream\'s cursor five seconds before its newest item, and a stale cursor on the hour, so the ETag is sent again', async () => {
++  it('keeps a stream\'s cursor 120 seconds before its newest item, and a stale cursor on the hour, so the ETag is sent again', async () => {
+     const h = host()
+     observe(h, { observeIssues: true })
+     h.store.set('github-since', at(-24))
+     h.store.set('github-stream:issues', { since: at(0), started: { issues: at(0) } })
+     repository(h, { issues: [issue(6, { created_at: at(3), updated_at: at(3) })] })
+     await pollRound(h)
+-    expect(h.store.get<{ since: string }>('github-stream:issues')!.since).toBe(new Date(Date.parse(at(3)) - 5000).toISOString())
++    expect(h.store.get<{ since: string }>('github-stream:issues')!.since).toBe(new Date(Date.parse(at(3)) - 120_000).toISOString())
+     // A cursor behind the horizon reads from the horizon on the hour, the same in the next round, which sends the ETag.
+     const old = new Date(Date.now() - 20 * 86_400_000).toISOString()
+     h.store.set('github-stream:issues', { since: old, started: { issues: old } })
