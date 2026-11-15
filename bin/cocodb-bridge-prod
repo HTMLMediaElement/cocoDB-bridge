@@ -7,6 +7,9 @@ export HAPI_ACCESS_TOKEN
 export CLI_API_TOKEN="$HAPI_ACCESS_TOKEN"
 install -d -m 700 /home/cclt/soft/cocodb-bridge/state
 export COCODB_JOURNAL=/home/cclt/soft/cocodb-bridge/state/journal.sqlite
+# Fixed production path only: create the journal schema if it is missing.
+[ -e "$COCODB_JOURNAL" ] || (cd "$ROOT" && python3 -c 'import os; from bridge import journal; journal.connect(os.environ["COCODB_JOURNAL"], write=True).close()')
+export COCODB_PROJECT_PAUSED_OPTION=Paused
 export COCODB_HMAC_KEY_FILE=/home/cclt/.config/cocodb-bridge/hmac.key
 export COCODB_GH="$ROOT/bin/gh-cocodb-agent"
 export COCODB_RESULTS_REPO=/home/cclt/soft/cocodb-bridge/assets
