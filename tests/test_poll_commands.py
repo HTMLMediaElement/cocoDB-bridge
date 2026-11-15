@@ -1,0 +1,110 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from bridge import journal, poll, message
+
+
+class PollCommandsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "journal.db"
+        self.hold_file = self.root / "hold.json"
+        self.key = self.root / "key"
+        env = mock.patch.dict(os.environ, {
+            "COCODB_HMAC_KEY_FILE": str(self.key), "COCODB_HUMAN": "owner"})
+        env.start()
+        self.addCleanup(env.stop)
+        message.init_key()
+        self.comments = []
+        self.sent = []
+
+    def comment(self, ident, body, login="owner", edited=False, kind="User"):
+        self.comments.append({"id": ident, "body": body,
+            "user": {"login": login, "type": kind},
+            "created_at": "time", "updated_at": "later" if edited else "time"})
+
+    def runner(self, command, **kwargs):
+        if "--method" in command:
+            self.sent.append(json.loads(kwargs["input"])["body"])
+            body = {"id": 100 + len(self.sent)}
+        else:
+            body = [self.comments[:2], self.comments[2:]]
+        return mock.Mock(returncode=0, stdout=json.dumps(body))
+
+    def poll(self, **kwargs):
+        return poll.poll_commands(self.path, "a/b", 7, "T", "W",
+                                  self.hold_file, runner=self.runner, **kwargs)
+
+    def hold(self):
+        with journal.connect(self.path) as conn:
+            return dict(conn.execute("SELECT * FROM holds").fetchone())
+
+    def test_park_receipt_sa_file_and_repeat(self):
+        self.comment(4, "SA ticket <!-- dsh-superagent:ticket-1 -->", login="bot")
+        self.comment(5, "@cocoDB-bot /agent park")
+        with mock.patch("bridge.poll.os.replace", wraps=os.replace) as replace:
+            result = self.poll()
+        self.assertEqual(result[-1]["status"], "applied")
+        self.assertEqual(self.hold()["control_seq"], 1)
+        self.assertEqual(self.hold()["source_event_id"], "gh-comment:5")
+        self.assertEqual(json.loads(self.hold_file.read_text()), {"held_tickets": ["ticket-1"]})
+        self.assertEqual(replace.call_count, 1)
+        self.assertNotEqual(str(replace.call_args.args[0]), str(self.hold_file))
+        self.assertTrue(message.verify(self.sent[0])["valid"])
+        self.assertIn("当前 turn 不被终止", self.sent[0])
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_ignore_auth_quote_edit_and_other_commands(self):
+        self.comment(1, "@cocoDB-bot /agent park", login="stranger")
+        self.comment(2, "> @cocoDB-bot /agent park")
+        self.comment(3, "@cocoDB-bot /agent park", edited=True)
+        self.comment(4, "@cocoDB-bot /agent accept")
+        result = self.poll()
+        self.assertEqual([entry["status"] for entry in result],
+                         ["ignored", "ignored", "edited comment ignored", "not implemented in W3-a"])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT comment_id FROM command_cursors").fetchone()[0], 4)
+            self.assertIsNone(conn.execute("SELECT * FROM holds").fetchone())
+
+    def test_continue_handoff_and_monotonic_sequence(self):
+        self.comment(1, "<!-- dsh-superagent:ticket-2 -->", login="bot")
+        self.comment(2, "@cocoDB-bot /agent park")
+        self.poll()
+        self.comment(3, "@cocoDB-bot /agent continue")
+        with mock.patch("bridge.poll.handoff.deliver", return_value={"status": "sent"}) as deliver:
+            result = self.poll(channel="issue", operation_id="op-1")
+        self.assertEqual(result[0]["control_seq"], 2)
+        self.assertEqual(result[0]["handoff"]["status"], "sent")
+        self.assertEqual(self.hold()["held"], 0)
+        self.assertEqual(json.loads(self.hold_file.read_text()), {"held_tickets": []})
+        deliver.assert_called_once()
+
+    def test_missing_marker_and_receipt_unknown_keep_hold(self):
+        self.comment(1, "@cocoDB-bot /agent park")
+        def failure(command, **kwargs):
+            if "--method" in command:
+                return mock.Mock(returncode=1, stdout="")
+            return self.runner(command, **kwargs)
+        result = poll.poll_commands(self.path, "a/b", 7, "T", "W",
+                                    runner=failure)
+        self.assertEqual(result[0]["warning"], "no SA ticket marker found")
+        self.assertEqual(result[0]["receipt"], "unknown")
+        self.assertEqual(self.hold()["held"], 1)
+        self.assertEqual(self.poll(), [])
+
+    def test_applied_source_skips_after_cursor_write_failure(self):
+        self.comment(1, "@cocoDB-bot /agent park")
+        self.poll()
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("DELETE FROM command_cursors")
+        result = self.poll()
+        self.assertEqual(result[0]["status"], "duplicate")
+        self.assertEqual(self.hold()["control_seq"], 1)
+        self.assertEqual(len(self.sent), 1)

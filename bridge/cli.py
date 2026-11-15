@@ -10,6 +10,7 @@ from bridge import hapi
 from bridge import handoff
 from bridge import message
 from bridge import issue_tree
+from bridge import poll
 
 
 def parser():
@@ -38,6 +39,13 @@ def parser():
             command.add_argument("--access-token")
     commands.add_parser("held-inputs")
     commands.add_parser("status")
+    command_poll = commands.add_parser("poll-commands")
+    for name in ("repo", "task", "work-item"):
+        command_poll.add_argument("--" + name, required=True)
+    command_poll.add_argument("--issue", type=int, required=True)
+    command_poll.add_argument("--hold-file")
+    command_poll.add_argument("--handoff", choices=("issue", "hapi"))
+    command_poll.add_argument("--operation-id")
     def connection_args(command):
         command.add_argument("--hapi-url")
         command.add_argument("--access-token")
@@ -167,6 +175,10 @@ def main(argv=None):
                 print(json.dumps({"bindings": rows(conn, "SELECT * FROM bindings ORDER BY session_id"),
                                   "holds": rows(conn, "SELECT * FROM holds ORDER BY task_ref,work_item_id")},
                                  ensure_ascii=False))
+        elif args.command == "poll-commands":
+            print(json.dumps(poll.poll_commands(path, args.repo, args.issue, args.task,
+                args.work_item, args.hold_file, args.handoff, args.operation_id),
+                ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
         elif args.command == "result":

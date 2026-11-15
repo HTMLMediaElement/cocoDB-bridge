@@ -14,27 +14,28 @@ import time
 from bridge import journal, message
 
 
-def gh(args, payload=None, runner=None):
+def gh(args, payload=None, runner=None, failure="GitHub command failed",
+       invalid="GitHub response is not JSON"):
     command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), *args]
     result = (runner or subprocess.run)(command, input=json.dumps(payload) if payload is not None else None,
                                         text=True, capture_output=True, check=False)
     if result.returncode:
-        raise RuntimeError("GitHub command failed")
+        raise RuntimeError(failure)
     if not result.stdout.strip():
         return {}  # e.g. `gh project item-edit` succeeds without printing anything
     try:
         return json.loads(result.stdout)
     except ValueError:
-        raise RuntimeError("GitHub response is not JSON") from None
+        raise RuntimeError(invalid) from None
 
 
-def api(endpoint, method=None, payload=None, paginate=False, runner=None):
+def api(endpoint, method=None, payload=None, paginate=False, **kwargs):
     args = ["api", endpoint]
     if method:
         args += ["--method", method, "--input", "-"]
     if paginate:
         args += ["--paginate", "--slurp"]
-    return gh(args, payload, runner)
+    return gh(args, payload, **kwargs)
 
 
 def pages(value):
@@ -81,8 +82,7 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None):
         raise ValueError("work item requires owner role and safe key")
     if not title.strip():
         raise ValueError("title is required")
-    with journal.connect(path, write=True) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with journal.transaction(path) as conn:
         existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
                                 (task, key)).fetchone()
         fresh = existing is None
@@ -232,8 +232,7 @@ def publish_md(path, results_repo, task, work_item, source, commit_message):
     git(root, "commit", "--only", "-m", commit_message, "--", str(relative))
     sha = git(root, "rev-parse", "HEAD")
     ref = f"git:{sha}:{relative.as_posix()}"
-    with journal.connect(path, write=True) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with journal.transaction(path) as conn:
         row = conn.execute("SELECT rowid,evidence_refs FROM work_items WHERE task_ref=? AND work_item_id=?",
                            (task, work_item)).fetchone()
         if row is None:

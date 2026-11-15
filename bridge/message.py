@@ -2,14 +2,12 @@
 
 import hashlib
 import hmac
-import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import time
 
-from bridge import journal
+from bridge import issue_tree, journal
 
 
 ROLES = ("router", "owner", "worker", "control")
@@ -89,19 +87,14 @@ def parse_command(comment_body, author_login):
     return {"action": action, "target": match.group(2) or match.group(3)}
 
 
-def gh_send(repo, issue, body):
-    command = os.environ.get("COCODB_GH", "gh-cocodb-agent")
-    endpoint = f"repos/{repo}/issues/{issue}/comments"
-    result = subprocess.run([command, "api", endpoint, "--method", "POST", "--input", "-"],
-                            input=json.dumps({"body": body}), text=True,
-                            capture_output=True, check=False)
-    if result.returncode:
-        raise RuntimeError("GitHub comment send failed")
+def gh_send(repo, issue, body, runner=None):
     try:
-        comment_id = json.loads(result.stdout)["id"]
-    except (ValueError, KeyError, TypeError):
+        return str(issue_tree.api(f"repos/{repo}/issues/{issue}/comments", "POST",
+                                  {"body": body}, runner=runner,
+                                  failure="GitHub comment send failed",
+                                  invalid="GitHub comment response missing id")["id"])
+    except (KeyError, TypeError):
         raise RuntimeError("GitHub comment response missing id") from None
-    return str(comment_id)
 
 def reconcile_comment(path, repo, issue, seq):
     with journal.connect(path) as conn:
@@ -109,23 +102,19 @@ def reconcile_comment(path, repo, issue, seq):
                            (repo, issue, seq)).fetchone()
     if row is None:
         raise ValueError("unknown comment sequence")
-    result = subprocess.run([os.environ.get("COCODB_GH", "gh-cocodb-agent"), "api",
-        f"repos/{repo}/issues/{issue}/comments", "--paginate", "--slurp"],
-        text=True, capture_output=True, check=False)
-    if result.returncode:
-        raise RuntimeError("GitHub comment list failed")
-    for page in json.loads(result.stdout):
-        for comment in page:
-            body = comment.get("body", "")
-            verified = verify(body)
-            match = MARKER.fullmatch(body.rstrip())
-            if (verified["valid"] and verified["seq"] == seq and
-                (verified["role"], verified["kind"], verified["op"], body_hash(match[1])) ==
-                (row["role"], row["kind"], row["op"], row["body_sha"])):
-                with journal.connect(path, write=True) as conn:
-                    conn.execute("UPDATE messages_out SET comment_id=? WHERE repo=? AND issue=? AND seq=?",
-                                 (str(comment["id"]), repo, issue, seq))
-                return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
+    for comment in issue_tree.pages(issue_tree.api(
+            f"repos/{repo}/issues/{issue}/comments", paginate=True,
+            failure="GitHub comment list failed")):
+        body = comment.get("body", "")
+        verified = verify(body)
+        match = MARKER.fullmatch(body.rstrip())
+        if (verified["valid"] and verified["seq"] == seq and
+            (verified["role"], verified["kind"], verified["op"], body_hash(match[1])) ==
+            (row["role"], row["kind"], row["op"], row["body_sha"])):
+            with journal.connect(path, write=True) as conn:
+                conn.execute("UPDATE messages_out SET comment_id=? WHERE repo=? AND issue=? AND seq=?",
+                             (str(comment["id"]), repo, issue, seq))
+            return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
     return {"status": "unknown", "seq": seq, "comment_id": None}
 
 
@@ -139,8 +128,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None):
         raise ValueError("invalid operation ID")
     sha = body_hash(body)
     key = read_key()
-    with journal.connect(path, write=True) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with journal.transaction(path) as conn:
         pending = conn.execute("""SELECT * FROM messages_out WHERE repo=? AND issue=?
             ORDER BY seq DESC LIMIT 1""", (repo, issue)).fetchone()
         if pending:
@@ -170,8 +158,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None):
             raise ValueError("sender returned no comment ID")
     except Exception:
         return {"status": "unknown", "seq": data["seq"], "comment_id": None}
-    with journal.connect(path, write=True) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with journal.transaction(path) as conn:
         conn.execute("""UPDATE messages_out SET comment_id=? WHERE repo=? AND issue=?
             AND seq=? AND comment_id IS NULL""", (comment_id, repo, issue, data["seq"]))
     return {"status": "sent", "seq": data["seq"], "comment_id": comment_id}

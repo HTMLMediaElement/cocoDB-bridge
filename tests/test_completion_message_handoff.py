@@ -153,7 +153,7 @@ class NewContractTests(unittest.TestCase):
 
     def test_gh_sender_uses_agent_command_and_sanitizes_failure(self):
         with mock.patch.dict(os.environ, {"COCODB_GH": "gh-test"}), \
-             mock.patch("bridge.message.subprocess.run") as run:
+             mock.patch("bridge.issue_tree.subprocess.run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = '{"id": 17}'
             self.assertEqual(message.gh_send("a/b", 5, "signed"), "17")

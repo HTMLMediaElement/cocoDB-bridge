@@ -61,6 +61,13 @@ Set `EXECUTION_TEXT` to the `text` value returned by `project-execution` to veri
 
 Run `python3 -m unittest discover -s tests -v` to verify the local contract.
 
+Poll human control comments on an Issue with `cocodb-bridge poll-commands --repo
+OWNER/NAME --issue N --task T --work-item W [--hold-file F] [--handoff issue|hapi
+--operation-id ID]`. Set `COCODB_HUMAN` for the authorized login. `--hold-file`
+defaults to `COCODB_SA_HOLD_FILE`; park and continue update its `held_tickets`
+array from SA markers in the Issue. The journal tracks each processed comment.
+Continue can deliver held inputs through the selected handoff channel.
+
 ## HAPI adapter (two-step dispatch)
 
 Set `COCODB_JOURNAL`, `HAPI_PUBLIC_URL`, and `HAPI_ACCESS_TOKEN` (or

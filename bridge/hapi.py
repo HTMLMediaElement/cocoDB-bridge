@@ -120,15 +120,14 @@ def queued_state(client, op):
 
 
 def _send(path, client, op, prompt, handoff=False):
+    endpoint = session_path(op["hapi_session_id"]) + "/messages"
     if handoff:
-        endpoint = session_path(op["hapi_session_id"]) + "/messages"
         try:
             response = client.post(endpoint, {"text": prompt, "localId": op["local_id"]})
             return "sent" if isinstance(response, dict) and response.get("ok") is True else "unknown"
         except Exception:
             return "unknown"
     journal.update_operation(path, op["operation_id"], "delivering")
-    endpoint = session_path(op["hapi_session_id"]) + "/messages"
     try:
         response = client.post(endpoint, {"text": prompt, "localId": op["local_id"]})
         if not isinstance(response, dict) or response.get("ok") is not True:

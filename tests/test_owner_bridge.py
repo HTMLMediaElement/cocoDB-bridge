@@ -76,7 +76,7 @@ class OwnerBridgeTests(unittest.TestCase):
                                op='op-W', sender=uncertain)
         self.assertEqual(pending['status'], 'unknown')
         wrong = message.sign('different', 'owner', 'brief', 'op-W', 1, 1, message.read_key())
-        with mock.patch('bridge.message.subprocess.run') as run:
+        with mock.patch('bridge.issue_tree.subprocess.run') as run:
             run.return_value.returncode = 0
             run.return_value.stdout = json.dumps([[{'id': 1, 'body': signed[0].replace('answer', 'tampered')},
                                                    {'id': 2, 'body': wrong}]])
