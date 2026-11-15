@@ -111,6 +111,37 @@ is recorded in the operation without stopping dispatch.
 `bin/cocodb-hapi-prod.env` documents the two runner environment lines needed
 for the hold gate to read the same journal.
 
+## SuperAgent 只读会话登记（B′-1）
+
+```sh
+bin/cocodb-bridge-prod register-session --tag SA_SESSION_ID --role router \
+  --name '[repo#7] Router：中文协调摘要' --summary-file /path/summary.md --path /repo
+# SA 侧同样可调用；只有 register-session 会转到生产入口，其余命令保留隔离 hub：
+bin/cocodb-bridge-sa register-session --tag SA_SESSION_ID --role worker \
+  --name '[repo#7] Worker：中文实现摘要' --summary-file /path/summary.md
+```
+
+角色可选 `router|owner|worker`；省略 `--path` 使用当前目录。直接调用
+`bin/cocodb-bridge` 时设置 `HAPI_PUBLIC_URL`、`CLI_API_TOKEN`、`COCODB_JOURNAL`。
+生产入口从 `~/.hapi/settings.json` 读取 CLI token，返回公开 3006 会话 URL。
+同 namespace/tag 的登记幂等，journal 按 hub URL/tag 保存会话 ID 与角色；重跑
+更新 name/summary。更新失败返回 `summary_status: not_updated` 和 warning，保留
+映射供重试（不是已更新的成功回执）。同 tag 不允许改变角色。
+另以固定 `cocodb-sa-reference` entry ID 写入 scratchlist 只读说明，重跑更新而不追加。
+说明写入失败单独返回 `asset_note_status: not_updated` 和 `asset_note_warning`。
+
+name 与 summary 必须包含中文概述，各不超过 **255 个 UTF-16 单元**；超限拒绝，
+不截断资产链接。summary-file 只提供中文摘要与 GitHub Issue、cocoDB results 文件、
+评论等 HTTP(S) 资产链接，**不要提供聊天全文**；它不是聊天同步入口。
+登记不 spawn、不绑定 managed、不发送消息、不伪造 keepalive，状态为 `linked_history`；
+Hub 返回 active 条目会拒绝登记。非 active 消息投递由 HAPI 返回 409。
+
+HAPI 0.34.5 的列表元数据检索覆盖 name/summary/path 等，name 使条目不被当空壳隐藏；
+active-only 过滤会排除它。详情 API 保留完整 summary 和资产 URL，Web 列表及
+页头优先显示 name。详情页的 scratchlist 抽屉可展开查看/复制中文摘要与资产 URL；
+**summary 和 scratchlist 均不渲染为可点击的 Markdown 正文**，不能承诺直接点击
+资产链接。说明不会自动 promote 到 composer/queue，不为此造消息。
+
 ## park 对当前 turn 的语义（main review 补充）
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。

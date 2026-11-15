@@ -4,6 +4,7 @@ ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 export HAPI_PUBLIC_URL=http://192.168.20.187:3006
 HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' /home/cclt/.hapi/settings.json)
 export HAPI_ACCESS_TOKEN
+export CLI_API_TOKEN="$HAPI_ACCESS_TOKEN"
 install -d -m 700 /home/cclt/soft/cocodb-bridge/state
 export COCODB_JOURNAL=/home/cclt/soft/cocodb-bridge/state/journal.sqlite
 export COCODB_HMAC_KEY_FILE=/home/cclt/.config/cocodb-bridge/hmac.key

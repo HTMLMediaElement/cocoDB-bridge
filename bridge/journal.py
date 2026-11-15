@@ -10,6 +10,10 @@ import time
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS sa_sessions (
+    hapi_base TEXT NOT NULL, tag TEXT NOT NULL, hapi_session_id TEXT NOT NULL,
+    role TEXT NOT NULL, PRIMARY KEY(hapi_base, tag)
+);
 CREATE TABLE IF NOT EXISTS bindings (
     session_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK(mode IN ('direct','managed','linked_history')),

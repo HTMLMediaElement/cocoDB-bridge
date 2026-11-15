@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+# Read-only registration belongs in production, not the SA execution probe hub.
+if [[ "${1:-}" == register-session ]]; then exec "$ROOT/bin/cocodb-bridge-prod" "$@"; fi
 export HAPI_PUBLIC_URL=http://127.0.0.1:33061
 HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "$ROOT/.g0/hapi/settings.json")
 export HAPI_ACCESS_TOKEN

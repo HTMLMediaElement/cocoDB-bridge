@@ -64,6 +64,11 @@ def parser():
         command.add_argument("--session-name")
         connection_args(command)
 
+    register = commands.add_parser("register-session", help="register a read-only SA reference")
+    for name in ("tag", "name", "summary-file"):
+        register.add_argument("--" + name, required=True)
+    register.add_argument("--role", choices=("router", "owner", "worker"), required=True)
+    register.add_argument("--path")
     adopt = commands.add_parser("adopt", help="manage an existing direct HAPI session")
     for name in ("hapi-session", "task", "work-item"):
         adopt.add_argument("--" + name, required=True)
@@ -264,6 +269,9 @@ def main(argv=None):
         elif args.command == "inspect":
             print(json.dumps(hapi.inspect(path, args.operation_id,
                 hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
+        elif args.command == "register-session":
+            print(json.dumps(hapi.register_session(path, args.tag, args.role, args.name,
+                args.summary_file, args.path, hapi.Client()), ensure_ascii=False))
         elif args.command == "adopt":
             print(json.dumps(hapi.adopt(path, args.hapi_session, args.task, args.work_item,
                 args.machine, hapi.Client(args.hapi_url, args.access_token),

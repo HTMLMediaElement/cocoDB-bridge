@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,12 +50,15 @@ class Client:
                               os.environ.get("CLI_API_TOKEN"), "HAPI access token")
         self.timeout = float(timeout or os.environ.get("HAPI_HTTP_TIMEOUT", "5"))
         self.jwt = None
+        self.cli_token = os.environ.get("CLI_API_TOKEN")
 
     def _request(self, method, path, body=None, authorized=True):
         url = self.base + path
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        if authorized:
+        if authorized == "cli":
+            headers["Authorization"] = "Bearer " + required(self.cli_token, "CLI_API_TOKEN")
+        elif authorized:
             if self.jwt is None:
                 self.authenticate()
             headers["Authorization"] = "Bearer " + self.jwt
@@ -82,6 +86,9 @@ class Client:
             raise HapiError("auth response missing JWT")
         self.jwt = jwt
 
+    def register(self, body):
+        return self._request("POST", "/cli/sessions", body, "cli")[1]
+
     def post(self, path, body):
         return self._request("POST", path, body)[1]
 
@@ -95,9 +102,12 @@ class Client:
     def patch(self, path, body):
         return self._request("PATCH", path, body)[1]
 
+    def put(self, path, body):
+        return self._request("PUT", path, body)[1]
+
     def safe(self, value):
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        for secret in (self.token, self.jwt):
+        for secret in (self.token, self.jwt, self.cli_token):
             if secret:
                 text = text.replace(secret, "[REDACTED]")
         return text
@@ -105,6 +115,63 @@ class Client:
 
 def session_path(session_id):
     return "/api/sessions/" + urllib.parse.quote(session_id, safe="")
+
+
+def register_session(path, tag, role, name, summary_file, directory, client):
+    required(tag, "tag")
+    if role not in ("router", "owner", "worker"):
+        raise ValueError("invalid SA role")
+    with Path(summary_file).open(encoding="utf-8") as source:
+        summary = source.read(1025)
+    if len(summary) > 1024:
+        raise ValueError("summary file is too long; provide an overview, not a transcript")
+    summary = summary.strip()
+    for label, text in (("name", name), ("summary", summary)):
+        required(text, label)
+        if len(text.encode("utf-16-le")) // 2 > 255:
+            raise ValueError(label + " exceeds HAPI's 255 UTF-16 unit limit")
+        if not re.search(r"[\u3400-\u9fff]", text):
+            raise ValueError(label + " must contain a Chinese overview")
+    metadata = {"flavor": "dsh", "path": directory or os.getcwd(), "name": name,
+                "host": "SuperAgent " + role + " · 只读引用（不可对话）",
+                "summary": {"text": summary, "updatedAt": int(time.time() * 1000)}}
+    # Serialize local registrants; HAPI's namespace/tag identity also survives lost responses.
+    with journal.transaction(path) as conn:
+        row = conn.execute("SELECT * FROM sa_sessions WHERE hapi_base=? AND tag=?",
+                           (client.base, tag)).fetchone()
+        if row and row["role"] != role:
+            raise ValueError("tag already registered with a different role")
+        request = {"tag": tag, "metadata": metadata}
+        if row:
+            request["id"] = row["hapi_session_id"]
+        body = client.register(request)
+        session = body.get("session") if isinstance(body, dict) else None
+        if not isinstance(session, dict) or not isinstance(session.get("id"), str) or not session["id"]:
+            raise HapiError("registration response missing session ID", unknown=True)
+        sid = session["id"]
+        if session.get("active") is not False or (row and row["hapi_session_id"] != sid):
+            raise HapiError("registration is not an inactive linked_history session")
+        conn.execute("INSERT INTO sa_sessions VALUES (?,?,?,?) ON CONFLICT(hapi_base,tag) "
+                     "DO UPDATE SET hapi_session_id=excluded.hapi_session_id",
+                     (client.base, tag, sid, role))
+    result = {"tag": tag, "hapi_session_id": sid, "state": "linked_history",
+              "hapi_url": client.base + "/sessions/" + urllib.parse.quote(sid, safe="")}
+    try:
+        client.patch(session_path(sid), {"name": name})
+        client.patch(session_path(sid) + "/summary", {"text": summary})
+        result["summary_status"] = "updated"
+    except HapiError as exc:
+        result.update(summary_status="not_updated", warning=client.safe(str(exc)))
+    # A scratchlist note is visible in the detail drawer; never promote it to the message queue.
+    note_path = session_path(sid) + "/scratchlist"
+    note = {"text": "只读引用（不可对话）\n" + summary}
+    try:
+        client.post(note_path, {"entryId": "cocodb-sa-reference", **note})
+        client.put(note_path + "/cocodb-sa-reference", note)
+        result["asset_note_status"] = "updated"
+    except HapiError as exc:
+        result.update(asset_note_status="not_updated", asset_note_warning=client.safe(str(exc)))
+    return result
 
 
 def session_name(task_ref, work_item_id, override=None):
@@ -274,8 +341,7 @@ def redeliver(path, operation_id, prompt_file, client):
         raise ValueError("redeliver requires delivery_unknown with a session ID")
     prompt = Path(prompt_file).read_text(encoding="utf-8")
     required(prompt, "prompt")
-    # A retry must carry the original text; the journal intentionally stores only its hash.
-    # The fingerprint also includes other fields, so callers supply the same prompt file.
+    # Retry uses the original file; only its hash lives in the multi-field fingerprint.
     try:
         state = queued_state(client, op)
         if state != "delivery_unknown":
@@ -323,11 +389,7 @@ NATIVE_ID_FIELD = "claudeSessionId"
 
 
 def native_id(client, hapi_session_id):
-    """Read Claude's native session ID from HAPI session metadata.
-
-    HAPI registers ``metadata.claudeSessionId`` at SessionStart, i.e. only after the
-    first prompt starts the SDK query, so an unspawned session legitimately has none.
-    """
+    """Read claudeSessionId (absent until SessionStart starts the first SDK query)."""
     body = client.get(session_path(hapi_session_id))
     session = body.get("session", body) if isinstance(body, dict) else None
     metadata = session.get("metadata") if isinstance(session, dict) else None
