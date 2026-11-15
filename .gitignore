@@ -3,3 +3,5 @@ node_modules/
 .g0/
 __pycache__/
 *.pyc
+state/
+assets/

@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 VAULT = Path('/home/cclt/ObsNotes/cc_notes/AGENTS')
-MIRROR = Path('/home/cclt/soft/cocodb-assets')
+MIRROR = Path('/home/cclt/soft/cocodb-bridge/assets')
 GH = '/home/cclt/soft/cocodb-bridge/bin/gh-cocodb-agent'
 URL = 'https://github.com/HTMLMediaElement/cocoDB.git'
 GIT = ['git', '-c', 'credential.helper=', '-c', f'credential.helper=!{GH} auth git-credential']
