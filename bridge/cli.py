@@ -281,6 +281,8 @@ def main(argv=None):
                 args.kind, body, args.operation_id)
             if args.role == "router" and result["status"] == "sent":
                 result["hapi_reference"] = autoreg.router_accepted(path, args.repo, args.issue)
+            if result["status"] == "sent" and args.role == "owner" and args.kind == "brief":
+                result["project"] = poll.project_state(path, args.repo, args.issue, [])
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "reconcile-comment":
             print(json.dumps(message.reconcile_comment(path, args.repo, args.issue, args.seq)))
