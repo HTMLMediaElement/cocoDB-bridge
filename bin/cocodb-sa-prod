@@ -84,7 +84,7 @@ def prepare():
             "pollSeconds": 60, "failuresBeforeError": 3,
             "observeIssues": True, "observePulls": False, "observeComments": True, "observeCi": False}}},
         "eval": {"mode": "off", "timeoutSeconds": 120, "model": model},
-        "executor": {"model": model, "maxWorkers": 1, "directory": "", "prepare": "",
+        "executor": {"model": model, "maxWorkers": int(os.environ.get("COCODB_SA_MAX_WORKERS", "6")), "directory": "", "prepare": "",
                      "blockedCommands": ["gh-cocodb-classic"]},
         "policy": {"rules": [{"id": "cocodb", "name": "人类授权任务", "enabled": True,
                               "instruction": RULES}], "sources": {"github": {
@@ -108,10 +108,23 @@ try {
       savedAt: new Date().toISOString(), source: 'internal', config: {
         communication: rules, scope: rules, delivery: rules, skills: {} } });
     store.set(KV.prompts.revision, 1);
-  } else if (modelOverride) {
+  } else {
+    // Fields owned by this launcher are re-applied on every start; panel-owned
+    // settings (pause state, cursors, holds) are left untouched.
     const current = store.settings();
-    store.saveSettings({ ...current, eval: { ...current.eval, model: settings.eval.model },
-      executor: { ...current.executor, model: settings.executor.model } });
+    const executor = { ...current.executor, maxWorkers: settings.executor.maxWorkers,
+      ...(modelOverride ? { model: settings.executor.model } : {}) };
+    store.saveSettings(SettingsSchema.parse({ ...current, executor,
+      ...(modelOverride ? { eval: { ...current.eval, model: settings.eval.model } } : {}),
+      policy: { ...current.policy, rules: settings.policy.rules } }));
+    const revision = store.get(KV.prompts.revision) ?? 0;
+    const latest = revision ? store.get(KV.prompts.version(revision)) : undefined;
+    if (!latest || latest.config.communication !== rules) {
+      store.set(KV.prompts.version(revision + 1), { revision: revision + 1, previousRevision: revision || null,
+        savedAt: new Date().toISOString(), source: 'internal', config: {
+          communication: rules, scope: rules, delivery: rules, skills: {} } });
+      store.set(KV.prompts.revision, revision + 1);
+    }
   }
 } finally { store.close(); }
 """
