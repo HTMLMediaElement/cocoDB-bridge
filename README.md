@@ -142,6 +142,28 @@ active-only 过滤会排除它。详情 API 保留完整 summary 和资产 URL�
 **summary 和 scratchlist 均不渲染为可点击的 Markdown 正文**，不能承诺直接点击
 资产链接。说明不会自动 promote 到 composer/queue，不为此造消息。
 
+### 自动登记（Issue #19）
+
+以下 bridge 命令成功后自动调用同一只读登记（`hapi.register_reference`），名称统一为
+`[仓库名#编号] 角色：中文概述`（生产即 `[cocoDB#N] …`），tag 为
+`cocodb-sa:OWNER/REPO#N:角色`，同 tag 重跑只更新原条目：
+
+| 时机 | 触发命令 | 角色 / 编号 |
+|---|---|---|
+| Router 接单 | `work-item create` 首次为该父 Issue 开工单（已登记则跳过）；或 `task-message --role router` 发送成功 | router / 父 Issue |
+| Owner 开工单 | `work-item create` 返回 `created` | owner / 父 Issue（摘要含最新子 Issue 链接与子 Issue 数） |
+| Worker 会话创建 | `dispatch` / `retry` 进入 `running` 或 `delivering` | worker / 子 Issue（摘要含 HAPI 执行会话 URL） |
+| Worker 会话结束 | `result`、`cancel` | worker / 子 Issue（更新为已完成/失败/已取消） |
+
+输出 JSON 增加 `hapi_reference`（`registered`/`exists`/`failed`/`disabled`/`skipped`）。
+登记失败（缺 HAPI 配置、网络/HTTP 错误、Hub 返回 active 等）只在 stderr 打印
+`warning`，原命令结果与退出码不变。`COCODB_SA_AUTOREGISTER=0` 关闭自动登记。
+概述过长时只截断中文概述，不截断链接。
+
+仍不能在本仓库内自动化：SA 内部 DSH 执行会话（未经 HAPI dispatch）的开始/结束，以及
+Router 在 DSH 上游建票据的那一刻——二者发生在 `.g0` 中的 DSH SuperAgent 上游进程内，不经
+bridge 命令；需人工 `register-session` 或另行修改上游补丁并重启 SA。
+
 ## 生产常驻 SA
 
 `bin/cocodb-sa-prod` 前台 `exec` DSH；部署目录 `sa-prod/` 已忽略，保存独立

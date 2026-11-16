@@ -110,13 +110,17 @@ def session_path(session_id):
     return "/api/sessions/" + urllib.parse.quote(session_id, safe="")
 
 def register_session(path, tag, role, name, summary_file, directory, client):
-    required(tag, "tag")
-    if role not in ("router", "owner", "worker"):
-        raise ValueError("invalid SA role")
     with Path(summary_file).open(encoding="utf-8") as source:
         summary = source.read(1025)
     if len(summary) > 1024:
         raise ValueError("summary file is too long; provide an overview, not a transcript")
+    return register_reference(path, tag, role, name, summary, directory, client)
+
+def register_reference(path, tag, role, name, summary, directory, client):
+    """Register or update a read-only linked_history entry; never spawns or sends."""
+    required(tag, "tag")
+    if role not in ("router", "owner", "worker"):
+        raise ValueError("invalid SA role")
     summary = summary.strip()
     for label, text in (("name", name), ("summary", summary)):
         required(text, label)
@@ -127,21 +131,30 @@ def register_session(path, tag, role, name, summary_file, directory, client):
     metadata = {"flavor": "dsh", "path": directory or os.getcwd(), "name": name,
                 "host": "SuperAgent " + role + " · 只读引用（不可对话）",
                 "summary": {"text": summary, "updatedAt": int(time.time() * 1000)}}
-    # Serialize local registrants; HAPI's namespace/tag identity also survives lost responses.
-    with journal.transaction(path) as conn:
+    # HAPI's namespace/tag identity handles concurrent registrants and lost responses.
+    # Never hold the journal write lock while waiting for the Hub.
+    with journal.connect(path, write=True) as conn:
         row = conn.execute("SELECT * FROM sa_sessions WHERE hapi_base=? AND tag=?",
                            (client.base, tag)).fetchone()
-        if row and row["role"] != role:
+    if row and row["role"] != role:
+        raise ValueError("tag already registered with a different role")
+    request = {"tag": tag, "metadata": metadata}
+    if row:
+        request["id"] = row["hapi_session_id"]
+    body = client.register(request)
+    session = body.get("session") if isinstance(body, dict) else None
+    if not isinstance(session, dict) or not isinstance(session.get("id"), str) or not session["id"]:
+        raise HapiError("registration response missing session ID", unknown=True)
+    sid = session["id"]
+    if session.get("active") is not False or (row and row["hapi_session_id"] != sid):
+        raise HapiError("registration is not an inactive linked_history session")
+    with journal.transaction(path) as conn:
+        # Another registrant may have committed while the request was in flight.
+        current = conn.execute("SELECT * FROM sa_sessions WHERE hapi_base=? AND tag=?",
+                               (client.base, tag)).fetchone()
+        if current and current["role"] != role:
             raise ValueError("tag already registered with a different role")
-        request = {"tag": tag, "metadata": metadata}
-        if row:
-            request["id"] = row["hapi_session_id"]
-        body = client.register(request)
-        session = body.get("session") if isinstance(body, dict) else None
-        if not isinstance(session, dict) or not isinstance(session.get("id"), str) or not session["id"]:
-            raise HapiError("registration response missing session ID", unknown=True)
-        sid = session["id"]
-        if session.get("active") is not False or (row and row["hapi_session_id"] != sid):
+        if current and current["hapi_session_id"] != sid:
             raise HapiError("registration is not an inactive linked_history session")
         conn.execute("INSERT INTO sa_sessions VALUES (?,?,?,?) ON CONFLICT(hapi_base,tag) "
                      "DO UPDATE SET hapi_session_id=excluded.hapi_session_id",

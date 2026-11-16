@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from bridge import autoreg
 from bridge import journal
 from bridge import journal_guard
 from bridge import hapi
@@ -185,6 +186,16 @@ def operation_project(path, operation, **fields):
     except ValueError:
         return {"status": "skipped"}
 
+def work_item_references(path, args, result):
+    """Router intake (first time only) and Owner work-item registration; never raises."""
+    try:
+        total = len(issue_tree.work_item_list(path, issue_tree.task_ref(args.repo, args.parent)))
+    except Exception:
+        total = 1
+    return {"router": autoreg.router_accepted(path, args.repo, args.parent),
+            "owner": autoreg.owner_work_item(path, args.repo, args.parent,
+                result["issue_number"], args.title, total)}
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -250,14 +261,19 @@ def main(argv=None):
             result["sync"] = finish_sync()
             result["project"] = operation_project(path, result, waiting_on="Owner",
                                                    next_action="审阅成果")
+            result["hapi_reference"] = autoreg.worker_operation(path, result)
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "cancel":
-            print(json.dumps(journal.finish_operation(path, args.operation_id,
-                reason=args.reason), ensure_ascii=False))
+            result = journal.finish_operation(path, args.operation_id, reason=args.reason)
+            result["hapi_reference"] = autoreg.worker_operation(path, result)
+            print(json.dumps(result, ensure_ascii=False))
         elif args.command == "task-message":
             body = Path(args.body_file).read_text(encoding="utf-8")
-            print(json.dumps(message.send(path, args.repo, args.issue, args.role,
-                args.kind, body, args.operation_id), ensure_ascii=False))
+            result = message.send(path, args.repo, args.issue, args.role,
+                args.kind, body, args.operation_id)
+            if args.role == "router" and result["status"] == "sent":
+                result["hapi_reference"] = autoreg.router_accepted(path, args.repo, args.issue)
+            print(json.dumps(result, ensure_ascii=False))
         elif args.command == "reconcile-comment":
             print(json.dumps(message.reconcile_comment(path, args.repo, args.issue, args.seq)))
         elif args.command == "work-item":
@@ -266,6 +282,8 @@ def main(argv=None):
             else:
                 result = issue_tree.create_work_item(path, args.repo, args.parent, args.key,
                     args.title, Path(args.body_file).read_text(encoding="utf-8"), args.role)
+                if result["status"] == "created":
+                    result["hapi_reference"] = work_item_references(path, args, result)
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "project-execution":
             print(json.dumps(issue_tree.project_execution(path, args.org, args.project, args.repo,
@@ -313,6 +331,9 @@ def main(argv=None):
                 result = hapi.sync_native(path, args.operation_id, client)
             else:
                 result = hapi.redeliver(path, args.operation_id, args.prompt_file, client)
+            if (args.command in ("dispatch", "retry", "reconcile", "redeliver")
+                    and result["state"] in ("running", "delivering")):
+                result["hapi_reference"] = autoreg.worker_operation(path, result, client)
             print(json.dumps(result, ensure_ascii=False))
         return 0
     except Exception as exc:
