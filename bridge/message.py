@@ -131,6 +131,13 @@ def reconcile_comment(path, repo, issue, seq):
             return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
     return {"status": "unknown", "seq": seq, "comment_id": None}
 
+def already_sent(path, repo, issue, role, kind, body, op=None):
+    """Return True when an identical body already has a confirmed comment ID."""
+    with journal.connect(path) as conn:
+        return conn.execute("""SELECT 1 FROM messages_out WHERE repo=? AND issue=?
+            AND role=? AND kind=? AND op=? AND body_sha=? AND comment_id IS NOT NULL""",
+            (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
+
 def send(path, repo, issue, role, kind, body, op=None, sender=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("repo must be OWNER/NAME")

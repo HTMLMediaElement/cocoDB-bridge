@@ -121,26 +121,49 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
             else:
                 held = command["action"] == "park"
                 source = f"gh-comment:{comment_id}"
-                applied_items = []
+                applied_items, resumed_items = [], []
                 for item in items:
                     target, ident = item["task_ref"], item["work_item_id"]
                     with journal.connect(path, write=True) as conn:
-                        row = conn.execute("SELECT control_seq FROM holds WHERE task_ref=? AND work_item_id=?",
-                                           (target, ident)).fetchone()
-                        seq = (row[0] if row else 0) + 1
-                    if journal.set_hold(path, target, ident, held, seq, source):
+                        row = conn.execute("SELECT held,control_seq,source_event_id FROM holds "
+                                           "WHERE task_ref=? AND work_item_id=?", (target, ident)).fetchone()
+                        row = dict(row) if row else None
+                    if journal.set_hold(path, target, ident, held,
+                                        (row["control_seq"] if row else 0) + 1, source):
                         applied_items.append(ident)
-                        if hold_file:
-                            update_sa_hold(hold_file, f"{repo}#{item['issue_number'] or issue}", held)
-                        if not held and channel:
-                            client = hapi.Client() if channel == "hapi" else None
-                            event["handoff"] = handoff.deliver(path, target, ident, channel,
-                                operation_id, repo, item["issue_number"] or issue, client)
-                applied = bool(applied_items)
-                event.update(status="applied" if applied else "duplicate", action=command["action"])
-                if applied:
+                        seq = (row["control_seq"] if row else 0) + 1
+                    elif (row and row["source_event_id"] == source
+                          and bool(row["held"]) == held):
+                        # This comment's hold already took effect but the run may have
+                        # stopped before the SA hold file / handoff / receipt; redo them
+                        # idempotently without bumping control_seq.
+                        resumed_items.append(ident)
+                        seq = row["control_seq"]
+                    else:
+                        continue
+                    if hold_file:
+                        update_sa_hold(hold_file, f"{repo}#{item['issue_number'] or issue}", held)
+                    if not held and channel:
+                        client = hapi.Client() if channel == "hapi" else None
+                        event["handoff"] = handoff.deliver(path, target, ident, channel,
+                            operation_id, repo, item["issue_number"] or issue, client)
+                receipt = None
+                if applied_items or resumed_items:
+                    receipt = (f"已执行 `{command['action']}`；控制序号：`{seq}`；"
+                               f"来源评论：`{comment_id}`；任务线程：`{thread}`")
+                    if held:
+                        receipt += "。当前轮次继续运行；后续写入受阻，新消息已记录。"
+                if applied_items:
+                    status = "applied"
+                elif resumed_items and not message.already_sent(
+                        path, repo, issue, "control", "discussion", receipt):
+                    status = "resumed"
+                else:
+                    status = "duplicate"
+                event.update(status=status, action=command["action"])
+                if status != "duplicate":
                     event["control_seq"] = seq
-                    event["work_items"] = applied_items
+                    event["work_items"] = applied_items or resumed_items
                     event["sa_thread"] = thread
                     event["project"] = project_state(path, repo, issue, comments, runner, items)
                     for item in items:
@@ -149,10 +172,6 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                             replies = issue_tree.pages(issue_tree.api(
                                 f"repos/{repo}/issues/{child}/comments", paginate=True, runner=runner))
                             project_state(path, repo, child, replies, runner)
-                    receipt = (f"已执行 `{command['action']}`；控制序号：`{seq}`；"
-                               f"来源评论：`{comment_id}`；任务线程：`{thread}`")
-                    if held:
-                        receipt += "。当前轮次继续运行；后续写入受阻，新消息已记录。"
                     event["receipt"] = message.send(path, repo, issue, "control",
                         "discussion", receipt, sender=partial(message.gh_send, runner=runner))["status"]
         results.append(event)
