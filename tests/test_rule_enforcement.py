@@ -192,6 +192,64 @@ class CancelTests(Base):
         self.assertNotEqual(result["state"], "cancelled")
 
 
+class ReviewFindingTests(Base):
+    def test_missing_thinking_field_is_not_treated_as_stopped(self):
+        self.operation(state="running")
+        client = mock.Mock()
+        client.get.return_value = {"session": {"id": "s-1"}}  # 没有 thinking
+        result = hapi.stop(self.path, "op-1", "人工取消", client)
+        self.assertEqual(result["state"], "cancel_unknown")
+        self.assertNotEqual(result["state"], "cancelled")
+
+    def test_new_comment_is_not_skipped_by_existing_cursor(self):
+        self.work_item()
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO command_cursors VALUES ('o/r',12,5)")
+        polled = []
+
+        def runner(command, **kwargs):
+            endpoint = next((part for part in command if part.startswith("repos/")), "")
+            if endpoint.endswith("/comments"):
+                # 游标是 5，但最新评论已到 9：必须继续处理。
+                return mock.Mock(returncode=0, stdout=json.dumps(
+                    [{"id": 9, "body": "普通讨论", "user": {"login": "owner", "type": "User"},
+                      "created_at": "2026-11-16T00:00:00Z",
+                      "updated_at": "2026-11-16T00:00:00Z"}]))
+            if "/issues/" in endpoint:
+                return mock.Mock(returncode=0, stdout=json.dumps(
+                    {"state": "open", "updated_at": "2026-11-16T00:00:00Z"}))
+            return mock.Mock(returncode=0, stdout="[]")
+
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "", "COCODB_PROJECT_NUMBER": ""}):
+            with mock.patch.object(hapi.Client, "get", return_value={"sessions": []}), \
+                 mock.patch("bridge.poll.poll_commands",
+                            side_effect=lambda *a, **k: polled.append(a[2]) or []):
+                poll.sweep(self.path, runner=runner)
+        self.assertIn(12, polled)  # 有新评论的子 Issue 必须处理
+
+    def test_no_new_comment_skips_without_polling(self):
+        self.work_item()
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO command_cursors VALUES ('o/r',12,9)")
+        polled = []
+
+        def runner(command, **kwargs):
+            endpoint = next((part for part in command if part.startswith("repos/")), "")
+            if endpoint.endswith("/comments"):
+                return mock.Mock(returncode=0, stdout=json.dumps([{"id": 9}]))
+            if "/issues/" in endpoint:
+                return mock.Mock(returncode=0, stdout=json.dumps(
+                    {"state": "open", "updated_at": "2026-11-16T00:00:00Z"}))
+            return mock.Mock(returncode=0, stdout="[]")
+
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "", "COCODB_PROJECT_NUMBER": ""}):
+            with mock.patch.object(hapi.Client, "get", return_value={"sessions": []}), \
+                 mock.patch("bridge.poll.poll_commands",
+                            side_effect=lambda *a, **k: polled.append(a[2]) or []):
+                poll.sweep(self.path, runner=runner)
+        self.assertNotIn(12, polled)  # 无新评论的子 Issue 不拉取
+
+
 class SweepResultTests(Base):
     def test_pr_on_branch_registers_result(self):
         self.work_item()

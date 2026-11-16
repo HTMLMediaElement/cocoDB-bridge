@@ -161,7 +161,7 @@ class ProjectCache:
         self.project = os.environ.get("COCODB_PROJECT_NUMBER")
         self._items = self._view = self._sessions = None
         self._ids, self._definitions, self._loaded = {}, None, False
-        self._states = {}
+        self._states, self._latest = {}, {}
 
     def items(self):
         if self._items is None:
@@ -207,6 +207,18 @@ class ProjectCache:
         except ValueError:
             return None
         return (datetime.now(timezone.utc) - last).total_seconds()
+
+    def latest_comment_id(self, repo, issue):
+        """最新评论编号；取不到时返回一个很大的值，让调用方按有变化处理。"""
+        key = (repo, issue)
+        if key not in self._latest:
+            try:
+                comments = pages(api(f"repos/{repo}/issues/{issue}/comments",
+                                     paginate=True, runner=self.runner) or [])
+                self._latest[key] = max((int(item["id"]) for item in comments), default=0)
+            except Exception:
+                self._latest[key] = float("inf")
+        return self._latest[key]
 
     def sessions(self):
         if self._sessions is None:

@@ -317,9 +317,11 @@ def sweep(path, runner=None, budget=None):
     output, touched = [], set()
 
     def cursor_done(repo, issue):
-        """处理到最新评论且没有活跃操作时，这一轮不必再拉评论。"""
-        return bool(cursors.get((repo, issue))) and not [
-            slot for slot in live if slot[0].rsplit("#", 1)[0] == repo]
+        """只有确认没有新评论、也没有活跃操作时才跳过整轮拉取。"""
+        if not cursors.get((repo, issue)) or any(
+                slot[0].rsplit("#", 1)[0] == repo for slot in live):
+            return False
+        return cache.latest_comment_id(repo, issue) <= cursors[(repo, issue)]
 
     def visit(repo, issue):
         key = (repo, issue)

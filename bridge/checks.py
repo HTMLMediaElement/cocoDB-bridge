@@ -34,33 +34,24 @@ def registry():
     return data
 
 
+def label(key, item):
+    """登记条目的可读名称：key=backend/model（或 model_preset）。"""
+    return f"{key}={item.get('backend')}/{item.get('model') or item.get('model_preset')}"
+
+
 def available(data):
-    return sorted(f"{key}：{item.get('backend')}/{item.get('model') or item.get('model_preset')}"
-                  for key, item in data["models"].items() if isinstance(item, dict))
-
-
-def models_for(data, agent):
-    return [key for key, item in data["models"].items()
-            if isinstance(item, dict) and item.get("backend") == agent]
-
-
-def known_backend(agent):
-    data = registry()
-    if agent not in {item.get("backend") for item in data["models"].values() if isinstance(item, dict)}:
-        raise ValueError(f"会话类型 {agent} 不在角色登记表中；可用：{', '.join(available(data))}")
-    return data
+    return sorted(label(key, item) for key, item in data["models"].items() if isinstance(item, dict))
 
 
 def check_model(agent, model):
     """模型必须属于该会话类型的已登记条目；否则拒绝并给出可选列表。"""
     data = registry()
-    keys = models_for(data, agent)
-    allowed = [data["models"][key].get("model") or data["models"][key].get("model_preset")
-               for key in keys]
-    if model in keys or model in allowed:
+    keys = [key for key, item in data["models"].items()
+            if isinstance(item, dict) and item.get("backend") == agent]
+    if model in keys or any(model in (data["models"][key].get("model"),
+                                      data["models"][key].get("model_preset")) for key in keys):
         return True
-    shown = ", ".join(f"{key}={data['models'][key].get('model') or data['models'][key].get('model_preset')}"
-                      for key in keys) or "无"
+    shown = ", ".join(label(key, data["models"][key]) for key in keys) or "无"
     raise ValueError(f"会话类型 {agent} 不支持模型 {model}；可用：{shown}；"
                      f"全部登记：{', '.join(available(data))}")
 
