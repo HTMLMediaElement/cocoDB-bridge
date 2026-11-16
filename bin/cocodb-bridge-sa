@@ -89,5 +89,21 @@ if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
     printf 'SA 只读冒烟：跳过 bridge %s，未调用生产入口或写入 GitHub。\n' "${1:-}" >&2
     exit 2
 fi
+# New worker sessions: announce the intranet HAPI link on the sub-issue (non-fatal).
+if [[ "${1:-}" == dispatch ]]; then
+    work_item=""; args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+        [[ "${args[i]}" == --work-item ]] && work_item="${args[i + 1]:-}"
+    done
+    set +e
+    output=$("$ROOT/bin/cocodb-bridge-prod" "$@")
+    status=$?
+    set -e
+    printf '%s\n' "$output"
+    if (( status == 0 )); then
+        printf '%s' "$output" | "$ROOT/bin/cocodb-session-link" "$work_item" || true
+    fi
+    exit "$status"
+fi
 # All SA work, controls and results share the production journal and bot identity.
 exec "$ROOT/bin/cocodb-bridge-prod" "$@"
