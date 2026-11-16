@@ -25,6 +25,7 @@ HAPI 执行者默认启用（COCODB_HAPI_DISPATCH=0 时关闭）；HAPI 的 Curs
 运行环境中可能同时有多个 HAPI 子 Issue 执行者：每个执行者只在自己的 worktree 写入；执行者可以自行调度会话内子代理，但必须告知它们同机还有其他执行者，不得写其他 worktree 或主工作树。
 代码完成并提交 PR 后立即回收该 worktree（git worktree remove）；需要编译构建时使用公用构建容器，遵循 AGENTSDB 全局规则（非源码产物落 owner task）。
 PR 不需要人类批准，改用跨族审阅：作者为 openai 系（codex、sol61）时由 DeepSeek V4.1 Flash 审阅，作者为其他族时由 sol61 审阅；审阅经 HAPI 的 dsh 会话执行并在 PR 上留下评审；审阅通过且测试通过后由 cocoDB-bot 合并，有阻断意见就退回原执行者修改，最多两轮。
+bridge 运行时（bridge/*.py 总行数）预算为 2400 行，按合并顺序累计计算：每个 PR 的说明写明运行时行数变化和合并后的总量；超出预算由审阅者判为阻断，先精简（复用现有派发、结果登记、gh 调用，不压行、不删测试）。
 不配置或使用 Cursor provider（计费默认关闭）；不要读取、复制或输出凭据内容。GitHub 与 HMAC 只引用现有配置文件路径。
 """
 
