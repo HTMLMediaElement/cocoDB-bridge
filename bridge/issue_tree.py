@@ -183,6 +183,10 @@ def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
     values = {"Status": status, "WaitingOn": waiting_on,
               "NextAction": next_action, "ContractRef": contract_ref}
     values = {name: value for name, value in values.items() if value}
+    # Read back on every sync: skip equal fields but repair external drift.
+    current = {name.casefold(): value for name, value in item.items()}
+    values = {name: value for name, value in values.items()
+              if current.get(name.casefold()) != value}
     if values:
         fields, definitions = _project_fields(path, org, project, values.keys(), runner)
         view = gh(["project", "view", str(project), "--owner", org, "--format", "json"], runner=runner)
