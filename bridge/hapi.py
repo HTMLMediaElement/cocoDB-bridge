@@ -280,7 +280,8 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     session_id = result["sessionId"]
     url = client.base + "/sessions/" + urllib.parse.quote(session_id, safe="")
     journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
-    journal.bind(path, session_id, task_ref, work_item_id, "managed", 0)
+    # Spawned now by the current dispatcher: inherit the work item's current epoch.
+    journal.bind(path, session_id, task_ref, work_item_id, "managed")
     warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
     _send(path, client, journal.operation(path, operation_id), prompt)
     return record_warning(path, operation_id, warning)
@@ -414,7 +415,15 @@ def bind_native(path, operation_id, native_session_id):
     op = journal.operation(path, operation_id)
     if not op["hapi_session_id"]:
         raise ValueError("operation has no HAPI session ID")
-    journal.bind(path, native_session_id, op["task_ref"], op["work_item_id"], "managed", 0)
+    # Keep the epoch the operation was dispatched under: an operation from before an
+    # owner handover is refused here instead of becoming the current managed session.
+    with journal.connect(path, write=True) as conn:
+        row = conn.execute("SELECT owner_epoch FROM bindings WHERE session_id IN (?,?) "
+                           "ORDER BY session_id=? DESC LIMIT 1",
+                           (op["hapi_session_id"], native_session_id,
+                            op["hapi_session_id"])).fetchone()
+    journal.bind(path, native_session_id, op["task_ref"], op["work_item_id"], "managed",
+                 row["owner_epoch"] if row else None)
     journal.update_operation(path, operation_id, native_session_id=native_session_id)
     if native_session_id != op["hapi_session_id"]:
         journal.unbind(path, op["hapi_session_id"])

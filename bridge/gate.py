@@ -32,6 +32,9 @@ def decide(payload):
         with journal.connect(path) as conn:
             journal_guard.verify(path, conn)
             binding, hold = journal.binding_and_hold(conn, session_id)
+            if binding and binding["mode"] == "managed" and journal.is_stale(conn, binding):
+                print(f"hold gate: session owner_epoch {binding['owner_epoch']} is stale; "
+                      "not the current managed session", file=sys.stderr)
             if not binding or binding["mode"] != "managed" or not hold or not hold["held"]:
                 return None
             if event == "UserPromptSubmit":
