@@ -32,6 +32,11 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
         result = any(conn.execute("SELECT 1 FROM operations WHERE task_ref=? AND work_item_id=? "
                 "AND state IN ('completed','failed','cancelled','spawn_failed','delivery_failed')",
                 (row["task_ref"], row["work_item_id"])).fetchone() for row in rows)
+        # A confirmed Owner brief is also a durable result for native SA work,
+        # including parent issues without any dispatched work items.
+        result = result or conn.execute("SELECT 1 FROM messages_out WHERE repo=? AND issue=? "
+                "AND role='owner' AND kind='brief' AND comment_id IS NOT NULL",
+                (repo, issue)).fetchone() is not None
         stale = conn.execute("SELECT human_comment_id FROM stale_issues WHERE repo=? AND issue=?",
                              (repo, issue)).fetchone()
     human = [item for item in comments if (item.get("user") or {}).get("login") ==
@@ -70,7 +75,8 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
                              (repo, issue, latest_id))
     status = "Paused" if held or overdue else "In Progress"
     return issue_tree.configured_project(path, repo, issue, status=status,
-        waiting_on=waiting, runner=runner)
+        waiting_on=waiting, next_action="审阅成果" if result and not live else None,
+        runner=runner)
 
 def update_sa_hold(file, thread, held):
     target = Path(file)
@@ -227,10 +233,13 @@ def sweep(path, runner=None):
     with journal.connect(path, write=True) as conn:
         rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
         pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
+        briefs = conn.execute("SELECT DISTINCT repo,issue FROM messages_out "
+            "WHERE role='owner' AND kind='brief' AND comment_id IS NOT NULL").fetchall()
     refs = {(row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
             for row in rows}
     refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
     refs.update((row["repo"], row["issue"]) for row in pending)
+    refs.update((row["repo"], row["issue"]) for row in briefs)
     output = []
     for repo, issue in sorted(refs):
         try:

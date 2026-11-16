@@ -85,6 +85,23 @@ defaults to `COCODB_SA_HOLD_FILE`; park and continue update its `held_tickets`
 array from SA markers in the Issue. The journal tracks each processed comment.
 Continue can deliver held inputs through the selected handoff channel.
 
+SA 原生执行完成后，负责人通过 bridge 在父 Issue 发布签名简报：
+
+```sh
+bin/cocodb-bridge task-message --repo OWNER/NAME --issue 7 \
+  --role owner --kind brief --body-file /path/result-brief.md
+```
+
+设置 `COCODB_PROJECT_ORG` 和 `COCODB_PROJECT_NUMBER` 后，简报发送成功会立即
+按 journal 重算父 Issue 的 Project：无活跃 operation、未暂停且未超过停滞期限时，
+`Status=In Progress`、`WaitingOn=人类`、`NextAction=审阅成果`。
+`messages_out` 中已确认的 `owner/brief` 评论就是成果登记记录；不要求 HAPI
+operation，也不要求已创建子工作项。`poll-commands` 和 `sweep` 会据此覆盖 Project
+的旧值或人工修改，包括 `NextAction`。发送结果为 `unknown` 时不视为已交付；
+使用原正文重试，或经 `reconcile-comment` 确认后由 poll/sweep 重算。
+其他角色或 `discussion` 评论不触发成果登记；暂停与活跃 Worker 的优先级保持不变。
+HAPI 的 `dispatch` / `result` 登记接口不变。
+
 ## HAPI adapter (two-step dispatch)
 
 Set `COCODB_JOURNAL`, `HAPI_PUBLIC_URL`, and `HAPI_ACCESS_TOKEN` (or
