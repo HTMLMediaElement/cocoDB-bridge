@@ -61,24 +61,40 @@ class OwnerBridgeTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)['args'], [command, 'argument'])
                 self.assertNotIn('.g0', result.stdout)
 
-    def test_sa_hapi_dispatch_requires_exact_opt_in_before_credentials(self):
+    def test_sa_hapi_dispatch_on_by_default_and_only_zero_disables(self):
         wrapper, env = self.sa_wrapper()
-        for value in (None, '', '0', 'true', 'yes', '01', '1'):
-            for command in ('dispatch', 'adopt', 'retry', 'redeliver'):
+        for value in (None, '', '1', 'true', '0'):
+            for command in ('adopt', 'retry', 'redeliver'):
                 with self.subTest(value=value, command=command):
                     current = dict(env)
                     if value is not None:
                         current['COCODB_HAPI_DISPATCH'] = value
                     result = subprocess.run([str(wrapper), command], env=current,
                                             capture_output=True, text=True)
-                    if value == '1':
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(json.loads(result.stdout)['args'], [command])
-                    else:
+                    if value == '0':
                         self.assertEqual(result.returncode, 2)
                         self.assertEqual(result.stdout, '')
-                        self.assertIn('HAPI 派发默认关闭', result.stderr)
-                        self.assertIn('COCODB_HAPI_DISPATCH=1', result.stderr)
+                        self.assertIn('HAPI 派发已关闭', result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(result.stdout)['args'], [command])
+
+    def test_sa_hapi_cursor_backend_refused_unless_enabled(self):
+        wrapper, env = self.sa_wrapper()
+        for args in (['--agent', 'cursor'], ['--agent=Cursor']):
+            with self.subTest(args=args):
+                result = subprocess.run([str(wrapper), 'dispatch', *args], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('Cursor 后端默认关闭', result.stderr)
+        result = subprocess.run([str(wrapper), 'dispatch', '--agent', 'dsh'], env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        enabled = {**env, 'COCODB_HAPI_CURSOR': '1'}
+        result = subprocess.run([str(wrapper), 'dispatch', '--agent', 'cursor'], env=enabled,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_sa_readonly_smoke_skips_production_sweep(self):
         wrapper, env = self.sa_wrapper()

@@ -186,12 +186,15 @@ source cursor 跨重启保留，首次默认 eval=off（仍接受显式授权请
 可能写 Project/评论的 sweep），定时器仍正常触发并记录“只读冒烟”日志。该变量只
 拦截 bridge，不替代执行器暂停；已有状态必须先在面板暂停，避免原生执行器接单。
 
-HAPI 支持保留但 **默认关闭**：`bin/cocodb-bridge-sa` 的 `dispatch`、`adopt`、
-`retry`、`redeliver` 在 `COCODB_HAPI_DISPATCH` 不严格等于 `1` 时中文拒绝并退出 2；
-`register-session` 只读历史登记不受限制。此开关只约束 SA 入口，不改变直接调用
-`cocodb-bridge-prod` 的宿主管理行为。确需 HAPI 时在用户单元 drop-in 的 `[Service]`
-中设置 `Environment=COCODB_HAPI_DISPATCH=1`，daemon-reload 后重启；设回 0 即停用
-新派发，不自动终止已有 HAPI 会话。Cursor 不配置 provider，也不作为默认后端。
+HAPI 执行者 **默认启用**：子 Issue 的实质工作由 Owner 经 `bin/cocodb-bridge-sa dispatch`
+派发给生产 HAPI（claude、codex 或 dsh）。`COCODB_HAPI_DISPATCH=0` 时，`dispatch`、`adopt`、
+`retry`、`redeliver` 中文拒绝并退出 2，`register-session` 只读登记不受限制。
+
+HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cursor` 被拒绝；派发
+`--agent claude` 前检查 HAPI Claude 当前保存的后端，不是 official/amdllm 就拒绝。设置
+`COCODB_HAPI_CURSOR=1` 可重新启用。SA 自身也不配置 Cursor provider。以上开关只约束 SA
+入口，不改变直接调用 `cocodb-bridge-prod` 的宿主管理行为；修改后需 daemon-reload 并重启
+`cocodb-sa`，不会终止已有 HAPI 会话。
 
 ## park 对当前 turn 的语义（main review 补充）
 

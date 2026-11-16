@@ -57,7 +57,7 @@ class SaProdTests(unittest.TestCase):
         self.assertIn('publish-md', seed['rules'])
         env = execute.args[2]
         self.assertEqual(env['DSH_HOME'], str(prod / 'dsh-home'))
-        self.assertEqual(env['COCODB_HAPI_DISPATCH'], '0')
+        self.assertEqual(env['COCODB_HAPI_DISPATCH'], '1')
         self.assertEqual(env['COCODB_BRIDGE_SA'], str(self.root / 'bin/cocodb-bridge-sa'))
         self.assertEqual(env['DSH_TELEMETRY_DISABLED'], '1')
         self.assertNotIn('GH_TOKEN', env)

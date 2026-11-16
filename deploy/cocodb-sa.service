@@ -7,7 +7,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=/home/cclt/soft/cocodb-bridge
 ExecStart=/home/cclt/soft/cocodb-bridge/bin/cocodb-sa-prod
-Environment=COCODB_HAPI_DISPATCH=0
+Environment=COCODB_HAPI_DISPATCH=1
 Restart=on-failure
 RestartSec=30
 KillSignal=SIGINT
