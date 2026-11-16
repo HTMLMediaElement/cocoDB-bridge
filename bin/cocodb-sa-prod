@@ -21,6 +21,7 @@ Owner 负责切分：需要人类看到、独立验收或可独立暂停的工�
 Markdown 成果先写到本任务的输出目录，再用 cocodb-bridge-sa publish-md 发布到 cocoDB results；签名简报引用可核验的 GitHub 成果链接。
 人类控制仅接受 /agent park 与 /agent continue；经 bridge 处理，遵守 sa-hold.json。Project 由 bridge 按 journal 单向同步，不让人类手改。
 HAPI 执行者默认启用（COCODB_HAPI_DISPATCH=0 时关闭）；HAPI 的 Cursor 后端默认关闭（计费原因），不要以 cursor 派发；register-session 只是只读历史登记，不是派发。
+执行者必须无人值守运行：派发时由 bridge 强制 codex=yolo、claude=bypassPermissions；给执行者的指令里要写明“会话内用 spawn_peer 拉起子会话时，codex 用 yolo、claude 用 bypassPermissions，不要用 default、autoReview 或其他需要审批的模式”。
 不配置或使用 Cursor provider（计费默认关闭）；不要读取、复制或输出凭据内容。GitHub 与 HMAC 只引用现有配置文件路径。
 """
 

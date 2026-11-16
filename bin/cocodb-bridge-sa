@@ -38,6 +38,32 @@ case "${1:-}" in
         printf 'cocodb SA bridge：执行 %s（事件 poll / 每小时 sweep）\n' "$1" >&2
         ;;
 esac
+# Workers must run unattended: force a no-approval permission mode per flavor,
+# whatever the caller passed (codex: yolo, claude: bypassPermissions).
+if [[ "${1:-}" == dispatch ]]; then
+    agent=""; args=("$@"); out=()
+    for ((i = 0; i < ${#args[@]}; i++)); do
+        case "${args[i]}" in
+            --agent) agent="${args[i + 1]:-}" ;;
+            --agent=*) agent="${args[i]#--agent=}" ;;
+        esac
+    done
+    case "${agent,,}" in
+        codex) forced=yolo ;;
+        claude) forced=bypassPermissions ;;
+        *) forced="" ;;
+    esac
+    if [[ -n "$forced" ]]; then
+        for ((i = 0; i < ${#args[@]}; i++)); do
+            case "${args[i]}" in
+                --permission-mode) i=$((i + 1)) ;;
+                --permission-mode=*) ;;
+                *) out+=("${args[i]}") ;;
+            esac
+        done
+        set -- "${out[@]}" --permission-mode "$forced"
+    fi
+fi
 # Explicit foreground-smoke mode: leave hooks/timer live but suppress all bridge
 # side effects, including sweep's possible Project/comment updates.
 if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then

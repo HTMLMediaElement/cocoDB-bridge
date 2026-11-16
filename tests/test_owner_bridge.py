@@ -79,6 +79,20 @@ class OwnerBridgeTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(result.stdout)['args'], [command])
 
+    def test_sa_dispatch_forces_unattended_permission_mode(self):
+        wrapper, env = self.sa_wrapper()
+        cases = ((['--agent', 'codex', '--permission-mode', 'default'], 'yolo'),
+                 (['--agent=codex', '--permission-mode=autoReview'], 'yolo'),
+                 (['--agent', 'codex'], 'yolo'))
+        for args, expected in cases:
+            with self.subTest(args=args):
+                result = subprocess.run([str(wrapper), 'dispatch', *args], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                passed = json.loads(result.stdout)['args']
+                self.assertEqual(passed[-2:], ['--permission-mode', expected])
+                self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
+
     def test_sa_hapi_cursor_backend_refused_unless_enabled(self):
         wrapper, env = self.sa_wrapper()
         for args in (['--agent', 'cursor'], ['--agent=Cursor']):
