@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS bindings (
     mode TEXT NOT NULL CHECK(mode IN ('direct','managed','linked_history')),
     owner_epoch INTEGER NOT NULL, bound_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_epochs (
+    task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, owner_epoch INTEGER NOT NULL,
+    PRIMARY KEY(task_ref, work_item_id)
+);
 CREATE TABLE IF NOT EXISTS holds (
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
     held INTEGER NOT NULL CHECK(held IN (0,1)), control_seq INTEGER NOT NULL,
@@ -71,7 +75,8 @@ CREATE TABLE IF NOT EXISTS operations (
     machine_id TEXT NOT NULL, hapi_session_id TEXT, native_session_id TEXT,
     local_id TEXT, hapi_url TEXT, last_error TEXT,
     created_at REAL NOT NULL, updated_at REAL NOT NULL,
-    outcome TEXT, result_summary_sha TEXT, evidence_refs TEXT, finished_at REAL
+    outcome TEXT, result_summary_sha TEXT, evidence_refs TEXT, finished_at REAL,
+    owner_epoch INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
     WHERE state IN ('intent','spawning','spawn_unknown','delivering',
@@ -97,7 +102,8 @@ def connect(path, write=False, writable=False):
         conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
         for table, columns in {
             "operations": {"outcome": "TEXT", "result_summary_sha": "TEXT",
-                           "evidence_refs": "TEXT", "finished_at": "REAL"},
+                           "evidence_refs": "TEXT", "finished_at": "REAL",
+                           "owner_epoch": "INTEGER"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
         }.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -114,14 +120,67 @@ def transaction(path):
     with connect(path, write=True) as conn:
         conn.execute("BEGIN IMMEDIATE")
         yield conn
-def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch):
+def current_epoch(conn, task_ref, work_item_id):
+    """Owner epoch high-water mark of a work item (0 when never bound).
+
+    Takes the max of the persisted mark and existing bindings so journals created
+    before ``owner_epochs`` existed (or opened read-only) still compare correctly.
+    """
+    row = conn.execute("SELECT MAX(owner_epoch) FROM bindings WHERE task_ref=? AND work_item_id=?",
+                       (task_ref, work_item_id)).fetchone()
+    value = row[0] or 0
+    try:
+        mark = conn.execute("SELECT owner_epoch FROM owner_epochs WHERE task_ref=? AND work_item_id=?",
+                            (task_ref, work_item_id)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        mark = None
+    return max(value, mark[0]) if mark else value
+
+def is_stale(conn, binding):
+    return binding["owner_epoch"] < current_epoch(conn, binding["task_ref"], binding["work_item_id"])
+
+def require_epoch(conn, task_ref, work_item_id, owner_epoch):
+    """Fail closed when a dispatch epoch is unknown or superseded."""
+    if owner_epoch is None:
+        raise ValueError("operation has no persisted owner_epoch")
+    current = current_epoch(conn, task_ref, work_item_id)
+    if owner_epoch < current:
+        raise ValueError(f"stale owner_epoch {owner_epoch} < current {current} "
+                         f"for {task_ref}/{work_item_id}")
+
+
+def check_operation_epoch(path, operation_id):
+    with transaction(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                           (operation_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown operation_id")
+        require_epoch(conn, row["task_ref"], row["work_item_id"], row["owner_epoch"])
+
+
+def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
+    """Bind a session; ``owner_epoch=None`` inherits the work item's current epoch.
+
+    An explicit epoch below the current one is a stale dispatch and is refused;
+    a higher one is an owner handover that makes older bindings non-current.
+    """
     if mode not in ("direct", "managed", "linked_history"):
         raise ValueError("invalid mode")
     mark = marker(path, session_id)
-    if mode == "managed":
-        mark.parent.mkdir(parents=True, exist_ok=True)
-        mark.touch()
     with transaction(path) as conn:
+        current = current_epoch(conn, task_ref, work_item_id)
+        if owner_epoch is None:
+            owner_epoch = current
+        require_epoch(conn, task_ref, work_item_id, owner_epoch)
+        if mode == "managed":
+            # Marker before commit: a crash never leaves a managed row without it.
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.touch()
+        conn.execute("""INSERT INTO owner_epochs VALUES (?,?,?)
+            ON CONFLICT(task_ref,work_item_id) DO UPDATE SET owner_epoch=excluded.owner_epoch""",
+            (task_ref, work_item_id, owner_epoch))
         conn.execute("""INSERT INTO bindings VALUES (?,?,?,?,?,?)
             ON CONFLICT(session_id) DO UPDATE SET task_ref=excluded.task_ref,
             work_item_id=excluded.work_item_id, mode=excluded.mode,
@@ -156,7 +215,9 @@ def set_hold(path, task_ref, work_item_id, held, control_seq, source_event_id):
     return True
 def binding_and_hold(conn, session_id):
     binding = conn.execute("SELECT * FROM bindings WHERE session_id=?", (session_id,)).fetchone()
-    if not binding or binding["mode"] != "managed":
+    if not binding or binding["mode"] != "managed" or is_stale(conn, binding):
+        # A binding from an older owner epoch is no longer the managed session:
+        # current holds/controls of the work item do not apply to it.
         return binding, None
     hold = conn.execute("SELECT * FROM holds WHERE task_ref=? AND work_item_id=?",
                         (binding["task_ref"], binding["work_item_id"])).fetchone()
@@ -257,12 +318,13 @@ def start_operation(path, values, parent_operation_id=None, adopt=False):
         now = time.time()
         conn.execute("""INSERT INTO operations
             (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
-             state,request_fingerprint,machine_id,local_id,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+             state,request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (values["operation_id"], values["slot_id"], values["task_ref"],
              values["work_item_id"], 1 if not previous else previous["attempt_no"] + 1,
              parent_operation_id, "intent", values["request_fingerprint"],
-             values["machine_id"], values["local_id"], now, now))
+             values["machine_id"], values["local_id"], now, now,
+             current_epoch(conn, values["task_ref"], values["work_item_id"])))
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
         return dict(row), True

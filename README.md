@@ -16,7 +16,15 @@ bin/cocodb-bridge unbind CLAUDE_NATIVE_SESSION_ID
 ```
 
 `bind` uses Claude's native `session_id`, including when a caller knows a separate
-HAPI session ID. `owner_epoch` defaults to 0 and can be passed with `--owner-epoch`.
+HAPI session ID. Owner handover: each work item keeps a monotonic owner epoch
+(`owner_epochs`, shown by `status`). `bind --owner-epoch N` with N above the current
+epoch is a handover; below it is a stale dispatch and is refused. Without
+`--owner-epoch` the binding inherits the current epoch (0 for a new work item). A
+managed binding whose epoch is below the current one is no longer the managed
+session: the hold gate neither blocks nor records its input, and park/continue of the
+work item no longer apply to it (unbinding the new owner does not revive it). HAPI
+spawn inherits the current epoch; `bind-native` keeps the epoch of the operation's
+original HAPI binding, so an operation dispatched before a handover is refused.
 Repeated identical controls are idempotent; older or conflicting sequence numbers fail.
 `held-inputs` lists retained entries; this version has no processed flag. A managed
 session marker beside the journal preserves fail-closed behavior if SQLite is unreadable.

@@ -27,7 +27,8 @@ def parser():
     bind.add_argument("task_ref")
     bind.add_argument("work_item_id")
     bind.add_argument("--mode", choices=("direct", "managed", "linked_history"), required=True)
-    bind.add_argument("--owner-epoch", type=int, default=0)
+    bind.add_argument("--owner-epoch", type=int, default=None,
+                      help="default: inherit the work item's current epoch; lower values are refused")
     unbind = commands.add_parser("unbind")
     unbind.add_argument("session_id")
     for name in ("park", "continue"):
@@ -157,6 +158,12 @@ def parser():
 def rows(conn, query):
     return [dict(row) for row in conn.execute(query)]
 
+def owner_epoch_rows(conn):
+    try:
+        return rows(conn, "SELECT * FROM owner_epochs ORDER BY task_ref,work_item_id")
+    except journal.sqlite3.OperationalError:
+        return []  # journal predates owner_epochs and was opened read-only
+
 def finish_sync(runner=None):
     if os.environ.get("COCODB_SYNC_ON_FINISH") == "0":
         return {"status": "disabled"}
@@ -243,7 +250,8 @@ def main(argv=None):
         elif args.command == "status":
             with journal.connect(path) as conn:
                 print(json.dumps({"bindings": rows(conn, "SELECT * FROM bindings ORDER BY session_id"),
-                                  "holds": rows(conn, "SELECT * FROM holds ORDER BY task_ref,work_item_id")},
+                                  "holds": rows(conn, "SELECT * FROM holds ORDER BY task_ref,work_item_id"),
+                                  "owner_epochs": owner_epoch_rows(conn)},
                                  ensure_ascii=False))
         elif args.command == "poll-commands":
             print(json.dumps(poll.poll_commands(path, args.repo, args.issue, args.task,

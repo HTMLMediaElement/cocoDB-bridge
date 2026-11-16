@@ -264,6 +264,11 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     op, created = journal.start_operation(path, values, parent_operation_id)
     if not created:
         return op
+    try:
+        journal.check_operation_epoch(path, operation_id)
+    except ValueError as exc:
+        journal.update_operation(path, operation_id, "spawn_failed", last_error=str(exc))
+        raise
     journal.update_operation(path, operation_id, "spawning")
     endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
     try:
@@ -280,7 +285,13 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     session_id = result["sessionId"]
     url = client.base + "/sessions/" + urllib.parse.quote(session_id, safe="")
     journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
-    journal.bind(path, session_id, task_ref, work_item_id, "managed", 0)
+    # Recheck after spawn using the immutable intent epoch, never a new owner's epoch.
+    try:
+        journal.bind(path, session_id, task_ref, work_item_id, "managed", op["owner_epoch"])
+    except ValueError as exc:
+        journal.update_operation(path, operation_id, "spawn_failed",
+                                 last_error=str(exc) + "; spawned session was not sent a prompt")
+        raise
     warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
     _send(path, client, journal.operation(path, operation_id), prompt)
     return record_warning(path, operation_id, warning)
@@ -414,7 +425,11 @@ def bind_native(path, operation_id, native_session_id):
     op = journal.operation(path, operation_id)
     if not op["hapi_session_id"]:
         raise ValueError("operation has no HAPI session ID")
-    journal.bind(path, native_session_id, op["task_ref"], op["work_item_id"], "managed", 0)
+    # Keep the epoch the operation was dispatched under: an operation from before an
+    # owner handover is refused here instead of becoming the current managed session.
+    journal.check_operation_epoch(path, operation_id)
+    journal.bind(path, native_session_id, op["task_ref"], op["work_item_id"], "managed",
+                 op["owner_epoch"])
     journal.update_operation(path, operation_id, native_session_id=native_session_id)
     if native_session_id != op["hapi_session_id"]:
         journal.unbind(path, op["hapi_session_id"])
