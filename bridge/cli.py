@@ -310,7 +310,8 @@ def main(argv=None):
                 previous = None if args.command == "dispatch" else previous
                 slot = (args.task, args.work_item) if previous is None else (
                     previous["task_ref"], previous["work_item_id"])
-                checks.dispatch_check(path, *slot, args.agent, args.model, args.permission_mode)
+                args.model = checks.dispatch_check(path, *slot, args.agent, args.model,
+                                                  args.permission_mode)
                 result = hapi.dispatch(path,
                     args.task if previous is None else previous["task_ref"],
                     args.work_item if previous is None else previous["work_item_id"],

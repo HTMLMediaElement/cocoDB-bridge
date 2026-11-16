@@ -48,9 +48,11 @@ def check_model(agent, model):
     data = registry()
     keys = [key for key, item in data["models"].items()
             if isinstance(item, dict) and item.get("backend") == agent]
-    if model in keys or any(model in (data["models"][key].get("model"),
-                                      data["models"][key].get("model_preset")) for key in keys):
-        return True
+    for key in keys:
+        entry = data["models"][key]
+        if model in (key, entry.get("model"), entry.get("model_preset")):
+            # 返回实际送 HAPI 的值：登记名（sol61）要换成登记的模型名。
+            return entry.get("model") or entry.get("model_preset")
     shown = ", ".join(label(key, data["models"][key]) for key in keys) or "无"
     raise ValueError(f"会话类型 {agent} 不支持模型 {model}；可用：{shown}；"
                      f"全部登记：{', '.join(available(data))}")
@@ -100,10 +102,14 @@ def check_slot(path, task_ref, work_item_id):
 
 
 def dispatch_check(path, task_ref, work_item_id, agent, model, permission_mode):
-    """入口校验组合；任何一项不通过都整体拒绝，不产生任何派发副作用。"""
+    """入口校验组合；任何一项不通过都整体拒绝，不产生任何派发副作用。
+
+    返回实际送 HAPI 的模型值（登记名会换成登记的模型名）。
+    """
     check_slot(path, task_ref, work_item_id)
-    check_model(agent, model)
+    resolved = check_model(agent, model)
     check_permission(agent, permission_mode)
+    return resolved
 
 
 def check_text(text, limit=None, chinese=True):

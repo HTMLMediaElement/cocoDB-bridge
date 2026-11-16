@@ -161,7 +161,7 @@ class ProjectCache:
         self.project = os.environ.get("COCODB_PROJECT_NUMBER")
         self._items = self._view = self._sessions = None
         self._ids, self._definitions, self._loaded = {}, None, False
-        self._states, self._latest = {}, {}
+        self._states, self._comments = {}, {}
 
     def items(self):
         if self._items is None:
@@ -196,29 +196,16 @@ class ProjectCache:
             self._states[key] = state if isinstance(state, dict) else {}
         return self._states[key]
 
-    def quiet_for(self, repo, issue):
-        """Issue 自上次处理后没有新评论的秒数；无法判断时返回 None。"""
-        state = self.issue_state(repo, issue)
-        stamp = state.get("updated_at") or state.get("created_at")
-        if not stamp:
-            return None
-        try:
-            last = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return (datetime.now(timezone.utc) - last).total_seconds()
-
-    def latest_comment_id(self, repo, issue):
-        """最新评论编号；取不到时返回一个很大的值，让调用方按有变化处理。"""
+    def comments(self, repo, issue):
+        """评论页；一次扫描只取一次，审计与游标判断共用。"""
         key = (repo, issue)
-        if key not in self._latest:
+        if key not in self._comments:
             try:
-                comments = pages(api(f"repos/{repo}/issues/{issue}/comments",
-                                     paginate=True, runner=self.runner) or [])
-                self._latest[key] = max((int(item["id"]) for item in comments), default=0)
+                self._comments[key] = pages(api(f"repos/{repo}/issues/{issue}/comments",
+                                                paginate=True, runner=self.runner) or [])
             except Exception:
-                self._latest[key] = float("inf")
-        return self._latest[key]
+                self._comments[key] = []
+        return self._comments[key]
 
     def sessions(self):
         if self._sessions is None:
@@ -259,20 +246,20 @@ def _project_fields(path, org, project, names, runner):
 def current_values(item):
     """item-list 把字段放在条目顶层（status/waitingOn）或 fieldValues 里，两种都读。"""
     values = {}
-    for entry in item.get("fieldValues") or []:
-        name = (entry.get("name") or "").lower()
-        values[name] = entry.get("value") or entry.get("name")
     for key, value in item.items():
         if not isinstance(value, (dict, list)) and value:
-            values.setdefault(key.lower(), str(value))
+            values[key.lower()] = str(value)
+    # fieldValues 记录本轮已写入的值，优先于快照里的旧值。
+    for entry in item.get("fieldValues") or []:
+        values[(entry.get("name") or "").lower()] = entry.get("value") or entry.get("name")
     return values
 
 
 def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
                  next_action=None, contract_ref=None, runner=None, cache=None):
     task_ref(repo, issue)
-    item = cache.item(repo, issue) if cache else _project_item(org, project, repo, issue, runner)
-    item = item or _project_item(org, project, repo, issue, runner)
+    item = (cache.item(repo, issue) if cache else None) or _project_item(
+        org, project, repo, issue, runner)
     values = {"Status": status, "WaitingOn": waiting_on,
               "NextAction": next_action, "ContractRef": contract_ref}
     values = {name: value for name, value in values.items() if value}
@@ -296,6 +283,8 @@ def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
                 option = ["--single-select-option-id", chosen]
             gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
                 "--field-id", fields[name], *option], runner=runner)
+            # 写入后同步缓存，避免父子 Issue 在同一轮扫描里重复写同一字段。
+            item.setdefault("fieldValues", []).append({"name": name, "value": value})
     return {"status": "synced", "item_id": item["id"]}
 def configured_project(path, repo, issue, runner=None, cache=None, **fields):
     org, number = os.environ.get("COCODB_PROJECT_ORG"), os.environ.get("COCODB_PROJECT_NUMBER")

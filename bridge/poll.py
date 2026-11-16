@@ -177,9 +177,9 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
     return results
 
 def branch_name(row):
-    """执行会话的默认分支名：与 task_ref 的仓库名和工作项一致。"""
-    return (row["task_ref"].rsplit("/", 1)[-1].replace("#", "-") + "-" +
-            re.sub(r"[^a-z0-9]+", "-", row["work_item_id"]).strip("-"))
+    """执行会话的默认分支名：仓库名-工作项。"""
+    return row["task_ref"].rsplit("/", 1)[-1].replace("#", "-") + "-" + re.sub(
+        r"[^a-z0-9]+", "-", row["work_item_id"]).strip("-")
 
 
 def auto_result(path, task_ref, work_item_id, branches, sessions, runner=None):
@@ -189,7 +189,8 @@ def auto_result(path, task_ref, work_item_id, branches, sessions, runner=None):
             "SELECT * FROM operations WHERE task_ref=? AND work_item_id=? AND state IN "
             "('delivering','delivery_unknown','running') ORDER BY attempt_no DESC",
             (task_ref, work_item_id))]
-    repo, prefix = task_ref.rsplit("#", 1)[0], task_ref.rsplit("#", 1)[0].split("/")[0]
+    repo = task_ref.rsplit("#", 1)[0]
+    prefix = repo.split("/")[0]  # PR head 过滤要求 owner:branch
     registered = {}
     for op in ops:
         evidence = None
@@ -203,7 +204,10 @@ def auto_result(path, task_ref, work_item_id, branches, sessions, runner=None):
         outcome = "result_received"
         if evidence is None:
             session = sessions.get(op["hapi_session_id"])
-            if op["hapi_session_id"] in sessions and session.get("thinking") is False:
+            # 限流或排队中的会话会暂时空闲，释放名额会导致恢复后出现第二个写者。
+            busy = session and (session.get("thinking") or session.get("usageLimited")
+                                or session.get("queued"))
+            if op["hapi_session_id"] in sessions and not busy:
                 # 会话结束只证明没有更多写入，不等于成果通过：按“缺结果”登记。
                 evidence, outcome = "执行会话已结束但未登记结果", "finished_no_report"
         if evidence is None:
@@ -266,11 +270,9 @@ def wake_usage_limited(path, cache, client, now=None):
         except Exception:
             continue
         resume = None
-        for item in body.get("messages", []) if isinstance(body, dict) else []:
-            content = item.get("content") or {}
-            data = content.get("content") if isinstance(content, dict) else {}
-            text = data.get("text") if isinstance(data, dict) else None
-            resume = next_reset(text) or resume
+        for item in (body.get("messages", []) if isinstance(body, dict) else []):
+            inner = (item.get("content") or {}).get("content")
+            resume = next_reset(inner.get("text") if isinstance(inner, dict) else None) or resume
         if resume is None or resume > now:
             continue
         try:
@@ -286,6 +288,7 @@ def wake_usage_limited(path, cache, client, now=None):
 
 
 def scan_mark(path, completed, cursor, calls):
+    """记录扫描进度；后两段用超过队列长度的游标表示已进入登记/唤醒阶段。"""
     with journal.connect(path, write=True) as conn:
         conn.execute("INSERT OR REPLACE INTO scan_state VALUES (1,?,?,?,?)",
                      (int(completed), cursor, calls, time.time()))
@@ -321,7 +324,9 @@ def sweep(path, runner=None, budget=None):
         if not cursors.get((repo, issue)) or any(
                 slot[0].rsplit("#", 1)[0] == repo for slot in live):
             return False
-        return cache.latest_comment_id(repo, issue) <= cursors[(repo, issue)]
+        found = cache.comments(repo, issue)
+        latest = max((int(item["id"]) for item in found), default=0) if found else float("inf")
+        return latest <= cursors[(repo, issue)]
 
     def visit(repo, issue):
         key = (repo, issue)
@@ -332,28 +337,39 @@ def sweep(path, runner=None, budget=None):
             with journal.connect(path, write=True) as conn:
                 conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
             return {"status": "closed"}
-        slot, kind = refs[key]
-        if kind != "parent" and cursor_done(repo, issue) and slot not in live:
+        if refs[key][1] != "parent" and cursor_done(repo, issue):
             return {"status": "unchanged"}
         events = poll_commands(path, repo, issue, runner=runner, cache=cache)
-        unsigned = audit_unsigned(path, repo, issue, issue_tree.pages(issue_tree.api(
-            f"repos/{repo}/issues/{issue}/comments", paginate=True, runner=runner) or []))
+        unsigned = audit_unsigned(path, repo, issue, cache.comments(repo, issue))
         return {"events": events, **({"unsigned": len(unsigned)} if unsigned else {})}
 
     queue = sorted(refs)
-    start = int(mark["cursor"] or 0) if mark and not mark["completed"] else 0
     calls = 0
-    for index, (repo, issue) in enumerate(queue[start:], start):
-        if time.monotonic() - started > budget:
-            scan_mark(path, False, index, calls)
-            return output
-        calls += 1
-        try:
-            output.append({"repo": repo, "issue": issue, **visit(repo, issue)})
-        except Exception as exc:
-            output.append({"repo": repo, "issue": issue, "error": str(exc)})
-    for row in rows:
+
+    def out_of_time(cursor):
+        """超时就把游标写回并停止本批；下一轮从该游标继续。"""
+        if time.monotonic() - started <= budget:
+            return False
+        scan_mark(path, False, cursor, calls)
+        return True
+
+    if not (mark and not mark["completed"] and mark["cursor"] >= len(queue)):
+        start = int(mark["cursor"] or 0) if mark and not mark["completed"] else 0
+        for index, (repo, issue) in enumerate(queue[start:], start):
+            if out_of_time(index):
+                return output
+            calls += 1
+            try:
+                output.append({"repo": repo, "issue": issue, **visit(repo, issue)})
+            except Exception as exc:
+                output.append({"repo": repo, "issue": issue, "error": str(exc)})
+    # 后两段同样受预算限制：超时把游标停在 len(queue) 之外，下一轮从登记阶段续跑。
+    if out_of_time(len(queue)):
+        return output
+    for index, row in enumerate(rows):
         slot = (row["task_ref"], row["work_item_id"])
+        if out_of_time(len(queue) + 1 + index):
+            return output
         try:
             registered = auto_result(path, slot[0], slot[1], [branch_name(row)],
                                      cache.sessions(), runner=runner)
@@ -362,9 +378,10 @@ def sweep(path, runner=None, budget=None):
                                "registered": registered})
         except Exception as exc:
             output.append({"task_ref": slot[0], "work_item_id": slot[1], "error": str(exc)})
+    if out_of_time(len(queue) + len(rows)):
+        return output
     try:
-        woken = wake_usage_limited(path, cache, hapi.Client())
-        if woken:
+        if woken := wake_usage_limited(path, cache, hapi.Client()):
             output.append({"woken": woken})
     except (ValueError, hapi.HapiError):
         pass  # 未配置 HAPI 时唤醒不适用，不影响扫描结果

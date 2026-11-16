@@ -250,6 +250,62 @@ class ReviewFindingTests(Base):
         self.assertNotIn(12, polled)  # 无新评论的子 Issue 不拉取
 
 
+class SecondRoundFindingsTests(Base):
+    def test_registry_name_resolves_to_registered_model(self):
+        self.work_item()
+        resolved = checks.dispatch_check(self.path, "o/r#7", "issue:12", "dsh", "sol61", None)
+        self.assertEqual(resolved, "gpt-6.1-sol")
+
+    def test_usage_limited_session_keeps_slot(self):
+        self.work_item()
+        self.operation(state="running")
+        runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout="[]"))
+        registered = poll.auto_result(self.path, "o/r#7", "issue:12", ["r-12"],
+                                      {"s-1": {"thinking": False, "usageLimited": True}},
+                                      runner=runner)
+        self.assertEqual(registered, {})
+        self.assertEqual(journal.operation(self.path, "op-1")["state"], "running")
+
+    def test_written_value_not_rewritten_for_child_pass(self):
+        self.work_item()
+        state = {"status": "Todo", "waitingOn": "Owner"}
+        edits = []
+
+        def runner(command, **kwargs):
+            endpoint = next((part for part in command if part.startswith("repos/")), "")
+            if command[1:3] == ["project", "item-list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"items": [
+                    {"id": "i7", "status": state["status"], "waitingOn": state["waitingOn"],
+                     "content": {"number": 7, "repository": "o/r"}},
+                    {"id": "i12", "status": state["status"], "waitingOn": state["waitingOn"],
+                     "content": {"number": 12, "repository": "o/r"}}]}))
+            if command[1:3] == ["project", "field-list"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"fields": [
+                    {"id": "f-status", "name": "Status",
+                     "options": [{"id": "o-progress", "name": "In Progress"}]},
+                    {"id": "f-waiting", "name": "WaitingOn"}]}))
+            if command[1:3] == ["project", "view"]:
+                return mock.Mock(returncode=0, stdout=json.dumps({"id": "P1"}))
+            if command[1:3] == ["project", "item-edit"]:
+                edits.append(command)
+                state["status"] = "In Progress"
+                return mock.Mock(returncode=0, stdout="")
+            if endpoint.endswith("/comments"):
+                return mock.Mock(returncode=0, stdout=json.dumps([]))
+            if "/issues/" in endpoint:
+                return mock.Mock(returncode=0, stdout=json.dumps(
+                    {"state": "open", "updated_at": "2026-11-16T00:00:00Z"}))
+            return mock.Mock(returncode=0, stdout="[]")
+
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "o",
+                                          "COCODB_PROJECT_NUMBER": "1"}):
+            with mock.patch.object(hapi.Client, "get", return_value={"sessions": []}):
+                poll.sweep(self.path, runner=runner)
+        status_edits = [c for c in edits if "--single-select-option-id" in c]
+        # 两个条目各写一次，不会因为缓存未更新而重复写。
+        self.assertEqual(len(status_edits), 2)
+
+
 class SweepResultTests(Base):
     def test_pr_on_branch_registers_result(self):
         self.work_item()

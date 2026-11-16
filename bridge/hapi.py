@@ -333,8 +333,9 @@ def stop(path, operation_id, reason, client):
         # 从未建立会话，没有写入者，可直接确认。
         return {**journal.finish_operation(path, operation_id, reason=reason),
                 "cancel": "confirmed"}
+    endpoint = session_path(op["hapi_session_id"])
     try:
-        client.post(session_path(op["hapi_session_id"]) + "/abort", {})
+        client.post(endpoint + "/abort", {})
     except HapiError:
         pass
     if session_activity(client, op["hapi_session_id"]) is not False:
@@ -343,7 +344,7 @@ def stop(path, operation_id, reason, client):
                                  last_error=reason + "；未确认会话已停止")
         return {**journal.operation(path, operation_id), "cancel": "unknown"}
     try:
-        client.post(session_path(op["hapi_session_id"]) + "/archive", {})
+        client.post(endpoint + "/archive", {})
     except HapiError:
         pass
     return {**journal.finish_operation(path, operation_id, reason=reason),

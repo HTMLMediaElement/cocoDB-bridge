@@ -188,8 +188,9 @@ class AdapterTests(unittest.TestCase):
         op = self.dispatch()
         self.assertEqual(op["state"], "running")
         self.assertEqual(len(self.state["spawns"]), 1)
+        # 登记名 m1 解析为登记的模型值 claude-m1 后才送 HAPI。
         self.assertEqual(self.state["spawns"][0], {"directory": str(self.path),
-            "agent": "claude", "model": "m1", "permissionMode": "bypassPermissions"})
+            "agent": "claude", "model": "claude-m1", "permissionMode": "bypassPermissions"})
         self.assertEqual(self.state["messages"][0],
                          {"text": "answer OK", "localId": op["local_id"]})
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
