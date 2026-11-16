@@ -23,6 +23,10 @@ class SweepTests(unittest.TestCase):
         self.comments = {7: [], 11: [], 12: []}
         self.updated = datetime.now(timezone.utc).isoformat()
         self.sent = []
+        self.project = {}
+        self.edits = []
+        self.broken_issue = None
+        self.broken_project = None
 
     def add(self, number, key):
         with journal.connect(self.path, write=True) as conn:
@@ -45,6 +49,137 @@ class SweepTests(unittest.TestCase):
         self.comments[number].append({"id": ident, "body": text,
             "user": {"login": "owner", "type": "User"},
             "created_at": stamp, "updated_at": stamp})
+
+    def native_result(self, number, role="owner", kind="brief", confirmed=True):
+        sender = mock.Mock(return_value=str(200 + number))
+        if not confirmed:
+            sender.side_effect = RuntimeError("uncertain delivery")
+        return message.send(self.path, "a/b", number, role, kind, "成果已交付", sender=sender)
+
+    def project_runner(self, command, **kwargs):
+        if command[1] == "api":
+            if command[2] == f"repos/a/b/issues/{self.broken_issue}":
+                raise RuntimeError("issue unavailable")
+            return self.runner(command, **kwargs)
+        if "item-list" in command:
+            value = {"items": list(self.project.values())}
+        elif "item-add" in command:
+            number = int(command[command.index("--url") + 1].rsplit("/", 1)[1])
+            value = {"id": str(number), "content": {"number": number, "repository": "a/b"}}
+            self.project[number] = value
+        elif "field-list" in command:
+            value = {"fields": [
+                {"name": "Status", "id": "status", "options": [
+                    {"name": name, "id": name} for name in ("In Progress", "Paused")]},
+                {"name": "WaitingOn", "id": "waitingOn"},
+                {"name": "NextAction", "id": "nextAction"}]}
+        elif "view" in command:
+            value = {"id": "PROJECT"}
+        elif "item-edit" in command:
+            number = int(command[command.index("--id") + 1])
+            if number == self.broken_project:
+                raise RuntimeError("project unavailable")
+            field = command[command.index("--field-id") + 1]
+            flag = "--text" if "--text" in command else "--single-select-option-id"
+            value = command[command.index(flag) + 1]
+            self.project[number][field] = value
+            self.edits.append((number, field, value))
+            value = {}
+        else:
+            self.fail(f"unexpected command: {command}")
+        return mock.Mock(returncode=0, stdout=json.dumps(value))
+
+    def test_sweep_finds_native_result_without_work_items_or_pending(self):
+        self.native_result(7)
+        result = poll.sweep(self.path, runner=self.project_runner)
+        self.assertEqual(result, [{"repo": "a/b", "issue": 7, "events": []}])
+        self.assertEqual(self.edits, [(7, "status", "In Progress"),
+            (7, "waitingOn", "人类"), (7, "nextAction", "审阅成果")])
+        self.assertEqual(self.sent, [])
+        with journal.connect(self.path) as conn:
+            for table in ("work_items", "operations", "project_pending"):
+                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_native_sweep_is_idempotent_and_repairs_field_drift(self):
+        self.native_result(7)
+        poll.sweep(self.path, runner=self.project_runner)
+        self.edits.clear()
+        poll.sweep(self.path, runner=self.project_runner)
+        self.assertEqual(self.edits, [])
+        self.project[7]["nextAction"] = "旧值"
+        poll.sweep(self.path, runner=self.project_runner)
+        self.assertEqual(self.edits, [(7, "nextAction", "审阅成果")])
+        self.assertEqual(self.sent, [])
+
+    def test_native_sweep_already_correct_project_never_writes(self):
+        self.native_result(7)
+        self.project[7] = {"id": "7", "content": {"number": 7, "repository": "a/b"},
+            "status": "In Progress", "waitingOn": "人类", "nextAction": "审阅成果"}
+        # The same Issue is discovered through two sources, but polled once.
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO project_pending VALUES ('a/b',7,'previous failure')")
+        self.assertEqual(len(poll.sweep(self.path, runner=self.project_runner)), 1)
+        self.assertEqual(self.edits, [])
+        self.assertEqual(self.sent, [])
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM project_pending").fetchone())
+
+    def test_native_sweep_excludes_unconfirmed_and_other_messages(self):
+        self.native_result(7, confirmed=False)
+        self.native_result(11, role="worker")
+        self.native_result(12, kind="discussion")
+        self.assertEqual(poll.sweep(self.path, runner=self.project_runner), [])
+        self.assertEqual(self.project, {})
+
+    def test_native_sweep_isolates_issue_read_failure(self):
+        self.native_result(7)
+        self.native_result(11)
+        self.broken_issue = 7
+        result = poll.sweep(self.path, runner=self.project_runner)
+        self.assertEqual(result[0]["error"], "issue unavailable")
+        self.assertEqual(result[1], {"repo": "a/b", "issue": 11, "events": []})
+        self.assertEqual(self.project[11]["waitingOn"], "人类")
+
+    def test_native_sweep_reports_project_failure_and_retries(self):
+        self.native_result(7)
+        self.native_result(11)
+        self.broken_project = 7
+        result = poll.sweep(self.path, runner=self.project_runner)
+        self.assertEqual(result[0]["error"], "project unavailable")
+        self.assertNotIn("error", result[1])
+        self.assertEqual(self.project[11]["waitingOn"], "人类")
+        self.broken_project = None
+        self.edits.clear()
+        result = poll.sweep(self.path, runner=self.project_runner)
+        self.assertTrue(all("error" not in row for row in result))
+        self.assertEqual({number for number, _, _ in self.edits}, {7})
+        self.assertEqual(self.sent, [])
+
+    def test_native_stale_sweep_posts_only_one_comment(self):
+        self.native_result(7)
+        self.updated = (datetime.now(timezone.utc) - timedelta(days=16)).isoformat()
+        poll.sweep(self.path, runner=self.project_runner)
+        self.edits.clear()
+        poll.sweep(self.path, runner=self.project_runner)
+        self.assertEqual(self.project[7]["status"], "Paused")
+        self.assertEqual(self.edits, [])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_native_result_keeps_hold_and_live_operation_priority(self):
+        self.native_result(7)
+        self.add(11, "one")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO operations (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,"
+                         "request_fingerprint,machine_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         ("op", "slot", "a/b#7", "issue:11", 1, "running", "x", "m", 1, 1))
+        with mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}) as sync:
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "Worker")
+            self.assertIsNone(sync.call_args.kwargs["next_action"])
+            journal.set_hold(self.path, "a/b#7", "issue:11", True, 1, "park")
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "人类")
+            self.assertEqual(sync.call_args.kwargs["status"], "Paused")
 
     def test_reverse_lookup_parent_and_child_hold(self):
         self.add(11, "one")

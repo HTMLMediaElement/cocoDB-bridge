@@ -249,8 +249,14 @@ def sweep(path, runner=None):
                     conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
                 output.append({"repo": repo, "issue": issue, "status": "closed"})
                 continue
-            output.append({"repo": repo, "issue": issue,
-                           "events": poll_commands(path, repo, issue, runner=runner)})
+            entry = {"repo": repo, "issue": issue,
+                     "events": poll_commands(path, repo, issue, runner=runner)}
+            with journal.connect(path, write=True) as conn:
+                failure = conn.execute("SELECT error FROM project_pending WHERE repo=? AND issue=?",
+                                       (repo, issue)).fetchone()
+            if failure:
+                entry["error"] = failure["error"]
+            output.append(entry)
         except Exception as exc:
             output.append({"repo": repo, "issue": issue, "error": str(exc)})
     return output
