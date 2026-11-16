@@ -128,6 +128,22 @@ delivery timeout. A terminal `spawn_failed` or `delivery_failed` requires `retry
 OPERATION_ID` with the same dispatch options except task, work-item, and machine;
 retry creates a successor attempt. `bind-native` replaces the temporary HAPI-ID
 binding after the caller learns Claude's native session ID.
+`--dir` must be an absolute path on the HAPI machine (the Owner prepares the
+worktree there before dispatch); relative paths are rejected before journaling.
+
+派发失败告警与可观测性：`dispatch`、`retry`、`reconcile`、`redeliver` 结果为
+`spawn_failed`、`spawn_unknown`、`delivery_failed`、`delivery_unknown` 时，stdout 仍输出
+JSON 回执，stderr 输出中文“派发告警”及下一步操作，退出码为 **3**（成功为 0、参数或
+其它错误为 1、SA 门控拒绝为 2）。`/api/auth` 失败发生在 spawn 之前，记为可直接
+`retry` 的 `spawn_failed`。`spawn_unknown` 不含会话 ID，`reconcile` 无法推进：先在
+HAPI 中确认会话是否出现，出现则 `cancel` 后 `adopt --hapi-session`，否则 `cancel` 后
+`retry`。
+
+```sh
+bin/cocodb-bridge operations [--live] [--task T]   # 只读：列出操作及其 alert
+bin/cocodb-bridge machines                         # 只读：GET /api/machines，选择 --machine
+```
+
 Dispatch and adopt name the HAPI session after the task and work item;
 `--session-name` overrides the generated name. A name conflict or API failure
 is recorded in the operation without stopping dispatch.

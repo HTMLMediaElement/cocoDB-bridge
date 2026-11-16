@@ -253,6 +253,9 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
                         ("permissionMode", permission_mode), ("directory", directory),
                         ("contract-revision", contract_revision), ("role", role)):
         required(value, name)
+    if not os.path.isabs(directory):
+        # The runner resolves relative paths against its own cwd, not the caller's.
+        raise ValueError("directory must be an absolute path on the HAPI machine")
     prompt = Path(prompt_file).read_text(encoding="utf-8")
     required(prompt, "prompt")
     operation_id = str(uuid.uuid4())
@@ -264,6 +267,15 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     op, created = journal.start_operation(path, values, parent_operation_id)
     if not created:
         return op
+    if getattr(client, "jwt", "") is None:
+        # Authenticate after attaching live operations, but before any spawn request.
+        try:
+            client.authenticate()
+        except HapiError as exc:
+            journal.update_operation(path, operation_id, "spawn_failed",
+                                     last_error="auth failed before spawn: " + str(exc))
+            return journal.operation(path, operation_id)
+    # Authentication can outlast an owner handover; validate the persisted intent epoch.
     try:
         journal.check_operation_epoch(path, operation_id)
     except ValueError as exc:
@@ -323,6 +335,54 @@ def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
         journal.update_operation(path, operation_id, last_error="adopted=1; " + warning)
         return {**record_warning(path, operation_id, name_error), "warning": warning}
     return record_warning(path, operation_id, name_error)
+
+def machines(client):
+    """Read-only list of HAPI machines, so callers can pick --machine."""
+    body = client.get("/api/machines")
+    items = body if isinstance(body, list) else (body.get("machines", []) if isinstance(body, dict) else [])
+    result = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        result.append({"id": item["id"], "active": item.get("active"),
+                       "host": meta.get("host"), "displayName": meta.get("displayName")})
+    return result
+
+# Non-success states that need an explicit operator step; the CLI exits non-zero.
+ALERTS = {
+    "spawn_failed": "spawn 失败且未记录会话 ID（终态）：查看 last_error，修正连接或 "
+                    "machine/agent/model/目录后用 retry 重新派发",
+    "spawn_unknown": "spawn 结果未知（HAPI 未返回会话 ID，reconcile 无法推进）：先在 HAPI 中确认是否已出现该会话；"
+                     "已出现则 cancel 后 adopt --hapi-session，未出现则 cancel 后 retry",
+    "delivery_failed": "任务投递被 HAPI 拒绝（终态）：用 retry 重新派发",
+    "delivery_unknown": "投递结果未知：先 reconcile，仍未知再 redeliver（同一 localId，不会重复 spawn）",
+}
+
+def alert(op):
+    message = ALERTS.get(op.get("state"))
+    if op.get("state") == "spawn_failed":
+        if op.get("hapi_session_id"):
+            message = (f"已创建会话 {op['hapi_session_id']}，后续阶段失败（如 epoch 绑定被拒绝）："
+                       "先在 HAPI 中核实并处置该会话，查看 last_error；不要直接重新派发")
+        elif (op.get("last_error") or "").startswith("auth failed before spawn:"):
+            message = "认证在 spawn 前失败，确定未 spawn：查看 last_error，修正认证后用 retry 重新派发"
+    return f"派发告警 [{op['state']}] operation={op['operation_id']}：{message}" if message else None
+
+def operations(path, task_ref=None, live=False):
+    query, params = "SELECT * FROM operations", []
+    clauses = []
+    if task_ref:
+        clauses.append("task_ref=?")
+        params.append(task_ref)
+    if live:
+        clauses.append("state IN (%s)" % ",".join("?" * len(journal.LIVE_STATES)))
+        params.extend(journal.LIVE_STATES)
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    with journal.connect(path) as conn:
+        return [{**dict(row), "alert": alert(dict(row))}
+                for row in conn.execute(query + " ORDER BY created_at", params)]
 
 def reconcile(path, operation_id, client):
     op = journal.operation(path, operation_id)

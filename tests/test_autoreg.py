@@ -40,12 +40,12 @@ class AutoRegisterTests(unittest.TestCase):
         journal.connect(self.path, write=True).close()
         self.client = fake_client()
 
-    def cli(self, *argv, client=None):
+    def cli(self, *argv, client=None, expect=0):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch('bridge.hapi.Client', return_value=client or self.client), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(list(argv))
-        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(code, expect, err.getvalue())
         return json.loads(out.getvalue()), err.getvalue()
 
     def registrations(self):
@@ -284,7 +284,8 @@ class AutoRegisterTests(unittest.TestCase):
         self.successful_delivery()
         self.client.post.side_effect = hapi.HapiError('lost response', unknown=True)
         with mock.patch('bridge.cli.operation_project', return_value={'status': 'skipped'}):
-            unknown, _ = self.cli(*self.dispatch_args())
+            # delivery_unknown is surfaced as a warning (exit 3) with the JSON receipt intact.
+            unknown, _ = self.cli(*self.dispatch_args(), expect=3)
         self.assertEqual(unknown['state'], 'delivery_unknown')
         self.assertFalse(self.client.register.called)
         self.client.post.side_effect = lambda endpoint, body: (
@@ -300,7 +301,8 @@ class AutoRegisterTests(unittest.TestCase):
         self.successful_delivery()
         self.client.post.side_effect = hapi.HapiError('lost response', unknown=True)
         with mock.patch('bridge.cli.operation_project', return_value={'status': 'skipped'}):
-            unknown, _ = self.cli(*self.dispatch_args())
+            # delivery_unknown is surfaced as a warning (exit 3) with the JSON receipt intact.
+            unknown, _ = self.cli(*self.dispatch_args(), expect=3)
         self.assertEqual(unknown['state'], 'delivery_unknown')
         self.assertFalse(self.client.register.called)
         checks = iter(({}, {'invokedLocalMessages': [{'localId': unknown['local_id']}]}))
