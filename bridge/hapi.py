@@ -110,13 +110,17 @@ def session_path(session_id):
     return "/api/sessions/" + urllib.parse.quote(session_id, safe="")
 
 def register_session(path, tag, role, name, summary_file, directory, client):
-    required(tag, "tag")
-    if role not in ("router", "owner", "worker"):
-        raise ValueError("invalid SA role")
     with Path(summary_file).open(encoding="utf-8") as source:
         summary = source.read(1025)
     if len(summary) > 1024:
         raise ValueError("summary file is too long; provide an overview, not a transcript")
+    return register_reference(path, tag, role, name, summary, directory, client)
+
+def register_reference(path, tag, role, name, summary, directory, client):
+    """Register or update a read-only linked_history entry; never spawns or sends."""
+    required(tag, "tag")
+    if role not in ("router", "owner", "worker"):
+        raise ValueError("invalid SA role")
     summary = summary.strip()
     for label, text in (("name", name), ("summary", summary)):
         required(text, label)
