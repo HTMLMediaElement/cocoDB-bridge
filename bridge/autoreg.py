@@ -53,6 +53,12 @@ def registered(path, client, repo, issue, role):
         return conn.execute("SELECT 1 FROM sa_sessions WHERE hapi_base=? AND tag=?",
                             (client.base, tag(repo, issue, role))).fetchone() is not None
 
+def failed(role, exc, safe=str):
+    warning = safe(f"{type(exc).__name__}: {exc}")
+    print(f"cocodb-bridge: warning: HAPI 只读登记失败（{role}），主流程继续：{warning}",
+          file=sys.stderr)
+    return {"status": "failed", "warning": warning}
+
 def register(path, role, repo, issue, overview, details, links, client=None,
              only_if_absent=False):
     """Never raises. details is a short Chinese line; links are kept whole."""
@@ -71,10 +77,7 @@ def register(path, role, repo, issue, overview, details, links, client=None,
                                          summary, None, client)
         return {"status": "registered", **result}
     except Exception as exc:
-        warning = safe(f"{type(exc).__name__}: {exc}")
-        print(f"cocodb-bridge: warning: HAPI 只读登记失败（{role}），主流程继续：{warning}",
-              file=sys.stderr)
-        return {"status": "failed", "warning": warning}
+        return failed(role, exc, safe)
 
 def router_accepted(path, repo, issue, client=None, only_if_absent=True):
     """Router intake as observed by the bridge: the ticket has entered bridge work."""
@@ -95,6 +98,18 @@ def worker_operation(path, operation, client=None):
     target = issue_of(operation.get("task_ref"), operation.get("work_item_id"))
     if target is None:
         return {"status": "skipped"}
+    if not enabled():
+        return {"status": "disabled"}
+    try:
+        latest = journal.latest_operation(path, hapi.slot_id(operation["task_ref"],
+                                                           operation["work_item_id"]))
+    except Exception as exc:
+        return failed("worker", exc, client.safe if client else str)
+    if latest is None or latest["operation_id"] != operation.get("operation_id"):
+        return {"status": "skipped"}
+    # Results are replayable, but the role tag is shared across retry attempts.
+    # Only the latest attempt may update it, using current journal state and links.
+    operation = latest
     repo, issue = target
     state = STATES.get(operation.get("state"), operation.get("state") or "未知")
     if operation.get("outcome"):

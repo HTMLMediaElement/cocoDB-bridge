@@ -1,9 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -129,9 +131,38 @@ class AutoRegisterTests(unittest.TestCase):
         self.assertNotIn('hapi_reference', result)
 
     def operation(self, state, outcome=None):
-        return {'operation_id': 'op-1', 'task_ref': f'{REPO}#15', 'work_item_id': 'issue:19',
-                'state': state, 'outcome': outcome,
-                'hapi_url': 'http://public.example:3006/sessions/exec-1'}
+        try:
+            op = journal.operation(self.path, 'op-1')
+        except ValueError:
+            op, _ = journal.start_operation(self.path, {
+                'operation_id': 'op-1', 'slot_id': hapi.slot_id(f'{REPO}#15', 'issue:19'),
+                'task_ref': f'{REPO}#15', 'work_item_id': 'issue:19',
+                'request_fingerprint': 'fp-1', 'machine_id': 'm', 'local_id': 'local-1'})
+        journal.update_operation(self.path, op['operation_id'],
+                                 hapi_url=self.client.base + '/sessions/exec-1',
+                                 hapi_session_id='exec-1')
+        if outcome:
+            return journal.finish_operation(self.path, op['operation_id'], outcome=outcome)
+        journal.update_operation(self.path, op['operation_id'], state)
+        return journal.operation(self.path, op['operation_id'])
+
+    def dispatch_args(self, command='dispatch', operation_id=None):
+        prompt = self.root / 'prompt.md'
+        prompt.write_text('做事', encoding='utf-8')
+        target = (['--task', f'{REPO}#15', '--work-item', 'issue:19', '--machine', 'm']
+                  if command == 'dispatch' else [operation_id])
+        return [command, *target, '--agent', 'claude', '--model', 'x',
+                '--permission-mode', 'default', '--dir', str(self.root),
+                '--prompt-file', str(prompt), '--contract-revision', 'r', '--role', 'worker']
+
+    def successful_delivery(self, client=None):
+        client = client or self.client
+        sessions = iter(('exec-2', 'exec-3'))
+        client.post_with_raw.side_effect = lambda *args: (
+            {'type': 'success', 'sessionId': next(sessions)}, '{}')
+        client.post.side_effect = lambda endpoint, body: (
+            {'invokedLocalMessages': [{'localId': body['localIds'][0]}]}
+            if endpoint.endswith('/queued-state') else {'ok': True})
 
     def test_worker_dispatch_then_result_updates_same_entry(self):
         prompt = self.root / 'prompt.md'
@@ -172,6 +203,115 @@ class AutoRegisterTests(unittest.TestCase):
         self.assertEqual(result['state'], 'completed')
         self.assertEqual(result['hapi_reference']['status'], 'failed')
         self.assertIn('HAPI 只读登记失败', err.getvalue())
+
+    def test_worker_lookup_is_best_effort_and_disabled_skips_journal(self):
+        operation = self.operation('running')
+        with mock.patch('bridge.journal.latest_operation',
+                        side_effect=RuntimeError('secret-token')) as lookup:
+            with mock.patch.dict(os.environ, {'COCODB_SA_AUTOREGISTER': '0'}):
+                self.assertEqual(autoreg.worker_operation(self.path, operation, self.client),
+                                 {'status': 'disabled'})
+            lookup.assert_not_called()
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = autoreg.worker_operation(self.path, operation, self.client)
+            self.assertEqual(result['status'], 'failed')
+            self.assertNotIn('secret-token', result['warning'])
+        self.assertFalse(self.client.register.called)
+
+    def test_slow_hub_does_not_block_park_result_or_dispatch(self):
+        self.operation('running')
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_register(body):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('test did not release Hub')
+            return {'session': {'id': 'router-1', 'active': False}}
+
+        self.client.register.side_effect = slow_register
+        fast_client = fake_client()
+        self.successful_delivery(fast_client)
+        args = self.dispatch_args()
+        args[args.index('issue:19')] = 'issue:20'
+
+        def control_commands():
+            with mock.patch('bridge.cli.finish_sync', return_value={'status': 'disabled'}), \
+                    mock.patch('bridge.cli.operation_project', return_value={'status': 'skipped'}):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(cli.main(['park', f'{REPO}#15', 'issue:19',
+                                               '1', 'e1']),
+                                     0, err.getvalue())
+                done, _ = self.cli('result', 'op-1', '--outcome', 'result_received',
+                                   client=fast_client)
+                dispatched, _ = self.cli(*args, client=fast_client)
+                return done, dispatched
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            registration = pool.submit(autoreg.router_accepted, self.path, REPO, 15, self.client)
+            try:
+                self.assertTrue(entered.wait(2))
+                controls = pool.submit(control_commands)
+                done, dispatched = controls.result(timeout=2)
+                self.assertFalse(release.is_set())
+                self.assertEqual(done['state'], 'completed')
+                self.assertEqual(dispatched['state'], 'running')
+            finally:
+                release.set()
+            self.assertEqual(registration.result(timeout=2)['status'], 'registered')
+
+    def test_completed_retry_then_old_result_cannot_overwrite_worker(self):
+        self.operation('running')
+        self.successful_delivery()
+        with mock.patch('bridge.cli.finish_sync', return_value={'status': 'disabled'}), \
+                mock.patch('bridge.cli.operation_project', return_value={'status': 'skipped'}):
+            completed, _ = self.cli('result', 'op-1', '--outcome', 'result_received')
+            self.assertIn('已完成', self.registrations()[-1]['metadata']['name'])
+            retry, _ = self.cli(*self.dispatch_args('retry', 'op-1'))
+            self.assertEqual(retry['attempt_no'], 2)
+            self.assertEqual(retry['state'], 'running')
+            current = self.registrations()[-1]
+            self.assertIn('执行中', current['metadata']['name'])
+            self.assertIn('/sessions/exec-2', current['metadata']['summary']['text'])
+            count = len(self.registrations())
+            replay, _ = self.cli('result', 'op-1', '--outcome', 'result_received')
+        self.assertEqual(replay['hapi_reference']['status'], 'skipped')
+        self.assertEqual(len(self.registrations()), count)
+        self.assertEqual(self.registrations()[-1], current)
+        self.assertEqual(replay['operation_id'], completed['operation_id'])
+
+    def test_delivery_unknown_reconcile_registers_recovered_worker(self):
+        self.successful_delivery()
+        self.client.post.side_effect = hapi.HapiError('lost response', unknown=True)
+        with mock.patch('bridge.cli.operation_project', return_value={'status': 'skipped'}):
+            unknown, _ = self.cli(*self.dispatch_args())
+        self.assertEqual(unknown['state'], 'delivery_unknown')
+        self.assertFalse(self.client.register.called)
+        self.client.post.side_effect = lambda endpoint, body: (
+            {'queuedLocalIds': body['localIds']}
+            if endpoint.endswith('/queued-state') else {'ok': True})
+        recovered, _ = self.cli('reconcile', unknown['operation_id'])
+        self.assertEqual(recovered['state'], 'delivering')
+        self.assertEqual(recovered['hapi_reference']['status'], 'registered')
+        self.assertIn('投递中', self.registrations()[-1]['metadata']['name'])
+        self.assertIn(unknown['hapi_url'], self.registrations()[-1]['metadata']['summary']['text'])
+
+    def test_delivery_unknown_redeliver_registers_recovered_worker(self):
+        self.successful_delivery()
+        self.client.post.side_effect = hapi.HapiError('lost response', unknown=True)
+        with mock.patch('bridge.cli.operation_project', return_value={'status': 'skipped'}):
+            unknown, _ = self.cli(*self.dispatch_args())
+        self.assertEqual(unknown['state'], 'delivery_unknown')
+        self.assertFalse(self.client.register.called)
+        checks = iter(({}, {'invokedLocalMessages': [{'localId': unknown['local_id']}]}))
+        self.client.post.side_effect = lambda endpoint, body: (
+            next(checks) if endpoint.endswith('/queued-state') else {'ok': True})
+        recovered, _ = self.cli('redeliver', unknown['operation_id'],
+                                 '--prompt-file', str(self.root / 'prompt.md'))
+        self.assertEqual(recovered['state'], 'running')
+        self.assertEqual(recovered['hapi_reference']['status'], 'registered')
+        self.assertIn('执行中', self.registrations()[-1]['metadata']['name'])
+        self.assertIn(unknown['hapi_url'], self.registrations()[-1]['metadata']['summary']['text'])
 
     def test_non_issue_work_item_is_skipped(self):
         op = dict(self.operation('cancelled'), work_item_id='free-form')

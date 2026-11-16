@@ -325,13 +325,15 @@ def main(argv=None):
                 if result["state"] in ("running", "delivering"):
                     result["project"] = operation_project(path, result, status="In Progress",
                                                            waiting_on="Worker")
-                    result["hapi_reference"] = autoreg.worker_operation(path, result, client)
             elif args.command == "reconcile":
                 result = hapi.reconcile(path, args.operation_id, client)
             elif args.command == "sync-native":
                 result = hapi.sync_native(path, args.operation_id, client)
             else:
                 result = hapi.redeliver(path, args.operation_id, args.prompt_file, client)
+            if (args.command in ("dispatch", "retry", "reconcile", "redeliver")
+                    and result["state"] in ("running", "delivering")):
+                result["hapi_reference"] = autoreg.worker_operation(path, result, client)
             print(json.dumps(result, ensure_ascii=False))
         return 0
     except Exception as exc:

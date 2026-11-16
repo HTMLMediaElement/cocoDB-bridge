@@ -228,6 +228,13 @@ def operation(path, operation_id):
     if row is None:
         raise ValueError("unknown operation_id")
     return dict(row)
+def latest_operation(path, slot_id):
+    """Read the authoritative latest attempt for a slot, including terminal attempts."""
+    with connect(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE slot_id=? "
+                           "ORDER BY attempt_no DESC LIMIT 1", (slot_id,)).fetchone()
+    return dict(row) if row else None
+
 def start_operation(path, values, parent_operation_id=None, adopt=False):
     """Atomically attach to a live slot or persist a new spawn intent."""
     with transaction(path) as conn:
