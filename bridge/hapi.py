@@ -241,7 +241,7 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              client, parent_operation_id=None, session_name_override=None):
     for name, value in (("task", task_ref), ("work-item", work_item_id),
                         ("machine", machine_id), ("agent", agent), ("model", model),
-                        ("permissionMode", permission_mode), ("directory", directory),
+                        ("directory", directory),
                         ("contract-revision", contract_revision), ("role", role)):
         required(value, name)
     prompt = Path(prompt_file).read_text(encoding="utf-8")
@@ -258,8 +258,10 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     journal.update_operation(path, operation_id, "spawning")
     endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
     try:
-        result, raw = client.post_with_raw(endpoint, {"directory": directory, "agent": agent,
-                                                   "model": model, "permissionMode": permission_mode})
+        body = {"directory": directory, "agent": agent, "model": model}
+        if permission_mode:
+            body["permissionMode"] = permission_mode
+        result, raw = client.post_with_raw(endpoint, body)
     except HapiError as exc:
         state = "spawn_unknown" if exc.unknown else "spawn_failed"
         journal.update_operation(path, operation_id, state, last_error=str(exc))

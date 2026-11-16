@@ -65,9 +65,11 @@ def parser():
             command.add_argument("--machine", required=True)
         else:
             command.add_argument("operation_id")
-        for name in ("agent", "model", "permission-mode", "dir", "prompt-file",
+        for name in ("agent", "model", "dir", "prompt-file",
                      "contract-revision", "role"):
             command.add_argument("--" + name, required=True)
+        # dsh 不接受显式权限模式，省略即由 HAPI 管理。
+        command.add_argument("--permission-mode")
         command.add_argument("--session-name")
         connection_args(command)
 

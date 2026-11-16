@@ -101,6 +101,12 @@ class DispatchGateTests(Base):
         with self.assertRaises(ValueError):
             checks.check_permission("claude", "autoReview")
 
+    def test_dsh_takes_no_explicit_permission_mode(self):
+        # HAPI 对 dsh 拒绝任何显式 permissionMode；省略才是无人值守。
+        checks.check_permission("dsh", None)
+        with self.assertRaises(ValueError):
+            checks.check_permission("dsh", "bypassPermissions")
+
     def test_cli_rejects_before_creating_operation(self):
         self.work_item()
         with mock.patch.dict(os.environ, {"HAPI_PUBLIC_URL": "http://hapi.local",

@@ -10,7 +10,9 @@ import re
 
 BACKENDS = ("claude", "codex", "dsh", "cursor")
 # 与 sa-prod/AGENTS.md 一致：会话内子会话必须无人值守，不因后端不同而放宽。
+# dsh 由 HAPI 拒绝任何显式 permissionMode，只有省略该字段才是无人值守运行。
 UNATTENDED = {"codex": "yolo", "claude": "bypassPermissions"}
+NO_PERMISSION_MODE = ("dsh",)
 CHINESE = re.compile(r"[\u3400-\u9fff]")
 # 内部阶段代号：P0-a、W3-a、B′-2、P2-A2d 这类编号。
 CODENAME = re.compile(r"(?<![A-Za-z0-9])(?:[PWB]\d+(?:-[A-Za-z0-9]+)+|A\d+[a-z])(?![A-Za-z0-9])")
@@ -64,6 +66,11 @@ def check_model(agent, model):
 
 
 def check_permission(agent, permission_mode):
+    if agent in NO_PERMISSION_MODE:
+        if permission_mode not in (None, "", "bypass"):
+            raise ValueError(f"{agent} 执行会话由 HAPI 管理权限模式，不能显式传 "
+                             f"{permission_mode}；请省略 --permission-mode")
+        return
     forced = UNATTENDED.get(agent)
     if forced and permission_mode != forced:
         raise ValueError(f"{agent} 执行会话必须使用 {forced}（无人值守），收到 {permission_mode}")
