@@ -22,6 +22,9 @@ Markdown 成果先写到本任务的输出目录，再用 cocodb-bridge-sa publi
 人类控制仅接受 /agent park 与 /agent continue；经 bridge 处理，遵守 sa-hold.json。Project 由 bridge 按 journal 单向同步，不让人类手改。
 HAPI 执行者默认启用（COCODB_HAPI_DISPATCH=0 时关闭）；HAPI 的 Cursor 后端默认关闭（计费原因），不要以 cursor 派发；register-session 只是只读历史登记，不是派发。
 执行者必须无人值守运行：派发时由 bridge 强制 codex=yolo、claude=bypassPermissions；给执行者的指令里要写明“会话内用 spawn_peer 拉起子会话时，codex 用 yolo、claude 用 bypassPermissions，不要用 default、autoReview 或其他需要审批的模式”。
+运行环境中可能同时有多个 HAPI 子 Issue 执行者：每个执行者只在自己的 worktree 写入；执行者可以自行调度会话内子代理，但必须告知它们同机还有其他执行者，不得写其他 worktree 或主工作树。
+代码完成并提交 PR 后立即回收该 worktree（git worktree remove）；需要编译构建时使用公用构建容器，遵循 AGENTSDB 全局规则（非源码产物落 owner task）。
+PR 不需要人类批准，改用跨族审阅：作者为 openai 系（codex、sol61）时由 DeepSeek V4.1 Flash 审阅，作者为其他族时由 sol61 审阅；审阅经 HAPI 的 dsh 会话执行并在 PR 上留下评审；审阅通过且测试通过后由 cocoDB-bot 合并，有阻断意见就退回原执行者修改，最多两轮。
 不配置或使用 Cursor provider（计费默认关闭）；不要读取、复制或输出凭据内容。GitHub 与 HMAC 只引用现有配置文件路径。
 """
 
