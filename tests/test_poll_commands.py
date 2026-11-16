@@ -1,4 +1,6 @@
+import fcntl
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -6,6 +8,26 @@ import unittest
 from unittest import mock
 
 from bridge import journal, poll, message
+
+
+def hold_writer(file, thread, read_started, release, lock_started=None):
+    original_read, original_flock = Path.read_text, fcntl.flock
+
+    def read(target, *args, **kwargs):
+        value = original_read(target, *args, **kwargs)
+        read_started.set()
+        if release is not None and not release.wait(10):
+            raise RuntimeError("hold writer release timed out")
+        return value
+
+    def flock(fd, operation):
+        if lock_started is not None:
+            lock_started.set()
+        return original_flock(fd, operation)
+
+    with mock.patch("bridge.poll.Path.read_text", read), \
+         mock.patch("bridge.poll.fcntl.flock", flock):
+        poll.update_sa_hold(file, thread, True)
 
 
 class PollCommandsTests(unittest.TestCase):
@@ -44,6 +66,33 @@ class PollCommandsTests(unittest.TestCase):
     def hold(self):
         with journal.connect(self.path) as conn:
             return dict(conn.execute("SELECT * FROM holds").fetchone())
+
+    def test_hold_file_serializes_interleaved_processes(self):
+        self.hold_file.write_text(json.dumps({"held_tickets": ["legacy"], "held_threads": []}))
+        ctx = multiprocessing.get_context("spawn")
+        first_read, second_read, release, second_lock = [ctx.Event() for _ in range(4)]
+        first = ctx.Process(target=hold_writer,
+                            args=(self.hold_file, "a/b#7", first_read, release))
+        second = ctx.Process(target=hold_writer,
+                             args=(self.hold_file, "a/b#8", second_read, None, second_lock))
+        first.start()
+        try:
+            self.assertTrue(first_read.wait(10))
+            second.start()
+            self.assertTrue(second_lock.wait(10))
+            self.assertFalse(second_read.wait(0.2), "second writer read stale state without the lock")
+        finally:
+            release.set()
+            for process in (first, second):
+                if process.pid is not None:
+                    process.join(10)
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(10)
+        self.assertEqual((first.exitcode, second.exitcode), (0, 0))
+        self.assertEqual(json.loads(self.hold_file.read_text()),
+                         {"held_tickets": ["legacy"], "held_threads": ["a/b#7", "a/b#8"]})
+        self.assertTrue(Path(str(self.hold_file) + ".lock").exists())
 
     def test_park_receipt_sa_file_and_repeat(self):
         self.hold_file.write_text(json.dumps({"held_tickets": ["legacy-ticket"],
@@ -133,6 +182,15 @@ class PollCommandsTests(unittest.TestCase):
         self.assertEqual(json.loads(self.hold_file.read_text()), {"held_threads": ["a/b#7"]})
         self.assertEqual(result[0]["receipt"], "unknown")
         self.assertEqual(self.hold()["held"], 1)
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM command_cursors").fetchone())
+        with mock.patch("bridge.poll.update_sa_hold", side_effect=PermissionError("read only")) as update:
+            recovered = self.poll()
+        update.assert_not_called()
+        self.assertEqual(recovered[0]["status"], "resumed")
+        self.assertEqual(recovered[0]["receipt"], "sent")
+        self.assertEqual(self.hold()["control_seq"], 1)
+        self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.poll(), [])
 
     def test_applied_source_skips_after_cursor_write_failure(self):
@@ -140,7 +198,11 @@ class PollCommandsTests(unittest.TestCase):
         self.poll()
         with journal.connect(self.path, write=True) as conn:
             conn.execute("DELETE FROM command_cursors")
-        result = self.poll()
+        with mock.patch("bridge.poll.update_sa_hold", side_effect=PermissionError("read only")) as update, \
+             mock.patch("bridge.poll.handoff.deliver") as deliver:
+            result = self.poll(channel="issue")
+        update.assert_not_called()
+        deliver.assert_not_called()
         self.assertEqual(result[0]["status"], "duplicate")
         self.assertEqual(self.hold()["control_seq"], 1)
         self.assertEqual(len(self.sent), 1)
@@ -153,7 +215,7 @@ class PollCommandsTests(unittest.TestCase):
         with journal.connect(self.path) as conn:
             self.assertIsNone(conn.execute("SELECT * FROM command_cursors").fetchone())
 
-    def assert_single_park_receipt(self, result):
+    def assert_single_park_receipt(self, result, cursor=1):
         self.assertEqual(result[0]["control_seq"], 1)
         self.assertEqual(self.hold()["control_seq"], 1)
         self.assertEqual(self.hold()["source_event_id"], "gh-comment:1")
@@ -163,7 +225,7 @@ class PollCommandsTests(unittest.TestCase):
         self.assertTrue(message.verify(self.sent[0])["valid"])
         with journal.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages_out").fetchone()[0], 1)
-            self.assertEqual(conn.execute("SELECT comment_id FROM command_cursors").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT comment_id FROM command_cursors").fetchone()[0], cursor)
         self.assertEqual(self.poll(), [])
         self.assertEqual(len(self.sent), 1)
 
@@ -189,7 +251,9 @@ class PollCommandsTests(unittest.TestCase):
         self.interrupted("bridge.poll.message.send")
         self.assertEqual(json.loads(self.hold_file.read_text()), {"held_threads": ["a/b#7"]})
         self.assertEqual(self.sent, [])
-        result = self.poll()
+        with mock.patch("bridge.poll.update_sa_hold", side_effect=PermissionError("read only")) as update:
+            result = self.poll()
+        update.assert_not_called()
         self.assertEqual(result[0]["status"], "resumed")
         self.assert_single_park_receipt(result)
 
@@ -200,6 +264,77 @@ class PollCommandsTests(unittest.TestCase):
         result = self.poll()
         self.assertEqual(result[0]["status"], "resumed")
         self.assert_single_park_receipt(result)
+
+    def test_remote_receipt_success_before_local_confirmation_reconciles(self):
+        self.comment(1, "@cocoDB-bot /agent park")
+
+        def sent_then_killed(repo, issue, body, **kwargs):
+            self.sent.append(body)
+            self.comment(101, body, login="bot", kind="Bot")
+            raise KeyboardInterrupt()
+
+        with mock.patch("bridge.message.gh_send", side_effect=sent_then_killed), \
+             self.assertRaises(KeyboardInterrupt):
+            self.poll()
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT comment_id FROM messages_out").fetchone()[0])
+        with mock.patch("bridge.poll.update_sa_hold", side_effect=PermissionError("read only")) as update, \
+             mock.patch("bridge.message.gh_send", side_effect=AssertionError("duplicate POST")) as send:
+            result = self.poll()
+        update.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(result[0]["receipt"], "sent")
+        self.assert_single_park_receipt(result, cursor=101)
+
+    def test_unknown_receipt_does_not_skip_later_commands(self):
+        self.comment(1, "@cocoDB-bot /agent park")
+        self.comment(2, "@cocoDB-bot /agent continue")
+        with mock.patch("bridge.message.gh_send", side_effect=RuntimeError("offline")):
+            result = self.poll()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(self.hold()["held"], 1)
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM command_cursors").fetchone())
+        result = self.poll()
+        self.assertEqual([event["status"] for event in result], ["resumed", "applied"])
+        self.assertEqual(self.hold()["control_seq"], 2)
+
+    def test_continue_unknown_handoff_retries_only_unfinished_step(self):
+        self.comment(1, "@cocoDB-bot /agent continue")
+        with mock.patch("bridge.poll.handoff.deliver", return_value={"status": "unknown"}):
+            result = self.poll(channel="issue")
+        self.assertEqual(result[0]["receipt"], "unknown")
+        self.assertEqual(self.sent, [])
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM command_cursors").fetchone())
+        with mock.patch("bridge.poll.update_sa_hold", side_effect=PermissionError("read only")) as update, \
+             mock.patch("bridge.poll.handoff.deliver", return_value={"status": "sent"}) as deliver:
+            result = self.poll(channel="issue")
+        update.assert_not_called()
+        deliver.assert_called_once()
+        self.assertEqual(result[0]["receipt"], "sent")
+        self.assertEqual(self.hold()["control_seq"], 1)
+
+    def test_continue_completed_steps_are_skipped_when_receipt_missing(self):
+        self.comment(1, "@cocoDB-bot /agent continue")
+        with mock.patch("bridge.poll.handoff.deliver", return_value={"status": "sent"}) as first, \
+             mock.patch("bridge.poll.message.send", side_effect=KeyboardInterrupt()), \
+             self.assertRaises(KeyboardInterrupt):
+            self.poll(channel="issue")
+        first.assert_called_once()
+        with mock.patch("bridge.poll.update_sa_hold", side_effect=PermissionError("read only")) as update, \
+             mock.patch("bridge.poll.handoff.deliver", side_effect=AssertionError("repeated handoff")) as deliver:
+            result = self.poll(channel="issue")
+        update.assert_not_called()
+        deliver.assert_not_called()
+        self.assertEqual(result[0]["receipt"], "sent")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("DELETE FROM command_cursors")
+        with mock.patch("bridge.poll.update_sa_hold") as update, \
+             mock.patch("bridge.poll.handoff.deliver") as deliver:
+            self.assertEqual(self.poll(channel="issue")[0]["status"], "duplicate")
+        update.assert_not_called()
+        deliver.assert_not_called()
 
     def test_continue_interrupted_before_sa_file_resumes_handoff(self):
         self.comment(1, "@cocoDB-bot /agent park")

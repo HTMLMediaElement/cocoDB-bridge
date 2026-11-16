@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS control_events (
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, source_event_id TEXT NOT NULL,
     PRIMARY KEY(task_ref, work_item_id, source_event_id)
 );
+CREATE TABLE IF NOT EXISTS command_steps (
+    task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, source_event_id TEXT NOT NULL,
+    step TEXT NOT NULL, PRIMARY KEY(task_ref, work_item_id, source_event_id, step)
+);
 CREATE TABLE IF NOT EXISTS command_cursors (
     repo TEXT NOT NULL, issue INTEGER NOT NULL, comment_id INTEGER NOT NULL,
     PRIMARY KEY(repo, issue)

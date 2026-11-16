@@ -200,8 +200,10 @@ class NewContractTests(unittest.TestCase):
             unknown = message.send(self.path, "a/b", 4, "owner", "discussion", "body", sender=fail)
         self.assertEqual(unknown, {"status": "unknown", "seq": 1, "comment_id": None})
         sent = []
-        retry = message.send(self.path, "a/b", 4, "owner", "discussion", "body",
-            sender=lambda *args: sent.append(args[2]) or 45)
+        with mock.patch("bridge.issue_tree.api", return_value=[]) as listing:
+            retry = message.send(self.path, "a/b", 4, "owner", "discussion", "body",
+                sender=lambda *args: sent.append(args[2]) or 45)
+        listing.assert_called_once()
         self.assertEqual(retry["seq"], 1)
         self.assertEqual(len(sent), 1)
         with journal.connect(self.path) as conn:
@@ -211,6 +213,35 @@ class NewContractTests(unittest.TestCase):
         self.assertNotIn(self.key.read_bytes().decode("latin1"), raw)
         self.assertNotIn("secret-access-token", log.getvalue())
         self.assertNotIn(self.key.read_bytes().decode("latin1"), log.getvalue())
+
+    def test_message_remote_success_before_local_confirmation(self):
+        posted = []
+
+        def killed_after_post(repo, issue, body):
+            posted.append({"id": 45, "body": body})
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            message.send(self.path, "a/b", 4, "owner", "discussion", "body", sender=killed_after_post)
+        with mock.patch("bridge.issue_tree.api", return_value=[posted]) as listing, \
+             mock.patch("bridge.message.gh_send") as sender:
+            result = message.send(self.path, "a/b", 4, "owner", "discussion", "body")
+        listing.assert_called_once()
+        sender.assert_not_called()
+        self.assertEqual(result, {"status": "sent", "seq": 1, "comment_id": "45"})
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT comment_id FROM messages_out").fetchone()[0], "45")
+
+    def test_message_failed_reconciliation_keeps_pending_without_post(self):
+        message.send(self.path, "a/b", 4, "owner", "discussion", "body",
+                     sender=lambda *_: (_ for _ in ()).throw(RuntimeError("offline")))
+        with mock.patch("bridge.issue_tree.api", side_effect=RuntimeError("list failed")), \
+             mock.patch("bridge.message.gh_send") as sender:
+            result = message.send(self.path, "a/b", 4, "owner", "discussion", "body")
+        sender.assert_not_called()
+        self.assertEqual(result, {"status": "unknown", "seq": 1, "comment_id": None})
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT comment_id FROM messages_out").fetchone()[0])
 
     def test_gh_sender_uses_agent_command_and_sanitizes_failure(self):
         with mock.patch.dict(os.environ, {"COCODB_GH": "gh-test"}), \
@@ -289,8 +320,9 @@ class NewContractTests(unittest.TestCase):
         self.assertEqual(failed["status"], "unknown")
         with journal.connect(self.path) as conn:
             self.assertIsNone(conn.execute("SELECT delivered_at FROM held_inputs").fetchone()[0])
-        result = handoff.deliver(self.path, "T", "W", "issue", repo="a/b", issue=8,
-            sender=lambda _, __, body: bodies.append(body) or 99)
+        with mock.patch("bridge.issue_tree.api", return_value=[]):
+            result = handoff.deliver(self.path, "T", "W", "issue", repo="a/b", issue=8,
+                sender=lambda _, __, body: bodies.append(body) or 99)
         self.assertEqual(result["status"], "sent")
         self.assertIn("内容已截断，`sha256=", bodies[0])
         self.assertEqual(handoff.deliver(self.path, "T", "W", "issue", repo="a/b", issue=8,

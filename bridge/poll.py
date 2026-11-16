@@ -1,11 +1,12 @@
 """Deterministic GitHub issue control-command polling."""
+import fcntl
 import json
 from functools import partial
 import os
 from pathlib import Path
 import tempfile
 from datetime import datetime, timezone
-from bridge import handoff, hapi, issue_tree, journal, message
+from bridge import handoff, issue_tree, journal, message
 def targets(path, repo, issue, task=None, work_item=None):
     with journal.connect(path, write=True) as conn:
         rows = [dict(row) for row in conn.execute(
@@ -73,18 +74,35 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
 
 def update_sa_hold(file, thread, held):
     target = Path(file)
-    state = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
-    current = {ref for ref in state.get("held_threads", []) if ref.lower() != thread.lower()}
-    if held:
-        current.add(thread)
-    state["held_threads"] = sorted(current)
-    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".cocodb-hold-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(state, output)
-        os.replace(temporary, target)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    # Keep the lock inode stable across atomic replacements of the data file.
+    with Path(str(target) + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+        current = {ref for ref in state.get("held_threads", []) if ref.lower() != thread.lower()}
+        if held:
+            current.add(thread)
+        state["held_threads"] = sorted(current)
+        fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".cocodb-hold-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(state, output)
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def command_step(path, target, ident, source, step, action):
+    """Resume only an unfinished side effect of a control event."""
+    key = (target, ident, source, step)
+    with journal.connect(path) as conn:
+        if conn.execute("SELECT 1 FROM command_steps WHERE task_ref=? AND work_item_id=? "
+                        "AND source_event_id=? AND step=?", key).fetchone():
+            return None
+    result = action()
+    if result is None or result.get("status") in ("sent", "nothing_to_deliver"):
+        with journal.connect(path, write=True) as conn:
+            conn.execute("INSERT OR IGNORE INTO command_steps VALUES (?,?,?,?)", key)
+    return result
 
 def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                   channel=None, operation_id=None, runner=None):
@@ -121,7 +139,7 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
             else:
                 held = command["action"] == "park"
                 source = f"gh-comment:{comment_id}"
-                applied_items, resumed_items = [], []
+                applied_items, resumed_items, active_items = [], [], []
                 for item in items:
                     target, ident = item["task_ref"], item["work_item_id"]
                     with journal.connect(path, write=True) as conn:
@@ -134,19 +152,12 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                         seq = (row["control_seq"] if row else 0) + 1
                     elif (row and row["source_event_id"] == source
                           and bool(row["held"]) == held):
-                        # This comment's hold already took effect but the run may have
-                        # stopped before the SA hold file / handoff / receipt; redo them
-                        # idempotently without bumping control_seq.
+                        # Resume this event without incrementing its control sequence.
                         resumed_items.append(ident)
                         seq = row["control_seq"]
                     else:
                         continue
-                    if hold_file:
-                        update_sa_hold(hold_file, f"{repo}#{item['issue_number'] or issue}", held)
-                    if not held and channel:
-                        client = hapi.Client() if channel == "hapi" else None
-                        event["handoff"] = handoff.deliver(path, target, ident, channel,
-                            operation_id, repo, item["issue_number"] or issue, client)
+                    active_items.append(item)
                 receipt = None
                 if applied_items or resumed_items:
                     receipt = (f"已执行 `{command['action']}`；控制序号：`{seq}`；"
@@ -162,6 +173,20 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                     status = "duplicate"
                 event.update(status=status, action=command["action"])
                 if status != "duplicate":
+                    handoff_pending = False
+                    for item in active_items:
+                        target, ident = item["task_ref"], item["work_item_id"]
+                        child = item["issue_number"] or issue
+                        if hold_file:
+                            command_step(path, target, ident, source, "sa_hold",
+                                partial(update_sa_hold, hold_file, f"{repo}#{child}", held))
+                        if not held and channel:
+                            delivered = command_step(path, target, ident, source, "handoff",
+                                partial(handoff.deliver, path, target, ident, channel,
+                                        operation_id, repo, child))
+                            if delivered is not None:
+                                event["handoff"] = delivered
+                                handoff_pending |= delivered["status"] not in ("sent", "nothing_to_deliver")
                     event["control_seq"] = seq
                     event["work_items"] = applied_items or resumed_items
                     event["sa_thread"] = thread
@@ -172,9 +197,16 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                             replies = issue_tree.pages(issue_tree.api(
                                 f"repos/{repo}/issues/{child}/comments", paginate=True, runner=runner))
                             project_state(path, repo, child, replies, runner)
-                    event["receipt"] = message.send(path, repo, issue, "control",
-                        "discussion", receipt, sender=partial(message.gh_send, runner=runner))["status"]
+                    if handoff_pending:
+                        event["receipt"] = "unknown"
+                    else:
+                        event["receipt"] = message.send(path, repo, issue, "control",
+                            "discussion", receipt, sender=partial(message.gh_send, runner=runner),
+                            runner=runner)["status"]
         results.append(event)
+        if event.get("receipt") == "unknown":
+            # Do not let later comments supersede this recoverable control event.
+            break
         with journal.connect(path, write=True) as conn:
             conn.execute("INSERT INTO command_cursors VALUES (?,?,?) ON CONFLICT(repo,issue) "
                          "DO UPDATE SET comment_id=excluded.comment_id", (repo, issue, comment_id))
