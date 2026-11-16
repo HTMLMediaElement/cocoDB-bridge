@@ -110,7 +110,7 @@ def gh_send(repo, issue, body, runner=None):
     except (KeyError, TypeError):
         raise RuntimeError("GitHub comment response missing id") from None
 
-def reconcile_comment(path, repo, issue, seq):
+def reconcile_comment(path, repo, issue, seq, runner=None):
     with journal.connect(path) as conn:
         row = conn.execute("SELECT * FROM messages_out WHERE repo=? AND issue=? AND seq=?",
                            (repo, issue, seq)).fetchone()
@@ -118,7 +118,7 @@ def reconcile_comment(path, repo, issue, seq):
         raise ValueError("unknown comment sequence")
     for comment in issue_tree.pages(issue_tree.api(
             f"repos/{repo}/issues/{issue}/comments", paginate=True,
-            failure="GitHub comment list failed")):
+            runner=runner, failure="GitHub comment list failed")):
         body = comment.get("body", "")
         verified = verify(body)
         match = MARKER.fullmatch(body.rstrip())
@@ -131,7 +131,14 @@ def reconcile_comment(path, repo, issue, seq):
             return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
     return {"status": "unknown", "seq": seq, "comment_id": None}
 
-def send(path, repo, issue, role, kind, body, op=None, sender=None):
+def already_sent(path, repo, issue, role, kind, body, op=None):
+    """Return True when an identical body already has a confirmed comment ID."""
+    with journal.connect(path) as conn:
+        return conn.execute("""SELECT 1 FROM messages_out WHERE repo=? AND issue=?
+            AND role=? AND kind=? AND op=? AND body_sha=? AND comment_id IS NOT NULL""",
+            (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
+
+def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("repo must be OWNER/NAME")
     if int(issue) <= 0 or role not in ROLES or kind not in KINDS:
@@ -151,6 +158,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None):
             row = pending if same else None
         else:
             row = None
+        recovering = row is not None
         if row is None:
             seq = conn.execute("SELECT COALESCE(MAX(seq),0)+1 FROM messages_out WHERE repo=? AND issue=?",
                                (repo, issue)).fetchone()[0]
@@ -164,6 +172,15 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None):
         data = dict(row)
     if data["comment_id"]:
         return {"status": "sent", "seq": data["seq"], "comment_id": data["comment_id"]}
+    if recovering:
+        # A previous POST may have succeeded before its ID reached the journal.
+        # Only retry after a successful remote listing found no matching comment.
+        try:
+            reconciled = reconcile_comment(path, repo, issue, data["seq"], runner=runner)
+        except Exception:
+            return {"status": "unknown", "seq": data["seq"], "comment_id": None}
+        if reconciled["status"] == "sent":
+            return reconciled
     signed = sign(body, role, kind, op, data["seq"], int(data["created_at"]), key)
     try:
         comment_id = str((sender or gh_send)(repo, issue, signed))
