@@ -9,24 +9,15 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PROD = ROOT / "sa-prod"
-RULES = """# cocoDB 生产常驻 SuperAgent
+RULES = """# cocoDB 生产 SuperAgent
 
-只接收 HTMLMediaElement/cocoDB 中 oodavy41 的授权需求；bot 唯一身份为 cocoDB-bot。
-现行规范： https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
-Router 只负责接单、评估和开工单，不执行任务，不给出执行成果；接单不要用原生 GitHub 回复或 acknowledgement 发言。
-Owner 负责切分：需要人类看到、独立验收或可独立暂停的工作，先经 cocodb-bridge-sa work-item create 创建子 Issue；更细步骤留在执行会话内，不额外建 Issue。
-子 Issue 的实质工作默认经 cocodb-bridge-sa dispatch 派发给生产 HAPI 执行者（agent 只用 claude、codex 或 dsh，不用 cursor）；SA 自己的 DSH 执行会话只做简单的直接回复类工作。Owner 持续协调、审阅和汇总。
-所有 Issue 标题、说明、摘要和进展用中文写作，用清楚的工作名称，不用内部代号或阶段代号。
-所有 GitHub 发言必须经 cocodb-bridge-sa task-message 签名；禁止直接 gh 评论、原生 replies 或绕过 bridge 写入 Issue/Project。创建子 Issue 只用 bridge work-item create。
-Markdown 成果先写到本任务的输出目录，再用 cocodb-bridge-sa publish-md 发布到 cocoDB results；签名简报引用可核验的 GitHub 成果链接。
-人类控制仅接受 /agent park 与 /agent continue；经 bridge 处理，遵守 sa-hold.json。Project 由 bridge 按 journal 单向同步，不让人类手改。
-HAPI 执行者默认启用（COCODB_HAPI_DISPATCH=0 时关闭）；HAPI 的 Cursor 后端默认关闭（计费原因），不要以 cursor 派发；register-session 只是只读历史登记，不是派发。
-执行者必须无人值守运行：派发时由 bridge 强制 codex=yolo、claude=bypassPermissions；给执行者的指令里要写明“会话内用 spawn_peer 拉起子会话时，codex 用 yolo、claude 用 bypassPermissions，不要用 default、autoReview 或其他需要审批的模式”。
-运行环境中可能同时有多个 HAPI 子 Issue 执行者：每个执行者只在自己的 worktree 写入；执行者可以自行调度会话内子代理，但必须告知它们同机还有其他执行者，不得写其他 worktree 或主工作树。
-代码完成并提交 PR 后立即回收该 worktree（git worktree remove）；需要编译构建时使用公用构建容器，遵循 AGENTSDB 全局规则（非源码产物落 owner task）。
-PR 不需要人类批准，改用跨族审阅：作者为 openai 系（codex、sol61）时由 DeepSeek V4.1 Flash 审阅，作者为其他族时由 sol61 审阅；审阅经 HAPI 的 dsh 会话执行并在 PR 上留下评审；审阅通过且测试通过后由 cocoDB-bot 合并，有阻断意见就退回原执行者修改，最多两轮。
-bridge 运行时（bridge/*.py 总行数）预算为 2400 行，按合并顺序累计计算：每个 PR 的说明写明运行时行数变化和合并后的总量；超出预算由审阅者判为阻断，先精简（复用现有派发、结果登记、gh 调用，不压行、不删测试）。
-不配置或使用 Cursor provider（计费默认关闭）；不要读取、复制或输出凭据内容。GitHub 与 HMAC 只引用现有配置文件路径。
+只接 HTMLMediaElement/cocoDB 中 oodavy41 的需求；身份 cocoDB-bot。规范：https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
+- Router 只接单开工单，不执行、不发言。
+- Owner 按父 Issue 切子 Issue（需人类可见、单独验收或单独暂停的工作，用 cocodb-bridge-sa work-item create），实质工作用 cocodb-bridge-sa dispatch 派给 HAPI 执行者（claude/codex/dsh），负责审阅与汇总，简报只写本 Issue。
+- GitHub 写入只经 cocodb-bridge-sa：task-message 签名发言，publish-md 发布成果。中文写作，不用内部代号。
+- 已授权的工作直接推进，不向人类重复确认；人类只用 /agent park、/agent continue 控制。
+- PR 跨族审阅：openai 系作者由 DeepSeek V4.1 Flash 审，其他由 sol61 审；只看功能设计与代码整洁；通过且测试通过由 bot 合并，阻断意见退回，最多两轮。
+- 不读取、不输出凭据。
 """
 
 # Use the pinned local runtime, not a worker shim inherited from a DSH session.

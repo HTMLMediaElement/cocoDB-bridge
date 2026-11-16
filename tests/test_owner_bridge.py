@@ -45,6 +45,9 @@ class OwnerBridgeTests(unittest.TestCase):
         wrapper = root / 'bin/cocodb-bridge-sa'
         wrapper.write_bytes((Path(__file__).resolve().parents[1] / 'bin/cocodb-bridge-sa').read_bytes())
         wrapper.chmod(0o700)
+        (root / 'deploy').mkdir()
+        (root / 'deploy/worker-notice.md').write_bytes(
+            (Path(__file__).resolve().parents[1] / 'deploy/worker-notice.md').read_bytes())
         bridge = root / 'bin/cocodb-bridge-prod'
         bridge.write_text('#!/usr/bin/env python3\nimport os,json,sys\nprint(json.dumps({"env": dict(os.environ), "args": sys.argv[1:]}))\n')
         bridge.chmod(0o700)
@@ -92,6 +95,30 @@ class OwnerBridgeTests(unittest.TestCase):
                 passed = json.loads(result.stdout)['args']
                 self.assertEqual(passed[-2:], ['--permission-mode', expected])
                 self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
+
+    def test_worker_prompt_budget_and_notice(self):
+        wrapper, env = self.sa_wrapper()
+        remit = self.root / 'remit.md'
+        remit.write_text('目标：修复。' * 10, encoding='utf-8')
+        result = subprocess.run([str(wrapper), 'dispatch', '--agent', 'dsh', '--prompt-file', str(remit)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        passed = json.loads(result.stdout)['args']
+        merged = Path(passed[passed.index('--prompt-file') + 1]).read_text(encoding='utf-8')
+        self.assertTrue(merged.startswith(remit.read_text(encoding='utf-8')))
+        self.assertIn('【执行环境】', merged)
+        remit.write_text('长' * 2501, encoding='utf-8')
+        result = subprocess.run([str(wrapper), 'dispatch', '--agent', 'dsh', '--prompt-file', str(remit)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('执行者指令过长', result.stderr)
+
+    def test_prompt_text_budgets_do_not_grow(self):
+        import re
+        root = Path(__file__).resolve().parents[1]
+        rules = re.search(r'RULES = """(.*?)"""', (root / 'bin/cocodb-sa-prod').read_text(), re.S).group(1)
+        self.assertLessEqual(len(rules.encode()), 1100)  # standing Router/Owner rules
+        self.assertLessEqual(len((root / 'deploy/worker-notice.md').read_text(encoding='utf-8')), 200)
 
     def test_sa_hapi_cursor_backend_refused_unless_enabled(self):
         wrapper, env = self.sa_wrapper()
