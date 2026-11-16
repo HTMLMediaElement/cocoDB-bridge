@@ -315,7 +315,7 @@ def session_activity(client, session_id):
     session = body.get("session", body) if isinstance(body, dict) else None
     if not isinstance(session, dict):
         return None
-    return bool(session.get("thinking")) or bool(session.get("active") and session.get("thinking"))
+    return bool(session.get("thinking"))
 
 
 def stop(path, operation_id, reason, client):
