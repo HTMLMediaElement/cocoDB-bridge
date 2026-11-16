@@ -34,6 +34,20 @@ class FinishSyncTests(unittest.TestCase):
                   'local_id': 'local-1', 'request_fingerprint': 'sha'}
         journal.start_operation(self.path, values)
 
+    def test_work_item_create_passes_project_and_registers_references(self):
+        body = self.path.parent / "brief.txt"
+        body.write_text("brief", encoding="utf-8")
+        with mock.patch("bridge.cli.issue_tree.create_work_item",
+                        return_value={"status": "created", "issue_number": 12}) as create, \
+             mock.patch("bridge.cli.work_item_references", return_value={"owner": "registered"}) as refs:
+            result = self.cli("work-item", "create", "--repo", "a/b", "--parent", "7",
+                              "--key", "plan", "--title", "Plan", "--body-file", str(body),
+                              "--role", "owner", "--project", "VM_dev")
+        self.assertEqual(create.call_args.kwargs, {"project": "VM_dev"})
+        self.assertEqual(create.call_args.args[-2:], ("brief", "owner"))
+        refs.assert_called_once()
+        self.assertEqual(result["hapi_reference"], {"owner": "registered"})
+
     def test_result_records_terminal_state_even_when_sync_fails(self):
         self.operation()
         failed = subprocess.CompletedProcess([], 1, '{"gate":"FAIL"}', '')
