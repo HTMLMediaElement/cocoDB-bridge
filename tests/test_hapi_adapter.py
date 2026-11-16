@@ -45,6 +45,12 @@ class FakeHapi(BaseHTTPRequestHandler):
         state = self.server.state
         if self.path == "/api/auth":
             state["auth"].append(body)
+            if state["mode"] == "auth_down":
+                return self.answer(503, {})
+            if state["mode"] == "auth_timeout":
+                time.sleep(0.2)
+            if state["mode"] == "auth_missing_jwt":
+                return self.answer(200, {})
             return self.answer(200, {"token": JWT})
         if self.path.endswith("/spawn"):
             state["spawns"].append(body)
@@ -74,6 +80,9 @@ class FakeHapi(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.state["gets"].append(self.path)
         state = self.server.state
+        if self.path == "/api/machines":
+            return self.answer(200, {"machines": [
+                {"id": "machine-1", "active": True, "metadata": {"host": "box"}}]})
         if self.path.startswith("/api/sessions/"):
             if state.get("missing_session"):
                 return self.answer(404, {})
@@ -132,7 +141,9 @@ class AdapterTests(unittest.TestCase):
                     "HAPI_PUBLIC_URL": self.base + "/", "HAPI_ACCESS_TOKEN": SECRET,
                     "HAPI_HTTP_TIMEOUT": "0.05", "COCODB_SYNC_ON_FINISH": "0"}
 
-    def cli(self, *args, ok=True):
+    def cli(self, *args, ok=True, alert=False):
+        """alert=True expects exit 3 with the JSON receipt on stdout and a stderr alert."""
+        expected = 3 if alert else None
         if self.server is None:
             stdout, stderr = io.StringIO(), io.StringIO()
             with mock.patch.dict(os.environ, self.env, clear=True), \
@@ -142,12 +153,18 @@ class AdapterTests(unittest.TestCase):
                     code = main(list(map(str, args)))
                 except SystemExit as exc:
                     code = exc.code
-            self.assertEqual(code == 0, ok, stderr.getvalue())
-            return json.loads(stdout.getvalue()) if ok and stdout.getvalue() else stderr.getvalue()
-        result = subprocess.run([str(CLI), *map(str, args)], env=self.env,
-                                text=True, capture_output=True)
-        self.assertEqual(result.returncode == 0, ok, result.stderr)
-        return json.loads(result.stdout) if ok and result.stdout else result.stderr
+            out, err = stdout.getvalue(), stderr.getvalue()
+        else:
+            result = subprocess.run([str(CLI), *map(str, args)], env=self.env,
+                                    text=True, capture_output=True)
+            code, out, err = result.returncode, result.stdout, result.stderr
+        if expected is not None:
+            self.assertEqual(code, expected, err)
+            self.assertIn("派发告警", err)
+            self.last_stderr = err
+            return json.loads(out)
+        self.assertEqual(code == 0, ok, err)
+        return json.loads(out) if ok and out else err
 
     def memory_urlopen(self, request, timeout):
         body = request.data or b""
@@ -166,12 +183,12 @@ class AdapterTests(unittest.TestCase):
             raise HTTPError(request.full_url, response.status, "fake HTTP error", {}, response)
         return response
 
-    def dispatch(self, *extra):
+    def dispatch(self, *extra, alert=False):
         return self.cli("dispatch", "--task", "T", "--work-item", "W",
                         "--machine", "machine-1", "--agent", "claude", "--model", "m1",
                         "--permission-mode", "bypassPermissions", "--dir", str(self.path),
                         "--prompt-file", self.prompt, "--contract-revision", "v3",
-                        "--role", "code", *extra)
+                        "--role", "code", *extra, alert=alert)
 
     def test_success_two_step_binding_url_and_secrets(self):
         op = self.dispatch()
@@ -209,8 +226,9 @@ class AdapterTests(unittest.TestCase):
 
     def test_spawn_business_error_terminal_and_no_repeat(self):
         self.state["mode"] = "spawn_error"
-        op = self.dispatch()
+        op = self.dispatch(alert=True)
         self.assertEqual(op["state"], "spawn_failed")
+        self.assertIn("retry", self.last_stderr)
         self.assertIn("agent unavailable", op["last_error"])
         self.cli("operation", op["operation_id"])
         self.cli("dispatch", "--task", "T", "--work-item", "W", "--machine", "machine-1",
@@ -221,18 +239,20 @@ class AdapterTests(unittest.TestCase):
 
     def test_spawn_timeout_attach_even_if_role_and_model_change(self):
         self.state["mode"] = "spawn_timeout"
-        op = self.dispatch()
+        op = self.dispatch(alert=True)
         self.assertEqual(op["state"], "spawn_unknown")
-        attached = self.dispatch("--role", "review", "--model", "m2")
+        self.assertIn("adopt", self.last_stderr)
+        attached = self.dispatch("--role", "review", "--model", "m2", alert=True)
         self.assertEqual(attached["operation_id"], op["operation_id"])
         self.assertEqual(len(self.state["spawns"]), 1)
-        self.assertEqual(self.cli("reconcile", op["operation_id"])["state"], "spawn_unknown")
+        self.assertEqual(self.cli("reconcile", op["operation_id"], alert=True)["state"],
+                         "spawn_unknown")
 
     def test_delivery_timeout_same_local_id_redelivery(self):
         self.state["mode"] = "delivery_timeout_once"
-        op = self.dispatch()
+        op = self.dispatch(alert=True)
         self.assertEqual(op["state"], "delivery_unknown")
-        self.assertEqual(self.dispatch()["operation_id"], op["operation_id"])
+        self.assertEqual(self.dispatch(alert=True)["operation_id"], op["operation_id"])
         self.assertEqual(len(self.state["spawns"]), 1)
         again = self.cli("redeliver", op["operation_id"], "--prompt-file", self.prompt)
         self.assertEqual(again["state"], "running")
@@ -240,8 +260,9 @@ class AdapterTests(unittest.TestCase):
 
     def test_reconcile_delivery_unknown_is_read_only(self):
         self.state["mode"] = "delivery_timeout_once"
-        op = self.dispatch()
-        self.assertEqual(self.cli("reconcile", op["operation_id"])["state"], "delivery_unknown")
+        op = self.dispatch(alert=True)
+        self.assertEqual(self.cli("reconcile", op["operation_id"], alert=True)["state"],
+                         "delivery_unknown")
         self.assertEqual(len(self.state["messages"]), 1)
 
     def test_missing_permission_mode_rejected_before_spawn(self):
@@ -258,7 +279,8 @@ class AdapterTests(unittest.TestCase):
         other = self.cli("dispatch", "--task", "T2", "--work-item", "W",
             "--machine", "machine-1", "--agent", "claude", "--model", "m1",
             "--permission-mode", "bypassPermissions", "--dir", self.path,
-            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
+            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code",
+            alert=True)
         self.assertEqual(other["state"], "spawn_failed")
         self.state["mode"] = "success"
         retry = self.cli("retry", other["operation_id"], "--agent", "claude", "--model", "m1",
@@ -363,6 +385,172 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.cli("sync-native", op["operation_id"])["native_session_id"],
                          "native-9")
         self.assertEqual(len(self.state["spawns"]), 1)
+
+    def test_spawn_unknown_recovers_by_cancel_then_retry_or_adopt(self):
+        self.state["mode"] = "spawn_timeout"
+        stuck = self.dispatch(alert=True)
+        self.cli("cancel", stuck["operation_id"], "--reason", "HAPI 中未出现会话")
+        self.state["mode"] = "success"
+        retry = self.cli("retry", stuck["operation_id"], "--agent", "claude", "--model", "m1",
+            "--permission-mode", "bypassPermissions", "--dir", self.path,
+            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
+        self.assertEqual((retry["state"], retry["attempt_no"]), ("running", 2))
+        self.assertEqual(len(self.state["spawns"]), 2)
+        # The other branch: the lost spawn did create a session, so adopt it instead.
+        self.state["mode"] = "spawn_timeout"
+        lost = self.cli("dispatch", "--task", "T3", "--work-item", "W", "--machine", "machine-1",
+            "--agent", "claude", "--model", "m1", "--permission-mode", "bypassPermissions",
+            "--dir", self.path, "--prompt-file", self.prompt, "--contract-revision", "v3",
+            "--role", "code", alert=True)
+        self.cli("cancel", lost["operation_id"], "--reason", "HAPI 中已出现会话")
+        adopted = self.cli("adopt", "--hapi-session", "hapi-1", "--task", "T3", "--work-item", "W")
+        self.assertEqual((adopted["state"], adopted["parent_operation_id"]),
+                         ("running", lost["operation_id"]))
+        self.assertEqual(len(self.state["spawns"]), 3)
+
+    def test_auth_failure_is_retryable_spawn_failed_without_spawn(self):
+        self.state["mode"] = "auth_down"
+        op = self.dispatch(alert=True)
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertIn("auth failed before spawn", op["last_error"])
+        self.assertEqual(self.state["spawns"], [])
+        self.state["mode"] = "success"
+        retry = self.cli("retry", op["operation_id"], "--agent", "claude", "--model", "m1",
+            "--permission-mode", "bypassPermissions", "--dir", self.path,
+            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
+        self.assertEqual(retry["state"], "running")
+        self.assertEqual(len(self.state["spawns"]), 1)
+
+    def test_auth_timeout_and_missing_jwt_do_not_spawn(self):
+        for mode, error in (("auth_timeout", "transport failure at /api/auth"),
+                            ("auth_missing_jwt", "auth response missing JWT")):
+            with self.subTest(mode=mode):
+                self.state["mode"] = mode
+                op = self.dispatch("--task", mode, alert=True)
+                self.assertEqual(op["state"], "spawn_failed")
+                self.assertIsNone(op["hapi_session_id"])
+                self.assertIn("auth failed before spawn: " + error, op["last_error"])
+                self.assertIn("确定未 spawn", self.last_stderr)
+                self.assertIn("retry", self.last_stderr)
+                self.assertEqual(self.state["spawns"], [])
+                self.assertEqual(self.state["messages"], [])
+
+    def test_live_operation_attaches_before_authentication(self):
+        op = self.dispatch()
+        auth_count = len(self.state["auth"])
+        self.state["mode"] = "auth_down"
+        attached = self.dispatch("--role", "review", "--model", "m2")
+        self.assertEqual(attached["operation_id"], op["operation_id"])
+        self.assertEqual(len(self.state["auth"]), auth_count)
+        self.assertEqual(len(self.state["spawns"]), 1)
+
+    def test_handover_during_authentication_is_checked_before_spawn(self):
+        from bridge import hapi, journal
+        client = mock.Mock(base=self.base, jwt=None)
+
+        def authenticate():
+            journal.bind(self.journal, "new-owner", "T", "W", "direct", 1)
+            client.jwt = JWT
+
+        client.authenticate.side_effect = authenticate
+        with self.assertRaisesRegex(ValueError, "stale owner_epoch 0 < current 1"):
+            hapi.dispatch(self.journal, "T", "W", "machine-1", "claude", "m1",
+                          "bypassPermissions", str(self.path), self.prompt, "v3", "code", client)
+        op = hapi.operations(self.journal)[0]
+        self.assertEqual(op["owner_epoch"], 0)
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertIsNone(op["hapi_session_id"])
+        client.authenticate.assert_called_once_with()
+        client.post_with_raw.assert_not_called()
+        client.post.assert_not_called()
+
+    def test_spawned_session_epoch_rejection_alert_requires_session_disposition(self):
+        from bridge import hapi, journal
+        client = mock.Mock(base=self.base, jwt=JWT)
+
+        def spawn(*args):
+            journal.bind(self.journal, "new-owner", "T", "W", "direct", 1)
+            return {"type": "success", "sessionId": "hapi-1"}, "{}"
+
+        client.post_with_raw.side_effect = spawn
+        with self.assertRaisesRegex(ValueError, "stale owner_epoch 0 < current 1"):
+            hapi.dispatch(self.journal, "T", "W", "machine-1", "claude", "m1",
+                          "bypassPermissions", str(self.path), self.prompt, "v3", "code", client)
+        op = hapi.operations(self.journal)[0]
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertEqual(op["owner_epoch"], 0)
+        self.assertEqual(op["hapi_session_id"], "hapi-1")
+        self.assertIn("spawned session was not sent a prompt", op["last_error"])
+        self.assertIn("hapi-1", op["alert"])
+        self.assertIn("epoch", op["alert"])
+        self.assertIn("核实并处置", op["alert"])
+        self.assertNotIn("确定未 spawn", op["alert"])
+        self.assertNotIn("retry", op["alert"])
+        with journal.connect(self.journal) as conn:
+            self.assertEqual([row[0] for row in conn.execute("SELECT session_id FROM bindings")],
+                             ["new-owner"])
+        client.post_with_raw.assert_called_once()
+        client.post.assert_not_called()
+        client.patch.assert_not_called()
+
+    def test_relative_directory_rejected_before_journal_or_spawn(self):
+        err = self.cli("dispatch", "--task", "T", "--work-item", "W", "--machine", "m",
+                       "--agent", "claude", "--model", "m1", "--permission-mode", "default",
+                       "--dir", "relative/work", "--prompt-file", self.prompt,
+                       "--contract-revision", "v3", "--role", "code", ok=False)
+        self.assertIn("absolute", err)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.state["spawns"], [])
+
+    def test_operations_lists_live_states_and_alerts(self):
+        self.state["mode"] = "spawn_error"
+        failed = self.dispatch(alert=True)
+        self.state["mode"] = "success"
+        running = self.cli("dispatch", "--task", "T2", "--work-item", "W",
+            "--machine", "machine-1", "--agent", "claude", "--model", "m1",
+            "--permission-mode", "bypassPermissions", "--dir", self.path,
+            "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
+        listed = self.cli("operations")
+        self.assertEqual([op["operation_id"] for op in listed],
+                         [failed["operation_id"], running["operation_id"]])
+        self.assertIn("spawn_failed", listed[0]["alert"])
+        self.assertIsNone(listed[1]["alert"])
+        self.assertEqual([op["operation_id"] for op in self.cli("operations", "--live")],
+                         [running["operation_id"]])
+        self.assertEqual([op["task_ref"] for op in self.cli("operations", "--task", "T")], ["T"])
+        self.assertNotIn(SECRET, json.dumps(listed))
+
+    def test_operations_and_machines_leave_journal_unchanged(self):
+        self.dispatch()
+
+        def snapshot():
+            with sqlite3.connect(self.journal) as conn:
+                return tuple(conn.iterdump())
+
+        before = snapshot()
+        before_bytes = self.journal.read_bytes()
+        for args in (("operations",), ("operations", "--live"),
+                     ("operations", "--task", "T"), ("machines",)):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(self.journal.read_bytes(), before_bytes)
+        self.assertIn("/api/machines", self.state["gets"])
+        self.assertEqual(len(self.state["spawns"]), 1)
+        self.assertEqual(len(self.state["messages"]), 1)
+
+    def test_machines_is_read_only(self):
+        from bridge import hapi
+        client = mock.Mock()
+        client.get.return_value = {"machines": [
+            {"id": "m-1", "active": True, "metadata": {"host": "box", "displayName": "Box"}},
+            {"bad": 1}]}
+        self.assertEqual(hapi.machines(client), [
+            {"id": "m-1", "active": True, "host": "box", "displayName": "Box"}])
+        client.get.assert_called_once_with("/api/machines")
+        client.post.assert_not_called()
+        client.post_with_raw.assert_not_called()
 
 
 if __name__ == "__main__":

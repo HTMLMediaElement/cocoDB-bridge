@@ -90,6 +90,10 @@ def parser():
     connection_args(reconcile)
     show = commands.add_parser("operation")
     show.add_argument("operation_id")
+    listing = commands.add_parser("operations", help="list dispatch operations and alerts")
+    listing.add_argument("--task")
+    listing.add_argument("--live", action="store_true")
+    connection_args(commands.add_parser("machines", help="list HAPI machine IDs (read-only)"))
     redeliver = commands.add_parser("redeliver", help="retry a timed-out delivery with its localId")
     redeliver.add_argument("operation_id")
     redeliver.add_argument("--prompt-file", required=True)
@@ -261,6 +265,11 @@ def main(argv=None):
             print(json.dumps(poll.sweep(path), ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
+        elif args.command == "operations":
+            print(json.dumps(hapi.operations(path, args.task, args.live), ensure_ascii=False))
+        elif args.command == "machines":
+            print(json.dumps(hapi.machines(hapi.Client(args.hapi_url, args.access_token)),
+                             ensure_ascii=False))
         elif args.command == "result":
             summary = (Path(args.summary_file).read_text(encoding="utf-8")
                        if args.summary_file else None)
@@ -345,6 +354,11 @@ def main(argv=None):
                     and result["state"] in ("running", "delivering")):
                 result["hapi_reference"] = autoreg.worker_operation(path, result, client)
             print(json.dumps(result, ensure_ascii=False))
+            warning = hapi.alert(result)
+            if warning:
+                # Keep stdout as the JSON receipt; make failure visible to callers.
+                print("cocodb-bridge: " + warning, file=sys.stderr)
+                return 3
         return 0
     except Exception as exc:
         print(f"cocodb-bridge: {exc}", file=sys.stderr)
