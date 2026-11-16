@@ -3,7 +3,9 @@ import json
 from functools import partial
 import os
 from pathlib import Path
+import re
 import tempfile
+import time
 from datetime import datetime, timezone
 from bridge import handoff, hapi, issue_tree, journal, message
 def targets(path, repo, issue, task=None, work_item=None):
@@ -20,7 +22,7 @@ def targets(path, repo, issue, task=None, work_item=None):
     return rows or ([{"task_ref": task, "work_item_id": work_item, "issue_number": issue}]
                     if task and work_item else [])
 
-def project_state(path, repo, issue, comments, runner=None, rows=None):
+def project_state(path, repo, issue, comments, runner=None, rows=None, cache=None):
     rows = targets(path, repo, issue) if rows is None else rows
     with journal.connect(path, write=True) as conn:
         held = any((conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
@@ -42,7 +44,8 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
             conn.execute("DELETE FROM stale_issues WHERE repo=? AND issue=?", (repo, issue))
         stale = None
     try:
-        issue_data = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner)
+        issue_data = (cache.issue_state(repo, issue) if cache
+                      else issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner))
     except Exception:
         issue_data = {}
     if not isinstance(issue_data, dict):
@@ -69,7 +72,7 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
                              (repo, issue, latest_id))
     status = "Paused" if held or overdue else "In Progress"
     return issue_tree.configured_project(path, repo, issue, status=status,
-        waiting_on=waiting, runner=runner)
+        waiting_on=waiting, runner=runner, cache=cache)
 
 def update_sa_hold(file, thread, held):
     target = Path(file)
@@ -87,7 +90,7 @@ def update_sa_hold(file, thread, held):
         Path(temporary).unlink(missing_ok=True)
 
 def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
-                  channel=None, operation_id=None, runner=None):
+                  channel=None, operation_id=None, runner=None, cache=None):
     issue_tree.task_ref(repo, issue)
     if channel == "hapi" and not operation_id:
         raise ValueError("hapi handoff requires --operation-id")
@@ -142,13 +145,14 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                     event["control_seq"] = seq
                     event["work_items"] = applied_items
                     event["sa_thread"] = thread
-                    event["project"] = project_state(path, repo, issue, comments, runner, items)
+                    event["project"] = project_state(path, repo, issue, comments, runner,
+                                                     items, cache)
                     for item in items:
                         child = item["issue_number"]
                         if child and child != issue:
                             replies = issue_tree.pages(issue_tree.api(
                                 f"repos/{repo}/issues/{child}/comments", paginate=True, runner=runner))
-                            project_state(path, repo, child, replies, runner)
+                            project_state(path, repo, child, replies, runner, cache=cache)
                     receipt = (f"已执行 `{command['action']}`；控制序号：`{seq}`；"
                                f"来源评论：`{comment_id}`；任务线程：`{thread}`")
                     if held:
@@ -159,7 +163,7 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
         with journal.connect(path, write=True) as conn:
             conn.execute("INSERT INTO command_cursors VALUES (?,?,?) ON CONFLICT(repo,issue) "
                          "DO UPDATE SET comment_id=excluded.comment_id", (repo, issue, comment_id))
-    project_state(path, repo, issue, comments, runner, items)
+    project_state(path, repo, issue, comments, runner, items, cache)
     with journal.connect(path, write=True) as conn:
         pending = [(row["repo"], row["issue"]) for row in conn.execute(
             "SELECT repo,issue FROM project_pending WHERE repo!=? OR issue!=?", (repo, issue))]
@@ -167,30 +171,200 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
         try:
             other_comments = issue_tree.pages(issue_tree.api(
                 f"repos/{other_repo}/issues/{other_issue}/comments", paginate=True, runner=runner))
-            project_state(path, other_repo, other_issue, other_comments, runner)
+            project_state(path, other_repo, other_issue, other_comments, runner, cache=cache)
         except Exception:
             continue
     return results
 
-def sweep(path, runner=None):
-    with journal.connect(path, write=True) as conn:
-        rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
-        pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
-    refs = {(row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
-            for row in rows}
-    refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
-    refs.update((row["repo"], row["issue"]) for row in pending)
-    output = []
-    for repo, issue in sorted(refs):
+def branch_name(row):
+    """执行会话的默认分支名：与 task_ref 的仓库名和工作项一致。"""
+    return (row["task_ref"].rsplit("/", 1)[-1].replace("#", "-") + "-" +
+            re.sub(r"[^a-z0-9]+", "-", row["work_item_id"]).strip("-"))
+
+
+def auto_result(path, task_ref, work_item_id, branches, sessions, runner=None):
+    """结果未登记时按分支 PR 或会话结束补登，避免操作一直停在投递中。"""
+    with journal.connect(path) as conn:
+        ops = [dict(row) for row in conn.execute(
+            "SELECT * FROM operations WHERE task_ref=? AND work_item_id=? AND state IN "
+            "('delivering','delivery_unknown','running') ORDER BY attempt_no DESC",
+            (task_ref, work_item_id))]
+    repo, prefix = task_ref.rsplit("#", 1)[0], task_ref.rsplit("#", 1)[0].split("/")[0]
+    registered = {}
+    for op in ops:
+        evidence = None
+        for name in branches:
+            found = issue_tree.api(f"repos/{repo}/pulls?head={prefix}:{name}&state=all",
+                                   runner=runner)
+            match = [pr for pr in found if isinstance(found, list)] if isinstance(found, list) else []
+            if match:
+                evidence = f"分支 {name} 已有 PR #{match[0]['number']}"
+                break
+        outcome = "result_received"
+        if evidence is None:
+            session = sessions.get(op["hapi_session_id"])
+            if op["hapi_session_id"] in sessions and session.get("thinking") is False:
+                # 会话结束只证明没有更多写入，不等于成果通过：按“缺结果”登记。
+                evidence, outcome = "执行会话已结束但未登记结果", "finished_no_report"
+        if evidence is None:
+            continue
+        registered[op["operation_id"]] = "已自动登记结果：" + evidence
+        journal.finish_operation(path, op["operation_id"], outcome=outcome,
+                                 summary="全局扫描自动登记：" + evidence,
+                                 evidence_refs=[evidence])
+    return registered
+
+
+def audit_unsigned(path, repo, issue, comments):
+    """统计本 bot 在该 Issue 下未签名的发言，标出后返回，不修改评论。"""
+    login = os.environ.get("COCODB_BOT", "cocoDB-bot")
+    unsigned = []
+    for item in comments:
+        author = item.get("user") or {}
+        if author.get("login") != login or author.get("type") != "Bot":
+            continue
+        if not message.verify(item.get("body") or "")["valid"]:
+            unsigned.append({"comment_id": int(item["id"]), "url": item.get("html_url")})
+    if unsigned:
+        with journal.connect(path, write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO unsigned_comments VALUES (?,?,?,?)",
+                         (repo, issue, json.dumps(unsigned), time.time()))
+    return unsigned
+
+
+USAGE_LIMIT = re.compile(r"(?:usage limit|rate limit|resets? at|恢复时间)[^\n]{0,120}?"
+                         r"(\d{4}-\d{2}-\d{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:Z|[+-][0-9:]{5})?)",
+                         re.IGNORECASE)
+
+
+def next_reset(text):
+    """从会话消息里解析 usage limit 的恢复时间；解析不到返回 None。"""
+    match = USAGE_LIMIT.search(text or "")
+    if not match:
+        return None
+    try:
+        when = datetime.fromisoformat(match[1].replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def wake_usage_limited(path, cache, client, now=None):
+    """恢复时间已过的会话发一次“继续”；同一会话只唤醒一次。"""
+    now = now or datetime.now(timezone.utc)
+    woken = []
+    for session_id, session in cache.sessions().items():
+        if session.get("thinking") or not session.get("active"):
+            continue
+        with journal.connect(path) as conn:
+            done = conn.execute("SELECT 1 FROM usage_wakes WHERE session_id=?",
+                                (session_id,)).fetchone()
+        if done:
+            continue
         try:
-            state = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner)
-            if isinstance(state, dict) and state.get("state") == "closed":
-                with journal.connect(path, write=True) as conn:
-                    conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
-                output.append({"repo": repo, "issue": issue, "status": "closed"})
-                continue
-            output.append({"repo": repo, "issue": issue,
-                           "events": poll_commands(path, repo, issue, runner=runner)})
+            body = client.get(hapi.session_path(session_id) + "/messages")
+        except Exception:
+            continue
+        resume = None
+        for item in body.get("messages", []) if isinstance(body, dict) else []:
+            content = item.get("content") or {}
+            data = content.get("content") if isinstance(content, dict) else {}
+            text = data.get("text") if isinstance(data, dict) else None
+            resume = next_reset(text) or resume
+        if resume is None or resume > now:
+            continue
+        try:
+            client.post(hapi.session_path(session_id) + "/messages",
+                        {"text": "继续", "localId": "cocodb-wake-" + session_id})
+        except Exception:
+            continue
+        with journal.connect(path, write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO usage_wakes VALUES (?,?)",
+                         (session_id, time.time()))
+        woken.append(session_id)
+    return woken
+
+
+def scan_mark(path, completed, cursor, calls):
+    with journal.connect(path, write=True) as conn:
+        conn.execute("INSERT OR REPLACE INTO scan_state VALUES (1,?,?,?,?)",
+                     (int(completed), cursor, calls, time.time()))
+
+
+def sweep(path, runner=None, budget=None):
+    """一次扫描复用 Project 条目与字段；仅为可能变化的工作项付出额外调用。
+
+    超过预算时返回 checkpoint，下一轮从游标继续，不丢失进度。
+    """
+    budget = float(budget or os.environ.get("COCODB_SWEEP_BUDGET", "240"))
+    started, cache = time.monotonic(), issue_tree.ProjectCache(path, runner)
+    with journal.connect(path, write=True) as conn:
+        rows = conn.execute("SELECT task_ref,work_item_id,issue_number FROM work_items "
+                            "WHERE issue_number IS NOT NULL").fetchall()
+        pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
+        cursors = {(row["repo"], row["issue"]): row["comment_id"] for row in
+                   conn.execute("SELECT repo,issue,comment_id FROM command_cursors")}
+        live = {(row["task_ref"], row["work_item_id"]) for row in conn.execute(
+            "SELECT task_ref,work_item_id FROM operations WHERE state IN "
+            "('intent','spawning','spawn_unknown','delivering','delivery_unknown','running')")}
+        mark = conn.execute("SELECT completed,cursor FROM scan_state WHERE id=1").fetchone()
+    # 每个 Issue 只访问一次：父 Issue 与子 Issue 共同去重，已处理完的跳过。
+    refs = {(row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1])):
+            (row["task_ref"], "parent") for row in rows}
+    refs.update({(row["task_ref"].rsplit("#", 1)[0], row["issue_number"]):
+                 (row["task_ref"], row["work_item_id"]) for row in rows})
+    refs.update({(row["repo"], row["issue"]): (None, None) for row in pending})
+    output, touched = [], set()
+
+    def cursor_done(repo, issue):
+        """处理到最新评论且没有活跃操作时，这一轮不必再拉评论。"""
+        return bool(cursors.get((repo, issue))) and not [
+            slot for slot in live if slot[0].rsplit("#", 1)[0] == repo]
+
+    def visit(repo, issue):
+        key = (repo, issue)
+        if key in touched:
+            return {"status": "deduplicated"}
+        touched.add(key)
+        if cache.issue_state(repo, issue).get("state") == "closed":
+            with journal.connect(path, write=True) as conn:
+                conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
+            return {"status": "closed"}
+        slot, kind = refs[key]
+        if kind != "parent" and cursor_done(repo, issue) and slot not in live:
+            return {"status": "unchanged"}
+        events = poll_commands(path, repo, issue, runner=runner, cache=cache)
+        unsigned = audit_unsigned(path, repo, issue, issue_tree.pages(issue_tree.api(
+            f"repos/{repo}/issues/{issue}/comments", paginate=True, runner=runner) or []))
+        return {"events": events, **({"unsigned": len(unsigned)} if unsigned else {})}
+
+    queue = sorted(refs)
+    start = int(mark["cursor"] or 0) if mark and not mark["completed"] else 0
+    calls = 0
+    for index, (repo, issue) in enumerate(queue[start:], start):
+        if time.monotonic() - started > budget:
+            scan_mark(path, False, index, calls)
+            return output
+        calls += 1
+        try:
+            output.append({"repo": repo, "issue": issue, **visit(repo, issue)})
         except Exception as exc:
             output.append({"repo": repo, "issue": issue, "error": str(exc)})
+    for row in rows:
+        slot = (row["task_ref"], row["work_item_id"])
+        try:
+            registered = auto_result(path, slot[0], slot[1], [branch_name(row)],
+                                     cache.sessions(), runner=runner)
+            if registered:
+                output.append({"task_ref": slot[0], "work_item_id": slot[1],
+                               "registered": registered})
+        except Exception as exc:
+            output.append({"task_ref": slot[0], "work_item_id": slot[1], "error": str(exc)})
+    try:
+        woken = wake_usage_limited(path, cache, hapi.Client())
+        if woken:
+            output.append({"woken": woken})
+    except (ValueError, hapi.HapiError):
+        pass  # 未配置 HAPI 时唤醒不适用，不影响扫描结果
+    scan_mark(path, True, 0, calls)
     return output

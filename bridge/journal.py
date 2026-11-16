@@ -59,6 +59,17 @@ CREATE TABLE IF NOT EXISTS work_items (
     created_at REAL NOT NULL, evidence_refs TEXT,
     PRIMARY KEY(task_ref, logical_key)
 );
+CREATE TABLE IF NOT EXISTS scan_state (
+    id INTEGER PRIMARY KEY, completed INTEGER NOT NULL, cursor INTEGER NOT NULL,
+    calls INTEGER NOT NULL, at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_wakes (
+    session_id TEXT PRIMARY KEY, woken_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unsigned_comments (
+    repo TEXT NOT NULL, issue INTEGER NOT NULL, findings TEXT NOT NULL,
+    audited_at REAL NOT NULL, PRIMARY KEY(repo, issue)
+);
 CREATE TABLE IF NOT EXISTS project_fields (
     org TEXT NOT NULL, project INTEGER NOT NULL, field_name TEXT NOT NULL,
     field_id TEXT NOT NULL, PRIMARY KEY(org, project, field_name)
@@ -75,7 +86,7 @@ CREATE TABLE IF NOT EXISTS operations (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
     WHERE state IN ('intent','spawning','spawn_unknown','delivering',
-                    'delivery_unknown','running');
+                    'delivery_unknown','running','cancel_requested','cancel_unknown');
 """
 
 def journal_path():
@@ -104,6 +115,11 @@ def connect(path, write=False, writable=False):
             for name, kind in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        # 旧库的唯一索引不含取消中的状态，需重建才会生效。
+        index = conn.execute("SELECT sql FROM sqlite_master WHERE name='one_live_operation'").fetchone()
+        if index and "cancel_requested" not in (index[0] or ""):
+            conn.execute("DROP INDEX IF EXISTS one_live_operation")
+            conn.executescript(SCHEMA[SCHEMA.index("CREATE UNIQUE INDEX"):])
     else:
         mode = "rw" if writable else "ro"
         conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5)
@@ -178,6 +194,8 @@ def record_input(conn, binding, event, prompt, control_seq):
 
 LIVE_STATES = ("intent", "spawning", "spawn_unknown", "delivering",
                "delivery_unknown", "running")
+# 取消是两阶段：请求后仍占用名额，确认原执行停止才算终态。
+CANCEL_STATES = ("cancel_requested", "cancel_unknown")
 RESULT_STATES = {"interrupted": "cancelled", "error": "failed",
                  "finished_no_report": "completed", "result_received": "completed"}
 TERMINAL_STATES = ("completed", "failed", "cancelled", "spawn_failed", "delivery_failed")
@@ -192,7 +210,7 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
             if outcome and row["outcome"] == outcome:
                 return dict(row)
             raise ValueError("operation already terminal")
-        if row["state"] not in LIVE_STATES:
+        if row["state"] not in LIVE_STATES + CANCEL_STATES:
             raise ValueError("operation is not live")
         if outcome is None and not reason:
             raise ValueError("cancel reason is required")
@@ -233,13 +251,17 @@ def start_operation(path, values, parent_operation_id=None, adopt=False):
     with transaction(path) as conn:
         row = conn.execute("SELECT * FROM operations WHERE slot_id=? AND state IN "
                            "('intent','spawning','spawn_unknown','delivering',"
-                           "'delivery_unknown','running')", (values["slot_id"],)).fetchone()
+                           "'delivery_unknown','running','cancel_requested',"
+                           "'cancel_unknown')", (values["slot_id"],)).fetchone()
         if row:
             if parent_operation_id or adopt:
                 raise ValueError("slot already has a live operation")
             return dict(row), False
         previous = conn.execute("SELECT * FROM operations WHERE slot_id=? "
                                 "ORDER BY attempt_no DESC LIMIT 1", (values["slot_id"],)).fetchone()
+        if row is None and previous and previous["state"] in CANCEL_STATES:
+            # 取消未确认的 attempt 仍占名额：不得以新 attempt 顶替。
+            raise ValueError("previous attempt cancel is unconfirmed")
         if parent_operation_id:
             if not previous or previous["operation_id"] != parent_operation_id:
                 raise ValueError("retry requires the latest terminal operation")

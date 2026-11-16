@@ -52,7 +52,7 @@ class NewContractTests(unittest.TestCase):
                           "--summary-file", summary, "--evidence-ref", "e1")
         self.assertEqual(result["state"], "completed")
         body_file = self.root / "comment.txt"
-        body_file.write_text("hello", encoding="utf-8")
+        body_file.write_text("成果简报：已完成", encoding="utf-8")
         posted = []
         with mock.patch("bridge.message.gh_send", side_effect=lambda *args: posted.append(args[2]) or 41):
             sent = self.cli("task-message", "--repo", "a/b", "--issue", 9,

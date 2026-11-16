@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from bridge import journal
+from bridge import checks, journal
 
 class HapiError(Exception):
     def __init__(self, message, unknown=False):
@@ -167,7 +167,11 @@ def register_session(path, tag, role, name, summary_file, directory, client):
 
 def session_name(task_ref, work_item_id, override=None):
     if override is not None:
-        return required(override, "session-name")[:255]
+        reason = checks.check_text(required(override, "session-name"), checks.SHORT_LIMIT,
+                                   chinese=False)
+        if reason:
+            raise ValueError(f"会话名称未通过校验：{reason}")
+        return override[:255]
     task = re.fullmatch(r"[^/]+/([^/#]+)#(\d+)", task_ref)
     short_task = f"{task[1]}#{task[2]}" if task else task_ref
     item = re.fullmatch(r"issue:(\d+)", work_item_id)
@@ -299,6 +303,49 @@ def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
         journal.update_operation(path, operation_id, last_error="adopted=1; " + warning)
         return {**record_warning(path, operation_id, name_error), "warning": warning}
     return record_warning(path, operation_id, name_error)
+
+def session_activity(client, session_id):
+    """查询会话是否仍在运行；返回 True/False，查询失败返回 None（未知）。"""
+    try:
+        body = client.get(session_path(session_id))
+    except HapiError:
+        return None
+    session = body.get("session", body) if isinstance(body, dict) else None
+    if not isinstance(session, dict):
+        return None
+    return bool(session.get("thinking")) or bool(session.get("active") and session.get("thinking"))
+
+
+def stop(path, operation_id, reason, client):
+    """两阶段取消：先请求停止并观察状态，确认停止后才释放名额。
+
+    archive 只是生命周期动作，不作为停止证明；查询不到状态时保持 cancel_unknown 占用。
+    """
+    required(reason, "cancel reason")
+    op = journal.operation(path, operation_id)
+    if op["state"] in journal.TERMINAL_STATES:
+        raise ValueError("operation already terminal")
+    journal.update_operation(path, operation_id, "cancel_requested", last_error=reason)
+    if not op["hapi_session_id"]:
+        # 从未建立会话，没有写入者，可直接确认。
+        return {**journal.finish_operation(path, operation_id, reason=reason),
+                "cancel": "confirmed"}
+    try:
+        client.post(session_path(op["hapi_session_id"]) + "/abort", {})
+    except HapiError:
+        pass
+    if session_activity(client, op["hapi_session_id"]) is not False:
+        # 未知或仍在运行都不能算停止：保持占用，等下一轮对账确认。
+        journal.update_operation(path, operation_id, "cancel_unknown",
+                                 last_error=reason + "；未确认会话已停止")
+        return {**journal.operation(path, operation_id), "cancel": "unknown"}
+    try:
+        client.post(session_path(op["hapi_session_id"]) + "/archive", {})
+    except HapiError:
+        pass
+    return {**journal.finish_operation(path, operation_id, reason=reason),
+            "cancel": "confirmed"}
+
 
 def reconcile(path, operation_id, client):
     op = journal.operation(path, operation_id)

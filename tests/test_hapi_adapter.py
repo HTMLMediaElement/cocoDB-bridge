@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import unittest
 
+from bridge import journal
 from bridge.cli import main
 
 
@@ -128,9 +129,19 @@ class AdapterTests(unittest.TestCase):
             self.addCleanup(self.server.server_close)
             self.addCleanup(self.server.shutdown)
             self.base = "http://127.0.0.1:" + str(self.server.server_port)
+        self.registry = self.path / "agent-roles.json"
+        self.registry.write_text(json.dumps({"version": 2, "models": {
+            "m1": {"backend": "claude", "model": "claude-m1"},
+            "m2": {"backend": "claude", "model": "claude-m2"}}}), encoding="utf-8")
         self.env = {**os.environ, "COCODB_JOURNAL": str(self.journal),
                     "HAPI_PUBLIC_URL": self.base + "/", "HAPI_ACCESS_TOKEN": SECRET,
-                    "HAPI_HTTP_TIMEOUT": "0.05", "COCODB_SYNC_ON_FINISH": "0"}
+                    "HAPI_HTTP_TIMEOUT": "0.05", "COCODB_SYNC_ON_FINISH": "0",
+                    "COCODB_AGENT_ROLES": str(self.registry)}
+        with journal.connect(self.journal, write=True) as conn:
+            for task, item in (("OWNER/NAME#7", "issue:12"), ("OWNER/T2#1", "issue:5")):
+                conn.execute("INSERT INTO work_items (task_ref,work_item_id,logical_key,"
+                             "issue_number,title,created_at) VALUES (?,?,?,?,?,?)",
+                             (task, item, item, 0, item, 1))
 
     def cli(self, *args, ok=True):
         if self.server is None:
@@ -167,7 +178,7 @@ class AdapterTests(unittest.TestCase):
         return response
 
     def dispatch(self, *extra):
-        return self.cli("dispatch", "--task", "T", "--work-item", "W",
+        return self.cli("dispatch", "--task", "OWNER/NAME#7", "--work-item", "issue:12",
                         "--machine", "machine-1", "--agent", "claude", "--model", "m1",
                         "--permission-mode", "bypassPermissions", "--dir", str(self.path),
                         "--prompt-file", self.prompt, "--contract-revision", "v3",
@@ -182,7 +193,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.state["messages"][0],
                          {"text": "answer OK", "localId": op["local_id"]})
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
-        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "[T] W"})])
+        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "[NAME#7] #12"})])
         self.assertNotIn(SECRET, self.journal.read_bytes().decode("latin1"))
         self.assertNotIn(JWT, self.journal.read_bytes().decode("latin1"))
         with sqlite3.connect(self.journal) as conn:
@@ -193,19 +204,19 @@ class AdapterTests(unittest.TestCase):
 
     def test_session_name_override_and_conflict_once(self):
         self.state["patch_status"] = 409
-        op = self.dispatch("--session-name", "custom " + "x" * 300)
+        op = self.dispatch("--session-name", "自定义名称" + "x" * 240)
         self.assertEqual(op["state"], "running")
         self.assertEqual(self.state["patches"], [
-            ("/api/sessions/hapi-1", {"name": ("custom " + "x" * 300)[:255]})])
+            ("/api/sessions/hapi-1", {"name": "自定义名称" + "x" * 240})])
         self.assertIn("HTTP 409", op["last_error"])
         self.assertEqual(len(self.state["messages"]), 1)
 
     def test_session_name_transport_failure_does_not_block_dispatch(self):
         self.state["patch_status"] = 503
-        op = self.dispatch("--task", "OWNER/NAME#7", "--work-item", "issue:12")
+        op = self.dispatch("--session-name", "自定义名称")
         self.assertEqual(op["state"], "running")
         self.assertIn("session_name: HTTP 503", op["last_error"])
-        self.assertEqual(self.state["patches"][0][1], {"name": "[NAME#7] #12"})
+        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "自定义名称"})])
 
     def test_spawn_business_error_terminal_and_no_repeat(self):
         self.state["mode"] = "spawn_error"
@@ -213,7 +224,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(op["state"], "spawn_failed")
         self.assertIn("agent unavailable", op["last_error"])
         self.cli("operation", op["operation_id"])
-        self.cli("dispatch", "--task", "T", "--work-item", "W", "--machine", "machine-1",
+        self.cli("dispatch", "--task", "OWNER/NAME#7", "--work-item", "issue:12", "--machine", "machine-1",
                  "--agent", "claude", "--model", "m1", "--permission-mode", "bypassPermissions",
                  "--dir", self.path, "--prompt-file", self.prompt, "--contract-revision", "v3",
                  "--role", "code", ok=False)
@@ -245,7 +256,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(len(self.state["messages"]), 1)
 
     def test_missing_permission_mode_rejected_before_spawn(self):
-        self.cli("dispatch", "--task", "T", "--work-item", "W", "--machine", "m",
+        self.cli("dispatch", "--task", "OWNER/NONE#9", "--work-item", "W", "--machine", "m",
                  "--agent", "claude", "--model", "m1", "--dir", self.path,
                  "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code",
                  ok=False)
@@ -255,7 +266,7 @@ class AdapterTests(unittest.TestCase):
         running = self.dispatch()
         self.cli("retry", running["operation_id"], ok=False)
         self.state["mode"] = "spawn_error"
-        other = self.cli("dispatch", "--task", "T2", "--work-item", "W",
+        other = self.cli("dispatch", "--task", "OWNER/T2#1", "--work-item", "issue:5",
             "--machine", "machine-1", "--agent", "claude", "--model", "m1",
             "--permission-mode", "bypassPermissions", "--dir", self.path,
             "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
@@ -269,8 +280,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(retry["state"], "running")
 
     def adopt(self, *extra, ok=True):
-        return self.cli("adopt", "--hapi-session", "hapi-1", "--task", "T",
-                        "--work-item", "W", *extra, ok=ok)
+        return self.cli("adopt", "--hapi-session", "hapi-1", "--task", "OWNER/T2#1",
+                        "--work-item", "issue:5", *extra, ok=ok)
 
     def test_adopt_binds_native_without_spawn_message_or_history(self):
         self.state["native"] = "native-direct"
@@ -279,7 +290,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(op["machine_id"], "machine-direct")
         self.assertEqual(op["native_session_id"], "native-direct")
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
-        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "[T] W"})])
+        self.assertEqual(self.state["patches"], [("/api/sessions/hapi-1", {"name": "[T2#1] #5"})])
         self.assertIn("adopted=1", op["last_error"])
         self.assertIsNone(op["local_id"])
         self.assertEqual(self.state["spawns"], [])
@@ -323,7 +334,8 @@ class AdapterTests(unittest.TestCase):
     def test_adopt_missing_session_does_not_create_operation(self):
         self.state["missing_session"] = True
         self.adopt(ok=False)
-        self.assertFalse(self.journal.exists())
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 0)
         self.assertEqual(self.state["spawns"], [])
         self.assertEqual(self.state["messages"], [])
 

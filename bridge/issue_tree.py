@@ -152,6 +152,74 @@ def project_items(org, project, runner=None):
     owner = [str(project), "--owner", org]
     return gh(["project", "item-list", *owner, "--format", "json", "--limit", "1000"],
               runner=runner)["items"]
+class ProjectCache:
+    """一次扫描内的 Project 与 Issue 只读缓存：条目列表、字段与视图只取一次。"""
+
+    def __init__(self, path, runner=None):
+        self.path, self.runner = path, runner
+        self.org = os.environ.get("COCODB_PROJECT_ORG")
+        self.project = os.environ.get("COCODB_PROJECT_NUMBER")
+        self._items = self._view = self._sessions = None
+        self._ids, self._definitions, self._loaded = {}, None, False
+        self._states = {}
+
+    def items(self):
+        if self._items is None:
+            self._items = (project_items(self.org, int(self.project), self.runner)
+                           if self.org and self.project else [])
+        return self._items
+
+    def item(self, repo, issue):
+        return next((entry for entry in self.items()
+                     if entry.get("content", {}).get("number") == issue
+                     and entry.get("content", {}).get("repository") == repo), None)
+
+    def fields(self, names):
+        """同一次扫描内字段定义与 Status 选项不变，取到一次就复用。"""
+        wanted = {"Status"} | set(names)
+        if not self._loaded or wanted - set(self._ids):
+            self._ids, self._definitions = _project_fields(
+                self.path, self.org, int(self.project), wanted, self.runner)
+            self._loaded = True
+        return self._ids, self._definitions
+
+    def view(self):
+        if self._view is None:
+            self._view = gh(["project", "view", str(self.project), "--owner", self.org,
+                             "--format", "json"], runner=self.runner)
+        return self._view
+
+    def issue_state(self, repo, issue):
+        key = (repo, issue)
+        if key not in self._states:
+            state = api(f"repos/{repo}/issues/{issue}", runner=self.runner)
+            self._states[key] = state if isinstance(state, dict) else {}
+        return self._states[key]
+
+    def quiet_for(self, repo, issue):
+        """Issue 自上次处理后没有新评论的秒数；无法判断时返回 None。"""
+        state = self.issue_state(repo, issue)
+        stamp = state.get("updated_at") or state.get("created_at")
+        if not stamp:
+            return None
+        try:
+            last = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return (datetime.now(timezone.utc) - last).total_seconds()
+
+    def sessions(self):
+        if self._sessions is None:
+            try:
+                from bridge import hapi
+                body = hapi.Client().get("/api/sessions")
+                found = body if isinstance(body, list) else body.get("sessions", [])
+                self._sessions = {item["id"]: item for item in found if isinstance(item, dict)}
+            except Exception:
+                self._sessions = {}
+        return self._sessions
+
+
 def _project_item(org, project, repo, issue, runner):
     owner = [str(project), "--owner", org]
     item = next((entry for entry in project_items(org, project, runner) if entry.get("content", {}).get("number") == issue
@@ -176,17 +244,35 @@ def _project_fields(path, org, project, names, runner):
                              [(org, project, name, ident) for name, ident in found.items()])
         cached.update(found)
     return cached, fields
+def current_values(item):
+    """item-list 把字段放在条目顶层（status/waitingOn）或 fieldValues 里，两种都读。"""
+    values = {}
+    for entry in item.get("fieldValues") or []:
+        name = (entry.get("name") or "").lower()
+        values[name] = entry.get("value") or entry.get("name")
+    for key, value in item.items():
+        if not isinstance(value, (dict, list)) and value:
+            values.setdefault(key.lower(), str(value))
+    return values
+
+
 def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
-                 next_action=None, contract_ref=None, runner=None):
+                 next_action=None, contract_ref=None, runner=None, cache=None):
     task_ref(repo, issue)
-    item = _project_item(org, project, repo, issue, runner)
+    item = cache.item(repo, issue) if cache else _project_item(org, project, repo, issue, runner)
+    item = item or _project_item(org, project, repo, issue, runner)
     values = {"Status": status, "WaitingOn": waiting_on,
               "NextAction": next_action, "ContractRef": contract_ref}
     values = {name: value for name, value in values.items() if value}
     if values:
-        fields, definitions = _project_fields(path, org, project, values.keys(), runner)
-        view = gh(["project", "view", str(project), "--owner", org, "--format", "json"], runner=runner)
+        fields, definitions = (cache.fields(values.keys()) if cache
+                               else _project_fields(path, org, project, values.keys(), runner))
+        view = cache.view() if cache else gh(["project", "view", str(project), "--owner", org,
+                                              "--format", "json"], runner=runner)
+        current = current_values(item)
         for name, value in values.items():
+            if current.get(name.lower()) == value:
+                continue  # 目标值未变：不产生远端写
             option = ["--text", value]
             if name == "Status":
                 field = next((entry for entry in definitions if entry["name"] == "Status"), None)
@@ -199,12 +285,13 @@ def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
             gh(["project", "item-edit", "--id", item["id"], "--project-id", view["id"],
                 "--field-id", fields[name], *option], runner=runner)
     return {"status": "synced", "item_id": item["id"]}
-def configured_project(path, repo, issue, runner=None, **fields):
+def configured_project(path, repo, issue, runner=None, cache=None, **fields):
     org, number = os.environ.get("COCODB_PROJECT_ORG"), os.environ.get("COCODB_PROJECT_NUMBER")
     if not org or not number:
         return {"status": "skipped"}
     try:
-        result = project_sync(path, org, int(number), repo, issue, runner=runner, **fields)
+        result = project_sync(path, org, int(number), repo, issue, runner=runner,
+                              cache=cache, **fields)
         with journal.connect(path, write=True) as conn:
             conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
         return result

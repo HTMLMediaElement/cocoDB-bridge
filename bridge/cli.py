@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from bridge import checks
 from bridge import journal
 from bridge import journal_guard
 from bridge import hapi
@@ -107,6 +108,7 @@ def parser():
     cancel = commands.add_parser("cancel")
     cancel.add_argument("operation_id")
     cancel.add_argument("--reason", required=True)
+    connection_args(cancel)
     commands.add_parser("init-key")
     verify = commands.add_parser("verify")
     verify.add_argument("--body-file", required=True)
@@ -195,8 +197,12 @@ def main(argv=None):
             print(json.dumps(message.verify(Path(args.body_file).read_text(encoding="utf-8"))))
             return 0
         if args.command == "resign":
-            print(json.dumps(message.resign(args.repo,
-                Path(args.file).read_text(encoding="utf-8"), args.comment_id,
+            body = Path(args.file).read_text(encoding="utf-8")
+            reason = checks.check_text(body, checks.SHORT_LIMIT if args.title else None,
+                                       chinese=args.title is None)
+            if reason:
+                raise ValueError(f"发言未通过校验：{reason}")
+            print(json.dumps(message.resign(args.repo, body, args.comment_id,
                 args.issue, args.title), ensure_ascii=False))
             return 0
         if args.command == "verify-execution":
@@ -252,10 +258,13 @@ def main(argv=None):
                                                    next_action="审阅成果")
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "cancel":
-            print(json.dumps(journal.finish_operation(path, args.operation_id,
-                reason=args.reason), ensure_ascii=False))
+            print(json.dumps(hapi.stop(path, args.operation_id, args.reason,
+                hapi.Client(args.hapi_url, args.access_token)), ensure_ascii=False))
         elif args.command == "task-message":
             body = Path(args.body_file).read_text(encoding="utf-8")
+            reason = checks.check_text(body)
+            if reason:
+                raise ValueError(f"发言未通过校验：{reason}")
             print(json.dumps(message.send(path, args.repo, args.issue, args.role,
                 args.kind, body, args.operation_id), ensure_ascii=False))
         elif args.command == "reconcile-comment":
@@ -297,6 +306,9 @@ def main(argv=None):
             client = hapi.Client(args.hapi_url, args.access_token)
             if args.command in ("dispatch", "retry"):
                 previous = None if args.command == "dispatch" else previous
+                slot = (args.task, args.work_item) if previous is None else (
+                    previous["task_ref"], previous["work_item_id"])
+                checks.dispatch_check(path, *slot, args.agent, args.model, args.permission_mode)
                 result = hapi.dispatch(path,
                     args.task if previous is None else previous["task_ref"],
                     args.work_item if previous is None else previous["work_item_id"],
