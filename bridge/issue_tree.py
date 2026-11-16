@@ -258,11 +258,18 @@ def current_values(item):
 def project_sync(path, org, project, repo, issue, status=None, waiting_on=None,
                  next_action=None, contract_ref=None, runner=None, cache=None):
     task_ref(repo, issue)
-    item = (cache.item(repo, issue) if cache else None) or _project_item(
-        org, project, repo, issue, runner)
+    if cache and cache.org and cache.project:
+        # 快照里没有的条目直接视为缺失，不再为它重取整份列表。
+        item = cache.item(repo, issue) or {}
+    else:
+        item = _project_item(org, project, repo, issue, runner) or {}
     values = {"Status": status, "WaitingOn": waiting_on,
               "NextAction": next_action, "ContractRef": contract_ref}
     values = {name: value for name, value in values.items() if value}
+    if not item.get("id"):
+        if "Status" in values:
+            raise ValueError(f"{repo}#{issue} 不在 Project 条目中，无法更新字段")
+        values = {}
     if values:
         fields, definitions = (cache.fields(values.keys()) if cache
                                else _project_fields(path, org, project, values.keys(), runner))

@@ -197,18 +197,15 @@ def auto_result(path, task_ref, work_item_id, branches, sessions, runner=None):
         for name in branches:
             found = issue_tree.api(f"repos/{repo}/pulls?head={prefix}:{name}&state=all",
                                    runner=runner)
-            match = [pr for pr in found if isinstance(found, list)] if isinstance(found, list) else []
-            if match:
-                evidence = f"分支 {name} 已有 PR #{match[0]['number']}"
+            if isinstance(found, list) and found:
+                evidence = f"分支 {name} 已有 PR #{found[0]['number']}"
                 break
         outcome = "result_received"
         if evidence is None:
-            session = sessions.get(op["hapi_session_id"])
-            # 限流或排队中的会话会暂时空闲，释放名额会导致恢复后出现第二个写者。
-            busy = session and (session.get("thinking") or session.get("usageLimited")
-                                or session.get("queued"))
-            if op["hapi_session_id"] in sessions and not busy:
-                # 会话结束只证明没有更多写入，不等于成果通过：按“缺结果”登记。
+            session = sessions.get(op["hapi_session_id"]) or {}
+            # 不忙不等于结束：限流或排队会暂时空闲，提前释放名额会多出一个写者。
+            if (session.get("active") is False and session.get("thinking") is False
+                    and not (session.get("usageLimited") or session.get("queued"))):
                 evidence, outcome = "执行会话已结束但未登记结果", "finished_no_report"
         if evidence is None:
             continue
@@ -253,11 +250,12 @@ def next_reset(text):
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
-def wake_usage_limited(path, cache, client, now=None):
+def wake_usage_limited(path, cache, client, now=None, deadline=None):
     """恢复时间已过的会话发一次“继续”；同一会话只唤醒一次。"""
-    now = now or datetime.now(timezone.utc)
-    woken = []
+    now, woken = now or datetime.now(timezone.utc), []
     for session_id, session in cache.sessions().items():
+        if deadline is not None and time.monotonic() > deadline:
+            break  # 到预算就停，剩余会话下一轮再处理
         if session.get("thinking") or not session.get("active"):
             continue
         with journal.connect(path) as conn:
@@ -271,8 +269,10 @@ def wake_usage_limited(path, cache, client, now=None):
             continue
         resume = None
         for item in (body.get("messages", []) if isinstance(body, dict) else []):
-            inner = (item.get("content") or {}).get("content")
-            resume = next_reset(inner.get("text") if isinstance(inner, dict) else None) or resume
+            content = item.get("content") or {}
+            inner = content.get("content") if isinstance(content, dict) else content
+            text = inner.get("text") if isinstance(inner, dict) else inner
+            resume = next_reset(text if isinstance(text, str) else None) or resume
         if resume is None or resume > now:
             continue
         try:
@@ -287,8 +287,9 @@ def wake_usage_limited(path, cache, client, now=None):
     return woken
 
 
-def scan_mark(path, completed, cursor, calls):
-    """记录扫描进度；后两段用超过队列长度的游标表示已进入登记/唤醒阶段。"""
+PHASE = 1 << 24
+def scan_mark(path, completed, cursor, calls=0):
+    """记录扫描进度：cursor 为 phase*PHASE+offset，供下一轮续跑。"""
     with journal.connect(path, write=True) as conn:
         conn.execute("INSERT OR REPLACE INTO scan_state VALUES (1,?,?,?,?)",
                      (int(completed), cursor, calls, time.time()))
@@ -344,31 +345,26 @@ def sweep(path, runner=None, budget=None):
         return {"events": events, **({"unsigned": len(unsigned)} if unsigned else {})}
 
     queue = sorted(refs)
-    calls = 0
 
     def out_of_time(cursor):
         """超时就把游标写回并停止本批；下一轮从该游标继续。"""
         if time.monotonic() - started <= budget:
             return False
-        scan_mark(path, False, cursor, calls)
+        scan_mark(path, False, cursor)
         return True
 
-    if not (mark and not mark["completed"] and mark["cursor"] >= len(queue)):
-        start = int(mark["cursor"] or 0) if mark and not mark["completed"] else 0
-        for index, (repo, issue) in enumerate(queue[start:], start):
-            if out_of_time(index):
-                return output
-            calls += 1
-            try:
-                output.append({"repo": repo, "issue": issue, **visit(repo, issue)})
-            except Exception as exc:
-                output.append({"repo": repo, "issue": issue, "error": str(exc)})
-    # 后两段同样受预算限制：超时把游标停在 len(queue) 之外，下一轮从登记阶段续跑。
-    if out_of_time(len(queue)):
-        return output
-    for index, row in enumerate(rows):
+    # 游标编码 phase*PHASE+offset，三段都能续跑，不会被前段饿死
+    phase, offset = divmod(int(mark["cursor"] or 0) if mark and not mark["completed"] else 0, PHASE)
+    for index, (repo, issue) in enumerate(queue if phase else queue[offset:], offset):
+        if out_of_time(index):
+            return output
+        try:
+            output.append({"repo": repo, "issue": issue, **visit(repo, issue)})
+        except Exception as exc:
+            output.append({"repo": repo, "issue": issue, "error": str(exc)})
+    for index, row in enumerate(rows[offset if phase else 0:], offset if phase else 0):
         slot = (row["task_ref"], row["work_item_id"])
-        if out_of_time(len(queue) + 1 + index):
+        if out_of_time(PHASE + index):
             return output
         try:
             registered = auto_result(path, slot[0], slot[1], [branch_name(row)],
@@ -378,12 +374,12 @@ def sweep(path, runner=None, budget=None):
                                "registered": registered})
         except Exception as exc:
             output.append({"task_ref": slot[0], "work_item_id": slot[1], "error": str(exc)})
-    if out_of_time(len(queue) + len(rows)):
+    if out_of_time(2 * PHASE):
         return output
     try:
-        if woken := wake_usage_limited(path, cache, hapi.Client()):
+        if woken := wake_usage_limited(path, cache, hapi.Client(), deadline=started + budget):
             output.append({"woken": woken})
     except (ValueError, hapi.HapiError):
         pass  # 未配置 HAPI 时唤醒不适用，不影响扫描结果
-    scan_mark(path, True, 0, calls)
+    scan_mark(path, True, 0)
     return output

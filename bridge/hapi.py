@@ -313,10 +313,10 @@ def session_activity(client, session_id):
     except HapiError:
         return None
     session = body.get("session", body) if isinstance(body, dict) else None
-    # 缺少 thinking 字段不能当作已停止：只有明确的 False 才算没有在跑。
-    if not isinstance(session, dict) or "thinking" not in session:
+    # 只有明确的布尔值才算已知状态：缺字段或 null 都返回未知，不能当停止。
+    if not isinstance(session, dict) or not isinstance(session.get("thinking"), bool):
         return None
-    return bool(session["thinking"])
+    return session["thinking"]
 
 
 def stop(path, operation_id, reason, client):

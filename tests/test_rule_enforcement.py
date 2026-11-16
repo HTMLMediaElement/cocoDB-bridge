@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from bridge import checks, hapi, journal, message, poll
@@ -304,6 +305,72 @@ class SecondRoundFindingsTests(Base):
         status_edits = [c for c in edits if "--single-select-option-id" in c]
         # 两个条目各写一次，不会因为缓存未更新而重复写。
         self.assertEqual(len(status_edits), 2)
+
+
+class ThirdRoundFindingsTests(Base):
+    def test_null_thinking_is_unknown_not_stopped(self):
+        self.operation(state="running")
+        client = mock.Mock()
+        client.get.return_value = {"session": {"id": "s-1", "thinking": None}}
+        self.assertEqual(hapi.stop(self.path, "op-1", "人工取消", client)["state"],
+                         "cancel_unknown")
+
+    def test_idle_session_without_end_evidence_keeps_slot(self):
+        self.work_item()
+        self.operation(state="running")
+        runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout="[]"))
+        for session in ({"thinking": False}, {"id": "s-1"}):
+            registered = poll.auto_result(self.path, "o/r#7", "issue:12", ["r-12"],
+                                          {"s-1": session}, runner=runner)
+            self.assertEqual(registered, {})
+            self.assertEqual(journal.operation(self.path, "op-1")["state"], "running")
+
+    def test_ended_session_is_registered_as_missing_result(self):
+        self.work_item()
+        self.operation(state="running")
+        runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout="[]"))
+        registered = poll.auto_result(self.path, "o/r#7", "issue:12", ["r-12"],
+                                      {"s-1": {"active": False, "thinking": False}},
+                                      runner=runner)
+        self.assertIn("op-1", registered)
+        self.assertEqual(journal.operation(self.path, "op-1")["outcome"], "finished_no_report")
+
+    def test_wake_parses_string_content(self):
+        session_id = "s-1"
+        client = mock.Mock()
+        client.get.return_value = {"messages": [
+            {"content": "usage limit reached; resets at 2026-11-17T00:00:00Z"}]}
+        cache = mock.Mock()
+        cache.sessions.return_value = {session_id: {"active": True, "thinking": False}}
+        now = datetime(2026, 11, 17, 1, tzinfo=timezone.utc)
+        self.touch_journal()
+        woken = poll.wake_usage_limited(self.path, cache, client, now=now)
+        self.assertEqual(woken, [session_id])
+
+    def test_result_phase_resumes_from_cursor(self):
+        for number in (12, 13, 14):
+            self.work_item(item=f"issue:{number}", number=number)
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO scan_state VALUES (1,0,?,0,0)",
+                         (poll.PHASE + 1,))
+        seen = []
+
+        def runner(command, **kwargs):
+            endpoint = next((part for part in command if part.startswith("repos/")), "")
+            if endpoint.endswith("/comments"):
+                return mock.Mock(returncode=0, stdout=json.dumps([{"id": 9}]))
+            if "/issues/" in endpoint:
+                return mock.Mock(returncode=0, stdout=json.dumps({"state": "open"}))
+            return mock.Mock(returncode=0, stdout="[]")
+
+        with mock.patch.dict(os.environ, {"COCODB_PROJECT_ORG": "", "COCODB_PROJECT_NUMBER": ""}):
+            with mock.patch.object(hapi.Client, "get", return_value={"sessions": []}), \
+                 mock.patch("bridge.poll.poll_commands", return_value=[]), \
+                 mock.patch("bridge.poll.auto_result",
+                            side_effect=lambda p, t, w, *a, **k: seen.append(w) or {}):
+                poll.sweep(self.path, runner=runner)
+        # 游标停在登记阶段第 2 项之后，本轮从第 2 项继续，不从头重跑。
+        self.assertEqual(seen, ["issue:13", "issue:14"])
 
 
 class SweepResultTests(Base):
