@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from bridge import hapi, journal
 
@@ -140,6 +141,96 @@ class OwnerEpochTests(unittest.TestCase):
         with journal.connect(self.journal) as conn:
             binding, _ = journal.binding_and_hold(conn, "native-new")
         self.assertEqual(binding["owner_epoch"], 1)
+
+    def dispatch(self, client):
+        prompt = Path(self.temp.name) / "prompt.txt"
+        prompt.write_text("answer OK", encoding="utf-8")
+        return hapi.dispatch(self.journal, "task", "item", "m", "claude", "m1",
+                             "bypassPermissions", self.temp.name, prompt, "v1", "code", client)
+
+    def test_stale_dispatch_does_not_spawn(self):
+        client = mock.Mock(base="http://fake.local")
+        start = journal.start_operation
+        operation_ids = []
+
+        def handover_after_intent(*args, **kwargs):
+            op, created = start(*args, **kwargs)
+            operation_ids.append(op["operation_id"])
+            journal.bind(self.journal, "new-owner", "task", "item", "managed", 1)
+            return op, created
+
+        with mock.patch.object(journal, "start_operation", side_effect=handover_after_intent):
+            with self.assertRaisesRegex(ValueError, "stale owner_epoch 0 < current 1"):
+                self.dispatch(client)
+        client.post_with_raw.assert_not_called()
+        client.post.assert_not_called()
+        op = journal.operation(self.journal, operation_ids[0])
+        self.assertEqual(op["owner_epoch"], 0)
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertIsNone(op["hapi_session_id"])
+
+    def test_handover_during_spawn_does_not_bind_or_send(self):
+        client = mock.Mock(base="http://fake.local")
+
+        def spawn(*args):
+            journal.bind(self.journal, "new-owner", "task", "item", "managed", 1)
+            return {"type": "success", "sessionId": "hapi-old"}, "{}"
+
+        client.post_with_raw.side_effect = spawn
+        with self.assertRaisesRegex(ValueError, "stale owner_epoch 0 < current 1"):
+            self.dispatch(client)
+        client.post_with_raw.assert_called_once()
+        client.post.assert_not_called()
+        client.patch.assert_not_called()
+        with journal.connect(self.journal) as conn:
+            op = dict(conn.execute("SELECT * FROM operations").fetchone())
+            self.assertIsNone(conn.execute(
+                "SELECT * FROM bindings WHERE session_id='hapi-old'").fetchone())
+        self.assertEqual(op["owner_epoch"], 0)
+        self.assertEqual(op["hapi_session_id"], "hapi-old")
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertFalse(journal.was_managed(self.journal, "hapi-old"))
+
+    def test_unbind_handover_then_sync_native_is_refused(self):
+        self.operation("op-old", "hapi-old")
+        journal.bind(self.journal, "hapi-old", "task", "item", "managed")
+        journal.unbind(self.journal, "hapi-old")
+        journal.bind(self.journal, "new-owner", "task", "item", "managed", 1)
+        client = mock.Mock()
+        client.get.return_value = {"session": {"metadata": {"claudeSessionId": "native-old"}}}
+        with self.assertRaisesRegex(ValueError, "stale owner_epoch 0 < current 1"):
+            hapi.sync_native(self.journal, "op-old", client)
+        op = journal.operation(self.journal, "op-old")
+        self.assertEqual(op["owner_epoch"], 0)
+        self.assertIsNone(op["native_session_id"])
+        self.assertFalse(journal.was_managed(self.journal, "native-old"))
+        # Refusing further dispatch does not reject a valid old owner's result.
+        result = journal.finish_operation(self.journal, "op-old", "result_received", "valid result")
+        self.assertEqual(result["state"], "completed")
+
+    def test_rebound_source_or_target_cannot_change_operation_epoch(self):
+        for session in ("hapi-old", "native-old"):
+            with self.subTest(session=session):
+                operation_id = "op-" + session
+                # Use a fresh work item epoch for each independent case.
+                with journal.transaction(self.journal) as conn:
+                    conn.execute("DELETE FROM bindings")
+                    conn.execute("DELETE FROM owner_epochs")
+                self.operation(operation_id, "hapi-old")
+                journal.bind(self.journal, session, "task", "item", "managed", 1)
+                with self.assertRaisesRegex(ValueError, "stale owner_epoch"):
+                    hapi.bind_native(self.journal, operation_id, "native-old")
+                self.assertIsNone(journal.operation(self.journal, operation_id)["native_session_id"])
+
+    def test_legacy_operation_epoch_is_not_inferred_from_binding(self):
+        self.operation("op-legacy", "hapi-old")
+        with journal.transaction(self.journal) as conn:
+            conn.execute("ALTER TABLE operations DROP COLUMN owner_epoch")
+        journal.bind(self.journal, "hapi-old", "task", "item", "managed", 1)
+        with self.assertRaisesRegex(ValueError, "no persisted owner_epoch"):
+            hapi.bind_native(self.journal, "op-legacy", "native-old")
+        self.assertIsNone(journal.operation(self.journal, "op-legacy")["owner_epoch"])
+        self.assertFalse(journal.was_managed(self.journal, "native-old"))
 
 
 if __name__ == "__main__":

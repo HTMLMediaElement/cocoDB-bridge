@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS operations (
     machine_id TEXT NOT NULL, hapi_session_id TEXT, native_session_id TEXT,
     local_id TEXT, hapi_url TEXT, last_error TEXT,
     created_at REAL NOT NULL, updated_at REAL NOT NULL,
-    outcome TEXT, result_summary_sha TEXT, evidence_refs TEXT, finished_at REAL
+    outcome TEXT, result_summary_sha TEXT, evidence_refs TEXT, finished_at REAL,
+    owner_epoch INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
     WHERE state IN ('intent','spawning','spawn_unknown','delivering',
@@ -101,7 +102,8 @@ def connect(path, write=False, writable=False):
         conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
         for table, columns in {
             "operations": {"outcome": "TEXT", "result_summary_sha": "TEXT",
-                           "evidence_refs": "TEXT", "finished_at": "REAL"},
+                           "evidence_refs": "TEXT", "finished_at": "REAL",
+                           "owner_epoch": "INTEGER"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
         }.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -139,6 +141,25 @@ def current_epoch(conn, task_ref, work_item_id):
 def is_stale(conn, binding):
     return binding["owner_epoch"] < current_epoch(conn, binding["task_ref"], binding["work_item_id"])
 
+def require_epoch(conn, task_ref, work_item_id, owner_epoch):
+    """Fail closed when a dispatch epoch is unknown or superseded."""
+    if owner_epoch is None:
+        raise ValueError("operation has no persisted owner_epoch")
+    current = current_epoch(conn, task_ref, work_item_id)
+    if owner_epoch < current:
+        raise ValueError(f"stale owner_epoch {owner_epoch} < current {current} "
+                         f"for {task_ref}/{work_item_id}")
+
+
+def check_operation_epoch(path, operation_id):
+    with transaction(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                           (operation_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown operation_id")
+        require_epoch(conn, row["task_ref"], row["work_item_id"], row["owner_epoch"])
+
+
 def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
     """Bind a session; ``owner_epoch=None`` inherits the work item's current epoch.
 
@@ -152,9 +173,7 @@ def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
         current = current_epoch(conn, task_ref, work_item_id)
         if owner_epoch is None:
             owner_epoch = current
-        if owner_epoch < current:
-            raise ValueError(f"stale owner_epoch {owner_epoch} < current {current} "
-                             f"for {task_ref}/{work_item_id}")
+        require_epoch(conn, task_ref, work_item_id, owner_epoch)
         if mode == "managed":
             # Marker before commit: a crash never leaves a managed row without it.
             mark.parent.mkdir(parents=True, exist_ok=True)
@@ -299,12 +318,13 @@ def start_operation(path, values, parent_operation_id=None, adopt=False):
         now = time.time()
         conn.execute("""INSERT INTO operations
             (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
-             state,request_fingerprint,machine_id,local_id,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+             state,request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (values["operation_id"], values["slot_id"], values["task_ref"],
              values["work_item_id"], 1 if not previous else previous["attempt_no"] + 1,
              parent_operation_id, "intent", values["request_fingerprint"],
-             values["machine_id"], values["local_id"], now, now))
+             values["machine_id"], values["local_id"], now, now,
+             current_epoch(conn, values["task_ref"], values["work_item_id"])))
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
         return dict(row), True
