@@ -39,33 +39,54 @@ class OwnerBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no HAPI'):
             hapi.inspect(self.path, self.op('empty')['operation_id'], client)
 
-    def test_sa_wrapper_rehydrates_env_and_missing_token_fails_closed(self):
+    def sa_wrapper(self):
         root = self.root / 'repo'
         (root / 'bin').mkdir(parents=True)
-        (root / '.g0/hapi').mkdir(parents=True)
-        settings = root / '.g0/hapi/settings.json'
-        settings.write_text(json.dumps({'cliApiToken': 'isolated-token'}))
         wrapper = root / 'bin/cocodb-bridge-sa'
         wrapper.write_bytes((Path(__file__).resolve().parents[1] / 'bin/cocodb-bridge-sa').read_bytes())
         wrapper.chmod(0o700)
-        bridge = root / 'bin/cocodb-bridge'
+        bridge = root / 'bin/cocodb-bridge-prod'
         bridge.write_text('#!/usr/bin/env python3\nimport os,json,sys\nprint(json.dumps({"env": dict(os.environ), "args": sys.argv[1:]}))\n')
         bridge.chmod(0o700)
-        env = {'PATH': os.environ['PATH'], 'HOME': str(self.root), 'HAPI_PUBLIC_URL': 'production'}
-        result = subprocess.run([str(wrapper), 'operation', 'op-1'], env=env,
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        captured = json.loads(result.stdout)
-        self.assertEqual(captured['args'], ['operation', 'op-1'])
-        for key, value in {'HAPI_PUBLIC_URL': 'http://127.0.0.1:33061',
-            'HAPI_ACCESS_TOKEN': 'isolated-token', 'COCODB_JOURNAL': str(root / '.g0/journal.sqlite'),
-            'COCODB_GH': str(root / 'bin/gh-cocodb-agent'),
-            'COCODB_HMAC_KEY_FILE': '/home/cclt/.config/cocodb-bridge/hmac.key'}.items():
-            self.assertEqual(captured['env'][key], value)
-        settings.write_text('{}')
-        failed = subprocess.run([str(wrapper), 'status'], env=env, capture_output=True, text=True)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertEqual(failed.stdout, '')
+        return wrapper, {'PATH': os.environ['PATH'], 'HOME': str(self.root)}
+
+    def test_sa_wrapper_routes_all_work_to_production(self):
+        wrapper, env = self.sa_wrapper()
+        for command in ('operation', 'work-item', 'task-message', 'publish-md',
+                        'register-session', 'poll-commands', 'sweep'):
+            with self.subTest(command=command):
+                result = subprocess.run([str(wrapper), command, 'argument'], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['args'], [command, 'argument'])
+                self.assertNotIn('.g0', result.stdout)
+
+    def test_sa_hapi_dispatch_requires_exact_opt_in_before_credentials(self):
+        wrapper, env = self.sa_wrapper()
+        for value in (None, '', '0', 'true', 'yes', '01', '1'):
+            for command in ('dispatch', 'adopt', 'retry', 'redeliver'):
+                with self.subTest(value=value, command=command):
+                    current = dict(env)
+                    if value is not None:
+                        current['COCODB_HAPI_DISPATCH'] = value
+                    result = subprocess.run([str(wrapper), command], env=current,
+                                            capture_output=True, text=True)
+                    if value == '1':
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(result.stdout)['args'], [command])
+                    else:
+                        self.assertEqual(result.returncode, 2)
+                        self.assertEqual(result.stdout, '')
+                        self.assertIn('HAPI 派发默认关闭', result.stderr)
+                        self.assertIn('COCODB_HAPI_DISPATCH=1', result.stderr)
+
+    def test_sa_readonly_smoke_skips_production_sweep(self):
+        wrapper, env = self.sa_wrapper()
+        env['COCODB_SA_READONLY'] = '1'
+        result = subprocess.run([str(wrapper), 'sweep'], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('未调用生产入口或写入 GitHub', result.stderr)
 
     def test_prod_wrapper_never_prints_token(self):
         wrapper = Path(__file__).resolve().parents[1] / 'bin/cocodb-bridge-prod'

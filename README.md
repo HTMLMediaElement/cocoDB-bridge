@@ -116,7 +116,7 @@ for the hold gate to read the same journal.
 ```sh
 bin/cocodb-bridge-prod register-session --tag SA_SESSION_ID --role router \
   --name '[repo#7] Router：中文协调摘要' --summary-file /path/summary.md --path /repo
-# SA 侧同样可调用；只有 register-session 会转到生产入口，其余命令保留隔离 hub：
+# SA 侧同样可调用；SA 入口使用生产 journal/hub，默认禁止 HAPI 派发：
 bin/cocodb-bridge-sa register-session --tag SA_SESSION_ID --role worker \
   --name '[repo#7] Worker：中文实现摘要' --summary-file /path/summary.md
 ```
@@ -141,6 +141,57 @@ active-only 过滤会排除它。详情 API 保留完整 summary 和资产 URL�
 页头优先显示 name。详情页的 scratchlist 抽屉可展开查看/复制中文摘要与资产 URL；
 **summary 和 scratchlist 均不渲染为可点击的 Markdown 正文**，不能承诺直接点击
 资产链接。说明不会自动 promote 到 composer/queue，不为此造消息。
+
+## 生产常驻 SA
+
+`bin/cocodb-sa-prod` 前台 `exec` DSH；部署目录 `sa-prod/` 已忽略，保存独立
+`dsh-home`、`sa-state`、`sa-hold.json` 与中文窄规则 `AGENTS.md`。首次启动从
+`.g0/sa/dsh-home` **仅复制 provider 定义和 profile 元数据**，复用其已安装的
+`node_modules` 及 `upstream/dsh-superagent-prototype` 构建（含 2421c82），不复制旧
+会话、凭据或 probe/budget 插件。默认监听本机 `127.0.0.1:33184`。
+
+先确认 Node 22.22.0、本地 DSH runtime、上述 profile 依赖和 SA 工作树完整；
+初始化使用 Node 的 `--experimental-transform-types` 调用现有 Store/schema。
+凭据仅引用 `/home/cclt/.config/gh-cocodb-agent`、
+`/home/cclt/.config/cocodb-bridge/hmac.key` 和
+`/home/cclt/.config/amd-gateway-auth-proxy/proxy.env`，不内嵌 token。
+GitHub source 为 `HTMLMediaElement/cocoDB`、bot `cocoDB-bot`，仅授权人类
+`oodavy41`。Router 只接单，Owner 经 bridge 切分子 Issue、签名发言与
+`publish-md` 发布；默认由 SA 内部 DSH 执行。事件触发 bridge `poll-commands`，
+进程内每小时 `sweep`；不另装系统定时器。
+
+宿主人工安装/启用用户级单元（本交付不执行下列安装命令）：
+
+```sh
+install -Dm644 deploy/cocodb-sa.service ~/.config/systemd/user/cocodb-sa.service
+systemctl --user daemon-reload
+systemctl --user enable --now cocodb-sa.service
+systemctl --user status cocodb-sa.service
+journalctl --user -u cocodb-sa.service -f
+# 停用并取消开机启动；不删除 sa-prod 中的会话、hold 或 source cursor
+systemctl --user disable --now cocodb-sa.service
+```
+
+迁移路径时修改模板的 `WorkingDirectory` 与 `ExecStart`；脱离登录会话常驻需要
+宿主已启用 user linger。单元失败后 30 秒重启，正常停用通过 SIGINT 收尾。
+也可直接 `bin/cocodb-sa-prod` 前台运行，Ctrl-C 停止。
+
+默认模型为 `amdai-deepseek-v4.1-flash/DeepSeek-V4.1-Flash`；通过
+`COCODB_SA_PROVIDER`、`COCODB_SA_MODEL` 覆盖（同时更新已保存的角色模型），provider
+必须已在隔离定义中配置。`COCODB_SA_PORT` 可改管理端口；高级环境路径覆盖为
+`COCODB_SA_NODE`、`COCODB_SA_RUNTIME`、`COCODB_SA_AUTH_ENV`。面板策略、hold、
+source cursor 跨重启保留，首次默认 eval=off（仍接受显式授权请求，不主动接单）。
+`COCODB_SA_START_PAUSED=1` 仅用于首次初始化时暂停执行器；随后在管理面板恢复处理。
+只读前台冒烟还应设置 `COCODB_SA_READONLY=1`：此时 bridge 拒绝所有调用（包括
+可能写 Project/评论的 sweep），定时器仍正常触发并记录“只读冒烟”日志。该变量只
+拦截 bridge，不替代执行器暂停；已有状态必须先在面板暂停，避免原生执行器接单。
+
+HAPI 支持保留但 **默认关闭**：`bin/cocodb-bridge-sa` 的 `dispatch`、`adopt`、
+`retry`、`redeliver` 在 `COCODB_HAPI_DISPATCH` 不严格等于 `1` 时中文拒绝并退出 2；
+`register-session` 只读历史登记不受限制。此开关只约束 SA 入口，不改变直接调用
+`cocodb-bridge-prod` 的宿主管理行为。确需 HAPI 时在用户单元 drop-in 的 `[Service]`
+中设置 `Environment=COCODB_HAPI_DISPATCH=1`，daemon-reload 后重启；设回 0 即停用
+新派发，不自动终止已有 HAPI 会话。Cursor 不配置 provider，也不作为默认后端。
 
 ## park 对当前 turn 的语义（main review 补充）
 

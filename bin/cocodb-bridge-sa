@@ -1,13 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
-# Read-only registration belongs in production, not the SA execution probe hub.
-if [[ "${1:-}" == register-session || "${1:-}" == poll-commands || "${1:-}" == sweep ]]; then exec "$ROOT/bin/cocodb-bridge-prod" "$@"; fi
-export HAPI_PUBLIC_URL=http://127.0.0.1:33061
-HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "$ROOT/.g0/hapi/settings.json")
-export HAPI_ACCESS_TOKEN
-export COCODB_JOURNAL="$ROOT/.g0/journal.sqlite"
-# Absolute path: SA worker shells run with an isolated HOME, so $HOME must not pick the key.
-export COCODB_HMAC_KEY_FILE="${COCODB_HMAC_KEY_FILE:-/home/cclt/.config/cocodb-bridge/hmac.key}"
-export COCODB_GH="$ROOT/bin/gh-cocodb-agent"
-exec "$ROOT/bin/cocodb-bridge" "$@"
+# Gate before loading credentials or touching the journal. History registration
+# and read-only inspection are not dispatch and remain available by default.
+case "${1:-}" in
+    dispatch|adopt|retry|redeliver)
+        if [[ "${COCODB_HAPI_DISPATCH:-0}" != 1 ]]; then
+            printf 'HAPI 派发默认关闭：%s 不允许启动、接管或投递执行会话；请使用 SA 自己的 DSH 执行会话。确需 HAPI 时设置 COCODB_HAPI_DISPATCH=1。\n' "$1" >&2
+            exit 2
+        fi
+        ;;
+    poll-commands|sweep)
+        printf 'cocodb SA bridge：执行 %s（事件 poll / 每小时 sweep）\n' "$1" >&2
+        ;;
+esac
+# Explicit foreground-smoke mode: leave hooks/timer live but suppress all bridge
+# side effects, including sweep's possible Project/comment updates.
+if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
+    printf 'SA 只读冒烟：跳过 bridge %s，未调用生产入口或写入 GitHub。\n' "${1:-}" >&2
+    exit 2
+fi
+# All SA work, controls and results share the production journal and bot identity.
+exec "$ROOT/bin/cocodb-bridge-prod" "$@"

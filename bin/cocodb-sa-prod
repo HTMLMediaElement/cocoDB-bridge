@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Prepare the local SA deployment, then replace this process with foreground DSH."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+PROD = ROOT / "sa-prod"
+RULES = """# cocoDB 生产常驻 SuperAgent
+
+只接收 HTMLMediaElement/cocoDB 中 oodavy41 的授权需求；bot 唯一身份为 cocoDB-bot。
+现行规范： https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
+Router 只负责接单、评估和开工单，不执行任务，不给出执行成果；接单不要用原生 GitHub 回复或 acknowledgement 发言。
+Owner 负责切分：需要人类看到、独立验收或可独立暂停的工作，先经 cocodb-bridge-sa work-item create 创建子 Issue；更细步骤留在执行会话内，不额外建 Issue。
+默认由 SA 自己的 DSH 执行会话完成子 Issue；Owner 持续协调、审阅和汇总，不默认派发 HAPI。
+所有 Issue 标题、说明、摘要和进展用中文写作，用清楚的工作名称，不用内部代号或阶段代号。
+所有 GitHub 发言必须经 cocodb-bridge-sa task-message 签名；禁止直接 gh 评论、原生 replies 或绕过 bridge 写入 Issue/Project。创建子 Issue 只用 bridge work-item create。
+Markdown 成果先写到本任务的输出目录，再用 cocodb-bridge-sa publish-md 发布到 cocoDB results；签名简报引用可核验的 GitHub 成果链接。
+人类控制仅接受 /agent park 与 /agent continue；经 bridge 处理，遵守 sa-hold.json。Project 由 bridge 按 journal 单向同步，不让人类手改。
+HAPI 仅在 COCODB_HAPI_DISPATCH=1 且任务明确需要时使用；register-session 只是只读历史登记，不是派发。
+不配置或使用 Cursor provider（计费默认关闭）；不要读取、复制或输出凭据内容。GitHub 与 HMAC 只引用现有配置文件路径。
+"""
+
+# Use the pinned local runtime, not a worker shim inherited from a DSH session.
+NODE = os.environ.get("COCODB_SA_NODE", "/home/cclt/.nvm/versions/node/v22.22.0/bin/node")
+RUNTIME = os.environ.get("COCODB_SA_RUNTIME", "/home/cclt/.local/share/dsh-runtime/current/node_modules/@deepseek-ai/dsh/lib/bin.js")
+AUTH_ENV = os.environ.get("COCODB_SA_AUTH_ENV", "/home/cclt/.config/amd-gateway-auth-proxy/proxy.env")
+PROVIDER = os.environ.get("COCODB_SA_PROVIDER", "amdai-deepseek-v4.1-flash")
+MODEL = os.environ.get("COCODB_SA_MODEL", "DeepSeek-V4.1-Flash")
+
+
+def prepare():
+    if len(sys.argv) != 1:
+        raise ValueError("此入口不接受位置参数；用 COCODB_SA_* 环境变量配置")
+    if "cursor" in PROVIDER.lower():
+        raise ValueError("生产 SA 不配置 Cursor provider")
+    os.umask(0o077)
+    home = PROD / "dsh-home"
+    state = PROD / "sa-state"
+    profile = home / "profiles/superagent"
+    source = ROOT / ".g0/sa/dsh-home"
+    for directory in (profile, state):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for target in (PROD / "AGENTS.md", home / "AGENTS.md"):
+        if not target.exists():
+            target.write_text(RULES, encoding="utf-8")
+    hold = PROD / "sa-hold.json"
+    if not hold.exists():
+        hold.write_text('{"held_threads": []}\n', encoding="utf-8")
+    provider_file = home / "cordis.patch.yml"
+    if not provider_file.exists():
+        definitions = (source / "cordis.patch.yml").read_text(encoding="utf-8")
+        # Only the reviewed provider block is copied, never credentials/session data.
+        if "cursor" in definitions.lower():
+            raise ValueError("隔离 provider 定义含 Cursor，拒绝复制")
+        provider_file.write_text(definitions, encoding="utf-8")
+    if "cursor" in provider_file.read_text(encoding="utf-8").lower():
+        raise ValueError("生产 provider 定义不得包含 Cursor")
+    for name in ("package.json", "cordis.yml"):
+        target = profile / name
+        if not target.exists():
+            shutil.copyfile(source / "profiles/superagent" / name, target)
+    modules = profile / "node_modules"
+    if not modules.exists():
+        modules.symlink_to(source / "profiles/superagent/node_modules", target_is_directory=True)
+    if (profile / "cordis.patch.yml").exists():
+        raise ValueError("生产 profile 不允许隐式 cordis.patch.yml；只使用本入口的无 probe patch")
+    port = int(os.environ.get("COCODB_SA_PORT", "33184"))
+    if not 1 <= port <= 65535:
+        raise ValueError("COCODB_SA_PORT 必须为 1..65535")
+    patch = [
+        {"id": "webserver", "config": {"host": "127.0.0.1", "port": port}},
+        {"id": "dsh-superagent", "config": {"stateDir": str(state)}},
+        {"id": "agent-default-model", "config": {"provider": PROVIDER, "model": MODEL}},
+        {"id": "session-title-llm", "disabled": True},
+        {"id": "llm-retry", "disabled": True},
+    ]
+    patch_file = PROD / "sa.patch.json"
+    patch_file.write_text(json.dumps(patch, ensure_ascii=False) + "\n", encoding="utf-8")
+    model = {"provider": PROVIDER, "model": MODEL, "reasoningEffort": "off"}
+    settings = {
+        "paused": os.environ.get("COCODB_SA_START_PAUSED", "0") == "1",
+        "sources": {"github": {"enabled": True, "config": {
+            "repository": "HTMLMediaElement/cocoDB", "cli": str(ROOT / "bin/gh-cocodb-agent"),
+            "pollSeconds": 60, "failuresBeforeError": 3,
+            "observeIssues": True, "observePulls": False, "observeComments": True, "observeCi": False}}},
+        "eval": {"mode": "off", "timeoutSeconds": 120, "model": model},
+        "executor": {"model": model, "maxWorkers": 1, "directory": "", "prepare": "",
+                     "blockedCommands": ["gh-cocodb-classic"]},
+        "policy": {"rules": [{"id": "cocodb", "name": "人类授权任务", "enabled": True,
+                              "instruction": RULES}], "sources": {"github": {
+            "allowed": [{"id": "oodavy41"}], "bots": [],
+            "admission": {kind: {"unlistedAddressed": "ignore", "listedUnaddressed": "ignore"}
+                          for kind in ("issues", "comments")}}}},
+    }
+    # Initialize once through the existing Store/schema, not ad-hoc SQLite writes.
+    # Persisted panel settings, holds and source cursors survive all later starts.
+    bootstrap = """
+import { Store } from './upstream/dsh-superagent-prototype/src/app/store.ts';
+import { SettingsSchema } from './upstream/dsh-superagent-prototype/src/policy.ts';
+import { KV } from './upstream/dsh-superagent-prototype/src/kv.ts';
+let input = ''; for await (const chunk of process.stdin) input += chunk;
+const { state, settings, rules, modelOverride } = JSON.parse(input);
+const store = new Store(state + '/orchestrator.sqlite');
+try {
+  if (store.get(KV.settings.revision) === undefined) {
+    store.saveSettings(SettingsSchema.parse(settings));
+    store.set(KV.prompts.version(1), { revision: 1, previousRevision: null,
+      savedAt: new Date().toISOString(), source: 'internal', config: {
+        communication: rules, scope: rules, delivery: rules, skills: {} } });
+    store.set(KV.prompts.revision, 1);
+  } else if (modelOverride) {
+    const current = store.settings();
+    store.saveSettings({ ...current, eval: { ...current.eval, model: settings.eval.model },
+      executor: { ...current.executor, model: settings.executor.model } });
+  }
+} finally { store.close(); }
+"""
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith(("DSH_", "COCODB_", "HAPI_")) or key in ("GH_TOKEN", "GITHUB_TOKEN", "CLI_API_TOKEN", "NODE_OPTIONS"):
+            env.pop(key, None)
+    env.update(DSH_HOME=str(home), DSH_TELEMETRY_DISABLED="1",
+               COCODB_SA_HOLD_FILE=str(hold), COCODB_BRIDGE_SA=str(ROOT / "bin/cocodb-bridge-sa"),
+               COCODB_HAPI_DISPATCH=os.environ.get("COCODB_HAPI_DISPATCH", "0"),
+               COCODB_SA_READONLY=os.environ.get("COCODB_SA_READONLY", "0"),
+               COCODB_HUMAN="oodavy41", PYTHONDONTWRITEBYTECODE="1",
+               PATH=str(ROOT / "bin") + ":" + str(Path(NODE).parent) + ":" + env.get("PATH", ""),
+               NO_PROXY="127.0.0.1,localhost,192.168.20.187", no_proxy="127.0.0.1,localhost,192.168.20.187")
+    subprocess.run([NODE, "--experimental-transform-types", "--input-type=module", "-e", bootstrap],
+                   cwd=ROOT, env=env, input=json.dumps({"state": str(state), "settings": settings,
+                   "rules": RULES, "modelOverride": "COCODB_SA_PROVIDER" in os.environ or "COCODB_SA_MODEL" in os.environ}),
+                   text=True, check=True)
+    print(f"cocodb SA：GitHub=HTMLMediaElement/cocoDB bot=cocoDB-bot human=oodavy41；模型={PROVIDER}/{MODEL}", flush=True)
+    print(f"cocodb SA：COCODB_BRIDGE_SA={env['COCODB_BRIDGE_SA']}；GitHub 事件 poll 与每小时 sweep 已启用；HAPI={env['COCODB_HAPI_DISPATCH']}；Cursor 未配置", flush=True)
+    os.chdir(ROOT)
+    os.execvpe(NODE, [NODE, "--env-file=" + AUTH_ENV, RUNTIME, "--profile", "superagent",
+                     "--patch", str(patch_file), "--no-open"], env)
+
+
+if __name__ == "__main__":
+    try:
+        prepare()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"cocodb-sa-prod：启动失败：{exc}", file=sys.stderr)
+        sys.exit(1)
