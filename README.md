@@ -285,6 +285,35 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。
 
+## 限流/quota 中断后自动继续（上游补丁 sa-quota-resume）
+
+`patches/sa-quota-resume-1bb057218392.patch` 落在 `upstream/dsh-superagent-prototype`
+（`src/executor/dsh.ts` 与 `tests/runtime-concurrency.spec.ts`，净增约 160 行）。应用后需
+`npx tsdown` 重建 `lib/` 并重启 `cocodb-sa.service` 才生效。
+
+现状问题：执行器只对 `408`/`429`/`5xx` 做 3 次、15/30/60 秒退避的瞬态重试；超出预算即给票据
+写 `failed` 报告并等人类消息才能恢复。模型侧的额度型限流（`usage limit reached`、
+`insufficient quota`、余额/额度耗尽）动辄数小时才恢复，60 秒内必然用光预算，于是任务一次
+限流就永久停滞。
+
+补丁行为：
+
+- 只有额度型错误（`exhaustedQuota`，匹配 `QUOTA`/`ACCOUNT_QUOTA` 代码与用量上限、余额、
+  额度耗尽措辞）改走等待路径；普通瞬态失败仍是原来的 3 次退避。
+- 等待路径每 15 分钟续跑一次该 worker 会话（`Continue the assignment where it stopped.`），
+  不再消耗瞬态重试预算；每次续跑被同样拒绝就继续等，最长 **6 小时**（`QUOTA_RESUME_MS`）。
+- 6 小时仍未恢复才写 `failed` 报告，摘要注明「did not recover within 6 hours」，仍可按原方式由
+  人类消息或重试恢复。
+- 处理暂停、无空闲 worker 槽、外部 hold 时按 60 秒回看，不占槽、不丢票据；票据结束、
+  执行任务终止或指派更换即退出等待。
+- 仍受既有上限约束：DSH 的 `always` 重试模式在任何 agent 会话里都生效（本补丁只保证 SA
+  票据在额度恢复后自动续跑，不改变模型侧重试策略）；worker 槽位为 `maxWorkers`，等待中的票据
+  不占槽。
+
+验证：`npx vitest run tests/runtime-concurrency.spec.ts`（85 例通过，含 5 例额度等待用例）、
+`npx tsc --noEmit`、`npx tsdown`。全套 `npx vitest run` 仍有 3 例与本补丁无关的既有失败
+（`runtime.spec.ts` 两例、`delivery`/`agentsdb` 一例，未打补丁的基线同样失败）。
+
 ## 跨族审阅与自动合并（PR 不需要人类批准）
 
 作者族按提交的 `Co-Authored-By` 判定（HAPI 执行者用 bot 账号提交，git author 不可靠）：

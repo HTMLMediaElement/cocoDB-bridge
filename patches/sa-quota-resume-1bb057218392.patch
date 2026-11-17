@@ -1,0 +1,226 @@
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index a582198..d8d1614 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -29,6 +29,10 @@ export const ticketOfSession = (sessionId: string): string | undefined => sessio
+ const PREPARE_TIMEOUT_MS = 10 * 60_000
+ /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
+ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
++/** How long a turn stops at an exhausted model quota until its last look, and how long each look between waits. */
++const QUOTA_RESUME_MS = 6 * 60 * 60_000, QUOTA_LOOK_MS = 15 * 60_000
++/** How long a look at an exhausted quota wait waits for a free worker slot, or for processing to resume, before looking again. */
++const QUOTA_SLOT_WAIT_MS = 60_000
+ /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
+ const BACKGROUND_LIMIT_MS = 30 * 60_000
+ /** How long a host stop waits for the workers' background work to stop. */
+@@ -54,6 +58,17 @@ export function transient(error: unknown): boolean {
+   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
+   return PASSING.test(text)
+ }
++/** Wording that names an exhausted model quota, usage limit, balance or credit. */
++const QUOTA = /\b(?:quota|usage[\s_-]+limit)[\s_-]+(?:exceeded|exhausted|reached)\b|\binsufficient[\s_-]+(?:quota|balance|credits?)\b|\b(?:balance|credits?)[\s_-]+(?:exhausted|depleted)\b|\bout[\s_-]+of[\s_-]+(?:credits?|budget)\b/i
++/**
++ * True when an error names an exhausted model quota, usage limit, balance or credit: a passing limit that refuses every
++ * request until the provider recovers, which a narrow retry budget and its backoff cannot wait out.
++ */
++export function exhaustedQuota(error: unknown): boolean {
++  const code = (error as { code?: unknown } | undefined)?.code
++  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error)
++  return typeof code === 'string' && /^(?:QUOTA|ACCOUNT_QUOTA)$/.test(code) || QUOTA.test(text)
++}
+ /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
+ const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
+ /** External ticket hold, independent of processing pause and waitsForPerson. */
+@@ -237,6 +252,8 @@ export class DshExecutor implements Executor {
+   private readonly transient = new Map<string, number>()
+   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
+   private readonly resuming = new Set<string>()
++  /** Assignment IDs of a turn an exhausted model quota stopped, when that wait began, keyed by `assignment.id`. */
++  private readonly quota = new Map<string, number>()
+   /**
+    * The looks at background work of workers that went idle, by ticket, which hold their slots; a look ends when its worker
+    * runs again or its Assignment ends.
+@@ -403,7 +420,7 @@ export class DshExecutor implements Executor {
+    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
+    */
+   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
+-    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
++    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`); this.quota.delete(assignment.id)
+     const report = assignment.report
+     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
+     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
+@@ -555,6 +572,16 @@ export class DshExecutor implements Executor {
+       const ticket = this.ticketOf(agent)
+       const assignment = ticket && runningAssignment(ticket)
+       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
++      // An exhausted model quota refuses every try until the provider recovers, so the turn it stopped keeps looking for that
++      // recovery, with no ticket failure until the wait is over. It spends none of the passing-failure tries: the first refusal
++      // already waited for the provider, and the loop continues only to ask again.
++      if (exhaustedQuota(error)) {
++        const since = this.quota.get(assignment.id) ?? Date.now()
++        this.quota.set(assignment.id, since)
++        this.transient.delete(assignment.id)
++        this.lookAfter((look) => this.lookAtQuota(ticket.id, assignment.id, String(error), since, look), QUOTA_LOOK_MS)
++        return
++      }
+       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+     }))
+@@ -625,6 +652,44 @@ export class DshExecutor implements Executor {
+     }
+     this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+   }
++  /**
++   * Looks again at a turn an exhausted model quota stopped, `ms` after `since` at the latest: reports its ticket failed when
++   * `QUOTA_RESUME_MS` of waiting is over, since every request it would make is refused until the provider recovers.
++   */
++  private lookAfter(look: (again: (ms: number) => void) => void, ms: number): void {
++    this.after(ms, () => look((next: number) => this.lookAfter(look, next)))
++  }
++  /**
++   * Makes one look at a turn an exhausted model quota stopped: continues it once processing resumed and a worker slot is free,
++   * waits when either is not, and leaves the wait when the ticket ended or a later turn ended it. The turn a look continues
++   * that is refused again comes back here from its own `agent/error`.
++   */
++  private lookAtQuota(ticketId: string, assignmentId: string, failure: string, since: number,
++    look: (ms: number) => void): void {
++    if (this.host.closing() || this.quota.get(assignmentId) !== since) return
++    const ticket = this.host.store.tickets.get(ticketId)
++    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.quota.delete(assignmentId); return }
++    if (Date.now() - since >= QUOTA_RESUME_MS) {
++      this.quota.delete(assignmentId)
++      this.failed(ticketId, `${failure} (the model quota or rate limit did not recover within ${QUOTA_RESUME_MS / 3_600_000} hours)`)
++      return
++    }
++    // A look while the worker's turn still runs finds nothing to continue.
++    if (this.running(ticket)) { look(5_000); return }
++    if (this.host.paused()) { look(QUOTA_SLOT_WAIT_MS); return }
++    try { this.unheld(ticketId); this.slots.reserve(ticketId, 'wake') } catch (error) {
++      if (!(error instanceof Later)) throw error
++      look(QUOTA_SLOT_WAIT_MS); return
++    }
++    const text = `Your last turn stopped because the model provider's rate limit or quota for this session was reached (${failure.slice(0, 200)}). `
++      + 'Continue the assignment where it stopped.'
++    const sent = this.host.sessions.prompt(workerSessionId(ticketId), `retry:${assignmentId}:quota:${since}:${Date.now()}`, text, 'queue',
++      () => this.unheld(ticketId))
++    void this.background(sent.then(() => {}, (error: unknown) => {
++      if (error instanceof Later) { look(QUOTA_SLOT_WAIT_MS); return }
++      this.quota.delete(assignmentId); this.failed(ticketId, String(error))
++    }).finally(() => this.slots.free(ticketId)))
++  }
+   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
+   private after(ms: number, then: () => void): void {
+     const timer = setTimeout(() => { this.timers.delete(timer); then() }, ms)
+diff --git a/tests/runtime-concurrency.spec.ts b/tests/runtime-concurrency.spec.ts
+index fb4be0a..0d72f28 100644
+--- a/tests/runtime-concurrency.spec.ts
++++ b/tests/runtime-concurrency.spec.ts
+@@ -5,7 +5,7 @@ import { join } from 'node:path'
+ import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+ import { Later } from '../src/app/effects.ts'
+ import { reportRelay } from '../src/app/notices.ts'
+-import { DshExecutor, environmentTaskHold, type ExecutorHost, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
++import { DshExecutor, environmentTaskHold, exhaustedQuota, type ExecutorHost, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+ import { SettingsSchema } from '../src/policy.ts'
+ import { commentTrigger, issueTrigger } from '../src/sources/github-trigger.ts'
+ import { Commands } from '../src/infra/commands.ts'
+@@ -210,6 +210,99 @@ it('lets a worker go on after a passing provider failure, three times, before it
+   fail(busy)
+   await vi.waitFor(() => expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('Service Unavailable') }))
+ })
++describe('a worker whose turn an exhausted model quota stopped', () => {
++  const quota = () => Object.assign(new Error('429 usage limit reached until January 2027'), { status: 429 })
++  const told = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
++    .filter(call => call.sessionId === sessionId && call.text.includes('model provider\'s rate limit or quota'))
++  const fail = (sessionId: string, error: unknown = quota()) => {
++    h.ctx.emit('agent/error', { agent: h.agents.get(sessionId), turn: 1, step: 1, error } as never)
++  }
++  // A waiting report a turn ends with is no failure of the ticket.
++  const failed = (ticket: () => Ticket | undefined) => latestAssignment(ticket()!)?.report?.state === 'failed'
++  // A look continues the idle worker, whose turn ends as turns do before the next look.
++  const look = async (sessionId: string, minutes = 15) => {
++    const agent = h.agents.get(sessionId)!
++    agent.status = 'idle'
++    h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
++    await vi.advanceTimersByTimeAsync(minutes * 60_000)
++    await h.runtime.idle()
++  }
++  it('tells an exhausted quota from a passing failure', () => {
++    expect(exhaustedQuota(quota())).toBe(true)
++    expect(exhaustedQuota(new Error('insufficient quota for this account'))).toBe(true)
++    expect(exhaustedQuota(Object.assign(new Error('x'), { code: 'QUOTA' }))).toBe(true)
++    expect(exhaustedQuota(Object.assign(new Error('Service Unavailable'), { status: 503 }))).toBe(false)
++    expect(exhaustedQuota(Object.assign(new Error('forbidden'), { status: 403 }))).toBe(false)
++  })
++  it('keeps looking after each refusal for far longer than the passing-failure budget, instead of failing the ticket at one limit', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
++    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
++    try {
++      fail(one.sessionId)
++      expect(told(one.sessionId)).toEqual([])
++      // More refusals than the three passing-failure tries that ended the assignment before this wait.
++      for (const count of [1, 2, 3, 4, 5]) {
++        await look(one.sessionId)
++        expect(told(one.sessionId)).toHaveLength(count)
++        expect(failed(ticket)).toBe(false)
++        fail(one.sessionId)
++      }
++      await look(one.sessionId)
++      expect(told(one.sessionId)).toHaveLength(6)
++      expect(failed(ticket)).toBe(false)
++    } finally { vi.useRealTimers() }
++  })
++  it('ends the wait and fails the ticket once six hours of refusals are spent, at that look rather than a later one', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
++    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++    const agent = h.agents.get(one.sessionId)!
++    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
++    try {
++      // The first refusal starts the wait; every look continues the idle worker, and every refusal sets off the next look.
++      fail(one.sessionId)
++      while (!failed(ticket)) {
++        agent.status = 'idle'
++        h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
++        await vi.advanceTimersByTimeAsync(15 * 60_000)
++        await h.runtime.idle()
++        if (!failed(ticket)) fail(one.sessionId)
++      }
++      // The look whose six hours were spent reports the failure instead of waking the worker again.
++      expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('did not recover within 6 hours') })
++      expect(told(one.sessionId)).toHaveLength(23)
++    } finally { vi.useRealTimers() }
++  })
++  it('stops looking once its ticket ended, and its next assignment starts afresh', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
++    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
++    try {
++      fail(one.sessionId)
++      await look(one.sessionId)
++      expect(told(one.sessionId)).toHaveLength(1)
++      await h.runtime.engine.stopTicket(one.ticket.id)
++      await vi.advanceTimersByTimeAsync(3 * 60 * 60_000)
++      expect(told(one.sessionId)).toHaveLength(1)
++      expect(failed(ticket)).toBe(false)
++    } finally { vi.useRealTimers() }
++  })
++  it('waits while processing is paused, and looks once it resumes', async () => {
++    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
++    const agent = h.agents.get(one.sessionId)!
++    agent.status = 'idle'
++    await h.runtime.settings.pause(true, 'panel')
++    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
++    try {
++      fail(one.sessionId)
++      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000)
++      expect(told(one.sessionId)).toEqual([])
++      await h.runtime.settings.pause(false, 'panel')
++      await vi.advanceTimersByTimeAsync(5 * 60_000)
++    } finally { vi.useRealTimers() }
++    expect(told(one.sessionId)).toHaveLength(1)
++  })
++})
+ describe('a worker that goes on after a passing failure', () => {
+   const busy = () => Object.assign(new Error('Service Unavailable'), { status: 503 })
+   const told = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
