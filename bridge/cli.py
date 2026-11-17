@@ -15,6 +15,7 @@ from bridge import hapi
 from bridge import handoff
 from bridge import message
 from bridge import issue_tree
+from bridge import labels
 from bridge import poll
 from bridge import review
 
@@ -146,7 +147,32 @@ def parser():
         create.add_argument("--" + name, required=True)
     create.add_argument("--parent", type=int, required=True)
     create.add_argument("--project", help="vault project judged by the Owner")
+    create.add_argument("--workspace", help="Issues workspace path; the leaf is the proj dimension")
+    create.add_argument("--branch", help="branch the child Issue works on; a fragment is the branch dimension")
+    create.add_argument("--type", dest="kind", help="type dimension, e.g. sa-dev or review")
     work_commands.add_parser("list").add_argument("--task", required=True)
+    tags = commands.add_parser("labels", help="Issue label spec: plan, brief table, apply, inherit")
+    tag_actions = tags.add_subparsers(dest="labels_action", required=True)
+    plan_args = tag_actions.add_parser("plan")
+    plan_args.add_argument("--repo", required=True)
+    plan_args.add_argument("--issue", type=int, help="label this Issue; without it all open Issues")
+    plan_args.add_argument("--workspace")
+    plan_args.add_argument("--branch")
+    plan_args.add_argument("--type", dest="kind")
+    plan_args.add_argument("--mapping", help="desired labels as JSON {issue: [label]} for the brief")
+    plan_args.add_argument("--state", default="open", choices=("open", "closed", "all"))
+    applied = tag_actions.add_parser("apply")
+    applied.add_argument("--repo", required=True)
+    applied.add_argument("--mapping", required=True, help="desired labels as JSON {issue: [label]}")
+    applied.add_argument("--dry-run", action="store_true")
+    inherited = tag_actions.add_parser("inherit")
+    inherited.add_argument("--repo", required=True)
+    inherited.add_argument("--parent", type=int, required=True)
+    inherited.add_argument("--child", type=int, required=True)
+    inherited.add_argument("--project")
+    inherited.add_argument("--branch")
+    inherited.add_argument("--type", dest="kind")
+    inherited.add_argument("--dry-run", action="store_true")
     project = commands.add_parser("project-execution")
     for name in ("org", "repo", "active-turn"):
         project.add_argument("--" + name, required=True)
@@ -200,6 +226,44 @@ def parser():
     rewind.add_argument("--pr", type=int, required=True)
     rewind.add_argument("--reason", required=True)
     return root
+
+def labels_command(args):
+    """Label spec actions; reads GitHub through the bridge and writes only on apply."""
+    repo = args.repo
+    if args.labels_action == "plan":
+        listing = issue_list(repo, args.state, args.issue)
+        existing = labels.repository_labels(repo)
+        # A workspace path carries the proj dimension; '' leaves that dimension empty
+        # so a mapping-driven plan labels only the dimensions the caller names.
+        desired = {number: labels.compose(workspace=args.workspace or None,
+                                          branch=args.branch or None, kind=args.kind or None)
+                   for number in ([args.issue] if args.issue else sorted(listing))}
+        planned = labels.plan(desired, existing)
+        return {"status": "planned", "existing": existing, "desired": desired,
+                "creates": planned["creates"], "adds": planned["adds"],
+                "conflicts": planned["conflicts"],
+                "stale_defaults": labels.stale_defaults(existing),
+                "mapping": labels.mapping_markdown(desired, existing, listing),
+                "summary": labels.summary(desired, existing)}
+    if args.labels_action == "apply":
+        desired = {int(issue): list(names) for issue, names in json.loads(args.mapping).items()}
+        return labels.apply(repo, desired, labels.repository_labels(repo), dry_run=args.dry_run)
+    inherited = labels.inherit(labels.issue_labels(repo, args.parent),
+                               project=args.project, branch=args.branch, kind=args.kind)
+    if args.dry_run:
+        return {"status": "dry-run", "labels": inherited}
+    return {"status": "applied", "labels": labels.attach(repo, args.child, inherited)}
+
+def issue_list(repo, state, issue=None):
+    """Number → title for the Issues the plan covers; one Issue reads one call."""
+    if issue:
+        one = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=subprocess.run)
+        return {int(one["number"]): one.get("title", "")}
+    payload = issue_tree.api(f"repos/{repo}/issues?state={state}&per_page=100",
+                             paginate=True, runner=subprocess.run)
+    # The issues endpoint also returns pull requests; they carry no label dimensions.
+    return {int(item["number"]): item.get("title", "") for item in issue_tree.pages(payload)
+            if "pull_request" not in item}
 
 def rows(conn, query):
     return [dict(row) for row in conn.execute(query)]
@@ -265,6 +329,10 @@ def main(argv=None):
             return 0
         if args.command == "verify-execution":
             print(json.dumps(issue_tree.verify_execution(args.text)))
+            return 0
+        if args.command == "labels":
+            # Labels live on GitHub only; the plan and inherit reads need no journal.
+            print(json.dumps(labels_command(args), ensure_ascii=False))
             return 0
         path = journal.journal_path()
         if args.command == "init-journal":

@@ -11,6 +11,11 @@ from bridge import issue_tree, journal, message
 
 class IssueTreeTests(unittest.TestCase):
     def setUp(self):
+        # Child label inheritance adds parent-label reads and a label attach to every
+        # create; its own contract is covered by tests/test_labels.py.
+        patcher = mock.patch.object(issue_tree, "INHERIT_LABELS", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

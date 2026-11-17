@@ -87,6 +87,33 @@ without changing the bridge command's success. The sync cursor is
 before enabling the trigger. This initialization does not push.
 Set `EXECUTION_TEXT` to the `text` value returned by `project-execution` to verify it.
 
+### Issue labels (`proj:`/`branch:`/`type:`)
+
+Labels have one prefix per orthogonal dimension: `proj:<workspace path segment>`,
+`branch:<branch fragment>`, `type:<sa-dev|review|regression>`. The spelling after the
+prefix is kept as written (`proj:VM_dev`); case, separators and the alias table
+(`vmdev`→`VM_dev`, `opencode`→`openclaw`) are applied only when *comparing*, so a new
+label is never a synonym of an existing one. Pure script, no agent step.
+
+```sh
+bin/cocodb-bridge labels plan --repo OWNER/NAME --issue 53 --branch agent/vas3-x --type sa-dev
+bin/cocodb-bridge labels plan --repo OWNER/NAME --mapping mapping.json
+bin/cocodb-bridge labels apply --repo OWNER/NAME --mapping mapping.json [--dry-run]
+bin/cocodb-bridge work-item create ... --project VM_dev --branch agent/vas3-x --type sa-dev
+```
+
+`plan` prints the desired set, the labels to create, per-Issue additions, synonym
+conflicts and a Markdown table for the signed brief; it never writes. `apply` creates
+only the planned labels and attaches them per Issue; it never removes a label, so the
+cleanup of GitHub's stock labels (`good first issue`, …) stays a separate, briefed
+action. `plan --mapping` reads a JSON object `{"<issue>": ["proj:…", …]}` when the
+Owner has judged the mapping by hand.
+
+`work-item create` inherits the parent Issue's labels and adds the child's own
+dimensions (`--project`/`--branch`/`--type`); a child value replaces the parent's value
+in the same dimension, and label failures never fail the Issue creation. Existing work
+items keep whatever labels they had: only newly created children inherit.
+
 Run `python3 -m unittest discover -s tests -v` to verify the local contract.
 
 Poll human control comments on an Issue with `cocodb-bridge poll-commands --repo

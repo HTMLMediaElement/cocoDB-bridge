@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import time
 
-from bridge import journal, message, vault_task
+from bridge import journal, labels, message, vault_task
+
+INHERIT_LABELS = True  # disabled by tests that count GitHub calls
 
 def gh(args, payload=None, runner=None, failure="GitHub command failed",
        invalid="GitHub response is not JSON"):
@@ -67,7 +69,8 @@ def _find(repo, parent, row, key, runner):
             if _matches(issue, row, key):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
-def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None):
+def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None,
+                     branch=None, kind=None):
     task = task_ref(repo, parent)
     if role != "owner" or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
         raise ValueError("work item requires owner role and safe key")
@@ -95,7 +98,7 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
     # An existing intent means a previous create might have reached GitHub.
     if row["title"] != title:
         raise ValueError("unresolved work item requires original title")
-    issue, attached = None, False
+    issue, attached, inheritance = None, False, None
     if not fresh:
         try:
             issue, attached = _find(repo, parent, row, key, runner)
@@ -115,6 +118,9 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
         attached = False
     try:
         if not attached:
+            # Labels are read before the attach call: attaching the sub-Issue moves it
+            # under the parent, so the inherited set must come from the current parent.
+            inheritance = _inherit_labels(repo, parent, project, branch, kind, runner) if INHERIT_LABELS else None
             api(f"repos/{repo}/issues/{parent}/sub_issues", "POST",
                 {"sub_issue_id": issue["id"]}, runner=runner)
         number, node_id = int(issue["number"]), issue["node_id"]
@@ -125,10 +131,24 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
                      "WHERE task_ref=? AND logical_key=?",
                      (f"issue:{number}", number, node_id, task, key))
     directory = ensure_task_directory(path, task, row.get("project"), title, body, runner=runner)
-    return {"status": "created", "task_ref": task, "logical_key": key,
-            "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
-            "task_directory": directory,
-            "project": _created_project(path, repo, parent, number, runner)}
+    result = {"status": "created", "task_ref": task, "logical_key": key,
+              "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
+              "task_directory": directory,
+              "project": _created_project(path, repo, parent, number, runner)}
+    if inheritance:
+        try:
+            result["labels"] = labels.attach(repo, number, inheritance, runner=runner)
+        except Exception:
+            result["labels"] = {"status": "failed"}
+    return result
+def _inherit_labels(repo, parent, project, branch, kind, runner):
+    """Parent Issue labels plus the child's own dimensions; a label read failure never
+    fails the work item, because the Issue itself already exists."""
+    try:
+        inherited = labels.issue_labels(repo, parent, runner=runner)
+        return labels.inherit(inherited, project=project, branch=branch, kind=kind)
+    except Exception:
+        return None
 def _created_project(path, repo, parent, child, runner):
     return {"parent": configured_project(path, repo, parent, runner=runner),
             "child": configured_project(path, repo, child,
