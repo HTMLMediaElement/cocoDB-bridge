@@ -85,13 +85,13 @@ def prepare():
             "repository": "HTMLMediaElement/cocoDB", "cli": str(ROOT / "bin/gh-cocodb-agent"),
             "pollSeconds": 60, "failuresBeforeError": 3,
             "observeIssues": True, "observePulls": False, "observeComments": True, "observeCi": False}}},
-        "eval": {"mode": "off", "timeoutSeconds": 120, "model": model},
+        "eval": {"mode": "auto", "timeoutSeconds": 120, "model": model},
         "executor": {"model": model, "maxWorkers": int(os.environ.get("COCODB_SA_MAX_WORKERS", "6")), "directory": "", "prepare": "",
                      "blockedCommands": ["gh-cocodb-classic"]},
         "policy": {"rules": [{"id": "cocodb", "name": "人类授权任务", "enabled": True,
                               "instruction": RULES}], "sources": {"github": {
             "allowed": [{"id": "oodavy41"}], "bots": [],
-            "admission": {kind: {"unlistedAddressed": "ignore", "listedUnaddressed": "ignore"}
+            "admission": {kind: {"unlistedAddressed": "ignore", "listedUnaddressed": "inferred"}
                           for kind in ("issues", "comments")}}}},
     }
     # Initialize once through the existing Store/schema, not ad-hoc SQLite writes.
@@ -116,9 +116,10 @@ try {
     const current = store.settings();
     const executor = { ...current.executor, maxWorkers: settings.executor.maxWorkers,
       ...(modelOverride ? { model: settings.executor.model } : {}) };
+    // Admission (all oodavy41 messages are addressed to SA) and eval mode are launcher-owned too.
     store.saveSettings(SettingsSchema.parse({ ...current, executor,
-      ...(modelOverride ? { eval: { ...current.eval, model: settings.eval.model } } : {}),
-      policy: { ...current.policy, rules: settings.policy.rules } }));
+      eval: { ...current.eval, mode: settings.eval.mode, ...(modelOverride ? { model: settings.eval.model } : {}) },
+      policy: { ...current.policy, rules: settings.policy.rules, sources: settings.policy.sources } }));
     const revision = store.get(KV.prompts.revision) ?? 0;
     const latest = revision ? store.get(KV.prompts.version(revision)) : undefined;
     if (!latest || latest.config.communication !== rules) {
