@@ -21,7 +21,10 @@ class SessionLinkTests(unittest.TestCase):
         fake = ("#!/usr/bin/env python3\nimport json,sys\n"
                 f"open({str(self.log)!r},'a').write(json.dumps(sys.argv[1:])+'\\n')\n")
         prod = self.root / "bin/cocodb-bridge-prod"
-        prod.write_text(fake + "print('{\"status\": \"sent\"}')\n")
+        self.body = self.root / "posted-body.md"
+        prod.write_text(fake +
+                        f"open({str(self.body)!r},'w').write(open(sys.argv[sys.argv.index('--body-file')+1]).read())\n" +
+                        "print('{\"status\": \"sent\"}')\n")
         prod.chmod(0o700)
         gh = self.root / "gh"
         gh.write_text(fake + (
@@ -40,13 +43,17 @@ class SessionLinkTests(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def test_posts_signed_link_and_sets_project_field(self):
-        url = "http://192.168.20.187:3006/sessions/abc"
+        url = "http://192.168.20.187:3006/sessions/abcdefgh-1234?view=full"
         result = self.run_link({"operation_id": "op", "hapi_url": url})
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
         message = next(c for c in calls if c and c[0] == "task-message")
         self.assertEqual(message[message.index("--issue") + 1], "19")
         self.assertEqual(message[message.index("--role") + 1], "control")
+        self.assertEqual(self.body.read_text(),
+                         f"执行会话：[打开 HAPI 会话 abcdefgh](<{url}>)\n\n"
+                         "（HAPI 内网链接，可直接打开查看本子 Issue 的执行过程。）")
+        self.assertFalse(Path(message[message.index("--body-file") + 1]).exists())
         edit = next(c for c in calls if "item-edit" in c)
         self.assertEqual(edit[edit.index("--text") + 1], url)
         self.assertEqual(edit[edit.index("--field-id") + 1], "F")
