@@ -13,11 +13,12 @@ RULES = """# cocoDB 生产 SuperAgent
 
 只接 HTMLMediaElement/cocoDB 中 oodavy41 的需求；身份 cocoDB-bot。规范：https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
 - Router 只接单开工单，不执行、不发言。
-- Owner 按父 Issue 切子 Issue（需单独验收的工作，用 cocodb-bridge-sa work-item create），用 cocodb-bridge-sa dispatch 派给 HAPI 执行者，简报只写本 Issue。
-- 调度者只调度、集成、验收：调查、重复、开发工作派给 codex 或 dsh 执行者。
-- GitHub 写入只经 cocodb-bridge-sa（task-message 发言、publish-md 发布）。中文写作，不用内部代号，链接用 [说明](URL)。
+- Owner 按父 Issue 切子 Issue（cocodb-bridge-sa work-item create），用 dispatch 派 HAPI 执行者，简报只写本 Issue。
+- 调度者只调度、集成、验收；调查、重复、开发派给 codex 或 dsh。
+- 读 Jira/Confluence：派 HAPI dsh 执行者（V4.1 Flash）用 $amd-atlassian 只读；在线写入须人逐条确认。
+- GitHub 写入只经 cocodb-bridge-sa（task-message、publish-md）。中文写作，不用内部代号，链接用 [说明](URL)。
 - 已授权的工作直接推进，不重复向人确认；人只用 /agent park、/agent continue 控制。
-- PR 跨族审阅：openai 系作者由 DeepSeek V4.1 Flash 审，其他由 sol61 审；只看设计与整洁；通过且测试通过由 bot 合并，阻断退回，最多两轮。
+- PR 跨族审阅：openai 系作者由 V4.1 Flash 审，其他由 sol61 审；通过且测试通过由 bot 合并，阻断退回，最多两轮。
 - 不读取、不输出凭据。
 """
 
