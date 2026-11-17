@@ -4,8 +4,9 @@ ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 # Gate before loading credentials or touching the journal. History registration
 # and read-only inspection are not dispatch and remain available by default.
 case "${1:-}" in
-    dispatch|adopt|retry|redeliver|review)
-        # Cross-family review starts a HAPI dsh session too, so it passes the same gate.
+    dispatch|adopt|retry|redeliver|review|atlassian-read)
+        # Cross-family review and the Atlassian reader start HAPI dsh sessions too,
+        # so they pass the same gate.
         action="$1"; [[ "${1:-}" == review ]] && action="${2:-review}"
         # HAPI workers are on by default; COCODB_HAPI_DISPATCH=0 turns them off.
         if [[ "${COCODB_HAPI_DISPATCH:-1}" == 0 ]]; then

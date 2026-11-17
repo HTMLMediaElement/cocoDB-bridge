@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 
+from bridge import atlassian
 from bridge import autoreg
 from bridge import journal
 from bridge import journal_guard
@@ -199,6 +200,37 @@ def parser():
     rewind.add_argument("--repo", required=True)
     rewind.add_argument("--pr", type=int, required=True)
     rewind.add_argument("--reason", required=True)
+    jira = commands.add_parser("atlassian-read",
+                               help="read Jira/Confluence through a read-only HAPI dsh reader")
+    for name in ("repo", "site", "machine"):
+        jira.add_argument("--" + name, required=True)
+    jira.add_argument("--issue", type=int, required=True)
+    jira.add_argument("--key", action="append", default=[], required=True,
+                      help="object key or page ID; repeat to read several")
+    jira.add_argument("--object", choices=("jira", "page"), default="jira")
+    jira.add_argument("--dir", help="work directory on the HAPI machine (default: state/atlassian/…)")
+    jira.add_argument("--root", help="repository root holding state/ and bin/")
+    jira.add_argument("--contract-revision")
+    jira.add_argument("--session-name")
+    jira.add_argument("--prepare-only", action="store_true",
+                      help="write the remit and print it without dispatching")
+    jira.add_argument("--no-github", action="store_true",
+                      help="the reader cannot comment; read the result back with atlassian-await")
+    connection_args(jira)
+    check = commands.add_parser("atlassian-check",
+                                help="refuse when a write-capable executor may share the directory")
+    check.add_argument("--dir", required=True)
+    check.add_argument("--machine")
+    connection_args(check)
+    awaiting = commands.add_parser("atlassian-await",
+                                   help="wait for a reader that cannot write to GitHub")
+    awaiting.add_argument("--operation-id", required=True)
+    awaiting.add_argument("--timeout", type=float, default=1200)
+    awaiting.add_argument("--interval", type=float, default=10)
+    connection_args(awaiting)
+    readers = commands.add_parser("atlassian-status", help="list Atlassian readers (read-only)")
+    readers.add_argument("--repo")
+    readers.add_argument("--issue", type=int)
     return root
 
 def rows(conn, query):
@@ -402,6 +434,53 @@ def main(argv=None):
                 # Keep stdout as the JSON receipt; make failure visible to callers.
                 print("cocodb-bridge: " + warning, file=sys.stderr)
                 return 3
+        elif args.command == "atlassian-read":
+            prepared = atlassian.prepare(path, args.repo, args.issue, args.object, args.key,
+                args.site, args.machine, args.dir, root=args.root,
+                github=not args.no_github)
+            prepared["session_name"] = atlassian.session_name(args.repo, args.issue,
+                prepared["site"], prepared["objects"])
+            if args.prepare_only:
+                result = prepared
+            else:
+                revision = args.contract_revision or os.environ.get("COCODB_CONTRACT_REF")
+                if not revision:
+                    raise ValueError("contract-revision is required unless COCODB_CONTRACT_REF is set")
+                dispatched = atlassian.dispatch(path, args.repo, args.issue, prepared,
+                    hapi.Client(args.hapi_url, args.access_token), revision,
+                    args.session_name or prepared["session_name"])
+                result = {**prepared, "dispatch": dispatched,
+                          "operation_id": dispatched["operation_id"],
+                          "state": dispatched["state"], "hapi_url": dispatched.get("hapi_url")}
+                if dispatched["state"] in ("running", "delivering"):
+                    result["project"] = operation_project(path, dispatched,
+                        status="In Progress", waiting_on="Worker")
+                    result["hapi_reference"] = autoreg.worker_operation(path, dispatched)
+            print(json.dumps(result, ensure_ascii=False))
+            if not args.prepare_only:
+                warning = hapi.alert(dispatched)
+                if warning:
+                    print("cocodb-bridge: " + warning, file=sys.stderr)
+                    return 3
+        elif args.command == "atlassian-check":
+            decision = atlassian.gate(path, args.dir, args.machine,
+                hapi.Client(args.hapi_url, args.access_token))
+            print(json.dumps(decision, ensure_ascii=False))
+            if decision["status"] != "open":
+                print("cocodb-bridge: 闸门关闭：本目录可能同时有具写权限的执行者，"
+                      "本角色不做任何在线读取。", file=sys.stderr)
+                return 1
+        elif args.command == "atlassian-await":
+            deadline = time.time() + args.timeout
+            result = hapi.wait(path, args.operation_id,
+                hapi.Client(args.hapi_url, args.access_token), deadline, args.interval)
+            print(json.dumps(result, ensure_ascii=False))
+            if result["status"] != "completed":
+                print("cocodb-bridge: 读取会话未给出摘要：" + str(result.get("last_error") or result["status"]),
+                      file=sys.stderr)
+                return 3
+        elif args.command == "atlassian-status":
+            print(json.dumps(atlassian.status(path, args.repo, args.issue), ensure_ascii=False))
         elif args.command == "review":
             if args.review_action == "prepare":
                 result = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,

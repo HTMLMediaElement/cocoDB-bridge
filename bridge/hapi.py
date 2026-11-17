@@ -503,6 +503,23 @@ def wait(path, operation_id, client, deadline, interval=10):
         if time.time() >= deadline:
             return {"status": "timeout", "last_error": last_error}
         time.sleep(max(1.0, float(interval)))
+def unwrap_dsh(data):
+    """Reach the event HAPI wrapped for a dsh session.
+
+    dsh frames arrive as {"type": "event", "data": {"type": "codex", "data": {...}}},
+    so a plain one-level unwrap misses the real payload (a `message` carrying the
+    reply, or `ready` closing the turn). Nesting is bounded to keep a malformed
+    stream from looping.
+    """
+    for _ in range(3):
+        if not isinstance(data, dict) or data.get("type") not in ("output", "event", "codex"):
+            break
+        inner = data.get("data", {})
+        if not isinstance(inner, dict):
+            break
+        data = inner
+    return data
+
 def inspect(path, operation_id, client):
     op = journal.operation(path, operation_id)
     if not op["hapi_session_id"]:
@@ -520,16 +537,21 @@ def inspect(path, operation_id, client):
                 continue
         if isinstance(content, dict) and content.get("role") == "user": completed = False
         data = content.get("content", {}) if isinstance(content, dict) else {}
-        if not isinstance(data, dict):
-            continue
-        if data.get("type") in ("output", "event"):
-            data = data.get("data", {})
+        data = unwrap_dsh(data)
         if not isinstance(data, dict):
             continue
         if data.get("type") in ("user", "assistant"):
             completed = False
         if data.get("type") == "assistant":
             text = "\n".join(v.get("text", "") for v in data.get("message", {}).get("content", []) if v.get("type") == "text")
+            if text:
+                latest = client.safe(text)
+        if data.get("type") == "message":
+            # dsh reports its prose as a plain message in the same stream it uses
+            # for codex-flavoured events; the last one is the turn's reply.
+            text = data.get("message")
+            text = text if isinstance(text, str) else "\n".join(
+                item.get("text", "") for item in text if isinstance(item, dict))
             if text:
                 latest = client.safe(text)
         if data.get("type") == "result" or data.get("type") == "ready":

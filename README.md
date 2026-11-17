@@ -270,6 +270,42 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 入口，不改变直接调用 `cocodb-bridge-prod` 的宿主管理行为；修改后需 daemon-reload 并重启
 `cocodb-sa`，不会终止已有 HAPI 会话。
 
+## Atlassian 只读读取角色（Jira / Confluence）
+
+SuperAgent 自己不访问 Jira 或 Confluence。需要读取时用固定入口派一名 HAPI **dsh**
+执行者（**DeepSeek V4.1 Flash**），由它在 `$amd-atlassian` skill 下只读取回内容，
+再把中文摘要回到指定 Issue。
+
+```sh
+# 派发（默认：读 Jira，结果由执行者自己回到该 Issue 的评论）
+bin/cocodb-bridge-sa atlassian-read --repo OWNER/NAME --issue 52 --site amd \
+  --machine MACHINE_ID --key SWDEV-608620
+# 一次最多 2 个对象；Confluence 用 --object page --key <pageId>
+bin/cocodb-bridge-sa atlassian-read --repo OWNER/NAME --issue 52 --site amdhub \
+  --machine MACHINE_ID --object page --key 123456789
+# 只写 remit 不派发（排查用）；--no-github 时执行者不能评论，用 await 取回
+bin/cocodb-bridge-sa atlassian-read ... --prepare-only
+bin/cocodb-bridge-sa atlassian-await --operation-id OPERATION_ID --timeout 1200
+bin/cocodb-bridge-sa atlassian-status --repo OWNER/NAME --issue 52   # 只读
+```
+
+- 站点：`--site amd`（amd.atlassian.net，profile `amd-atlassian`）或 `--site amdhub`
+  （amd-hub.atlassian.net，profile `amd-hub-atlassian`）。站点决定 profile，也决定
+  remit 里每条调用的 `cloudId`；两个站点不互相代为重试。
+- remit 是固定文本，调用者只能给站点、对象类型与对象编号；总长 ≤2500 字（含
+  `deploy/worker-notice.md`），所以一次最多读 2 个对象，更多请分批再派。
+- 只读边界写在 remit 里：只用只读工具，保留 `updateHistory:false`，不评论、不改状态、
+  不建改删对象、不运行 `submit`/`auth`/`logout`。**本角色不做任何在线写入**，逐条确认
+  也不在本角色内发生。
+- 不在只读沙箱中运行：token 过期后刷新要写 `~/.mcporter/credentials.json`，包装脚本的
+  `npm exec` 也需要可写的 home。
+- 第二道闸门 `atlassian-check`：本 journal 里同机器上**正在执行**的、无法证明是只读 dsh
+  的会话（可能是 codex/claude 的 shell，能调 `amd-atlassian submit`）会让闸门关闭并退出 1，
+  执行者据此不做任何在线读取。空闲会话不算；本角色自己的会话与跨族审阅（都是 dsh）不算。
+  每个派发有独立目录，读不到 `operation.json`、或 HAPI 查询失败，一律按关闭处理。
+- 派发失败告警、`retry` 与结果登记沿用 `dispatch` 的语义；同一 Issue 的读取是同一个
+  槽位，重派请对上一次 operation 用 `retry`。
+
 ## park 对当前 turn 的语义（main review 补充）
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。
