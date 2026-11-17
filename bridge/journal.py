@@ -85,6 +85,18 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
     WHERE state IN ('intent','spawning','spawn_unknown','delivering',
                     'delivery_unknown','running');
+CREATE TABLE IF NOT EXISTS reviews (
+    repo TEXT NOT NULL, pr INTEGER NOT NULL,
+    task_ref TEXT, work_item_id TEXT, declared_author TEXT,
+    state TEXT NOT NULL, round INTEGER NOT NULL, blocked INTEGER NOT NULL,
+    worktree TEXT, machine TEXT, agent TEXT, flavor TEXT, model TEXT,
+    permission_mode TEXT, operation_id TEXT, repository_root TEXT,
+    reviewer TEXT, family TEXT, review_path TEXT, reviewed_head TEXT,
+    pending_review TEXT, review_comment_id TEXT,
+    merged_sha TEXT, merge_method TEXT, worktree_status TEXT, last_error TEXT,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    PRIMARY KEY(repo, pr)
+);
 """
 
 def journal_path():
@@ -110,6 +122,9 @@ def connect(path, write=False, writable=False):
                            "owner_epoch": "INTEGER"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
             "work_items": {"project": "TEXT", "task_directory": "TEXT"},
+            # Added after the first cross-family review plans were recorded.
+            "reviews": {"repository_root": "TEXT", "reviewed_head": "TEXT",
+                        "pending_review": "TEXT"},
         }.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns.items():

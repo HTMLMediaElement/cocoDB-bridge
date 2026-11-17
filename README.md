@@ -273,3 +273,39 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 ## park 对当前 turn 的语义（main review 补充）
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。
+
+## 跨族审阅与自动合并（PR 不需要人类批准）
+
+作者族按提交的 `Co-Authored-By` 判定（HAPI 执行者用 bot 账号提交，git author 不可靠）：
+命中 codex/openai/gpt/sol 或 openai.com 邮箱即 openai 系，由 **DeepSeek V4.1 Flash** 审阅；
+其余族由 **sol61** 审阅。审阅都在 HAPI 的 **dsh** 会话里跑；`bin/cocodb-bridge-sa`
+对 codex 强制 `--permission-mode yolo`、claude 强制 `bypassPermissions`，dsh 则去掉
+权限模式（HAPI 对 dsh 的任何 `permissionMode` 都返回 400）。
+
+```sh
+# 1) 核实 PR、选定审阅者，导出 base/head 只读快照与提示词
+bin/cocodb-bridge-sa review prepare --repo OWNER/NAME --pr 12 --machine MACHINE \
+  --worktree /abs/worktree [--declared-author codex] [--reviewer sol61]
+# 2) 在 HAPI dsh 会话里审阅；审阅者只写 review.md
+bin/cocodb-bridge-sa review dispatch --repo OWNER/NAME --pr 12 --contract-revision rev-1
+bin/cocodb-bridge-sa review await --repo OWNER/NAME --pr 12 --timeout 2400
+# 3) 发布评审：结论行写“通过”或“有阻断意见”，分别变成 APPROVE / REQUEST_CHANGES
+bin/cocodb-bridge-sa review apply --repo OWNER/NAME --pr 12
+# 4) 审阅通过后合并，并立即回收 worktree
+bin/cocodb-bridge-sa review finish --repo OWNER/NAME --pr 12
+bin/cocodb-bridge-sa review status --repo OWNER/NAME
+```
+
+- 每 PR 一张 `reviews` 记录，先写 journal 再动 GitHub/HAPI，重跑只对账不重复：评审一轮只发一次，
+  合并前重新读 PR，已合并不再合并，worktree 删除失败记 `worktree_status=failed`。
+- `finish` 只在目标分支为 `--base-branch`（默认 `main`）、审阅 `approved`、PR 可合并时动手；
+  草稿、`dirty`/`blocked`、目标分支不符一律拒绝并退出 4。
+- 两轮仍“有阻断意见”即 `blocked`，不再自动审阅，需人工决定；`review undo` 只能删除尚未发布
+  评审的规划行，不碰 GitHub。
+- 评审绑定被审阅的提交（journal 记 `reviewed_head`）：PR 一旦有新提交，旧评审作废，
+  必须重新 `review prepare`，`apply`/`finish` 都会核对，旧批准不会迁移到新提交。
+- 发布评审幂等：先记发布意图，再按本轮标记 `cocodb-bridge-review:<审阅者 · 第 N 轮>`
+  查找已有评审，重跑只对账不重复；合并必须拿到确认结果，未确认时停住并保留 worktree。
+- 结论行只接受“通过”或“有阻断意见”两种写法，`未通过`/`通过与否` 等一律按未通过处理。
+- `review prepare` 提示词要求审阅者在隔离快照里跑
+  `env -u HAPI_PUBLIC_URL -u COCODB_JOURNAL python3 -m unittest discover -s tests`，不碰生产 journal 与 HAPI。

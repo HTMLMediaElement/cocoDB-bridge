@@ -46,7 +46,7 @@ class Client:
         self.jwt = None
         self.cli_token = os.environ.get("CLI_API_TOKEN")
 
-    def _request(self, method, path, body=None, authorized=True):
+    def _request(self, method, path, body=None, authorized=True, timeout=None):
         url = self.base + path
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json"}
@@ -58,12 +58,14 @@ class Client:
             headers["Authorization"] = "Bearer " + self.jwt
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
                 raw = response.read().decode("utf-8")
                 status = response.status
         except urllib.error.HTTPError as exc:
             # Never copy arbitrary HTTP error bodies: they may echo credentials.
-            raise HapiError(f"HTTP {exc.code} at {path}", unknown=exc.code >= 500) from None
+            # Only a machine-readable validation code is attached; it carries no input.
+            reason = f"HTTP {exc.code} at {path}" + self._validation_code(exc)
+            raise HapiError(reason, unknown=exc.code >= 500) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             raise HapiError(f"transport failure at {path}: {type(exc).__name__}",
                             unknown=True) from None
@@ -71,6 +73,19 @@ class Client:
             return status, json.loads(raw), raw
         except (ValueError, TypeError):
             raise HapiError(f"invalid JSON at {path}", unknown=True) from None
+
+    def _validation_code(self, exc):
+        try:
+            body = json.loads(exc.read(4096) or b"{}")
+        except (ValueError, OSError, AttributeError):
+            return ""
+        code = body.get("code") if isinstance(body, dict) else None
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z_]{1,64}", code):
+            return ""
+        field = body.get("field") if isinstance(body, dict) else None
+        if isinstance(field, str) and re.fullmatch(r"[A-Za-z_]{1,64}", field):
+            return f" [{code}:{field}]"
+        return f" [{code}]"
 
     def authenticate(self):
         _, body, _ = self._request("POST", "/api/auth", {"accessToken": self.token}, False)
@@ -83,12 +98,27 @@ class Client:
     def register(self, body):
         return self._request("POST", "/cli/sessions", body, "cli")[1]
 
-    def post(self, path, body):
-        return self._request("POST", path, body)[1]
+    def post(self, path, body, timeout=None):
+        return self._request("POST", path, body, timeout=timeout)[1]
 
-    def post_with_raw(self, path, body):
-        _, parsed, raw = self._request("POST", path, body)
-        return parsed, raw
+    def post_with_raw(self, path, body, allowed=()):
+        """POST, dropping a spawn option the agent refuses (validation 400).
+
+        The last body actually sent is kept on self.last_body so the caller can tell
+        what the agent accepted. Nothing from the refused request is journalled.
+        """
+        self.last_body = dict(body)
+        for _ in range(8):
+            try:
+                _, parsed, raw = self._request("POST", path, self.last_body)
+                return parsed, raw
+            except HapiError as exc:
+                refused = _refused_option(exc, self.last_body) if allowed and \
+                    "HTTP 400" in str(exc) else None
+                if refused is None:
+                    raise
+                self.last_body.pop(refused)
+        raise HapiError(f"HTTP 400 at {path} [spawn-options-refused]")
 
     def get(self, path):
         return self._request("GET", path)[1]
@@ -245,9 +275,25 @@ def _send(path, client, op, prompt, handoff=False):
                                  last_error=str(exc))
     return journal.operation(path, op["operation_id"])
 
+# HAPI validates spawn options per agent: dsh takes no permissionMode at all, and an
+# interactive claude backend only accepts bypassPermissions in SDK mode.
+PERMISSION_FALLBACKS = ("permissionMode",)
+
+
+def _refused_option(error, body):
+    """Return the body key a validation 400 blames, or None when it is unreadable."""
+    text = str(error)
+    # Only HAPI's own validation code is journalled; the free-text message may quote
+    # request input, so it is never probed for option names.
+    if "invalid_permission_mode" in text and "permissionMode" in body:
+        return "permissionMode"
+    return None
+
+
 def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
-             client, parent_operation_id=None, session_name_override=None):
+             client, parent_operation_id=None, session_name_override=None,
+             allowed=PERMISSION_FALLBACKS):
     for name, value in (("task", task_ref), ("work-item", work_item_id),
                         ("machine", machine_id), ("agent", agent), ("model", model),
                         ("permissionMode", permission_mode), ("directory", directory),
@@ -283,9 +329,16 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
         raise
     journal.update_operation(path, operation_id, "spawning")
     endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
+    permission_note = None
     try:
-        result, raw = client.post_with_raw(endpoint, {"directory": directory, "agent": agent,
-                                                   "model": model, "permissionMode": permission_mode})
+        body = {"directory": directory, "agent": agent, "model": model,
+                "permissionMode": permission_mode}
+        result, raw = client.post_with_raw(endpoint, body, allowed)
+        sent = getattr(client, "last_body", None)
+        if isinstance(sent, dict) and "permissionMode" not in sent:
+            # The agent has no permission modes; whatever it does is its own default.
+            permission_note = (f"permissionMode {permission_mode!r} refused and dropped; "
+                               f"spawned without it")
     except HapiError as exc:
         state = "spawn_unknown" if exc.unknown else "spawn_failed"
         journal.update_operation(path, operation_id, state, last_error=str(exc))
@@ -306,7 +359,8 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
         raise
     warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
     _send(path, client, journal.operation(path, operation_id), prompt)
-    return record_warning(path, operation_id, warning)
+    notes = "; ".join(item for item in (permission_note, warning) if item) or None
+    return record_warning(path, operation_id, notes)
 
 def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
           session_name_override=None):
@@ -417,6 +471,38 @@ def redeliver(path, operation_id, prompt_file, client):
     except HapiError:
         pass
     return _send(path, client, op, prompt)
+def wait(path, operation_id, client, deadline, interval=10):
+    """Poll one operation until its HAPI turn reports an assistant text or the deadline.
+
+    Read-only: only session and message GETs. Returns completed with the reply, or
+    ended / timeout when the turn closed without prose.
+    """
+    last_error = None
+    while True:
+        op = journal.operation(path, operation_id)
+        if not op["hapi_session_id"]:
+            return {"status": "ended" if op["state"] in journal.TERMINAL_STATES else "unknown",
+                    "assistant_text": None,
+                    "last_error": op["last_error"] or "operation has no HAPI session ID"}
+        try:
+            result = inspect(path, operation_id, client)
+            session = client.get(session_path(op["hapi_session_id"])).get("session") or {}
+            if result["assistant_text"] and (result["completed"] or
+                                             session.get("active") is False or
+                                             session.get("thinking") is False):
+                return {"status": "completed", "assistant_text": result["assistant_text"],
+                        "thinking": session.get("thinking")}
+            if session.get("active") is False or result["completed"]:
+                # The turn ended without closing prose: fail closed instead of waiting
+                # for a reply that will not come.
+                return {"status": "ended", "assistant_text": None,
+                        "thinking": session.get("thinking")}
+            last_error = "no assistant text yet"
+        except HapiError as exc:
+            last_error = client.safe(str(exc))
+        if time.time() >= deadline:
+            return {"status": "timeout", "last_error": last_error}
+        time.sleep(max(1.0, float(interval)))
 def inspect(path, operation_id, client):
     op = journal.operation(path, operation_id)
     if not op["hapi_session_id"]:
