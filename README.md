@@ -311,8 +311,8 @@ bin/cocodb-bridge-sa atlassian-status --repo OWNER/NAME --issue 52   # 只读
   同一请求在跑时重复派发会附着到它，不同请求各自派新执行者。因此一次读取结束后
   同一 Issue 仍能继续读别的对象，不需要先手工 `retry`。
 - 收尾：`atlassian-await` 拿到 `completed` 后登记结果并关闭操作。
-- remit 里两个命令共用同一入口别名 `B`，整篇只出现一次绝对路径，长度不会随安装
-  路径增长到超预算（实测 1 个对象 2080 字、2 个 2314 字，含执行说明 179 字仍在 2500 内）。
+- remit 里不印 bridge 的绝对路径（`B` 的取值写在 `operation.json` 的 `bridge` 字段），
+  所以长度完全与安装路径无关（实测 1 个对象 1970 字、2 个 2204 字，含执行说明仍在 2500 内）。
 
 ## park 对当前 turn 的语义（main review 补充）
 

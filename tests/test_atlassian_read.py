@@ -126,6 +126,20 @@ class PrepareTests(unittest.TestCase):
         prepared = self.prepare(keys=[f"SWDEV-{n}" for n in range(atlassian.KEY_LIMIT)])
         self.assertLessEqual(prepared["prompt_chars"], atlassian.BRIEF_LIMIT)
 
+    def test_the_remit_does_not_grow_with_the_install_path(self):
+        """Two keys must fit wherever the bridge is installed."""
+        keys = [f"SWDEV-{n}" for n in range(atlassian.KEY_LIMIT)]
+        short = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira", keys,
+                                  "amd", "m1", Path(self.temp.name) / "s",
+                                  bridge="/x/bin/cocodb-bridge-sa")
+        deep = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira", keys,
+                                 "amd", "m1", Path(self.temp.name) / "d",
+                                 bridge="/a/very/long/install/path/" + "n" * 200
+                                        + "/bin/cocodb-bridge-sa")
+        self.assertEqual(short["prompt_chars"], deep["prompt_chars"])
+        notice = Path(__file__).resolve().parents[1] / "deploy" / "worker-notice.md"
+        self.assertLessEqual(deep["prompt_chars"] + len(notice.read_text(encoding="utf-8")), 2500)
+
     def test_only_the_site_object_and_keys_reach_the_remit(self):
         """A caller cannot smuggle instructions into the fixed remit."""
         prepared = self.prepare()

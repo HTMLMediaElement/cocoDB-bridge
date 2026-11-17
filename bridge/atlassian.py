@@ -54,7 +54,7 @@ REMIT_HEAD = """# Atlassian 只读读取角色（{label}）
 你是本工单专用的 Atlassian 只读读取执行者（HAPI dsh 会话，{label}）。
 目标：{issue_url}（{item}）；只读站点 {site}：{site_url}（profile {profile}）。
 要读的对象：{objects}
-下文 `B` = `{bridge}`（本机的 cocodb-bridge 入口，下文直接写 `B ...`）。
+下文 `B` 指本机 cocodb-bridge 入口，取值见本目录 `operation.json` 的 `bridge` 字段（下文直接写 `B ...`）。
 
 ## 第一步：闸门
 先执行一次（只读）：`B atlassian-check --dir . --machine {machine}`
@@ -157,7 +157,7 @@ def build_prompt(keys, selected, site_key, issue, repo, summary_path, bridge,
     body = REMIT_HEAD.format(
         label=MODEL_LABEL, issue_url=issue_url(repo, issue), item=f"issue:{issue}",
         site=site_key, site_url=selected["url"], profile=selected["profile"],
-        objects=listed, commands=commands, bridge=bridge, machine=machine,
+        objects=listed, commands=commands, machine=machine,
         write_instructions=f"{write}\n\n" + SUMMARY_FORMAT.format(
             label=MODEL_LABEL, site=site_key, objects=listed))
     # bin/cocodb-bridge-sa appends the execution notice before it measures, so the
@@ -210,7 +210,7 @@ def prepare(path, repo, issue, kind, keys, site_value, machine, directory,
             "profile": selected["profile"], "objects": [key for _, key in wanted],
             "kind": wanted[0][0], "machine": machine, "directory": str(target),
             "prompt_file": str(prompt_file), "summary_file": str(target / "summary.md"),
-            "operation_id": operation_id, "prompt_chars": len(prompt),
+            "operation_id": operation_id, "prompt_chars": len(prompt), "bridge": bridge,
             "check_command": check_command(target, machine, bridge)}
 
 
@@ -258,7 +258,8 @@ def dispatch(path, repo, issue, prepared, client, contract_revision, session_nam
     # promptly is refused for having no record yet.
     claim = {"operation_id": None, "task_ref": task, "work_item_id": item,
              "machine": prepared["machine"], "site": prepared["site"],
-             "objects": prepared["objects"], "state": "dispatching"}
+             "objects": prepared["objects"], "state": "dispatching",
+             "bridge": prepared.get("bridge")}
     write_record(prepared["directory"], claim)
     try:
         result = hapi.dispatch(path, task, item, prepared["machine"], AGENT, MODEL,
