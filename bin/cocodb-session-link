@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "HTMLMediaElement/cocoDB"
@@ -48,7 +49,9 @@ def main(work_item):
         return
     issue = int(work_item.split(":", 1)[1])
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as body:
-        body.write(f"执行会话：{url}\n\n（HAPI 内网链接，可直接打开查看本子 Issue 的执行过程。）")
+        session_id = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+        body.write(f"执行会话：[打开 HAPI 会话 {session_id[:8]}](<{url}>)\n\n"
+                   "（HAPI 内网链接，可直接打开查看本子 Issue 的执行过程。）")
     try:
         subprocess.run([str(ROOT / "bin/cocodb-bridge-prod"), "task-message", "--repo", REPO,
                         "--issue", str(issue), "--role", "control", "--kind", "discussion",

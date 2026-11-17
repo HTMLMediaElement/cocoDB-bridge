@@ -7,11 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import time
 
-from bridge import journal, message, vault_task
+from bridge import journal, markdown, message, vault_task
 
 def gh(args, payload=None, runner=None, failure="GitHub command failed",
        invalid="GitHub response is not JSON"):
@@ -68,6 +67,7 @@ def _find(repo, parent, row, key, runner):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
 def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None):
+    body = markdown.guarded(body)
     task = task_ref(repo, parent)
     if role != "owner" or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
         raise ValueError("work item requires owner role and safe key")
@@ -305,7 +305,7 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.parent.resolve().is_relative_to(root) or target.is_symlink():
         raise ValueError("result path escapes repository")
-    shutil.copyfile(source, target)
+    target.write_text(markdown.guarded(source.read_text(encoding="utf-8")), encoding="utf-8")
     git(root, "add", "-f", "--", str(relative))  # mirrored vault .gitignore whitelists /*, which hides results/
     git(root, "-c", "user.name=cocoDB-bot",
         "-c", "user.email=cocoDB-bot@users.noreply.github.com",

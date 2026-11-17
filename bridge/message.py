@@ -7,10 +7,11 @@ from pathlib import Path
 import re
 import time
 
-from bridge import issue_tree, journal
+from bridge import issue_tree, journal, markdown
 
 ROLES = ("router", "owner", "worker", "control")
 KINDS = ("discussion", "brief")
+MARKER_HEAD = "<!-- cocodb:v1 "
 MARKER = re.compile(r"\A(.*)\n\n<!-- cocodb:v1 role=(router|owner|worker|control) "
                     r"kind=(discussion|brief) op=([^\s]+) seq=([1-9][0-9]*) "
                     r"ts=([0-9]+) sig=([0-9a-f]{64}) -->\Z", re.DOTALL)
@@ -82,6 +83,7 @@ def resign(repo, body, comment_id=None, issue=None, title=None, runner=None):
     if not verified["valid"]:
         raise ValueError("original body has no valid signature")
     marker = MARKER.fullmatch(original.rstrip())
+    body = markdown.guarded(body, ignore=(MARKER_HEAD,))
     signed = sign(body, verified["role"], verified["kind"], verified["op"],
                   verified["seq"], int(marker[6]), read_key())
     payload = {"body": signed}
@@ -133,12 +135,14 @@ def reconcile_comment(path, repo, issue, seq, runner=None):
 
 def already_sent(path, repo, issue, role, kind, body, op=None):
     """Return True when an identical body already has a confirmed comment ID."""
+    body = markdown.guarded(body)
     with journal.connect(path) as conn:
         return conn.execute("""SELECT 1 FROM messages_out WHERE repo=? AND issue=?
             AND role=? AND kind=? AND op=? AND body_sha=? AND comment_id IS NOT NULL""",
             (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
 
 def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None):
+    body = markdown.guarded(body)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("repo must be OWNER/NAME")
     if int(issue) <= 0 or role not in ROLES or kind not in KINDS:

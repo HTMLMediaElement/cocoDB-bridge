@@ -25,7 +25,7 @@ import uuid
 
 from bridge import hapi
 from bridge import issue_tree
-from bridge import journal
+from bridge import journal, markdown
 
 # A provider/model slug wins over the git author: HAPI workers commit as the bot
 # account and only the Co-Authored-By Name <email> tells the family.
@@ -260,7 +260,7 @@ def parse_verdict(text):
 def publish(repo, pr, body, event, runner=None):
     """Publish one review for the given commit (the caller checked it is the
     reviewed one). event is APPROVE, REQUEST_CHANGES or COMMENT."""
-    payload = {"body": body, "event": event, "commit_id": pr["head_sha"]}
+    payload = {"body": markdown.guarded(body), "event": event, "commit_id": pr["head_sha"]}
     return issue_tree.api(f"repos/{repo}/pulls/{pr['number']}/reviews", "POST", payload,
                           runner=runner, failure="GitHub review publish failed")
 

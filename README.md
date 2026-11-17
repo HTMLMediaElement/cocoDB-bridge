@@ -61,6 +61,17 @@ bin/cocodb-bridge verify-execution --text "$EXECUTION_TEXT"
 bin/cocodb-bridge publish-md --results-repo /path/to/results --task 'OWNER/NAME#7' --work-item issue:12 --file result.md --message 'Publish result'
 ```
 
+Every outbound body (`task-message`, `resign`, `work-item create`) is guarded before
+signing: a bare absolute URL not already in a Markdown link, an autolink, a code span
+or a fenced block is rewritten as `<URL>`, so GitHub's auto-link cannot swallow the
+Chinese text or full-width punctuation that follows it. To audit existing content
+(including a remote comment such as `repos/OWNER/NAME/issues/comments/ID`):
+
+```sh
+bin/cocodb-bridge check-links --repo OWNER/NAME --comment-id ID   # exit 1 if any
+bin/cocodb-bridge check-links --repo OWNER/NAME --issue 44
+```
+
 The work item command records intent before creating an Issue. An uncertain create
 returns `unknown`; rerun to reconcile by signed marker. `--project` names the
 AGENTSDB project the Owner judged for this task: the bridge only checks that
