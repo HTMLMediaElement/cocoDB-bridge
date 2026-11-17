@@ -109,6 +109,7 @@ def connect(path, write=False, writable=False):
                            "evidence_refs": "TEXT", "finished_at": "REAL",
                            "owner_epoch": "INTEGER"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
+            "work_items": {"project": "TEXT", "task_directory": "TEXT"},
         }.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns.items():

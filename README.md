@@ -54,7 +54,7 @@ Set `COCODB_JOURNAL` and `COCODB_HMAC_KEY_FILE`; GitHub commands use `COCODB_GH`
 (default `gh-cocodb-agent`). `publish-md --push` pushes to `origin/main`.
 
 ```sh
-bin/cocodb-bridge work-item create --repo OWNER/NAME --parent 7 --key plan --title Plan --body-file brief.md --role owner
+bin/cocodb-bridge work-item create --repo OWNER/NAME --parent 7 --key plan --title Plan --body-file brief.md --role owner --project VM_dev
 bin/cocodb-bridge work-item list --task 'OWNER/NAME#7'
 bin/cocodb-bridge project-execution --org OWNER --project 3 --repo OWNER/NAME --issue 12 --hold true --active-turn turn-9
 bin/cocodb-bridge verify-execution --text "$EXECUTION_TEXT"
@@ -62,7 +62,18 @@ bin/cocodb-bridge publish-md --results-repo /path/to/results --task 'OWNER/NAME#
 ```
 
 The work item command records intent before creating an Issue. An uncertain create
-returns `unknown`; rerun to reconcile by signed marker. Project execution reads
+returns `unknown`; rerun to reconcile by signed marker. `--project` names the
+AGENTSDB project the Owner judged for this task: the bridge only checks that
+`projects/<project>/tasks/active/` exists in the vault (a missing project is
+refused before any Issue or journal write) and then creates the single task
+directory `projects/<project>/tasks/active/task-<slug>-i<parent>/README.md`
+through obsidian-mcp-guard (`scripts/obsidian_mcp_guard_launch.py`, MCP stdio;
+the vault file is never written directly). Only that directory is committed
+(`git commit --only`) and `sync/agentsdb_sync.py --if-changed` brings it into
+cocoDB. An existing directory is adopted, never rewritten, and a later
+`work-item create` keeps the same directory. `publish-md` then adds the result
+link to the note's `## 成果链接` section. Without `--project` the GitHub work
+item is created exactly as before and no vault task directory is made. Project execution reads
 the work item's journal control state and updates only the Execution text field.
 `publish-md` commits only `results/<task>/<work_item>.md` and records
 `git:<sha>:<path>` evidence. Set `COCODB_RESULTS_REPO` to default the repository

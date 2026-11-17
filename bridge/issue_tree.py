@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 
-from bridge import journal, message
+from bridge import journal, message, vault_task
 
 def gh(args, payload=None, runner=None, failure="GitHub command failed",
        invalid="GitHub response is not JSON"):
@@ -67,25 +67,30 @@ def _find(repo, parent, row, key, runner):
             if _matches(issue, row, key):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
-def create_work_item(path, repo, parent, key, title, body, role, runner=None):
+def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None):
     task = task_ref(repo, parent)
     if role != "owner" or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
         raise ValueError("work item requires owner role and safe key")
     if not title.strip():
         raise ValueError("title is required")
+    vault_task.root(project) if project else None  # Owner judges the project; exists check
     with journal.transaction(path) as conn:
         existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
                                 (task, key)).fetchone()
         fresh = existing is None
         if existing is None:
             conn.execute("""INSERT INTO work_items
-                (task_ref,logical_key,title,created_at,evidence_refs) VALUES (?,?,?,?,?)""",
-                (task, key, title, time.time(), "[]"))
+                (task_ref,logical_key,title,created_at,evidence_refs,project) VALUES (?,?,?,?,?,?)""",
+                (task, key, title, time.time(), "[]", project))
             existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
                                     (task, key)).fetchone()
         row = dict(existing)
+    if project and row.get("project") not in (None, project):
+        raise ValueError("work item already belongs to another project")
     if row["issue_number"]:
         return {"status": "created", **{k: v for k, v in row.items() if k != "rowid"},
+                "task_directory": ensure_task_directory(path, task, row.get("project"),
+                                                        title, body, runner=runner),
                 "project": _created_project(path, repo, parent, row["issue_number"], runner)}
     # An existing intent means a previous create might have reached GitHub.
     if row["title"] != title:
@@ -119,14 +124,45 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None):
         conn.execute("UPDATE work_items SET work_item_id=?,issue_number=?,issue_node_id=? "
                      "WHERE task_ref=? AND logical_key=?",
                      (f"issue:{number}", number, node_id, task, key))
+    directory = ensure_task_directory(path, task, row.get("project"), title, body, runner=runner)
     return {"status": "created", "task_ref": task, "logical_key": key,
             "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
+            "task_directory": directory,
             "project": _created_project(path, repo, parent, number, runner)}
 def _created_project(path, repo, parent, child, runner):
     return {"parent": configured_project(path, repo, parent, runner=runner),
             "child": configured_project(path, repo, child,
                 contract_ref=os.environ.get("COCODB_CONTRACT_REF"), runner=runner)}
-
+def ensure_task_directory(path, task, project, title, body, runner=None):
+    """One parent Issue, one task directory in its owner-judged vault project."""
+    if not project:
+        return {"status": "skipped", "reason": "no project assigned"}
+    with journal.connect(path, write=True) as conn:
+        row = conn.execute("SELECT task_directory FROM work_items WHERE task_ref=? AND project=?",
+                           (task, project)).fetchone()
+    directory = (row["task_directory"] if row is not None and row["task_directory"]
+                 else vault_task.task_id(title, task))
+    try:
+        if row is not None and row["task_directory"]:
+            created = {"status": "already", "path": vault_task.note_path(project, directory)}
+        else:
+            created = vault_task.ensure_task_directory(directory, project, task, title, body)
+        synced = vault_task.after_commit(created["path"], f"task: {directory}（父 Issue {task}）",
+                                         runner=runner)
+    except Exception as exc:
+        # The GitHub work item stands; the Owner sees the reason and can retry.
+        return {"status": "failed", "error": type(exc).__name__, "directory": directory}
+    with journal.connect(path, write=True) as conn:
+        conn.execute("UPDATE work_items SET task_directory=? WHERE task_ref=? AND project=?",
+                     (directory, task, project))
+    return {"status": created["status"], "directory": directory,
+            "commit": synced["commit"]["status"], "sync": synced["sync"].get("status")}
+def record_task_result(owner, work_item, url):
+    """Best-effort link back to the task directory; publishing already succeeded."""
+    try:
+        return vault_task.record_result(*owner, work_item, url)
+    except Exception as exc:
+        return {"status": "failed", "error": type(exc).__name__}
 EXECUTION = re.compile(r"\Aseq=([0-9]+) observed_at=([^ ]+) hold=(true|false) active_turn=([^ ]+) sig=([0-9a-f]{16})\Z")
 def execution_text(seq, held, active_turn, observed_at=None):
     if not re.fullmatch(r"[^\s]+", active_turn):
@@ -259,7 +295,8 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
     if source.suffix.lower() != ".md" or not source.is_file():
         raise ValueError("source must be a Markdown file")
     with journal.connect(path, write=True) as conn:
-        known = conn.execute("SELECT 1 FROM work_items WHERE task_ref=? AND work_item_id=?",
+        known = conn.execute("SELECT project,task_directory FROM work_items "
+                             "WHERE task_ref=? AND work_item_id=?",
                              (task, work_item)).fetchone()
     if known is None:
         raise ValueError("work item is not registered")
@@ -301,4 +338,7 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
         conn.execute("UPDATE work_items SET evidence_refs=? WHERE rowid=?",
                      (json.dumps(refs), row["rowid"]))
     result["status"] = "published" if push else "local"
+    owner = known["project"], known["task_directory"]
+    if result["status"] == "published" and result.get("url") and all(owner):
+        result["task_directory"] = record_task_result(owner, work_item, result["url"])
     return result

@@ -143,6 +143,7 @@ def parser():
     for name in ("repo", "key", "title", "body-file", "role"):
         create.add_argument("--" + name, required=True)
     create.add_argument("--parent", type=int, required=True)
+    create.add_argument("--project", help="vault project judged by the Owner")
     work_commands.add_parser("list").add_argument("--task", required=True)
     project = commands.add_parser("project-execution")
     for name in ("org", "repo", "active-turn"):
@@ -300,7 +301,8 @@ def main(argv=None):
                 result = issue_tree.work_item_list(path, args.task)
             else:
                 result = issue_tree.create_work_item(path, args.repo, args.parent, args.key,
-                    args.title, Path(args.body_file).read_text(encoding="utf-8"), args.role)
+                    args.title, Path(args.body_file).read_text(encoding="utf-8"), args.role,
+                    project=args.project)
                 if result["status"] == "created":
                     result["hapi_reference"] = work_item_references(path, args, result)
             print(json.dumps(result, ensure_ascii=False))
