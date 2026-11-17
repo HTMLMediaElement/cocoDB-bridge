@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from bridge import autoreg
 from bridge import journal
@@ -15,6 +16,7 @@ from bridge import handoff
 from bridge import message
 from bridge import issue_tree
 from bridge import poll
+from bridge import review
 
 def parser():
     root = argparse.ArgumentParser(prog="cocodb-bridge")
@@ -158,6 +160,45 @@ def parser():
     publish.add_argument("--push", action="store_true")
     for name in ("task", "work-item", "file", "message"):
         publish.add_argument("--" + name, required=True)
+    review_command = commands.add_parser("review", help="cross-family PR review and bot merge")
+    actions = review_command.add_subparsers(dest="review_action", required=True)
+    prepared = actions.add_parser("prepare")
+    for name in ("repo", "machine"):
+        prepared.add_argument("--" + name, required=True)
+    prepared.add_argument("--pr", type=int, required=True)
+    prepared.add_argument("--worktree")
+    prepared.add_argument("--declared-author")
+    prepared.add_argument("--reviewer", choices=("deepseek", "sol61"))
+    prepared.add_argument("--base-branch", default="main")
+    prepared.add_argument("--repository-root")
+    prepared.add_argument("--workdir")
+    started = actions.add_parser("dispatch")
+    for name in ("repo", "contract-revision"):
+        started.add_argument("--" + name, required=True)
+    started.add_argument("--pr", type=int, required=True)
+    connection_args(started)
+    waiting = actions.add_parser("await")
+    waiting.add_argument("--repo", required=True)
+    waiting.add_argument("--pr", type=int, required=True)
+    waiting.add_argument("--timeout", type=float, default=2400)
+    waiting.add_argument("--interval", type=float, default=10)
+    connection_args(waiting)
+    applied = actions.add_parser("apply")
+    applied.add_argument("--repo", required=True)
+    applied.add_argument("--pr", type=int, required=True)
+    applied.add_argument("--review-file")
+    applied.add_argument("--verdict", choices=("approved", "changes_requested", "pending"))
+    finished = actions.add_parser("finish")
+    finished.add_argument("--repo", required=True)
+    finished.add_argument("--pr", type=int, required=True)
+    finished.add_argument("--base-branch", default="main")
+    finished.add_argument("--method", action="append", choices=("squash", "merge", "rebase"))
+    listed = actions.add_parser("status")
+    listed.add_argument("--repo", required=True)
+    rewind = actions.add_parser("undo")
+    rewind.add_argument("--repo", required=True)
+    rewind.add_argument("--pr", type=int, required=True)
+    rewind.add_argument("--reason", required=True)
     return root
 
 def rows(conn, query):
@@ -361,7 +402,37 @@ def main(argv=None):
                 # Keep stdout as the JSON receipt; make failure visible to callers.
                 print("cocodb-bridge: " + warning, file=sys.stderr)
                 return 3
+        elif args.command == "review":
+            if args.review_action == "prepare":
+                result = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,
+                    args.declared_author, args.base_branch, args.repository_root,
+                    args.reviewer, args.workdir)
+            elif args.review_action == "dispatch":
+                result = review.dispatch_review(path, args.repo, args.pr,
+                    hapi.Client(args.hapi_url, args.access_token), args.contract_revision)
+            elif args.review_action == "await":
+                deadline = time.time() + args.timeout
+                result = review.await_review(path, args.repo, args.pr,
+                    hapi.Client(args.hapi_url, args.access_token), deadline, args.interval)
+            elif args.review_action == "apply":
+                current = review.record(path, args.repo, args.pr)
+                if current is None:
+                    raise ValueError("unknown review plan")
+                verdict = {"pending": None}.get(args.verdict, args.verdict)
+                result = review.apply_review(path, args.repo, args.pr,
+                    args.review_file or current["review_path"], verdict)
+            elif args.review_action == "finish":
+                methods = tuple(args.method or ("squash", "merge", "rebase"))
+                result = review.finish(path, args.repo, args.pr, args.base_branch, methods)
+            elif args.review_action == "status":
+                result = review.status(path, args.repo)
+            else:
+                result = review.undo(path, args.repo, args.pr, args.reason)
+            print(json.dumps(result, ensure_ascii=False))
         return 0
+    except review.Blocked as exc:
+        print(f"cocodb-bridge: 跨族审阅受阻：{exc}", file=sys.stderr)
+        return 4
     except Exception as exc:
         print(f"cocodb-bridge: {exc}", file=sys.stderr)
         return 1

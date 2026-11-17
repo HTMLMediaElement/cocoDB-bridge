@@ -51,7 +51,13 @@ class OwnerBridgeTests(unittest.TestCase):
         bridge = root / 'bin/cocodb-bridge-prod'
         bridge.write_text('#!/usr/bin/env python3\nimport os,json,sys\nprint(json.dumps({"env": dict(os.environ), "args": sys.argv[1:]}))\n')
         bridge.chmod(0o700)
-        return wrapper, {'PATH': os.environ['PATH'], 'HOME': str(self.root)}
+        # Pin the Claude backend probe so the run does not depend on host state.
+        probe = root / 'backend/cursor-claude-backend'
+        probe.mkdir(parents=True)
+        (probe / 'backend_choice.py').write_text('def effective(root):\n    return "official"\n')
+        (probe / 'runtime.py').write_text('ROOT = "."\n')
+        return wrapper, {'PATH': os.environ['PATH'], 'HOME': str(self.root),
+                         'COCODB_CLAUDE_BACKEND_DIR': str(probe)}
 
     def test_sa_wrapper_routes_all_work_to_production(self):
         wrapper, env = self.sa_wrapper()
@@ -86,15 +92,21 @@ class OwnerBridgeTests(unittest.TestCase):
         wrapper, env = self.sa_wrapper()
         cases = ((['--agent', 'codex', '--permission-mode', 'default'], 'yolo'),
                  (['--agent=codex', '--permission-mode=autoReview'], 'yolo'),
-                 (['--agent', 'codex'], 'yolo'))
+                 (['--agent', 'codex'], 'yolo'),
+                 (['--agent', 'claude', '--permission-mode', 'default'], 'bypassPermissions'),
+                 (['--agent=dsh', '--permission-mode=autoReview'], None),
+                 (['--agent', 'dsh'], None))
         for args, expected in cases:
             with self.subTest(args=args):
                 result = subprocess.run([str(wrapper), 'dispatch', *args], env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 passed = json.loads(result.stdout)['args']
-                self.assertEqual(passed[-2:], ['--permission-mode', expected])
-                self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
+                if expected is None:   # dsh has no permission mode at all
+                    self.assertFalse(any(a.startswith('--permission-mode') for a in passed))
+                else:
+                    self.assertEqual(passed[-2:], ['--permission-mode', expected])
+                    self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
 
     def test_worker_prompt_budget_and_notice(self):
         wrapper, env = self.sa_wrapper()

@@ -54,6 +54,11 @@ class FakeHapi(BaseHTTPRequestHandler):
             return self.answer(200, {"token": JWT})
         if self.path.endswith("/spawn"):
             state["spawns"].append(body)
+            refused = state.get("refuse_permission_modes") or ()
+            if body.get("permissionMode") in refused:
+                return self.answer(400, {"error": "permission mode %s is not supported by %s"
+                                         % (body["permissionMode"], body.get("agent")),
+                                         "code": "invalid_permission_mode"})
             if state["mode"] == "spawn_timeout":
                 time.sleep(0.2)
             if state["mode"] == "spawn_error":
@@ -141,9 +146,10 @@ class AdapterTests(unittest.TestCase):
                     "HAPI_PUBLIC_URL": self.base + "/", "HAPI_ACCESS_TOKEN": SECRET,
                     "HAPI_HTTP_TIMEOUT": "0.05", "COCODB_SYNC_ON_FINISH": "0"}
 
-    def cli(self, *args, ok=True, alert=False):
+    def cli(self, *args, ok=True, alert=False, parse=True, expected=None):
         """alert=True expects exit 3 with the JSON receipt on stdout and a stderr alert."""
-        expected = 3 if alert else None
+        if alert:
+            expected = 3
         if self.server is None:
             stdout, stderr = io.StringIO(), io.StringIO()
             with mock.patch.dict(os.environ, self.env, clear=True), \
@@ -160,11 +166,14 @@ class AdapterTests(unittest.TestCase):
             code, out, err = result.returncode, result.stdout, result.stderr
         if expected is not None:
             self.assertEqual(code, expected, err)
+        else:
+            self.assertEqual(code == 0, ok, err)
+        if alert:
             self.assertIn("派发告警", err)
             self.last_stderr = err
-            return json.loads(out)
-        self.assertEqual(code == 0, ok, err)
-        return json.loads(out) if ok and out else err
+        if not parse:
+            return {"stdout": json.loads(out) if out else None, "stderr": err}
+        return json.loads(out) if (ok or alert) and out else err
 
     def memory_urlopen(self, request, timeout):
         body = request.data or b""
@@ -207,6 +216,79 @@ class AdapterTests(unittest.TestCase):
         self.cli("bind-native", op["operation_id"], "native-1")
         with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("SELECT session_id FROM bindings").fetchone()[0], "native-1")
+
+    def fake_client(self, refused):
+        """A HAPI client whose /spawn rejects one permissionMode, then accepts."""
+        from bridge.hapi import HapiError
+        class Client:
+            base = "http://fake.local"
+
+            def __init__(self):
+                self.attempts, self.last_body = [], None
+
+            def post_with_raw(self, path, body, allowed=()):
+                self.last_body = dict(body)
+                for _ in range(len(allowed) + 1):
+                    self.attempts.append(dict(self.last_body))
+                    if self.last_body.get("permissionMode") not in refused:
+                        return {"type": "success", "sessionId": "hapi-1"}, "{}"
+                    self.last_body.pop("permissionMode", None)
+                raise HapiError("HTTP 400 at " + path + " [spawn-options-refused]")
+
+            def get(self, path):
+                if path.endswith("/messages"):
+                    return {"messages": []}
+                return {"session": {"thinking": False}}
+
+            def post(self, path, body, timeout=None):
+                if path.endswith("/messages"):
+                    return {"ok": True}
+                return {"queuedLocalIds": [], "invokedLocalMessages": [
+                    {"localId": body["localIds"][0], "invokedAt": 1}]}
+
+            def patch(self, path, body):
+                return {}
+
+            def safe(self, value):
+                return str(value)
+
+        return Client()
+
+    def test_spawn_options_drop_a_refused_value(self):
+        from bridge import hapi as hapi_module
+        client = self.fake_client({"default"})
+        op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "dsh", "m1",
+                                  "default", str(self.path), str(self.prompt), "v3",
+                                  "reviewer", client)
+        self.assertEqual(op["state"], "running")
+        self.assertEqual([item.get("permissionMode") for item in client.attempts],
+                         ["default", None])
+        self.assertIn("spawned without it", op["last_error"])
+
+    def test_spawn_keeps_an_accepted_permission_mode(self):
+        from bridge import hapi as hapi_module
+        client = self.fake_client(set())
+        op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "claude", "m1",
+                                  "bypassPermissions", str(self.path), str(self.prompt),
+                                  "v3", "code", client)
+        self.assertEqual(op["state"], "running")
+        self.assertEqual([item.get("permissionMode") for item in client.attempts],
+                         ["bypassPermissions"])
+        self.assertIsNone(op["last_error"])
+
+    def test_spawn_other_validation_errors_are_not_retried(self):
+        from bridge import hapi as hapi_module
+        from bridge.hapi import HapiError
+        client = self.fake_client(set())
+
+        def refuse(path, body, allowed=()):
+            raise HapiError("HTTP 400 at " + path + " [model_not_allowed]")
+        client.post_with_raw = refuse
+        op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "dsh", "m1",
+                                  "default", str(self.path), str(self.prompt), "v3",
+                                  "reviewer", client)
+        self.assertEqual(op["state"], "spawn_failed")
+        self.assertIn("model_not_allowed", op["last_error"])
 
     def test_session_name_override_and_conflict_once(self):
         self.state["patch_status"] = 409

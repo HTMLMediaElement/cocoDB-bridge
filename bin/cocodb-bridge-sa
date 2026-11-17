@@ -4,14 +4,16 @@ ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 # Gate before loading credentials or touching the journal. History registration
 # and read-only inspection are not dispatch and remain available by default.
 case "${1:-}" in
-    dispatch|adopt|retry|redeliver)
+    dispatch|adopt|retry|redeliver|review)
+        # Cross-family review starts a HAPI dsh session too, so it passes the same gate.
+        action="$1"; [[ "${1:-}" == review ]] && action="${2:-review}"
         # HAPI workers are on by default; COCODB_HAPI_DISPATCH=0 turns them off.
         if [[ "${COCODB_HAPI_DISPATCH:-1}" == 0 ]]; then
-            printf 'HAPI 派发已关闭：%s 不允许启动、接管或投递执行会话；请使用 SA 自己的 DSH 执行会话。\n' "$1" >&2
+            printf 'HAPI 派发已关闭：%s 不允许启动、接管或投递执行会话；请使用 SA 自己的 DSH 执行会话。\n' "$action" >&2
             exit 2
         fi
         # The Cursor backend is off by default (billing); COCODB_HAPI_CURSOR=1 re-enables it.
-        if [[ "$1" == dispatch && "${COCODB_HAPI_CURSOR:-0}" != 1 ]]; then
+        if [[ "$action" == dispatch && "${COCODB_HAPI_CURSOR:-0}" != 1 ]]; then
             agent=""; args=("$@")
             for ((i = 1; i < ${#args[@]}; i++)); do
                 case "${args[i]}" in
@@ -25,7 +27,7 @@ case "${1:-}" in
             fi
             if [[ "${agent,,}" == claude ]]; then
                 # HAPI Claude follows the globally saved backend; refuse if it is Cursor.
-                backend=$(cd /home/cclt/soft/amdAIMcp/workspaces/cursor-claude-backend 2>/dev/null &&
+                backend=$(cd "${COCODB_CLAUDE_BACKEND_DIR:-/home/cclt/soft/amdAIMcp/workspaces/cursor-claude-backend}" 2>/dev/null &&
                     python3 -c 'import backend_choice, runtime; print(backend_choice.effective(runtime.ROOT))' 2>/dev/null || echo unknown)
                 if [[ "$backend" != official && "$backend" != amdllm ]]; then
                     printf 'HAPI Claude 当前后端为 %s，不是官方或 AMD 后端；为避免 Cursor 计费，拒绝派发。\n' "$backend" >&2
@@ -39,8 +41,9 @@ case "${1:-}" in
         ;;
 esac
 # Workers must run unattended: force a no-approval permission mode per flavor,
-# whatever the caller passed (codex: yolo, claude: bypassPermissions).
-if [[ "${1:-}" == dispatch ]]; then
+# whatever the caller passed (codex: yolo, claude: bypassPermissions). HAPI dsh
+# takes no permission mode at all (it answers HTTP 400), so dsh gets it stripped.
+if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]]; then
     agent=""; args=("$@"); out=()
     for ((i = 0; i < ${#args[@]}; i++)); do
         case "${args[i]}" in
@@ -51,9 +54,10 @@ if [[ "${1:-}" == dispatch ]]; then
     case "${agent,,}" in
         codex) forced=yolo ;;
         claude) forced=bypassPermissions ;;
+        dsh) forced="" ;;
         *) forced="" ;;
     esac
-    if [[ -n "$forced" ]]; then
+    if [[ -n "$forced" || "${agent,,}" == dsh ]]; then
         for ((i = 0; i < ${#args[@]}; i++)); do
             case "${args[i]}" in
                 --permission-mode) i=$((i + 1)) ;;
@@ -61,7 +65,12 @@ if [[ "${1:-}" == dispatch ]]; then
                 *) out+=("${args[i]}") ;;
             esac
         done
-        set -- "${out[@]}" --permission-mode "$forced"
+        # dsh keeps no permission mode: HAPI rejects any value for it.
+        if [[ -n "$forced" ]]; then
+            set -- "${out[@]}" --permission-mode "$forced"
+        else
+            set -- "${out[@]}"
+        fi
     fi
     # Worker prompt budget: the Owner's remit stays short; the fixed execution
     # environment notice is appended here so it never has to be restated.
