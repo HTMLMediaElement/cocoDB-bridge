@@ -276,7 +276,7 @@ def review_client():
         return None
 
 def sweep_reviews(path, repo, root, machine, runner=None, client=None, contract_revision=None):
-    """Move every open PR that nobody reviewed one step: plan, dispatch, or apply.
+    """Advance every open PR through whichever review step is next.
 
     A plan is only the snapshot; `review dispatch` is what starts the reviewer in
     its own HAPI session. A reviewer that has finished leaves its review.md, and

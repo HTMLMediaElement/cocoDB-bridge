@@ -387,6 +387,14 @@ class SweepReviewTests(unittest.TestCase):
         self.assertEqual(result["reviews"][0]["status"], "blocked")
         finish.assert_not_called()
 
+    def test_a_moved_head_is_reported_blocked_not_merged(self):
+        self.plan(10, "approved")
+        with mock.patch("bridge.review.finish", side_effect=review.Blocked("PR 的提交已不同于被审阅的提交")), \
+             mock.patch("bridge.review.merge") as merge:
+            result = self.sweep([10])
+        self.assertEqual(result["reviews"][0]["status"], "blocked")
+        merge.assert_not_called()
+
     def test_blocked_pull_and_a_failing_pull_do_not_stop_the_others(self):
         with mock.patch("bridge.review.prepare",
                         side_effect=[review.Blocked("无法判定作者族"),
