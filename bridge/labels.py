@@ -53,7 +53,8 @@ def normalize(value, dimension=None):
     """Comparison key: alias-resolved, case-folded, separators run together."""
     key = re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
     resolved = ALIAS_KEYS.get(dimension, {}).get(key)
-    return re.sub(r"[^a-z0-9]+", "-", str(resolved if resolved is not None else value).lower()).strip("-")
+    resolved = resolved if resolved is not None else value
+    return re.sub(r"[^a-z0-9]+", "-", str(resolved).lower()).strip("-")
 
 
 def split(label):
@@ -129,11 +130,14 @@ def compose(project=None, branch=None, kind=None, *, workspace=None, declared=No
     """
     values = (("proj", project_of(workspace=workspace, declared=project or declared)),
               ("branch", branch_of(branch)), ("type", kind))
-    return [label for label in (label_for(dimension, value) for dimension, value in values) if label]
+    return [label for label in (label_for(dimension, value) for dimension, value in values)
+            if label]
 
 
 def plan(desired, existing):
-    """Label writes needed to reach every desired label; a synonym twin is reused, never doubled.
+    """Label writes needed to reach every desired label.
+
+    A synonym twin is reused, never doubled.
 
     Returns ``creates`` (labels absent from GitHub by meaning and by name),
     ``adds`` (per Issue labels to attach) and ``conflicts`` (a desired label that
@@ -167,7 +171,8 @@ def plan(desired, existing):
 def stale_defaults(existing, keep=()):
     """GitHub's stock starter labels that the repository never uses."""
     keep = {str(item).lower() for item in keep}
-    return sorted(label for label in existing if label.lower() in DEFAULT_GITHUB_LABELS and label.lower() not in keep)
+    return sorted(label for label in existing
+                  if label.lower() in DEFAULT_GITHUB_LABELS and label.lower() not in keep)
 
 
 def mapping_markdown(desired, existing, issue_titles=None):
