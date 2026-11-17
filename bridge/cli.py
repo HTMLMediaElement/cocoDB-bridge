@@ -472,8 +472,9 @@ def main(argv=None):
                 return 1
         elif args.command == "atlassian-await":
             deadline = time.time() + args.timeout
-            result = hapi.wait(path, args.operation_id,
-                hapi.Client(args.hapi_url, args.access_token), deadline, args.interval)
+            result = atlassian.settle(path, args.operation_id,
+                hapi.wait(path, args.operation_id,
+                    hapi.Client(args.hapi_url, args.access_token), deadline, args.interval))
             print(json.dumps(result, ensure_ascii=False))
             if result["status"] != "completed":
                 print("cocodb-bridge: 读取会话未给出摘要：" + str(result.get("last_error") or result["status"]),

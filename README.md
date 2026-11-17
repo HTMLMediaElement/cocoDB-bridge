@@ -301,10 +301,14 @@ bin/cocodb-bridge-sa atlassian-status --repo OWNER/NAME --issue 52   # 只读
   `npm exec` 也需要可写的 home。
 - 第二道闸门 `atlassian-check`：本 journal 里同机器上**正在执行**的、无法证明是只读 dsh
   的会话（可能是 codex/claude 的 shell，能调 `amd-atlassian submit`）会让闸门关闭并退出 1，
-  执行者据此不做任何在线读取。空闲会话不算；本角色自己的会话与跨族审阅（都是 dsh）不算。
-  每个派发有独立目录，读不到 `operation.json`、或 HAPI 查询失败，一律按关闭处理。
-- 派发失败告警、`retry` 与结果登记沿用 `dispatch` 的语义；同一 Issue 的读取是同一个
-  槽位，重派请对上一次 operation 用 `retry`。
+  执行者据此不做任何在线读取。空闲会话不算；本角色自己的会话与跨族审阅不算。
+  “是只读 dsh”由 HAPI 的会话记录证明，不看槽位名：`retry --agent codex` 即使把工作项
+  命名成 `atlassian:N` 也不会被当成读取角色。每个派发有独立目录，读不到 `operation.json`
+  或 HAPI 查询失败，一律按关闭处理。
+- 身份记录在**投递提示词之前**落盘（原子替换），所以执行者一启动就能过闸门，不必等派发返回；
+  派发失败会撤回该记录，下一次请求不会被自己挡住。
+- 收尾：`atlassian-await` 拿到 `completed` 后会登记结果并释放槽位，同一 Issue 下次读取
+  会派新的执行者，而不是挂到已结束的 operation 上。
 
 ## park 对当前 turn 的语义（main review 补充）
 

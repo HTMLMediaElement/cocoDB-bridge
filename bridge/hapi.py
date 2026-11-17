@@ -543,15 +543,22 @@ def inspect(path, operation_id, client):
         if data.get("type") in ("user", "assistant"):
             completed = False
         if data.get("type") == "assistant":
-            text = "\n".join(v.get("text", "") for v in data.get("message", {}).get("content", []) if v.get("type") == "text")
+            message = data.get("message")
+            blocks = message.get("content", []) if isinstance(message, dict) else []
+            text = "\n".join(v.get("text", "") for v in blocks
+                              if isinstance(v, dict) and v.get("type") == "text")
             if text:
                 latest = client.safe(text)
         if data.get("type") == "message":
             # dsh reports its prose as a plain message in the same stream it uses
             # for codex-flavoured events; the last one is the turn's reply.
             text = data.get("message")
-            text = text if isinstance(text, str) else "\n".join(
-                item.get("text", "") for item in text if isinstance(item, dict))
+            if isinstance(text, list):
+                text = "\n".join(item.get("text", "") for item in text
+                                 if isinstance(item, dict))
+            elif not isinstance(text, str):
+                # A frame may carry no usable payload; skip it rather than raise.
+                text = ""
             if text:
                 latest = client.safe(text)
         if data.get("type") == "result" or data.get("type") == "ready":

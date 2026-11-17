@@ -139,7 +139,11 @@ class PrepareTests(unittest.TestCase):
         text = Path(prepared["prompt_file"]).read_text()
         self.assertIn("task-message --repo HTMLMediaElement/cocoDB --issue 52", text)
         self.assertIn("--role worker --kind discussion", text)
-        self.assertIn(prepared["operation_id"], text)
+        # The real operation ID only exists once dispatch has started, so the remit
+        # sends the reader to its own record instead of a number invented by prepare.
+        self.assertIn("operation.json", text)
+        self.assertIn("不要自造", text)
+        self.assertNotIn(prepared["operation_id"], text)
         self.assertIn("不调用 gh", text)
 
     def test_no_github_remit_keeps_the_summary_in_the_session(self):
@@ -271,6 +275,7 @@ class GateTests(unittest.TestCase):
         directory.mkdir(exist_ok=True)
         atlassian.write_record(directory, {"operation_id": operation_id or "own-op",
                                            "work_item_id": slot, "machine": "m1",
+                                           "task_ref": "HTMLMediaElement/cocoDB#52",
                                            "directory": str(directory)})
         return directory
 
@@ -284,7 +289,10 @@ class GateTests(unittest.TestCase):
         """The reader must not refuse itself when its own slot is not yet trusted."""
         directory = self.work()
         self.record("issue:52")
-        atlassian.write_record(directory, {"operation_id": "op-issue-52"})
+        atlassian.write_record(directory, {"operation_id": "op-issue-52",
+                                           "work_item_id": "atlassian:52",
+                                           "task_ref": "HTMLMediaElement/cocoDB#52",
+                                           "machine": "m1"})
         self.assertEqual(atlassian.gate(self.path, directory, "m1", self.client())["status"], "open")
 
     def test_gate_follows_a_retry_of_its_own_slot(self):
@@ -297,6 +305,50 @@ class GateTests(unittest.TestCase):
             "task_ref": "HTMLMediaElement/cocoDB#52", "work_item_id": "atlassian:52",
             "machine_id": "m1", "local_id": "l-2", "request_fingerprint": "f"})
         self.assertEqual(atlassian.gate(self.path, directory, "m1", self.client())["status"], "open")
+
+    def test_reader_slot_name_does_not_make_a_codex_operation_trusted(self):
+        """`retry --agent codex` under a reader slot must still hold the gate shut."""
+        directory = self.work()
+        intruder = self.record("atlassian:53")
+        self.executing.add(self.session_of(intruder))
+        # HAPI reports this session as a codex executor, not dsh.
+        stub = mock.Mock()
+        stub.get.side_effect = lambda path: {"session": {
+            "thinking": True, "metadata": {"flavor": "codex"}}}
+        decision = atlassian.gate(self.path, directory, "m1", stub)
+        self.assertEqual(decision["status"], "closed")
+        self.assertEqual([item["work_item"] for item in decision["blocking"]], ["atlassian:53"])
+
+    def test_a_dsh_session_in_the_reader_slot_stays_trusted(self):
+        directory = self.work()
+        reader = self.record("atlassian:53")
+        self.executing.add(self.session_of(reader))
+        stub = mock.Mock()
+        stub.get.side_effect = lambda path: {"session": {
+            "thinking": True, "metadata": {"flavor": "dsh"}}}
+        self.assertEqual(atlassian.gate(self.path, directory, "m1", stub)["status"], "open")
+
+    def test_gate_opens_while_its_own_dispatch_is_still_in_flight(self):
+        """The record is published before the prompt, so a prompt reader can pass."""
+        directory = Path(self.temp.name) / "work"
+        directory.mkdir()
+        atlassian.write_record(directory, {"operation_id": None,
+                                           "work_item_id": "atlassian:52",
+                                           "task_ref": "HTMLMediaElement/cocoDB#52",
+                                           "machine": "m1", "state": "dispatching"})
+        decision = atlassian.gate(self.path, directory, "m1", self.client())
+        self.assertEqual(decision["status"], "open")
+
+    def test_a_failed_dispatch_leaves_no_claim_behind(self):
+        """Nobody was told to read, so the next attempt must not be refused."""
+        prepared = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira",
+                                     ["SWDEV-1"], "amd", "m1", Path(self.temp.name) / "dir")
+        broken = FakeClient()
+        broken.post_with_raw = mock.Mock(side_effect=hapi.HapiError("no route"))
+        result = atlassian.dispatch(self.path, "HTMLMediaElement/cocoDB", 52,
+                                    prepared, broken, "c1")
+        self.assertEqual(result["state"], "spawn_failed")
+        self.assertFalse(atlassian.dispatch_record(prepared["directory"]).exists())
 
     def test_gate_fails_closed_when_hapi_cannot_answer(self):
         """An unreachable HAPI must not be read as "nobody is executing"."""
@@ -439,6 +491,78 @@ class DshReplyTests(unittest.TestCase):
         record = {"operation_id": "op", "hapi_session_id": "s1"}
         with mock.patch.object(journal, "operation", return_value=record):
             self.assertEqual(hapi.inspect("ignored", "op", client)["assistant_text"], "最终摘要")
+
+
+class SettleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "journal.db"
+        journal.connect(self.path, write=True).close()
+        self.op = journal.start_operation(self.path, {
+            "operation_id": "op-1", "slot_id": hapi.slot_id("HTMLMediaElement/cocoDB#52",
+                                                            "atlassian:52"),
+            "task_ref": "HTMLMediaElement/cocoDB#52", "work_item_id": "atlassian:52",
+            "machine_id": "m1", "local_id": "l-1", "request_fingerprint": "f"})[0]
+        journal.update_operation(self.path, "op-1", "running", hapi_session_id="sess-1")
+
+    def test_a_completed_read_frees_the_slot_for_the_next_request(self):
+        """Otherwise the next read attaches to the finished operation."""
+        out = atlassian.settle(self.path, "op-1",
+                               {"status": "completed", "assistant_text": "读完了"})
+        self.assertEqual(out["state"], "completed")
+        self.assertEqual(journal.operation(self.path, "op-1")["outcome"], "result_received")
+
+    def test_a_timeout_leaves_the_operation_live(self):
+        out = atlassian.settle(self.path, "op-1", {"status": "timeout"})
+        self.assertEqual(out["status"], "timeout")
+        self.assertIn(journal.operation(self.path, "op-1")["state"], journal.LIVE_STATES)
+
+    def test_settling_twice_is_harmless(self):
+        atlassian.settle(self.path, "op-1", {"status": "completed", "assistant_text": "x"})
+        again = atlassian.settle(self.path, "op-1",
+                                 {"status": "completed", "assistant_text": "x"})
+        self.assertEqual(again["status"], "completed")
+
+
+class MessageFrameTests(unittest.TestCase):
+    """dsh frames are not schema-checked; a malformed one must not kill the read."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "journal.db"
+        journal.connect(self.path, write=True).close()
+        journal.start_operation(self.path, {
+            "operation_id": "op-1", "slot_id": hapi.slot_id("HTMLMediaElement/cocoDB#52",
+                                                            "atlassian:52"),
+            "task_ref": "HTMLMediaElement/cocoDB#52", "work_item_id": "atlassian:52",
+            "machine_id": "m1", "local_id": "l-1", "request_fingerprint": "f"})
+        journal.update_operation(self.path, "op-1", "running", hapi_session_id="sess-1")
+
+    def frames(self, payloads):
+        client = mock.Mock()
+        client.safe.side_effect = lambda text: text
+        client.get.return_value = {
+            "session": {"thinking": False},
+            "messages": [{"seq": index, "content": {"content": payload}}
+                         for index, payload in enumerate(payloads)]}
+        return hapi.inspect(self.path, "op-1", client)
+
+    def test_a_null_message_payload_is_skipped(self):
+        result = self.frames([{"type": "event", "data": {"type": "codex",
+                            "data": {"type": "message", "message": None}}}])
+        self.assertEqual(result["assistant_text"], None)
+
+    def test_a_dict_message_payload_is_skipped(self):
+        result = self.frames([{"type": "event", "data": {"type": "codex",
+                            "data": {"type": "message", "message": {"text": "x"}}}}])
+        self.assertEqual(result["assistant_text"], None)
+
+    def test_a_list_message_payload_is_joined(self):
+        result = self.frames([{"type": "event", "data": {"type": "codex", "data": {
+            "type": "message", "message": [{"text": "第一段"}, {"text": "第二段"}]}}}])
+        self.assertEqual(result["assistant_text"], "第一段\n第二段")
 
 
 class StatusTests(unittest.TestCase):

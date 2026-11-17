@@ -42,6 +42,8 @@ SAFE_DIRECTORY = re.compile(r"/[A-Za-z0-9_.\/-]+")
 KEYS = {"jira": re.compile(r"[A-Z][A-Za-z0-9_]*-[0-9]+"),
         "page": re.compile(r"[A-Za-z0-9_.:-]{1,120}")}
 BRIEF_LIMIT = 2500
+# `deploy/worker-notice.md`, which bin/cocodb-bridge-sa appends to every worker prompt.
+NOTICE_RESERVE = 179
 KEY_LIMIT = 2
 # The remit is fixed text: a caller supplies the site, the object and the keys,
 # never new instructions. It stays under the 2500-character worker prompt budget,
@@ -78,8 +80,9 @@ REMIT_HEAD = """# Atlassian 只读读取角色（{label}）
 写完后用一段中文回复：读了哪些对象、成功几个、失败几个、最重要 3 条发现。不要重复整篇摘要。
 """
 
-GITHUB_WRITE = """把摘要全文写入 `{summary_path}`，然后只执行一次：
-`{bridge} task-message --repo {repo} --issue {issue} --role worker --kind discussion --operation-id {operation} --body-file {summary_path}`
+GITHUB_WRITE = """把摘要全文写入本目录下的 `summary.md`，然后只执行一次：
+`{bridge} task-message --repo {repo} --issue {issue} --role worker --kind discussion --operation-id <编号> --body-file summary.md`
+`<编号>` 取本目录 `operation.json` 的 `operation_id`（本次派发的真实编号，不要自造）。
 只用这个入口发言：不调用 gh、不自己拼评论、不在其他 Issue 发言。命令报错就停，把错误原文写进会话回复，不换通道重试。"""
 
 AWAIT_WRITE = """本工作项没有 GitHub 回写权限：不发评论、不用 gh，直接把摘要写在会话回复里（按下面格式）。"""
@@ -130,9 +133,14 @@ def command(kind, key, site_key, site_url):
 
 
 def check_command(directory, machine, bridge=None):
-    """The gate the reader must run, in read-only mode, before its first read."""
+    """The gate the reader must run, in read-only mode, before its first read.
+
+    The session's working directory is the dispatch directory, so the command
+    names it as `.`: the remit then costs the same characters whatever the
+    install path is, instead of growing with it until the budget overflows.
+    """
     bridge = bridge or str(Path(__file__).resolve().parents[1] / "bin" / "cocodb-bridge-sa")
-    return f"{bridge} atlassian-check --dir {directory} --machine {machine}"
+    return f"{bridge} atlassian-check --dir . --machine {machine}"
 
 
 def build_prompt(keys, selected, site_key, issue, repo, summary_path, bridge,
@@ -143,8 +151,7 @@ def build_prompt(keys, selected, site_key, issue, repo, summary_path, bridge,
     commands = "\n".join(f"- {use}" for use in uses)
     listed = ", ".join(key for _, key in keys)
     write = (GITHUB_WRITE if github else AWAIT_WRITE).format(
-        summary_path=summary_path, bridge=bridge, repo=repo, issue=issue,
-        operation=operation_id)
+        summary_path=summary_path, bridge=bridge, repo=repo, issue=issue)
     gate_line = check_command(directory, machine, bridge)
     body = REMIT_HEAD.format(
         label=MODEL_LABEL, issue_url=issue_url(repo, issue), item=f"issue:{issue}",
@@ -152,10 +159,13 @@ def build_prompt(keys, selected, site_key, issue, repo, summary_path, bridge,
         objects=listed, commands=commands, gate=gate_line,
         write_instructions=f"{write}\n\n" + SUMMARY_FORMAT.format(
             label=MODEL_LABEL, site=site_key, objects=listed))
-    # The gate line is checked against the fixed budget like any other remit line.
-    if len(body) > BRIEF_LIMIT:
-        raise ValueError(f"只读 remit 超长：{len(body)} 字，上限 {BRIEF_LIMIT} 字"
-                         "（对象过多时请减少 --key 后分批派发）")
+    # bin/cocodb-bridge-sa appends the execution notice before it measures, so the
+    # remit has to leave room for it; checking only the body let a legal remit be
+    # rejected later by the dispatch that appended the notice.
+    total = len(body) + NOTICE_RESERVE
+    if total > BRIEF_LIMIT:
+        raise ValueError(f"只读 remit 超长：{total} 字（含执行说明 {NOTICE_RESERVE} 字），"
+                         f"上限 {BRIEF_LIMIT} 字（对象过多时请减少 --key 后分批派发）")
     return body
 
 
@@ -227,15 +237,30 @@ def dispatch(path, repo, issue, prepared, client, contract_revision, session_nam
         if not value:
             raise ValueError(f"{name} is required; prepare the remit first")
     task, item = role_keys(repo, issue)
-    result = hapi.dispatch(path, task, item, prepared["machine"], AGENT, MODEL,
-        PERMISSION_MODE, prepared["directory"], prepared["prompt_file"],
-        contract_revision, "worker", client, session_name_override=session_name)
-    # The gate reads this record to know which live operation is the reader itself;
-    # without it the reader would refuse its own session.
-    write_record(prepared["directory"], {
-        "operation_id": result["operation_id"], "task_ref": task, "work_item_id": item,
-        "machine": prepared["machine"], "site": prepared["site"],
-        "objects": prepared["objects"]})
+    # The gate reads this record to know which live operation is the reader itself,
+    # and the remit tells the reader to run the gate first. The record therefore has
+    # to be on disk before the prompt is delivered: otherwise a reader that starts
+    # promptly is refused for having no record yet.
+    claim = {"operation_id": None, "task_ref": task, "work_item_id": item,
+             "machine": prepared["machine"], "site": prepared["site"],
+             "objects": prepared["objects"], "state": "dispatching"}
+    write_record(prepared["directory"], claim)
+    try:
+        result = hapi.dispatch(path, task, item, prepared["machine"], AGENT, MODEL,
+            PERMISSION_MODE, prepared["directory"], prepared["prompt_file"],
+            contract_revision, "worker", client, session_name_override=session_name)
+    except Exception:
+        # Nobody was told to read, so the claim must not keep the next attempt out.
+        forget_record(prepared["directory"])
+        raise
+    if not result.get("hapi_session_id"):
+        # `hapi.dispatch` records a terminal spawn/delivery failure instead of
+        # raising; the reader never started, so its claim has to go too.
+        forget_record(prepared["directory"])
+    else:
+        write_record(prepared["directory"], {**claim,
+                                             "operation_id": result["operation_id"],
+                                             "state": "dispatched"})
     result["role"] = BRIDGE
     result["site"] = prepared["site"]
     return result
@@ -246,6 +271,24 @@ def session_name(repo, issue, site_key, objects):
            f"{','.join(objects)}"[:255]
 
 
+def settle(path, operation_id, waited):
+    """Register the reader's outcome so its slot frees up for the next read.
+
+    Without this the operation stays `running` after the reader has answered, and
+    the next `atlassian-read` for the same Issue would attach to that finished
+    operation instead of dispatching a new reader.
+    """
+    if waited.get("status") != "completed":
+        return waited
+    op = journal.operation(path, operation_id)
+    if op["state"] not in journal.LIVE_STATES:
+        return waited
+    text = waited.get("assistant_text") or ""
+    finished = journal.finish_operation(path, operation_id,
+                                       outcome="result_received", summary=text or "（无摘要）")
+    return {**waited, "state": finished["state"], "outcome": finished["outcome"]}
+
+
 def status(path, repo=None, issue=None):
     """Read-only view of this role's readers, newest first.
 
@@ -253,6 +296,8 @@ def status(path, repo=None, issue=None):
     role column, so the slot is what distinguishes it from an Issue or review
     dispatch. Nothing is written.
     """
+    if issue is not None and not repo:
+        raise ValueError("按 Issue 过滤需要同时给 --repo（Issue 编号在各仓库间不唯一）")
     with journal.connect(path) as conn:
         rows = conn.execute(
             "SELECT operation_id, task_ref, work_item_id, state, machine_id, "
@@ -286,15 +331,32 @@ REVIEW_SLOT = re.compile(r"review:[1-9][0-9]*:r[0-9]+:[0-9a-f]+")
 READER_SLOT = re.compile(r"atlassian:[1-9][0-9]*")
 
 
-def trusted(operation):
+def trusted(operation, client=None):
     """An operation this journal can prove is a read-only dsh session.
 
-    Anything else may be a codex or claude shell that could call
-    `amd-atlassian submit`, so it is not trusted. Fail-closed is the point: a false
-    block only delays a read, while a false pass allows an online write.
+    A slot name is not that proof: `hapi.dispatch`/`retry` accept any work item, so
+    an agent=codex operation could be filed under `atlassian:53` and claim to be a
+    reader. The gate asks HAPI for the session itself and only trusts it when HAPI
+    reports a dsh session in the directory that operation was dispatched to.
+    Anything it cannot confirm may be a codex or claude shell that could call
+    `amd-atlassian submit`, so it is not trusted: a false block only delays a read,
+    while a false pass allows an online write.
     """
     item = operation.get("work_item_id") or ""
-    return READER_SLOT.fullmatch(item) is not None or REVIEW_SLOT.fullmatch(item) is not None
+    if READER_SLOT.fullmatch(item) is None and REVIEW_SLOT.fullmatch(item) is None:
+        return False
+    session_id = operation.get("hapi_session_id")
+    if not session_id:
+        return False
+    client = client or hapi.Client()
+    try:
+        session = client.get(hapi.session_path(session_id)).get("session") or {}
+    except Exception:
+        return False
+    metadata = session.get("metadata") or {}
+    # HAPI reports the executor's flavour as `flavor` (`dsh`, `codex`, `claude`, ...).
+    # An absent value is not evidence of dsh, so it must not be trusted.
+    return (metadata.get("flavor") or metadata.get("agent")) == "dsh"
 
 
 def dispatch_record(directory):
@@ -303,9 +365,19 @@ def dispatch_record(directory):
 
 
 def write_record(directory, values):
+    """Publish the record atomically: a reader may open it while it is being written."""
     record = dispatch_record(directory)
-    record.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    pending = record.with_suffix(".json.tmp")
+    pending.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    os.replace(pending, record)
     return record
+
+
+def forget_record(directory):
+    try:
+        dispatch_record(directory).unlink()
+    except OSError:
+        pass
 
 
 def latest_attempt(path, work_item_id, task_ref):
@@ -347,11 +419,21 @@ def gate(path, directory, machine=None, client=None):
         own = json.loads(dispatch_record(wanted).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         own = {}
-    if not own.get("operation_id"):
+    if not own.get("work_item_id"):
         raise ValueError("本目录没有 operation.json：请用 atlassian-read 派发后再读取")
+    if not own.get("operation_id"):
+        # A claim without an ID is this role mid-dispatch: the record is published
+        # before the prompt goes out, so the reader can pass the gate immediately.
+        # Its own operation is not live yet, and the neighbours still decide.
+        return neighbours(path, own, wanted, machine, client)
     latest = latest_attempt(path, own.get("work_item_id"), own.get("task_ref"))
     if latest:
         own = {**own, "operation_id": latest["operation_id"]}
+    return neighbours(path, own, wanted, machine, client)
+
+
+def neighbours(path, own, directory, machine, client):
+    """Every other write-capable session on this machine that is executing now."""
     client = client or hapi.Client()
     live, blocking = 0, []
     for op in hapi.operations(path, live=True):
@@ -359,14 +441,14 @@ def gate(path, directory, machine=None, client=None):
             continue
         if machine and op["machine_id"] != machine:
             continue
-        if op["operation_id"] == own["operation_id"]:
+        if op["operation_id"] == own.get("operation_id"):
             continue
-        if trusted(op):
+        if trusted(op, client):
             continue
         if not thinking(client, op["hapi_session_id"]):
             continue
         live += 1
         blocking.append({"operation_id": op["operation_id"], "state": op["state"],
                          "work_item": op["work_item_id"]})
-    return {"status": "closed" if blocking else "open", "dir": wanted, "machine": machine,
-            "operation": own["operation_id"], "executing": live, "blocking": blocking}
+    return {"status": "closed" if blocking else "open", "dir": directory, "machine": machine,
+            "operation": own.get("operation_id"), "executing": live, "blocking": blocking}
