@@ -1,0 +1,184 @@
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+index 184ea54..43298c7 100644
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -39,7 +39,7 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
+ | Setup | `src/app/setup.ts` | Resolves the repository and the accounts by probing their CLIs the way worker shells run them, writes and applies the workers' environment and command shims, and keeps the setup problems; Settings checks a changed account through it, and restarts through it, which runs setup again |
+ | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
+ | Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
+-| Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
++| Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. `relayedNotices` and `foreignNotices` read the relayed notices back per Ticket, for refusing a report that carries another Ticket's work. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
+ 
+ ### Engine
+ 
+@@ -426,6 +426,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+ | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
+ | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
++| `tests/owner-context-isolation.spec.ts` | Ticket isolation: the worker system prompt names its own Ticket and source Thread, and a report cannot carry another Ticket's relayed summary |
+ | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
+ | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
+ | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
+diff --git a/src/app/notices.ts b/src/app/notices.ts
+index 7e8e318..3275165 100644
+--- a/src/app/notices.ts
++++ b/src/app/notices.ts
+@@ -6,6 +6,45 @@ import type { SourceRegistry } from '../sources/registry.ts'
+ import { repliedTo } from './links.ts'
+ import type { Store } from './store.ts'
+ import { ticketCard } from './cards.ts'
++/**
++ * Reads the tickets' relayed worker notices from the relay queue (`KV.queues` of the store) as `{ ticketId, text }`, where `ticketId` is
++ * the ticket named inside the relayed `worker_report` or `worker_attention` JSON, or `undefined` for a relay it cannot attribute.
++ */
++export function relayedNotices(store: Pick<Store, 'get'>, effectQueue: string): { ticketId?: string; text: string }[] {
++  const queued: unknown = store.get(effectQueue)
++  if (!Array.isArray(queued)) return []
++  return queued.flatMap(entry => {
++    if (!entry || typeof entry !== 'object') return []
++    const { text } = entry as { text?: unknown }
++    if (typeof text !== 'string') return []
++    let ticketId: string | undefined
++    try {
++      const parsed: unknown = JSON.parse(text)
++      const brief = parsed && typeof parsed === 'object' ? (parsed as { ticket?: { id?: unknown } }).ticket : undefined
++      if (brief && typeof brief.id === 'string') ticketId = brief.id
++    } catch { /* A relay that is not our JSON carries no ticket to attribute. */ }
++    return [{ ...ticketId ? { ticketId } : {}, text }]
++  })
++}
++/** The shortest text two notices must share to count as one quoting the other; shorter matches are too common to attribute. */
++const NOTICE_QUOTE_MIN = 40
++/**
++ * The ids of the other tickets whose relayed notices carry a run of at least `NOTICE_QUOTE_MIN` characters that `summary` also carries:
++ * the evidence that a report is carrying another ticket's work. Common short phrases fall below the threshold and never refuse a report.
++ */
++export function foreignNotices(notices: { ticketId?: string; text: string }[], ticketId: string, summary: string): string[] {
++  const text = summary.replace(/\s+/g, ' ').toLowerCase()
++  return notices.flatMap(item => {
++    if (item.ticketId === undefined || item.ticketId === ticketId) return []
++    return quotes(item.text, text) ? [item.ticketId] : []
++  })
++}
++/** Whether `text`, normalized to single case and spaces, has a run of `NOTICE_QUOTE_MIN` characters that `summary`, normalized likewise, also has. */
++function quotes(text: string, summary: string): boolean {
++  const hay = text.replace(/\s+/g, ' ').toLowerCase()
++  for (let index = 0; index < hay.length; index += 10) if (summary.includes(hay.slice(index, index + NOTICE_QUOTE_MIN))) return true
++  return false
++}
+ 
+ /**
+  * A background notice tuple for the main Session: `[name, value, summary]`, where `name` is the coalescing key in
+diff --git a/src/app/sessions.ts b/src/app/sessions.ts
+index 1a22388..397f878 100644
+--- a/src/app/sessions.ts
++++ b/src/app/sessions.ts
+@@ -7,7 +7,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import { dirname } from 'node:path'
+ import { z } from 'zod'
+ import { key, liveTicket, type Ticket } from '../core/index.ts'
+-import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
++import { mandateInstructions, ticketIsolationInstructions, ticketOfSession } from '../executor/dsh.ts'
+ import type { HealthEntry } from '../infra/health.ts'
+ import { AgentDelivery, messageId } from './delivery.ts'
+ import type { Effects } from './effects.ts'
+@@ -245,7 +245,8 @@ export class Sessions {
+       const version = this.promptFor(agent, context.signal !== undefined)
+       const current = ticket && host.store.tickets.get(ticket.id)
+       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
++      const isolation = current ? ticketIsolationInstructions(current) : ''
++      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}${isolation}`
+     }, ...(master ? { complete: true } : {}) }))
+     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
+     const skillScope = agent.ctx.inject(['skills'], scope => {
+diff --git a/src/app/tools/executor.ts b/src/app/tools/executor.ts
+index b1a6099..48a5b2f 100644
+--- a/src/app/tools/executor.ts
++++ b/src/app/tools/executor.ts
+@@ -6,13 +6,14 @@ import { claimPull, readPull } from '../../sources/github-pull.ts'
+ import type { SourceContext } from '../../sources/host.ts'
+ import { readResource, type ResourceHost } from '../resources.ts'
+ import type { Store } from '../store.ts'
+-import { reportRelay, threadFollowedNotice } from '../notices.ts'
++import { KV } from '../../kv.ts'
++import { foreignNotices, relayedNotices, reportRelay, threadFollowedNotice } from '../notices.ts'
+ import type { Sessions } from '../sessions.ts'
+ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+ 
+ export interface ExecutorToolsHost {
+   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
+-  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
++  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'get'>
+   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
+   readonly resources: ResourceHost
+   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
+@@ -85,6 +86,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+       execute: async (args, signal) => {
+         const current = host.store.tickets.get(ticketId)
+         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
++        // A person reads each result relay on its own, so a report carrying another ticket's relayed summary would brief that other ticket.
++        const foreign = args.state === 'progress' ? [] : foreignNotices(relayedNotices(host.store, KV.queues.relays), ticketId, args.summary)
++        if (foreign.length > 0) throw new Error(`Report quotes the relayed summary of ticket ${foreign[0]}; a report may carry only its own ticket's work`)
+         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
+         return host.store.atomic(() => {
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index a582198..73722e8 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -119,6 +119,16 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string
+     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
+     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
+ }
++/**
++ * Returns the system-prompt section for a worker session's ticket isolation: it names the ticket and its source thread so reports and
++ * briefs stay bound to this ticket, whatever else reaches the Session.
++ */
++export function ticketIsolationInstructions(ticket: Pick<Ticket, 'id' | 'channels'>): string {
++  const github = ticket.channels.find(channel => channel.source === 'github')
++  const reference = github ? ` (source thread ${github.thread})` : ''
++  return `\n\n## Ticket isolation\nThis worker session is bound to ticket ${ticket.id}${reference}. `
++    + 'Report and brief only this ticket and its own thread links; never relay or summarize another ticket\'s content.'
++}
+ /** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
+ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
+   stateDir: string): Execution {
+diff --git a/tests/owner-context-isolation.spec.ts b/tests/owner-context-isolation.spec.ts
+new file mode 100644
+index 0000000..00ddad1
+--- /dev/null
++++ b/tests/owner-context-isolation.spec.ts
+@@ -0,0 +1,32 @@
++/** Ticket isolation: a worker's system prompt names its own ticket, and a report cannot carry another ticket's relayed result. */
++import { expect, it, vi } from 'vitest'
++import { foreignNotices, relayedNotices } from '../src/app/notices.ts'
++import { ticketIsolationInstructions } from '../src/executor/dsh.ts'
++import type { Store } from '../src/app/store.ts'
++
++const isolation = (id: string) => ticketIsolationInstructions({ id, channels: [{ source: 'github', thread: 'github:31', address: {} }] })
++
++it('names the ticket and its source thread in the worker system prompt, and only its own ticket', () => {
++  const prompt = isolation('abc123')
++  expect(prompt).toContain('ticket abc123')
++  expect(prompt).toContain('github:31')
++  expect(prompt).not.toContain('ticket def456')
++  // A ticket without a GitHub channel still gets the isolation section, keyed by its id.
++  expect(ticketIsolationInstructions({ id: 'feishu-ticket', channels: [] })).toContain('ticket feishu-ticket')
++})
++
++it('reads relayed notices per ticket and reports the ticket a summary quotes', () => {
++  const relays = [
++    { id: 'r1', text: JSON.stringify({ kind: 'worker_report', ticket: { id: 'a' }, summary: 'finished the parser rewrite with tests passing' }) },
++    { id: 'r2', text: JSON.stringify({ kind: 'worker_report', ticket: { id: 'b' }, summary: 'rewrote the parser module and its tests, then had a peer reviewer read every diff' }) },
++  ]
++  const store = { get: vi.fn(() => relays) } as unknown as Pick<Store, 'get'>
++  const notices = relayedNotices(store, 'relay-queue')
++  expect(notices.map(item => item.ticketId)).toEqual(['a', 'b'])
++  expect(foreignNotices(notices, 'a', 'Done: rewrote the parser module and its tests, then had a peer reviewer read every diff')).toEqual(['b'])
++  expect(foreignNotices(notices, 'a', 'Done: rewrote the parser module; its own tests and a reviewer came later')).toEqual([])
++  // A short shared phrase is not evidence of quoting another ticket.
++  // An empty or unreadable queue never refuses a report.
++  expect(relayedNotices({ get: vi.fn(() => undefined) } as unknown as Pick<Store, 'get'>, 'relay-queue')).toEqual([])
++  expect(relayedNotices({ get: vi.fn(() => [{ id: 1 }]) } as unknown as Pick<Store, 'get'>, 'relay-queue')).toEqual([])
++})

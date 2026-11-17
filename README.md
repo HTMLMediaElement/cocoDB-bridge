@@ -320,3 +320,40 @@ bin/cocodb-bridge-sa review status --repo OWNER/NAME
 - 结论行只接受“通过”或“有阻断意见”两种写法，`未通过`/`通过与否` 等一律按未通过处理。
 - `review prepare` 提示词要求审阅者在隔离快照里跑
   `env -u HAPI_PUBLIC_URL -u COCODB_JOURNAL python3 -m unittest discover -s tests`，不碰生产 journal 与 HAPI。
+
+## 票据上下文隔离（sa-owner-context-isolation 补丁）
+
+### 现状：串线发生在哪一步
+
+- `bin/cocodb-sa-prod` 的 `executor` 只有一组配置，`maxWorkers` 由 `COCODB_SA_MAX_WORKERS`（默认 6）给出。
+- SA 源码里每个票据其实已经有自己的 Worker 会话：`src/executor/dsh.ts` 的 `workerSessionId(ticketId)`（`worker-<ticketId>`）与 `ticketOfSession`，启动与投递都按票据取会话（`src/executor/dsh.ts` 的 `this.host.sessions.ensure(sessionId, …)`）。
+- 串线发生在“回主会话”这一步：worker 报告经 `src/app/tools/executor.ts` 的 `orchestrator_report` 记录，再由 `src/app/notices.ts` 的 `reportRelay` / `resultRelay` 组成 JSON 中继，`src/app/sessions.ts` 把所有票据的中继都 `relay` 进主会话（`host.masterId`）。主会话因此同时看到多票的报告正文，写简报时可以引用到别的票，也可能把别的票的结论当成自己的。
+
+### 本补丁做的事（最小面）
+
+1. `src/executor/dsh.ts`：新增 `ticketIsolationInstructions(ticket)`，生成写明本票 ID 与来源话题（`github:<number>`）的系统提示段。
+2. `src/app/sessions.ts`：把该段追加进 Worker 系统提示（只对绑定了票据的 worker 会话生效，主会话不加）。
+3. `src/app/tools/executor.ts` + `src/app/notices.ts`：`orchestrator_report` 在记录前检查 `state` 不是 `progress` 的报告是否携带了别的票据已中继过的摘要。`relayedNotices` 从中继队列按 `ticket.id` 归票，`foreignNotices` 以 40 字符连续片段判定“引用”。命中即报错并且不落库、不中继——票据状态不变，可改写后重试，不会丢票，也不会静默串到别的上下文。
+
+改动落在上游源码，不进 bridge 仓库：补丁为 `patches/sa-owner-context-isolation.patch`（6 文件，+92/-5），对应文件为 `src/executor/dsh.ts`、`src/app/sessions.ts`、`src/app/tools/executor.ts`、`src/app/notices.ts`、`docs/007-architecture.md` 与新增的 `tests/owner-context-isolation.spec.ts`。
+
+### 配置项
+
+- 无新增配置项。`maxWorkers` 仍由 `COCODB_SA_MAX_WORKERS` 决定，默认为 6；隔离按票据生效，与并发数无关。
+
+### 失败与降级
+
+- 同一票的重复报告、没有中继过的票、读不到中继队列：一律放行。
+- 片段阈值 40 字符，避免“测试通过”这类常见短句被误判。
+- 中继队列只保存等待投递的中继，`progress` 报告本来就不进主会话，因此只校验非 `progress` 报告。
+
+### 验证
+
+```sh
+# 在 SA 源码快照里应用补丁后
+patch -p1 < patches/sa-owner-context-isolation.patch
+npx tsc --noEmit -p tsconfig.json
+npx vitest run tests/owner-context-isolation.spec.ts
+```
+
+`tests/owner-context-isolation.spec.ts` 直接调用补丁里的函数，验证：提示段含本票 ID 与来源话题、不含别票；中继队列按票归位；引用别票摘要被判定、引用本票或无关文本不被判定。需要说明：`tests/test_*.py` 这些 Python 测试覆盖的是 bridge 运行时，接触不到 SA 源码，因此隔离测试放在补丁内，随源码一起审。
