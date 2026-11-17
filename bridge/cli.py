@@ -227,32 +227,47 @@ def parser():
     rewind.add_argument("--reason", required=True)
     return root
 
+def label_mapping(text):
+    """Desired labels from ``{"<issue>": ["proj:…", …]}``; JSON keys are strings."""
+    try:
+        return {int(issue): [str(label) for label in names]
+                for issue, names in json.loads(text).items()}
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("label mapping must be a JSON object of issue → label list") from None
+
+
 def labels_command(args):
     """Label spec actions; reads GitHub through the bridge and writes only on apply."""
     repo = args.repo
+    if args.labels_action == "plan" and args.mapping:
+        return plan_command(repo, label_mapping(args.mapping), args.state)
     if args.labels_action == "plan":
         listing = issue_list(repo, args.state, args.issue)
         existing = labels.repository_labels(repo)
-        # A workspace path carries the proj dimension; '' leaves that dimension empty
-        # so a mapping-driven plan labels only the dimensions the caller names.
         desired = {number: labels.compose(workspace=args.workspace or None,
                                           branch=args.branch or None, kind=args.kind or None)
                    for number in ([args.issue] if args.issue else sorted(listing))}
-        planned = labels.plan(desired, existing)
-        return {"status": "planned", "existing": existing, "desired": desired,
-                "creates": planned["creates"], "adds": planned["adds"],
-                "conflicts": planned["conflicts"],
-                "stale_defaults": labels.stale_defaults(existing),
-                "mapping": labels.mapping_markdown(desired, existing, listing),
-                "summary": labels.summary(desired, existing)}
+        return plan_command(repo, desired, args.state, listing, existing)
     if args.labels_action == "apply":
-        desired = {int(issue): list(names) for issue, names in json.loads(args.mapping).items()}
-        return labels.apply(repo, desired, labels.repository_labels(repo), dry_run=args.dry_run)
+        return labels.apply(repo, label_mapping(args.mapping),
+                            labels.repository_labels(repo), dry_run=args.dry_run)
     inherited = labels.inherit(labels.issue_labels(repo, args.parent),
                                project=args.project, branch=args.branch, kind=args.kind)
     if args.dry_run:
         return {"status": "dry-run", "labels": inherited}
     return {"status": "applied", "labels": labels.attach(repo, args.child, inherited)}
+
+def plan_command(repo, desired, state, listing=None, existing=None):
+    """Read-only plan for a desired mapping: what to create, attach and report."""
+    listing = listing if listing is not None else issue_list(repo, state)
+    existing = existing if existing is not None else labels.repository_labels(repo)
+    planned = labels.plan(desired, existing)
+    return {"status": "planned", "existing": existing, "desired": desired,
+            "creates": planned["creates"], "adds": planned["adds"],
+            "conflicts": planned["conflicts"],
+            "stale_defaults": labels.stale_defaults(existing),
+            "mapping": labels.mapping_markdown(desired, existing, listing),
+            "summary": labels.summary(desired, existing)}
 
 def issue_list(repo, state, issue=None):
     """Number → title for the Issues the plan covers; one Issue reads one call."""

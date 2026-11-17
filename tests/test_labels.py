@@ -152,3 +152,30 @@ class LabelsCommandTests(unittest.TestCase):
                          {"53": ["branch:vas3-multidisplay", "type:sa-dev"]})
         self.assertEqual(code, 0)
         self.assertTrue(any("issues/53" in " ".join(call) for call in calls))
+
+
+class LabelsMappingPlanTests(unittest.TestCase):
+    def test_string_keys_from_a_json_file_are_accepted(self):
+        from bridge import cli
+        import contextlib, io
+        def runner(command, **kwargs):
+            if command[2].endswith("/labels"):
+                return issue_tree.subprocess.CompletedProcess([], 0, "[]", "")
+            return issue_tree.subprocess.CompletedProcess(
+                [], 0, json.dumps([{"number": 1, "title": "A"}, {"number": 2, "title": "B"}]), "")
+        with mock.patch.object(issue_tree.subprocess, "run", runner):
+            with contextlib.redirect_stdout(io.StringIO()) as shown:
+                code = cli.main(["labels", "plan", "--repo", "a/b", "--mapping",
+                                 '{"1": ["proj:VM_dev"], "2": ["type:review"]}'])
+        self.assertEqual(code, 0)
+        planned = json.loads(shown.getvalue())
+        self.assertEqual(planned["desired"], {"1": ["proj:VM_dev"], "2": ["type:review"]})
+        self.assertEqual(planned["creates"], ["proj:VM_dev", "type:review"])
+
+    def test_a_bad_mapping_is_rejected_before_any_write(self):
+        from bridge import cli
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["labels", "plan", "--repo", "a/b", "--mapping", '["proj:x"]'])
+        self.assertEqual(code, 1)
+        self.assertIn("JSON object", err.getvalue())
