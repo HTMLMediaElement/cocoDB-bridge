@@ -525,6 +525,51 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertTrue(other.exists())
         self.git("worktree", "remove", "--force", str(other))
 
+    # --- publishing a verdict the bot is not allowed to submit -------------------
+
+    def test_blocking_verdict_on_the_bots_own_pr_goes_out_as_a_comment(self):
+        planned = self.prepare()
+        Path(planned["review_file"]).write_text("- 结论：有阻断意见\n")
+        self.complete_review()
+        refused = mock.Mock(returncode=1, stdout=json.dumps(
+            {"errors": ["Review Can not request changes on your own pull request"]}),
+            stderr="gh: Unprocessable Entity (HTTP 422)\n")
+        real = self.runner
+        events = []
+
+        def runner(command, **kwargs):
+            if command[2].endswith("/reviews") and "--method" in command:
+                payload = json.loads(kwargs.get("input") or "{}")
+                events.append(payload["event"])
+                if payload["event"] == "REQUEST_CHANGES":
+                    return refused
+            return real(command, **kwargs)
+
+        record = review.apply_review(self.path, "o/r", 7, Path(planned["review_file"]),
+                                     runner=runner)
+        # GitHub only takes a COMMENT from the bot, but the journal keeps it blocking.
+        self.assertEqual(events, ["REQUEST_CHANGES", "COMMENT"])
+        self.assertEqual((record["state"], record["blocked"]), ("changes_requested", 1))
+        self.assertTrue(record["review_comment_id"])
+
+    def test_a_real_publish_failure_is_still_an_error(self):
+        planned = self.prepare()
+        Path(planned["review_file"]).write_text("- 结论：通过\n")
+        self.complete_review()
+        broken = mock.Mock(returncode=1, stdout="", stderr="gh: Internal Server Error (HTTP 500)")
+        real = self.runner
+
+        def runner(command, **kwargs):
+            # Only the publish call breaks; the PR lookup before it must still work.
+            if command[2].endswith("/reviews") and "--method" in command:
+                return broken
+            return real(command, **kwargs)
+
+        with self.assertRaises(review.PublishRefused):
+            review.apply_review(self.path, "o/r", 7, Path(planned["review_file"]),
+                                runner=runner)
+        self.assertEqual(review.record(self.path, "o/r", 7)["last_error"], "发布评审失败，可重试")
+
 
 if __name__ == "__main__":
     unittest.main()

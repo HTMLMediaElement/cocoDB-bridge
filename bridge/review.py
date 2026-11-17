@@ -17,6 +17,8 @@ matches the PR, so the PR must be reviewed again before it can merge.
 """
 
 from pathlib import Path
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -90,6 +92,10 @@ PROMPT = """# 跨族审阅：{name} PR #{pr[number]}
 
 class Blocked(Exception):
     """The PR cannot move forward without a person or a new round of author work."""
+
+
+class PublishRefused(RuntimeError):
+    """GitHub refused the review; the message carries its reason."""
 
 
 def _check(condition, message):
@@ -259,10 +265,27 @@ def parse_verdict(text):
 
 def publish(repo, pr, body, event, runner=None):
     """Publish one review for the given commit (the caller checked it is the
-    reviewed one). event is APPROVE, REQUEST_CHANGES or COMMENT."""
+    reviewed one). event is APPROVE, REQUEST_CHANGES or COMMENT.
+
+    A refusal is raised as PublishRefused with GitHub's own words: the caller has to
+    tell "the bot cannot request changes on a PR it opened" (publish as a comment)
+    from a real failure, and `gh` reports the HTTP status on stderr while the
+    explanation goes to stdout.
+    """
+    command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), "api",
+               f"repos/{repo}/pulls/{pr['number']}/reviews", "--method", "POST",
+               "--input", "-"]
     payload = {"body": body, "event": event, "commit_id": pr["head_sha"]}
-    return issue_tree.api(f"repos/{repo}/pulls/{pr['number']}/reviews", "POST", payload,
-                          runner=runner, failure="GitHub review publish failed")
+    result = (runner or subprocess.run)(command, input=json.dumps(payload), text=True,
+                                        capture_output=True, check=False)
+    if result.returncode:
+        raise PublishRefused("GitHub review publish failed: " +
+                             " ".join((result.stderr or "").split() +
+                                      (result.stdout or "").split())[:300])
+    try:
+        return json.loads(result.stdout) if (result.stdout or "").strip() else {}
+    except ValueError:
+        raise PublishRefused("GitHub review publish returned no JSON") from None
 
 
 def find_review(repo, pr, run_tag, runner=None):
@@ -558,10 +581,19 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
         _update(path, repo, pr, pending_review=f"{current['round']}|{event}")
         try:
             review = publish(repo, state, body, event, runner=runner)
-        except RuntimeError:
-            # Unknown outcome: look for it before retrying, so a lost response cannot
-            # publish the same verdict twice.
-            review = find_review(repo, pr, run_tag, runner=runner)
+        except PublishRefused as exc:
+            review = None
+            refusal = str(exc)
+            if event == "REQUEST_CHANGES" and ("422" in refusal or "pull request" in refusal):
+                # A bot cannot request changes on a PR it opened: the blocking verdict
+                # is published as a COMMENT, while the journal keeps it blocking.
+                try:
+                    review = publish(repo, state, body, "COMMENT", runner=runner)
+                except PublishRefused:
+                    review = None
+            # Any other refusal may still have been applied: look before retrying, so
+            # one verdict is never published twice.
+            review = review or find_review(repo, pr, run_tag, runner=runner)
             if review is None:
                 _update(path, repo, pr, pending_review=None, last_error="发布评审失败，可重试")
                 raise
