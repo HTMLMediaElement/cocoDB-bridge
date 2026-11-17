@@ -98,7 +98,8 @@ class PrepareTests(unittest.TestCase):
             self.assertNotIn(forbidden, text)
         self.assertIn("不评论、不改状态", text)
         self.assertIn("不读取或输出任何凭据", text)
-        self.assertIn("不做任何在线写", text)
+        self.assertIn("不对 Atlassian 做任何在线写", text)
+        self.assertIn("未对 Atlassian 做任何在线写入", text)
 
     def test_remit_stays_within_the_worker_budget_with_the_notice(self):
         """bin/cocodb-bridge-sa appends deploy/worker-notice.md and then measures."""
@@ -218,12 +219,26 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(spawn["directory"], self.prepared["directory"])
         op = journal.operation(self.path, result["operation_id"])
         self.assertEqual(op["task_ref"], "HTMLMediaElement/cocoDB#52")
-        self.assertEqual(op["work_item_id"], "atlassian:52")
+        self.assertTrue(op["work_item_id"].startswith("atlassian:52"))
 
     def test_reader_slot_does_not_collide_with_the_issue_worker(self):
-        task, item = atlassian.role_keys("HTMLMediaElement/cocoDB", 52)
-        self.assertEqual(item, "atlassian:52")
+        task, item = atlassian.role_keys("HTMLMediaElement/cocoDB", 52, self.prepared)
+        self.assertTrue(item.startswith("atlassian:52"))
         self.assertNotEqual(hapi.slot_id(task, "issue:52"), hapi.slot_id(task, item))
+
+    def test_a_different_read_gets_its_own_slot(self):
+        """Otherwise a later read would sit behind the first one's operation."""
+        other = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira",
+                                  ["SWDEV-1"], "amd", "m1", self.root / "other")
+        first = atlassian.role_keys("HTMLMediaElement/cocoDB", 52, self.prepared)[1]
+        second = atlassian.role_keys("HTMLMediaElement/cocoDB", 52, other)[1]
+        self.assertNotEqual(first, second)
+
+    def test_the_same_read_keeps_one_slot(self):
+        repeat = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira",
+                                   ["SWDEV-608620"], "amd", "m1", self.root / "again")
+        self.assertEqual(atlassian.role_keys("HTMLMediaElement/cocoDB", 52, self.prepared),
+                         atlassian.role_keys("HTMLMediaElement/cocoDB", 52, repeat))
 
     def test_a_second_request_attaches_instead_of_spawning(self):
         client = FakeClient()
@@ -563,6 +578,62 @@ class MessageFrameTests(unittest.TestCase):
         result = self.frames([{"type": "event", "data": {"type": "codex", "data": {
             "type": "message", "message": [{"text": "第一段"}, {"text": "第二段"}]}}}])
         self.assertEqual(result["assistant_text"], "第一段\n第二段")
+
+
+class LifecycleTests(unittest.TestCase):
+    """A finished read must not block the next one, and repeats must not duplicate."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "journal.db"
+        journal.connect(self.path, write=True).close()
+
+    def read(self, key, name):
+        prepared = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira",
+                                     [key], "amd", "m1", self.root / name)
+        result = atlassian.dispatch(self.path, "HTMLMediaElement/cocoDB", 52,
+                                    prepared, FakeClient(), "rev-1")
+        return prepared, result
+
+    def test_a_second_read_dispatches_after_the_first_completes(self):
+        _, first = self.read("SWDEV-1", "a")
+        atlassian.settle(self.path, first["operation_id"],
+                         {"status": "completed", "assistant_text": "第一次"})
+        _, second = self.read("SWDEV-2", "b")
+        self.assertNotEqual(second["operation_id"], first["operation_id"])
+        self.assertEqual(journal.operation(self.path, second["operation_id"])["state"],
+                         "running")
+
+    def test_repeating_the_same_read_attaches_instead_of_spawning(self):
+        _, first = self.read("SWDEV-1", "a")
+        _, again = self.read("SWDEV-1", "a2")
+        self.assertEqual(again["operation_id"], first["operation_id"])
+
+    def test_a_different_site_or_key_while_live_is_not_silently_reused(self):
+        """The caller must not read the first read's result as its own."""
+        first = self.read("SWDEV-1", "a")[1]
+        prepared = atlassian.prepare(None, "HTMLMediaElement/cocoDB", 52, "jira",
+                                     ["SWDEV-2"], "amdhub", "m2", self.root / "b")
+        second = atlassian.dispatch(self.path, "HTMLMediaElement/cocoDB", 52,
+                                    prepared, FakeClient(), "rev-1")
+        self.assertNotEqual(second["operation_id"], first["operation_id"])
+        self.assertEqual(second["site"], "amdhub")
+        self.assertEqual(second["machine_id"], "m2")
+        record = json.loads(atlassian.dispatch_record(prepared["directory"]).read_text())
+        self.assertEqual(record["site"], "amdhub")
+
+    def test_a_finished_read_leaves_the_next_one_free(self):
+        _, first = self.read("SWDEV-1", "a")
+        atlassian.settle(self.path, first["operation_id"],
+                         {"status": "completed", "assistant_text": "x"})
+        self.assertEqual(journal.operation(self.path, first["operation_id"])["state"],
+                         "completed")
+        # The slot of a *different* request was never used, so it is not blocked.
+        _, second = self.read("SWDEV-9", "c")
+        self.assertNotEqual(journal.operation(self.path, second["operation_id"])["state"],
+                        "completed")
 
 
 class StatusTests(unittest.TestCase):

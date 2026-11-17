@@ -14,6 +14,7 @@ writable home.
 """
 
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -53,9 +54,10 @@ REMIT_HEAD = """# Atlassian 只读读取角色（{label}）
 你是本工单专用的 Atlassian 只读读取执行者（HAPI dsh 会话，{label}）。
 目标：{issue_url}（{item}）；只读站点 {site}：{site_url}（profile {profile}）。
 要读的对象：{objects}
+下文 `B` = `{bridge}`（本机的 cocodb-bridge 入口，下文直接写 `B ...`）。
 
 ## 第一步：闸门
-先执行一次（只读）：`{gate}`
+先执行一次（只读）：`B atlassian-check --dir . --machine {machine}`
 退出码不是 0 就停止：同一台机器上可能有正在执行的、具写权限的会话，此时不做任何在线读取，只在会话回复里写明被闸门拒绝。
 
 ## 第二步：确认站点与客户端
@@ -67,28 +69,28 @@ REMIT_HEAD = """# Atlassian 只读读取角色（{label}）
 ## 第三步：读取
 `cloudId` 已与本站点对齐，不要换另一个站点的 UUID：
 {commands}
-核对返回确为该对象。报错如实写错误码与说明，不换站点重试，不用搜索近似替代精确读取；不读无关对象、项目或他人数据。
+核对返回确为该对象。报错如实写错误码与说明，不换站点重试，不用搜索代替精确读取；不读无关对象或他人数据。
 
 ## 只读边界（硬性）
 - 只用上述只读工具，保留 `updateHistory:false`。
-- 不做任何在线写：不评论、不改状态、不建/改/移/删对象、不上传附件、不提交页面，也不运行 `submit`、`auth`、`logout`。本角色不做在线写入，逐条确认也不在本角色内发生。
-- 不读取或输出任何凭据、token、cookie、授权头、回调地址；摘录原文遇到一并略去。
+- 不对 Atlassian 做任何在线写：不评论、不改状态、不建/改/移/删对象、不上传附件、不提交页面，也不运行 `submit`、`auth`、`logout`。逐条确认的在线写入也不在本角色内发生。
+- 不读取或输出任何凭据、token、cookie、授权头、回调地址；摘录遇到一并略去。
 
 ## 结果写入
 {write_instructions}
 
-写完后用一段中文回复：读了哪些对象、成功几个、失败几个、最重要 3 条发现。不要重复整篇摘要。
+写完后用一段中文回复：读了哪些对象、成功几个、失败几个、最重要 3 条发现；不要重复整篇摘要。
 """
 
 GITHUB_WRITE = """把摘要全文写入本目录下的 `summary.md`，然后只执行一次：
-`{bridge} task-message --repo {repo} --issue {issue} --role worker --kind discussion --operation-id <编号> --body-file summary.md`
+`B task-message --repo {repo} --issue {issue} --role worker --kind discussion --operation-id <编号> --body-file summary.md`
 `<编号>` 取本目录 `operation.json` 的 `operation_id`（本次派发的真实编号，不要自造）。
 只用这个入口发言：不调用 gh、不自己拼评论、不在其他 Issue 发言。命令报错就停，把错误原文写进会话回复，不换通道重试。"""
 
 AWAIT_WRITE = """本工作项没有 GitHub 回写权限：不发评论、不用 gh，直接把摘要写在会话回复里（按下面格式）。"""
 
 SUMMARY_FORMAT = """## 摘要格式（{label} · 只读）
-每个对象一段：`KEY 标题` / 状态与关键字段 / 最新实质进展或结论（注明时间）/ 工具返回原值的链接。失败对象单列错误码与说明，不凭印象补内容。结尾一句：未做任何在线写入。"""
+每个对象一段：`KEY 标题` / 状态与关键字段 / 最新实质进展或结论（注明时间）/ 工具返回原值的链接。失败对象单列错误码与说明，不凭印象补内容。结尾一句：未对 Atlassian 做任何在线写入。"""
 
 
 def site(value):
@@ -152,11 +154,10 @@ def build_prompt(keys, selected, site_key, issue, repo, summary_path, bridge,
     listed = ", ".join(key for _, key in keys)
     write = (GITHUB_WRITE if github else AWAIT_WRITE).format(
         summary_path=summary_path, bridge=bridge, repo=repo, issue=issue)
-    gate_line = check_command(directory, machine, bridge)
     body = REMIT_HEAD.format(
         label=MODEL_LABEL, issue_url=issue_url(repo, issue), item=f"issue:{issue}",
         site=site_key, site_url=selected["url"], profile=selected["profile"],
-        objects=listed, commands=commands, gate=gate_line,
+        objects=listed, commands=commands, bridge=bridge, machine=machine,
         write_instructions=f"{write}\n\n" + SUMMARY_FORMAT.format(
             label=MODEL_LABEL, site=site_key, objects=listed))
     # bin/cocodb-bridge-sa appends the execution notice before it measures, so the
@@ -218,15 +219,29 @@ def prepare(path, repo, issue, kind, keys, site_value, machine, directory,
 BRIDGE = "cocodb-bridge-atlassian"
 
 
-def role_keys(repo, issue):
-    """Journal slot (task, work item) of this role's reader for one Issue.
+def request_key(prepared):
+    """The identity of one read: site plus the exact objects asked for.
 
-    One live reader per target Issue, the same slot shape `review` uses for its
-    own dispatches. A second request while a reader is live attaches to that
-    operation instead of spawning again (`journal.start_operation`).
+    A slot per Issue alone would make every later read reuse the first one: the
+    journal only allows one live operation per slot, and a terminal slot needs an
+    explicit retry. Keying by the request keeps a repeat of the *same* read
+    idempotent while a genuinely different read gets its own reader.
+    """
+    identity = json.dumps({"site": prepared["site"], "objects": prepared["objects"]},
+                          ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
+def role_keys(repo, issue, prepared=None):
+    """Journal slot (task, work item) of this reader.
+
+    One live reader per distinct request, the same shape `review` uses for its own
+    dispatches: repeating an in-flight read attaches to it, a different read
+    dispatches its own.
     """
     task = issue_tree.task_ref(repo, issue)
-    return task, f"atlassian:{issue}"
+    suffix = ":" + request_key(prepared) if prepared else ""
+    return task, f"atlassian:{issue}{suffix}"
 
 
 def dispatch(path, repo, issue, prepared, client, contract_revision, session_name=None):
@@ -236,7 +251,7 @@ def dispatch(path, repo, issue, prepared, client, contract_revision, session_nam
                         ("machine", prepared.get("machine"))):
         if not value:
             raise ValueError(f"{name} is required; prepare the remit first")
-    task, item = role_keys(repo, issue)
+    task, item = role_keys(repo, issue, prepared)
     # The gate reads this record to know which live operation is the reader itself,
     # and the remit tells the reader to run the gate first. The record therefore has
     # to be on disk before the prompt is delivered: otherwise a reader that starts
@@ -328,7 +343,7 @@ def status(path, repo=None, issue=None):
 # reader records which one it owns (`operation.json`). A worker of another ticket
 # cannot be in it, and a sibling reader owns a different one.
 REVIEW_SLOT = re.compile(r"review:[1-9][0-9]*:r[0-9]+:[0-9a-f]+")
-READER_SLOT = re.compile(r"atlassian:[1-9][0-9]*")
+READER_SLOT = re.compile(r"atlassian:[1-9][0-9]*(?::[0-9a-f]{16})?")
 
 
 def trusted(operation, client=None):
