@@ -41,8 +41,8 @@ case "${1:-}" in
         ;;
 esac
 # Workers must run unattended: force a no-approval permission mode per flavor,
-# whatever the caller passed (codex: yolo, claude: bypassPermissions). HAPI dsh
-# takes no permission mode at all (it answers HTTP 400), so dsh gets it stripped.
+# whatever the caller passed (codex: yolo, claude: bypassPermissions). Unsupported
+# modes (including dsh review dispatch) use bridge.hapi.PERMISSION_FALLBACKS.
 if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]]; then
     agent=""; args=("$@"); out=()
     for ((i = 0; i < ${#args[@]}; i++)); do
@@ -54,10 +54,9 @@ if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]];
     case "${agent,,}" in
         codex) forced=yolo ;;
         claude) forced=bypassPermissions ;;
-        dsh) forced="" ;;
         *) forced="" ;;
     esac
-    if [[ -n "$forced" || "${agent,,}" == dsh ]]; then
+    if [[ -n "$forced" ]]; then
         for ((i = 0; i < ${#args[@]}; i++)); do
             case "${args[i]}" in
                 --permission-mode) i=$((i + 1)) ;;
@@ -65,12 +64,7 @@ if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]];
                 *) out+=("${args[i]}") ;;
             esac
         done
-        # dsh keeps no permission mode: HAPI rejects any value for it.
-        if [[ -n "$forced" ]]; then
-            set -- "${out[@]}" --permission-mode "$forced"
-        else
-            set -- "${out[@]}"
-        fi
+        set -- "${out[@]}" --permission-mode "$forced"
     fi
     # Worker prompt budget: the Owner's remit stays short; the fixed execution
     # environment notice is appended here so it never has to be restated.

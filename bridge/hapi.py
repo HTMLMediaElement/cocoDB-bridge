@@ -479,11 +479,17 @@ def wait(path, operation_id, client, deadline, interval=10):
     """
     last_error = None
     while True:
+        op = journal.operation(path, operation_id)
+        if not op["hapi_session_id"]:
+            return {"status": "ended" if op["state"] in journal.TERMINAL_STATES else "unknown",
+                    "assistant_text": None,
+                    "last_error": op["last_error"] or "operation has no HAPI session ID"}
         try:
-            op = journal.operation(path, operation_id)
             result = inspect(path, operation_id, client)
             session = client.get(session_path(op["hapi_session_id"])).get("session") or {}
-            if result["assistant_text"]:
+            if result["assistant_text"] and (result["completed"] or
+                                             session.get("active") is False or
+                                             session.get("thinking") is False):
                 return {"status": "completed", "assistant_text": result["assistant_text"],
                         "thinking": session.get("thinking")}
             if session.get("active") is False or result["completed"]:
@@ -492,7 +498,7 @@ def wait(path, operation_id, client, deadline, interval=10):
                 return {"status": "ended", "assistant_text": None,
                         "thinking": session.get("thinking")}
             last_error = "no assistant text yet"
-        except (HapiError, ValueError) as exc:
+        except HapiError as exc:
             last_error = client.safe(str(exc))
         if time.time() >= deadline:
             return {"status": "timeout", "last_error": last_error}

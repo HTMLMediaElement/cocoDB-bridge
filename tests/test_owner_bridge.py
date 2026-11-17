@@ -102,11 +102,21 @@ class OwnerBridgeTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 passed = json.loads(result.stdout)['args']
-                if expected is None:   # dsh has no permission mode at all
-                    self.assertFalse(any(a.startswith('--permission-mode') for a in passed))
+                if expected is None:   # dsh modes are handled centrally by HAPI fallback
+                    self.assertEqual(passed, ['dispatch', *args])
                 else:
                     self.assertEqual(passed[-2:], ['--permission-mode', expected])
                     self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
+
+    def test_review_dispatch_leaves_permission_fallback_to_hapi(self):
+        wrapper, env = self.sa_wrapper()
+        for args in ([], ['--permission-mode=autoReview'],
+                     ['--agent', 'dsh', '--permission-mode', 'default']):
+            with self.subTest(args=args):
+                result = subprocess.run([str(wrapper), 'review', 'dispatch', *args], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['args'], ['review', 'dispatch', *args])
 
     def test_worker_prompt_budget_and_notice(self):
         wrapper, env = self.sa_wrapper()

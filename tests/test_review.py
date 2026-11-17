@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bridge import journal, review
+from bridge import hapi, journal, review
 
 
 def commit(sha, message, login="cocoDB-bot"):
@@ -48,6 +48,16 @@ class FamilyTests(unittest.TestCase):
         with self.assertRaises(review.Blocked):
             review.select_reviewer(None, None)
 
+    def test_family_tokens_are_consistent_for_declared_and_commit_hints(self):
+        for hint in ("solar", "resolve", "mycodex", "gptastic", "openair"):
+            with self.subTest(hint=hint):
+                self.assertEqual(review.declared_family(hint), "other")
+                self.assertEqual(review.author_family([commit("a", "x", login=hint)])[0], "other")
+        for hint in ("sol61", "gpt-6.1-sol", "codex", "openai/gpt-6.1", "amdai-sol61"):
+            with self.subTest(hint=hint):
+                self.assertEqual(review.declared_family(hint), "openai")
+                self.assertEqual(review.author_family([commit("a", "x", login=hint)])[0], "openai")
+
     def test_reviewer_choice(self):
         self.assertEqual(review.select_reviewer("openai", None), "deepseek")
         self.assertEqual(review.select_reviewer("other", None), "sol61")
@@ -59,6 +69,27 @@ class FamilyTests(unittest.TestCase):
         self.assertEqual(review.parse_verdict("结论： 有阻断意见"), "changes_requested")
         self.assertIsNone(review.parse_verdict("看起来还行"))
         self.assertIsNone(review.parse_verdict(""))
+
+
+class HapiWaitTests(unittest.TestCase):
+    def test_no_session_returns_immediately(self):
+        for state, status in (("spawn_failed", "ended"), ("cancelled", "ended"),
+                              ("spawn_unknown", "unknown"), ("intent", "unknown")):
+            with self.subTest(state=state), mock.patch("bridge.hapi.journal.operation", return_value={
+                    "state": state, "hapi_session_id": None, "last_error": None}), \
+                    mock.patch("bridge.hapi.time.sleep") as sleep:
+                client = mock.Mock()
+                self.assertEqual(hapi.wait(None, "op", client, float("inf"))["status"], status)
+                client.get.assert_not_called()
+                sleep.assert_not_called()
+
+    def test_running_assistant_text_is_not_a_terminal_review(self):
+        with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "s"}), \
+                mock.patch("bridge.hapi.inspect", return_value={"assistant_text": "working",
+                                                               "completed": False}):
+            client = mock.Mock()
+            client.get.return_value = {"session": {"active": True, "thinking": True}}
+            self.assertEqual(hapi.wait(None, "op", client, 0)["status"], "timeout")
 
 
 class ReviewFlowTests(unittest.TestCase):
@@ -94,7 +125,7 @@ class ReviewFlowTests(unittest.TestCase):
 
     def push_change(self):
         """Commit a new head so the prepared review becomes stale."""
-        (self.repo / "README.md").write_text("main\nfixed\n")
+        (self.repo / "README.md").write_text(f"main\nfixed {self.head_sha}\n")
         self.git("commit", "-qam", "fix review")
         self.head_sha = self.git("rev-parse", "HEAD")
         self.pull["head"]["sha"] = self.head_sha
@@ -132,6 +163,27 @@ class ReviewFlowTests(unittest.TestCase):
         return review.prepare(self.path, "o/r", 7, None, "machine-1",
                               repository_root=self.repo, workdir=self.work,
                               runner=self.runner, **kwargs)
+
+    def dispatch(self):
+        client = mock.Mock(base="https://hapi.example", jwt="authenticated")
+        client.post_with_raw.return_value = ({"type": "success", "sessionId": "session-1"}, "{}")
+        client.post.side_effect = lambda endpoint, body: (
+            {"invokedLocalMessages": [{"localId": body["localIds"][0]}]}
+            if endpoint.endswith("queued-state") else {"ok": True})
+        return review.dispatch_review(self.path, "o/r", 7, client, "rev-1")
+
+    def complete_review(self):
+        current = review.record(self.path, "o/r", 7)
+        if current["state"] == "planned":
+            self.dispatch()
+        with mock.patch("bridge.review.hapi.wait", return_value={
+                "status": "completed", "assistant_text": "审阅完成", "thinking": False}):
+            review.await_review(self.path, "o/r", 7, mock.Mock(), 0)
+
+    def apply(self, review_file, **kwargs):
+        if review.record(self.path, "o/r", 7)["state"] in ("planned", "dispatched"):
+            self.complete_review()
+        return review.apply_review(self.path, "o/r", 7, review_file, **kwargs)
 
     def test_prepare_selects_sol61_for_claude_author_and_exports_snapshots(self):
         result = self.prepare()
@@ -179,9 +231,9 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(review.dispatch_review(self.path, "o/r", 7, client, "rev-1")["status"],
                          "already-dispatched")
 
-    def test_await_marks_reviewed_and_keeps_timeout(self):
+    def test_await_requires_review_file_before_apply(self):
         self.prepare()
-        review._update(self.path, "o/r", 7, operation_id="op-1", state="dispatched")
+        self.dispatch()
         with mock.patch("bridge.review.hapi.wait", return_value={"status": "completed",
                                                                 "assistant_text": "通过"}):
             waited = review.await_review(self.path, "o/r", 7, mock.Mock(), 0)
@@ -190,13 +242,15 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(record["state"], "dispatched")
         self.assertEqual(record["last_error"], "审阅会话结束但没有留下 review.md")
         (self.work / "review.md").write_text("- 结论：通过\n")
-        self.assertEqual(review.apply_review(self.path, "o/r", 7,
-                         self.work / "review.md", runner=self.runner)["state"], "approved")
+        with self.assertRaises(ValueError):
+            review.apply_review(self.path, "o/r", 7, self.work / "review.md", runner=self.runner)
+        self.complete_review()
+        self.assertEqual(self.apply(self.work / "review.md", runner=self.runner)["state"], "approved")
 
     def test_apply_approved_publishes_approve_review(self):
         self.prepare()
         (self.work / "review.md").write_text("# 审阅\n\n- 结论：通过\n\n## 发现\n### 阻断\n无\n")
-        record = review.apply_review(self.path, "o/r", 7, self.work / "review.md",
+        record = self.apply(self.work / "review.md",
                                      runner=self.runner)
         self.assertEqual(record["state"], "approved")
         self.assertEqual(record["round"], 1)
@@ -205,7 +259,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertIn("sol61", self.reviews[0]["body"])
         self.assertIn("cocodb-bridge-review:", self.reviews[0]["body"])
         # A second apply is a no-op: one review per round.
-        again = review.apply_review(self.path, "o/r", 7, self.work / "review.md",
+        again = self.apply(self.work / "review.md",
                                     runner=self.runner)
         self.assertEqual(again["state"], "approved")
         self.assertEqual(len(self.reviews), 1)
@@ -213,7 +267,7 @@ class ReviewFlowTests(unittest.TestCase):
     def test_two_blocking_rounds_stop_the_flow(self):
         planned = self.prepare()
         Path(planned["review_file"]).write_text("- 结论：有阻断意见\n")
-        first = review.apply_review(self.path, "o/r", 7, self.work / "review.md",
+        first = self.apply(self.work / "review.md",
                                     runner=self.runner)
         self.assertEqual((first["state"], first["round"], first["blocked"]),
                          ("changes_requested", 1, 1))
@@ -225,7 +279,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertNotEqual(second["directory"], str(self.work))
         self.assertFalse((Path(second["directory"]) / "review.md").exists())
         (Path(second["directory"]) / "review.md").write_text("- 结论：有阻断意见\n")
-        record = review.apply_review(self.path, "o/r", 7, Path(second["directory"]) / "review.md",
+        record = self.apply(Path(second["directory"]) / "review.md",
                                      runner=self.runner)
         self.assertEqual(record["state"], "blocked")
         self.assertEqual(record["blocked"], 2)
@@ -237,7 +291,7 @@ class ReviewFlowTests(unittest.TestCase):
     def test_finish_merges_then_removes_worktree(self):
         self.prepare()
         (self.work / "review.md").write_text("- 结论：通过\n")
-        review.apply_review(self.path, "o/r", 7, self.work / "review.md", runner=self.runner)
+        self.apply(self.work / "review.md", runner=self.runner)
         branch_dir = self.root / "wt"
         self.git("worktree", "add", "-q", str(branch_dir), "-b", "agent/x", "main")
         review._update(self.path, "o/r", 7, worktree=str(branch_dir))
@@ -255,7 +309,7 @@ class ReviewFlowTests(unittest.TestCase):
             review.finish(self.path, "o/r", 7, runner=self.runner)
         self.assertEqual(self.merges, [])
         (self.work / "review.md").write_text("- 结论：通过\n")
-        review.apply_review(self.path, "o/r", 7, self.work / "review.md", runner=self.runner)
+        self.apply(self.work / "review.md", runner=self.runner)
         self.pull["base"]["ref"] = "release"
         with self.assertRaises(review.Blocked):
             review.finish(self.path, "o/r", 7, runner=self.runner)
@@ -264,7 +318,7 @@ class ReviewFlowTests(unittest.TestCase):
     def test_merge_failure_falls_back_and_stays_blocked(self):
         self.prepare()
         (self.work / "review.md").write_text("- 结论：通过\n")
-        review.apply_review(self.path, "o/r", 7, self.work / "review.md", runner=self.runner)
+        self.apply(self.work / "review.md", runner=self.runner)
 
         def failing(command, **kwargs):
             if command[2].endswith("/merge"):
@@ -281,7 +335,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertIsNone(review.record(self.path, "o/r", 7))
         self.prepare()
         (self.work / "review.md").write_text("- 结论：通过\n")
-        review.apply_review(self.path, "o/r", 7, self.work / "review.md", runner=self.runner)
+        self.apply(self.work / "review.md", runner=self.runner)
         with self.assertRaises(ValueError):
             review.undo(self.path, "o/r", 7, "想重来")
 
@@ -302,7 +356,7 @@ class ReviewFlowTests(unittest.TestCase):
     def test_approval_does_not_carry_to_a_newer_commit(self):
         planned = self.prepare()
         Path(planned["review_file"]).write_text("- 结论：通过\n")
-        review.apply_review(self.path, "o/r", 7, Path(planned["review_file"]), runner=self.runner)
+        self.apply(Path(planned["review_file"]), runner=self.runner)
         self.push_change()
         with self.assertRaises(review.Blocked):
             review.finish(self.path, "o/r", 7, runner=self.runner)
@@ -310,13 +364,13 @@ class ReviewFlowTests(unittest.TestCase):
         # Being approved for an old commit is not approval of the current one.
         review._update(self.path, "o/r", 7, state="reviewed")
         with self.assertRaises(review.Blocked):
-            review.apply_review(self.path, "o/r", 7, Path("/nonexistent/review.md"),
+            self.apply(Path("/nonexistent/review.md"),
                                 runner=self.runner)
 
     def test_merge_requires_a_confirmed_result(self):
         planned = self.prepare()
         Path(planned["review_file"]).write_text("- 结论：通过\n")
-        review.apply_review(self.path, "o/r", 7, Path(planned["review_file"]), runner=self.runner)
+        self.apply(Path(planned["review_file"]), runner=self.runner)
         unconfirmed = lambda command, **kwargs: mock.Mock(
             returncode=0, stdout=json.dumps({"merged": False, "message": "not yet"}))
         real = self.runner
@@ -355,14 +409,104 @@ class ReviewFlowTests(unittest.TestCase):
     def test_repeat_apply_publishes_one_review_per_round(self):
         planned = self.prepare()
         Path(planned["review_file"]).write_text("- 结论：有阻断意见\n")
-        first = review.apply_review(self.path, "o/r", 7, Path(planned["review_file"]),
+        first = self.apply(Path(planned["review_file"]),
                                     runner=self.runner)
         self.assertEqual(first["blocked"], 1)
+        with mock.patch("bridge.review.hapi.wait") as wait:
+            self.assertEqual(review.await_review(self.path, "o/r", 7, mock.Mock(), 0)["state"],
+                             "changes_requested")
+            wait.assert_not_called()
+        self.assertEqual(self.prepare()["round"], 1)
         # The same round published again (e.g. a rerun) adopts the existing review.
-        review.apply_review(self.path, "o/r", 7, Path(planned["review_file"]),
+        self.apply(Path(planned["review_file"]),
                             runner=self.runner)
         self.assertEqual(len(self.reviews), 1)
         self.assertEqual(first["blocked"], 1)
+
+    def test_apply_without_dispatch_is_refused(self):
+        self.prepare()
+        file = self.work / "review.md"
+        file.write_text("- 结论：通过\n")
+        for forged_state in ("planned", "reviewed"):
+            review._update(self.path, "o/r", 7, state=forged_state)
+            with self.assertRaises(ValueError):
+                review.apply_review(self.path, "o/r", 7, file, runner=self.runner)
+        self.assertEqual(self.reviews, [])
+        self.assertEqual(self.merges, [])
+
+    def test_apply_requires_successful_current_dispatch(self):
+        planned = self.prepare()
+        file = Path(planned["review_file"])
+        file.write_text("- 结论：通过\n")
+        dispatched = self.dispatch()
+        review._update(self.path, "o/r", 7, state="reviewed")
+        with self.assertRaises(ValueError):
+            review.apply_review(self.path, "o/r", 7, file, runner=self.runner)
+        journal.finish_operation(self.path, dispatched["operation_id"], outcome="error")
+        with self.assertRaises(ValueError):
+            review.apply_review(self.path, "o/r", 7, file, runner=self.runner)
+        self.push_change()
+        fresh = self.prepare()
+        fresh_file = Path(fresh["review_file"])
+        fresh_file.write_text("- 结论：通过\n")
+        # A successful operation from the previous preparation is still unrelated.
+        journal.update_operation(self.path, dispatched["operation_id"], state="completed")
+        review._update(self.path, "o/r", 7, state="reviewed", operation_id=dispatched["operation_id"])
+        with self.assertRaises(ValueError):
+            review.apply_review(self.path, "o/r", 7, fresh_file, runner=self.runner)
+        self.assertEqual(self.reviews, [])
+
+    def test_repeat_prepare_preserves_round_and_dispatch(self):
+        first = self.prepare()
+        self.assertEqual(self.prepare()["round"], 1)
+        dispatched = self.dispatch()
+        again = self.prepare()
+        self.assertEqual(again["record"]["operation_id"], dispatched["operation_id"])
+        self.push_change()
+        self.assertEqual(self.prepare()["round"], 1)
+        review._update(self.path, "o/r", 7, state="needs_review", review_comment_id="123")
+        self.assertEqual(self.prepare()["round"], 1)
+        self.push_change()
+        self.assertEqual(self.prepare()["round"], 1)
+        self.assertEqual(first["round"], 1)
+
+    def test_new_head_invalidates_approved_and_merged_prepare(self):
+        self.prepare()
+        file = self.work / "review.md"
+        file.write_text("- 结论：通过\n")
+        self.apply(file, runner=self.runner)
+        self.push_change()
+        fresh = self.prepare()
+        self.assertNotIn("already", fresh)
+        self.assertEqual(fresh["record"]["state"], "planned")
+        self.assertIsNone(fresh["record"]["operation_id"])
+        self.assertEqual(fresh["record"]["reviewed_head"], self.head_sha)
+        self.assertFalse(Path(fresh["review_file"]).exists())
+        Path(fresh["review_file"]).write_text("- 结论：通过\n")
+        with self.assertRaises(ValueError):
+            review.apply_review(self.path, "o/r", 7, fresh["review_file"], runner=self.runner)
+        review._update(self.path, "o/r", 7, state="merged")
+        self.push_change()
+        self.assertEqual(self.prepare()["record"]["state"], "planned")
+
+    def test_await_timeout_or_ended_disables_apply_with_leftover_file(self):
+        self.prepare()
+        for status in ("timeout", "ended", "unknown"):
+            with self.subTest(status=status):
+                self.dispatch()
+                file = Path(review.record(self.path, "o/r", 7)["review_path"])
+                file.write_text("- 结论：通过\n")
+                with mock.patch("bridge.review.hapi.wait", return_value={"status": status}):
+                    result = review.await_review(self.path, "o/r", 7, mock.Mock(), 0)
+                self.assertEqual(result["record"]["state"], "dispatch_failed")
+                with self.assertRaises(ValueError):
+                    review.apply_review(self.path, "o/r", 7, file, runner=self.runner)
+                self.assertEqual(review.await_review(self.path, "o/r", 7, mock.Mock(), 0)["state"],
+                                 "dispatch_failed")
+                fresh = self.prepare()
+                self.assertEqual(fresh["round"], 1)
+                self.assertNotEqual(fresh["review_file"], str(file))
+        self.assertEqual(self.reviews, [])
 
     def test_snapshot_keeps_binary_files(self):
         blob = bytes(range(256)) * 4

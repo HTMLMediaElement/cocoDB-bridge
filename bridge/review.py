@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 
 from bridge import hapi
 from bridge import issue_tree
@@ -117,6 +118,17 @@ def pages(endpoint, runner=None, failure="GitHub list failed"):
                                            failure=failure)) or []
 
 
+def hint_family(hint):
+    """Use model tokens, numeric model suffixes and exact email domains."""
+    tokens = re.findall(r"[a-z0-9]+", hint.lower())
+    model = any(token in OPENAI_HINTS or
+                re.fullmatch(r"(?:codex|openai|gpt|sol)\d+[a-z0-9]*", token)
+                for token in tokens)
+    domains = re.findall(r"@([a-z0-9.-]+)", hint.lower())
+    return "openai" if model or any(domain in OPENAI_EMAIL_DOMAINS
+                                   for domain in domains) else "other"
+
+
 def author_family(commits):
     """Return (family, evidence); family is None unless every commit agrees.
 
@@ -140,8 +152,7 @@ def author_family(commits):
                 families.add("unknown")
                 continue
             hint = login.lower()
-        families.add("openai" if "openai.com" in hint or
-                     any(token in hint for token in OPENAI_HINTS) else "other")
+        families.add(hint_family(hint))
     if not commits or "unknown" in families:
         return None, evidence
     return (families.pop(), evidence) if len(families) == 1 else (None, evidence)
@@ -151,8 +162,7 @@ def declared_family(declared_author):
     declared = (declared_author or "").strip().lower()
     if not declared:
         return None
-    return ("openai" if declared.startswith(("codex", "openai")) or
-            any(token in declared for token in ("sol", "gpt")) else "other")
+    return hint_family(declared)
 
 
 def select_reviewer(family, declared_author, reviewer=None):
@@ -387,14 +397,25 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     existing = record(path, repo, pr, write=True)
     round_number, blocked = 1, 0
     if existing:
-        if existing["state"] in ("approved", "merged"):
-            return dict(existing, already="approved-or-merged")
         round_number, blocked = int(existing["round"]), int(existing["blocked"])
-        if existing["reviewed_head"] != current["head_sha"] or existing["review_comment_id"]:
-            # A new commit or an already published verdict starts the next round.
+        if (blocked >= MAX_ROUNDS or round_number > MAX_ROUNDS or
+                round_number == MAX_ROUNDS and existing["state"] == "changes_requested"):
+            raise Blocked("已用满两轮阻断修改，需 Owner 决定")
+        same_head = existing["reviewed_head"] == current["head_sha"]
+        if same_head and existing["state"] != "dispatch_failed":
+            if existing["state"] in ("approved", "merged"):
+                return dict(existing, already="approved-or-merged")
+            directory = Path(existing["review_path"]).parent
+            return {"status": existing["state"], "round": round_number,
+                    "directory": str(directory), "prompt_file": str(directory / "prompt.md"),
+                    "review_file": existing["review_path"], "record": existing}
+        # Only an author's response to a blocking verdict consumes another round.
+        # Changing the head invalidates approval but does not create a third round.
+        if existing["state"] == "changes_requested":
             round_number += 1
     if blocked >= MAX_ROUNDS or round_number > MAX_ROUNDS:
-        raise Blocked("已用满两轮阻断修改，需人工决定")
+        raise Blocked("已用满两轮阻断修改，需 Owner 决定")
+    dispatch_id = uuid.uuid4().hex
     family, evidence = author_family(pages(f"repos/{repo}/pulls/{pr}/commits", runner=runner,
                                            failure="GitHub commit list failed"))
     reviewer = select_reviewer(family, declared_author, reviewer)
@@ -405,6 +426,9 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     # Each round gets its own directory, so a previous review file can never be
     # mistaken for this round's result.
     directory = base_dir if round_number == 1 else base_dir.with_name(base_dir.name + f"-r{round_number}")
+    if existing and existing["state"] != "changes_requested":
+        # A superseded or timed-out worker may still write its old directory.
+        directory = directory.with_name(directory.name + "-" + dispatch_id)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "review.md").unlink(missing_ok=True)
     for name, ref in (("base", current["base_sha"] or current["base_ref"]),
@@ -416,6 +440,8 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     prompt_file = directory / "prompt.md"
     prompt_file.write_text(build_prompt(repo, current, shown, chosen, directory), encoding="utf-8")
     values = {"repo": repo, "pr": pr, "machine": machine, "worktree": worktree,
+              "task_ref": f"{repo}#{pr}",
+              "work_item_id": f"review:{pr}:r{round_number}:{dispatch_id}",
               "repository_root": str(root), "declared_author": declared_author,
               "reviewer": reviewer, "family": family or chosen["family"],
               "agent": chosen["agent"], "model": chosen["model"],
@@ -437,32 +463,56 @@ def dispatch_review(path, repo, pr, client, contract_revision):
     current = _plan(path, repo, pr)
     if current["operation_id"]:
         return {"status": "already-dispatched", "operation_id": current["operation_id"]}
-    _check(bool(current["review_path"]), "prepare the review first")
+    _check(current["state"] == "planned" and bool(current["review_path"])
+           and bool(current["task_ref"]) and bool(current["work_item_id"]),
+           "prepare the review first")
     directory = Path(current["review_path"]).parent
     reviewer = REVIEWERS[current["reviewer"]]
     result = hapi.dispatch(
-        path, f"{repo}#{pr}", f"review:{pr}", current["machine"], current["agent"],
+        path, current["task_ref"], current["work_item_id"], current["machine"], current["agent"],
         current["model"], current.get("permission_mode") or "default", str(directory),
         str(directory / "prompt.md"), contract_revision, "reviewer", client,
         session_name_override=f"[{repo.rsplit('/', 1)[-1]}#{pr}] 跨族审阅：{reviewer['label']}")
-    _update(path, repo, pr, operation_id=result["operation_id"], state="dispatched")
+    _update(path, repo, pr, operation_id=result["operation_id"],
+            state="dispatch_failed" if result["state"] in journal.TERMINAL_STATES else "dispatched")
     return {"status": "dispatched", "operation_id": result["operation_id"],
             "operation_state": result["state"], "hapi_url": result.get("hapi_url")}
+
+
+def review_operation(path, current):
+    """Require the managed operation from this preparation, not another round."""
+    _check(bool(current["operation_id"]), "dispatch the review first")
+    op = journal.operation(path, current["operation_id"])
+    _check(bool(current["task_ref"]) and bool(current["work_item_id"]) and
+           op["task_ref"] == current["task_ref"] and
+           op["work_item_id"] == current["work_item_id"] and
+           op["slot_id"] == hapi.slot_id(current["task_ref"], current["work_item_id"]) and
+           op["machine_id"] == current["machine"] and
+           op["local_id"] == "cocodb-" + current["operation_id"],
+           "operation is not this round's review dispatch")
+    return op
 
 
 def await_review(path, repo, pr, client, deadline, interval=10):
     """Wait for the reviewer session, then require the review file it was asked for."""
     current = _plan(path, repo, pr)
-    if current["state"] in ("approved", "blocked"):
+    if current["state"] in ("approved", "merged", "blocked", "changes_requested",
+                            "needs_review", "dispatch_failed"):
         return current
-    _check(bool(current["operation_id"]), "dispatch the review first")
+    op = review_operation(path, current)
     waited = hapi.wait(path, current["operation_id"], client, deadline, interval)
-    ok = waited["status"] == "completed"
+    ok = waited["status"] == "completed" and bool(op["hapi_session_id"])
+    if ok:
+        op = journal.operation(path, current["operation_id"])
+        if op["state"] in journal.LIVE_STATES:
+            op = journal.finish_operation(path, current["operation_id"],
+                                          outcome="result_received",
+                                          summary=waited.get("assistant_text"))
+        ok = op["state"] == "completed"
     pending = ok and not Path(current["review_path"]).exists()
-    # A reply without the review file is not a verdict; the SA may pass --verdict.
     _update(path, repo, pr, last_error=("审阅会话结束但没有留下 review.md" if pending else
                                         None if ok else waited.get("last_error") or waited["status"]),
-            state="dispatched" if pending else "reviewed" if ok else current["state"])
+            state="dispatched" if pending else "reviewed" if ok else "dispatch_failed")
     return {"status": waited["status"], "assistant_text": waited.get("assistant_text"),
             "record": record(path, repo, pr)}
 
@@ -470,20 +520,28 @@ def await_review(path, repo, pr, client, deadline, interval=10):
 def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
     """Publish the verdict for the recorded commit; two blocking rounds stop the flow."""
     current = _plan(path, repo, pr)
-    if current["state"] in ("approved", "blocked"):
-        return current
     state = pr_view(repo, pr, runner=runner)
     if state["head_sha"] != current["reviewed_head"]:
         # The author pushed after the snapshot was taken: that review is stale.
-        _update(path, repo, pr, state="planned",
+        _update(path, repo, pr,
+                state=current["state"] if current["state"] in ("changes_requested", "blocked") else "planned",
                 last_error="PR 在审阅期间有新提交，评审作废，需重新 prepare")
         raise Blocked("PR 已更新到新提交，旧评审不能用于合并")
+    if current["state"] in ("approved", "merged", "blocked", "changes_requested", "needs_review"):
+        return current
+    _check(current["state"] == "reviewed", "await a successful review before apply")
+    op = review_operation(path, current)
+    _check(op["state"] == "completed" and bool(op["hapi_session_id"]),
+           "review dispatch has not completed successfully")
     file = Path(review_file)
+    _check(file.resolve() == Path(current["review_path"]).resolve(),
+           "review file must belong to this dispatch")
     text = file.read_text(encoding="utf-8") if file.exists() else ""
     _check(bool(text.strip()), "审阅者没有留下评审文件")
     parsed = verdict or parse_verdict(text)
     reviewer = REVIEWERS[current["reviewer"]]
-    run_tag = f"{reviewer['label']} · 第 {current['round']} 轮"
+    run_tag = (f"{reviewer['label']} · 第 {current['round']} 轮 · "
+               f"{current['reviewed_head']} · {current['operation_id']}")
     # Drop the previous bot receipt block so a refreshed body stays readable.
     index = text.find("\n---\n<!-- cocodb-bridge-review:")
     body = ((text if index < 0 else text[:index].rstrip() + "\n") +
