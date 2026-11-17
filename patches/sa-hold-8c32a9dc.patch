@@ -1,3 +1,29 @@
+diff --git a/src/core/ports.ts b/src/core/ports.ts
+index 08c7a1c..fd2c498 100644
+--- a/src/core/ports.ts
++++ b/src/core/ports.ts
+@@ -69,7 +69,7 @@ export interface Executor {
+ }
+ 
+ /** A message for a Channel; `ticketId` names the Ticket it is for, when there is one. */
+-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string }
++export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; acceptAcknowledgement?: boolean }
+ /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
+ export type ReplyStatus = 'pending' | 'sent' | 'dropped'
+ /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */
+diff --git a/src/core/replies.ts b/src/core/replies.ts
+index ee5790a..8a939cc 100644
+--- a/src/core/replies.ts
++++ b/src/core/replies.ts
+@@ -41,7 +41,7 @@ export class Replies extends EnginePart {
+    * and a person wrote it.
+    */
+   acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
+-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
++    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId, acceptAcknowledgement: true })
+   }
+   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
+   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
 diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
 index 26234f3..a582198 100644
 --- a/src/executor/dsh.ts
@@ -115,6 +141,67 @@ index 26234f3..a582198 100644
      }
      this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
    }
+diff --git a/src/sources/github-channel.ts b/src/sources/github-channel.ts
+index 34c4aea..2f7cd96 100644
+--- a/src/sources/github-channel.ts
++++ b/src/sources/github-channel.ts
+@@ -1,5 +1,10 @@
+ /** GitHub outbound channel: posts issue/PR comments and review thread replies under the agent account. */
+ import { z } from 'zod'
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++import { writeFile, unlink } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
+ import type { OutboundMessage } from '../core/index.ts'
+ import { CliError } from '../infra/commands.ts'
+ import { sameName } from '../infra/text.ts'
+@@ -7,6 +12,12 @@ import type { SourceContext } from './host.ts'
+ import type { ChannelLink, ChannelLinks } from './kind.ts'
+ import { githubAddress, githubPage } from './github-trigger.ts'
+ 
++type BridgeExec = (file: string, args: string[], options: { timeout: number; killSignal: 'SIGKILL' }) => Promise<{ stdout: string; stderr: string }>
++const realBridgeExec: BridgeExec = promisify(execFile) as unknown as BridgeExec
++let bridgeExec: BridgeExec = realBridgeExec
++/** Test seam: replaces the bridge runner; `undefined` restores the real one. */
++export const __setBridgeExecForTests = (run: BridgeExec | undefined): void => { bridgeExec = run ?? realBridgeExec }
++
+ const CommentSchema = z.looseObject({
+   id: z.number(), body: z.string().nullish(), in_reply_to_id: z.number().nullish(), user: z.looseObject({ login: z.string() }).nullish(),
+ })
+@@ -14,12 +25,32 @@ const CommentSchema = z.looseObject({
+ const gone = (error: unknown): boolean => error instanceof CliError
+   && (error.code === 410 || (error.code === 403 && /locked/i.test(error.message)))
+ const missing = (error: unknown): boolean => error instanceof CliError && (error.code === 404 || error.code === 410)
++/** Accept sends never downgrade to native GitHub; uncertain outcomes stay pending for Outbox retry. */
++async function sendViaBridge(host: Pick<SourceContext, 'commands'>, message: OutboundMessage, number: number): Promise<'sent'> {
++  const bridge = process.env.COCODB_BRIDGE_SA
++  if (!bridge) throw new Error('COCODB_BRIDGE_SA is required for accept acknowledgements')
++  const { repository } = host.commands.deployment
++  const bodyFile = join(tmpdir(), `cocodb-bridge-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
++  try {
++    await writeFile(bodyFile, message.text, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
++    // The bridge owns exact signature verification and reconciliation on retry of this stable message ID.
++    const { stdout } = await bridgeExec(bridge, ['task-message', '--repo', repository, '--issue', String(number),
++      '--role', 'router', '--kind', 'brief', '--operation-id', message.id, '--body-file', bodyFile], { timeout: 10_000, killSignal: 'SIGKILL' })
++    z.object({ status: z.literal('sent'), comment_id: z.union([z.string().regex(/^[1-9][0-9]*$/),
++      z.number().int().positive()]) }).parse(JSON.parse(stdout))
++    return 'sent'
++  } finally {
++    await unlink(bodyFile).catch(() => {})
++  }
++}
+ /** Posts a comment or review-thread reply with an embedded HTML marker so retries do not create duplicate comments. */
+ export async function sendGithub(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
+   const { commands } = host
+   const { repository, github } = commands.deployment
+   const number = Number(message.channel.address.number)
+   if (!number) throw new Error('Missing GitHub reply target')
++  // Inline accepts also go to the PR's top-level conversation through the signing bridge.
++  if (message.acceptAcknowledgement) return sendViaBridge(host, message, number)
+   try {
+     // Retained trigger URLs also route replies queued before thread-aware delivery.
+     const address = githubAddress(message.channel.address.url ?? '', repository)
 diff --git a/src/sources/github.ts b/src/sources/github.ts
 index f9b80b6..a26b9b7 100644
 --- a/src/sources/github.ts
