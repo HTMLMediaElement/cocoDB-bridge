@@ -1,0 +1,25 @@
+#!/bin/bash
+# Make tracked code in the production trees read-only so executors cannot edit
+# production in place (they must use a worktree + PR). The integration lead
+# unlocks only around a deploy:  cocodb-prod-lock unlock; git pull; cocodb-prod-lock lock
+# Runtime state (state/, assets/, sa-prod/) is never touched.
+set -euo pipefail
+ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+SA="$ROOT/upstream/dsh-superagent-prototype"
+mode="${1:-status}"
+files() {
+    git -C "$ROOT" ls-files -z | sed -z "s#^#$ROOT/#"
+    [ -d "$SA/.git" ] || [ -f "$SA/.git" ] && git -C "$SA" ls-files -z -- src tests | sed -z "s#^#$SA/#"
+}
+dirs() {
+    for d in bridge bin tests patches sync deploy; do [ -d "$ROOT/$d" ] && find "$ROOT/$d" -type d -not -name __pycache__; done
+    for d in src tests; do [ -d "$SA/$d" ] && find "$SA/$d" -type d; done
+}
+case "$mode" in
+    lock) files | xargs -0 -r chmod a-w; dirs | xargs -r chmod a-w; echo "production code locked (read-only files and code directories)" ;;
+    unlock) dirs | xargs -r chmod u+w; files | xargs -0 -r chmod u+w; echo "production code unlocked for deploy" ;;
+    status)
+        writable=$(files | xargs -0 -r -I{} sh -c 'test -w "{}" && echo "{}"' | wc -l)
+        echo "writable tracked files: $writable" ;;
+    *) echo "usage: cocodb-prod-lock lock|unlock|status" >&2; exit 2 ;;
+esac
