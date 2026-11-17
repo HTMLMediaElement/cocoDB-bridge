@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 
-from bridge import cli, journal, message, poll
+from bridge import cli, journal, message, poll, review
 
 
 class SweepTests(unittest.TestCase):
@@ -253,3 +253,156 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         with journal.connect(self.path) as conn:
             self.assertIsNone(conn.execute("SELECT * FROM project_pending").fetchone())
+
+    def test_sweep_reminds_owner_of_unregistered_delivery_once(self):
+        self.add(11, "one")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO operations (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,"
+                         "request_fingerprint,machine_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         ("op", "slot", "a/b#7", "issue:11", 1, "completed", "x", "m", 1, 1))
+        with mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}):
+            first = poll.sweep(self.path, runner=self.project_runner)
+            # The delivery is on #11; the parent #7 only lists the same work item.
+            self.assertNotIn("finish", first[0])
+            self.assertEqual(first[1]["finish"]["status"], "sent")
+            self.assertEqual(len(self.sent), 1)
+            self.assertEqual(message.verify(self.sent[0])["role"], "owner")
+            self.assertIn("未登记结果", self.sent[0])
+            # The reminder is not repeated every hour.
+            second = poll.sweep(self.path, runner=self.project_runner)
+            self.assertEqual(second[1]["finish"]["status"], "already")
+            self.assertEqual(len(self.sent), 1)
+
+    def test_sweep_does_not_remind_before_delivery_live_worker_or_hold(self):
+        self.add(11, "one")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO operations (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,"
+                         "request_fingerprint,machine_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         ("op", "slot", "a/b#7", "issue:11", 1, "running", "x", "m", 1, 1))
+        with mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}):
+            self.assertNotIn("finish", poll.sweep(self.path, runner=self.project_runner)[1])
+            self.assertEqual(self.sent, [])
+            # The worker delivered, but the issue is parked: its result is not the Owner's to close.
+            with journal.connect(self.path, write=True) as conn:
+                conn.execute("UPDATE operations SET state='completed' WHERE operation_id='op'")
+            journal.set_hold(self.path, "a/b#7", "issue:11", True, 1, "park")
+            self.assertNotIn("finish", poll.sweep(self.path, runner=self.project_runner)[1])
+            self.assertEqual(self.sent, [])
+
+    def test_sweep_does_not_remind_after_result_registered(self):
+        self.add(11, "one")
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO operations (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,"
+                         "request_fingerprint,machine_id,created_at,updated_at,outcome) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         ("op", "slot", "a/b#7", "issue:11", 1, "completed", "x", "m", 1, 1,
+                          "result_received"))
+        with mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}):
+            self.assertNotIn("finish", poll.sweep(self.path, runner=self.project_runner)[1])
+        self.assertEqual(self.sent, [])
+
+    def test_a_retried_and_closed_attempt_is_not_reminded(self):
+        self.add(11, "one")
+        with journal.connect(self.path, write=True) as conn:
+            for attempt, state, outcome in ((1, "completed", None), (2, "completed", "result_received")):
+                conn.execute("INSERT INTO operations (operation_id,slot_id,task_ref,work_item_id,attempt_no,"
+                             "state,request_fingerprint,machine_id,created_at,updated_at,outcome) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                             (f"op{attempt}", "slot", "a/b#7", "issue:11", attempt, state,
+                              "x", "m", 1, 1, outcome))
+        with mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}):
+            self.assertNotIn("finish", poll.sweep(self.path, runner=self.project_runner)[1])
+        self.assertEqual(self.sent, [])
+
+class SweepReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "journal.db"
+        env = mock.patch.dict(os.environ, {"COCODB_HMAC_KEY_FILE": str(Path(self.temp.name) / "key"),
+            "COCODB_HUMAN": "owner", "COCODB_CONTRACT_REF": "https://example.test/WORKFLOW.md"})
+        env.start()
+        self.addCleanup(env.stop)
+        message.init_key()
+        journal.connect(self.path, write=True).close()
+        self.client = mock.Mock()
+        self.review_dir = Path(self.temp.name) / "review"
+
+    def sweep(self, pulls, **kwargs):
+        with mock.patch("bridge.review.pages", return_value=[{"number": number} for number in pulls]):
+            return poll.sweep_reviews(self.path, "a/b", "/clone", "machine-1",
+                                      client=self.client, **kwargs)
+
+    def record(self, pr, **fields):
+        return mock.patch("bridge.review.record", return_value={
+            "state": "planned", "reviewer": "sol61", "round": 1, "review_path": None, **fields})
+
+    def plan(self, pr, state="planned", review_path=None):
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO reviews (repo,pr,task_ref,work_item_id,state,round,"
+                "blocked,reviewer,review_path,reviewed_head,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("a/b", pr, "a/b#1", f"review:{pr}:r1:x", state, 1, 0, "sol61",
+                 str(review_path) if review_path else None, "abc", 1, 1))
+
+    def test_unplanned_pull_is_prepared_then_dispatched(self):
+        with mock.patch("bridge.review.prepare",
+                        side_effect=lambda *a, **k: (self.plan(10), {"status": "planned"})[1]) as prepare, \
+             mock.patch("bridge.review.dispatch_review",
+                        side_effect=lambda *a, **k: (self.plan(10, "dispatched"),
+                                                     {"status": "dispatched"})[1]) as dispatch:
+            result = self.sweep([10])
+        self.assertEqual(result["reviews"][0]["status"], "dispatched")
+        self.assertEqual(result["reviews"][0]["reviewer"], "sol61")
+        self.assertEqual(prepare.call_args.kwargs["repository_root"], "/clone")
+        self.assertEqual(dispatch.call_args.args[3], self.client)
+
+    def test_finished_reviewer_is_applied_but_a_running_one_is_left(self):
+        self.plan(10, "dispatched")
+        with mock.patch("bridge.review.apply_review", return_value={"state": "approved"}) as apply:
+            result = self.sweep([10])
+        self.assertEqual(result["reviews"][0]["status"], "dispatched")
+        apply.assert_not_called()
+        written = self.review_dir / "review.md"
+        written.parent.mkdir(parents=True, exist_ok=True)
+        written.write_text("- 结论：通过\n")
+        self.plan(10, "dispatched", written)
+        with mock.patch("bridge.review.apply_review",
+                        side_effect=lambda *a, **k: (self.plan(10, "approved"), {"state": "approved"})[1]), \
+             mock.patch("bridge.review.finish",
+                        side_effect=lambda *a, **k: (self.plan(10, "merged"), None)[1]):
+            result = self.sweep([10])
+        self.assertEqual(result["reviews"][0]["status"], "merged")
+
+    def test_approved_review_is_merged_and_a_blocked_one_is_not(self):
+        self.plan(10, "approved")
+        with mock.patch("bridge.review.finish",
+                        side_effect=lambda *a, **k: (self.plan(10, "merged"), None)[1]) as finish:
+            result = self.sweep([10])
+        self.assertEqual(result["reviews"][0]["status"], "merged")
+        finish.assert_called_once()
+        self.plan(11, "blocked")
+        with mock.patch("bridge.review.finish") as finish:
+            result = self.sweep([11])
+        self.assertEqual(result["reviews"][0]["status"], "blocked")
+        finish.assert_not_called()
+
+    def test_blocked_pull_and_a_failing_pull_do_not_stop_the_others(self):
+        with mock.patch("bridge.review.prepare",
+                        side_effect=[review.Blocked("无法判定作者族"),
+                                     (self.plan(11), {"status": "planned"})[1]]), \
+             mock.patch("bridge.review.dispatch_review", side_effect=RuntimeError("HAPI down")):
+            result = self.sweep([10, 11])
+        self.assertEqual([item["status"] for item in result["reviews"]], ["blocked", "failed"])
+
+    def test_missing_machine_hapi_or_repo_skips_without_github(self):
+        with mock.patch("bridge.review.pages") as pages:
+            self.assertEqual(poll.sweep_reviews(self.path, "a/b", "/c", "")["reason"], "machine")
+            self.assertEqual(poll.sweep_reviews(self.path, "bad", "/c", "m", client=self.client)["reason"], "repo")
+            self.assertEqual(poll.sweep_reviews(self.path, "a/b", "/c", "m", client=None)["reason"], "hapi")
+        pages.assert_not_called()
+
+    def test_github_listing_failure_is_reported_not_raised(self):
+        with mock.patch("bridge.review.pages", side_effect=RuntimeError("502")):
+            result = poll.sweep_reviews(self.path, "a/b", "/clone", "machine-1", client=self.client)
+        self.assertEqual(result["status"], "failed")

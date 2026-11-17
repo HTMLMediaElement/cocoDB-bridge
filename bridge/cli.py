@@ -57,6 +57,11 @@ def parser():
     command_poll.add_argument("--handoff", choices=("issue", "hapi"))
     command_poll.add_argument("--operation-id")
     commands.add_parser("sweep")
+    review_sweep = commands.add_parser("sweep-reviews",
+        help="start the cross-family review of every open PR without a plan")
+    review_sweep.add_argument("--repo", required=True)
+    review_sweep.add_argument("--root", help="local clone the review snapshots come from")
+    review_sweep.add_argument("--machine", required=True)
     def connection_args(command):
         command.add_argument("--hapi-url")
         command.add_argument("--access-token")
@@ -305,6 +310,9 @@ def main(argv=None):
                 ensure_ascii=False))
         elif args.command == "sweep":
             print(json.dumps(poll.sweep(path), ensure_ascii=False))
+        elif args.command == "sweep-reviews":
+            print(json.dumps(poll.sweep_reviews(path, args.repo, args.root, args.machine),
+                             ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
         elif args.command == "operations":

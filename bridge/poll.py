@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 from datetime import datetime, timezone
-from bridge import handoff, issue_tree, journal, message
+from bridge import hapi, handoff, issue_tree, journal, message, review
 def targets(path, repo, issue, task=None, work_item=None):
     with journal.connect(path, write=True) as conn:
         rows = [dict(row) for row in conn.execute(
@@ -229,7 +229,123 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
             continue
     return results
 
+FINISH_NOTE = "执行者已交付但 SA 未登记结果，请 Owner 收尾：登记结果或重派执行者。"
+
+def finish_issue(path, repo, issue, runner=None, rows=None):
+    """Remind the Owner that a delivered worker result was never registered (rule 2).
+
+    A worker reporting moves the work item to WaitingOn=Owner, so a completed
+    operation without the `result_received` outcome is exactly a delivery the SA
+    never closed. The reminder goes on the issue the delivery was made on, never
+    on a parent issue that merely lists the same work item, and a held issue or a
+    live worker keeps its own state: that result is still the Worker's.
+    """
+    rows = targets(path, repo, issue) if rows is None else rows
+    own = [row for row in rows if row["issue_number"] == issue]
+    if not own:
+        return {"status": "skipped"}
+    with journal.connect(path, write=True) as conn:
+        live = any(conn.execute("SELECT 1 FROM operations WHERE task_ref=? AND work_item_id=? "
+                    "AND state IN ('intent','spawning','spawn_unknown','delivering',"
+                    "'delivery_unknown','running')", (row["task_ref"], row["work_item_id"])).fetchone()
+                   for row in own)
+        held = any(conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
+                    (row["task_ref"], row["work_item_id"])).fetchone() for row in own)
+        # The latest attempt decides: an older unregistered attempt that was retried
+        # and closed afterwards is not still owed.
+        delivered = any(
+            (row := conn.execute("SELECT state,outcome FROM operations WHERE task_ref=? AND "
+                "work_item_id=? ORDER BY attempt_no DESC LIMIT 1",
+                (item["task_ref"], item["work_item_id"])).fetchone()) is not None
+            and row[0] == "completed" and row[1] != "result_received"
+            for item in own)
+    if live or held or not delivered:
+        return {"status": "skipped"}
+    if message.already_sent(path, repo, issue, "owner", "discussion", FINISH_NOTE, op="finish"):
+        return {"status": "already"}
+    receipt = message.send(path, repo, issue, "owner", "discussion", FINISH_NOTE, op="finish",
+                           sender=partial(message.gh_send, runner=runner), runner=runner)
+    project_state(path, repo, issue, [], runner=runner, rows=rows)
+    return {"status": receipt["status"], "seq": receipt["seq"]}
+
+def review_client():
+    """The HAPI client of a reviewer dispatch; None when HAPI is not configured."""
+    try:
+        return hapi.Client()
+    except ValueError:
+        return None
+
+def sweep_reviews(path, repo, root, machine, runner=None, client=None, contract_revision=None):
+    """Move every open PR that nobody reviewed one step: plan, dispatch, or apply.
+
+    A plan is only the snapshot; `review dispatch` is what starts the reviewer in
+    its own HAPI session. A reviewer that has finished leaves its review.md, and
+    that verdict is published and, when it passes, merged -- all through the same
+    journal-first steps the Owner uses by hand. Every step is idempotent, so the
+    next hourly run only picks up the PRs that moved on, and one PR failing never
+    stops the others. Errors are reported, never raised, so the scan still ends.
+    """
+    if not review.REPOSITORY.fullmatch(repo or ""):
+        return {"status": "skipped", "reason": "repo"}
+    if not machine:
+        return {"status": "skipped", "reason": "machine"}
+    client = client if client is not None else review_client()
+    if client is None:
+        return {"status": "skipped", "reason": "hapi"}
+    contract = contract_revision or os.environ.get("COCODB_CONTRACT_REF")
+    if not contract:
+        return {"status": "skipped", "reason": "contract"}
+    results = []
+    try:
+        pulls = review.pages(f"repos/{repo}/pulls?state=open&per_page=100", runner=runner,
+                             failure="GitHub pull request list failed")
+    except Exception as exc:
+        return {"status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    for pull in pulls:
+        number = int((pull or {}).get("number") or 0)
+        if not number:
+            continue
+        try:
+            results.append(dict(pr=number, **advance_review(path, repo, number, root,
+                                                           machine, client, contract, runner)))
+        except review.Blocked as exc:
+            # A person has to decide (author family, used-up rounds, a moved head).
+            results.append({"pr": number, "status": "blocked", "reason": str(exc)[:200]})
+        except Exception as exc:
+            results.append({"pr": number, "status": "failed",
+                            "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
+    return {"status": "done", "reviews": results}
+
+def advance_review(path, repo, pr, root, machine, client, contract_revision, runner=None):
+    """One PR's next step: prepare, dispatch, apply the written review, then merge it."""
+    current = review.record(path, repo, pr)
+    if current is None:
+        review.prepare(path, repo, pr, None, machine, repository_root=root, runner=runner)
+        current = review.record(path, repo, pr)
+    if current["state"] == "planned":
+        review.dispatch_review(path, repo, pr, client, contract_revision)
+        current = review.record(path, repo, pr)
+    review_file = current["review_path"] or ""
+    # Path("") is "." and always exists: only a recorded review file counts.
+    if current["state"] == "dispatched" and review_file and Path(review_file).is_file():
+        # The reviewer is done: publish its verdict for the recorded commit.
+        review.apply_review(path, repo, pr, current["review_path"], runner=runner)
+        current = review.record(path, repo, pr)
+    if current["state"] == "approved":
+        # The standing rule merges a passing, tested review; finish re-checks the
+        # recorded commit, the base branch and mergeability itself and refuses otherwise.
+        review.finish(path, repo, pr, runner=runner)
+        current = review.record(path, repo, pr)
+    return {"status": current["state"],
+            "reviewer": (review.REVIEWERS.get(current["reviewer"]) or {}).get("label"),
+            "round": current["round"]}
+
 def sweep(path, runner=None):
+    """The hourly scan: control events, stale Project state, and Owner close-up reminders.
+
+    The review catch-up is its own step (`sweep_reviews`) so a GitHub or HAPI
+    failure there cannot hide the issue rollup this one produces.
+    """
     with journal.connect(path, write=True) as conn:
         rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
         pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
@@ -249,8 +365,11 @@ def sweep(path, runner=None):
                     conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
                 output.append({"repo": repo, "issue": issue, "status": "closed"})
                 continue
-            entry = {"repo": repo, "issue": issue,
-                     "events": poll_commands(path, repo, issue, runner=runner)}
+            events = poll_commands(path, repo, issue, runner=runner)
+            finish = finish_issue(path, repo, issue, runner=runner)
+            entry = {"repo": repo, "issue": issue, "events": events}
+            if finish["status"] != "skipped":
+                entry["finish"] = finish
             with journal.connect(path, write=True) as conn:
                 failure = conn.execute("SELECT error FROM project_pending WHERE repo=? AND issue=?",
                                        (repo, issue)).fetchone()

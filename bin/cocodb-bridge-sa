@@ -108,5 +108,24 @@ if [[ "${1:-}" == dispatch ]]; then
     fi
     exit "$status"
 fi
+# The hourly sweep is two steps: the issue rollup, then the cross-family review of
+# every open PR that still has no plan. The second only starts reviewers (each in
+# its own HAPI session) and never blocks the timer; its failure is reported on
+# stderr and does not fail the scan that already ran.
+if [[ "${1:-}" == sweep ]]; then
+    "$ROOT/bin/cocodb-bridge-prod" sweep
+    # The machine is the HAPI ID, not the host name: dispatch spawns by that ID.
+    machine="${COCODB_REVIEW_MACHINE:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["machineId"])' \
+        "${COCODB_HAPI_SETTINGS:-$HOME/.hapi/settings.json}" 2>/dev/null || true)}"
+    if [[ -z "$machine" ]]; then
+        printf 'cocodb SA bridge：未配置 COCODB_REVIEW_MACHINE，跳过开着的 PR 自动审阅\n' >&2
+    elif ! "$ROOT/bin/cocodb-bridge-prod" sweep-reviews \
+        --repo "${COCODB_REPO:-HTMLMediaElement/cocoDB}" \
+        --root "${COCODB_REPO_ROOT:-$ROOT}" \
+        --machine "$machine"; then
+        printf 'cocodb SA bridge：开着的 PR 自动审阅这一步失败，下一小时重试\n' >&2
+    fi
+    exit 0
+fi
 # All SA work, controls and results share the production journal and bot identity.
 exec "$ROOT/bin/cocodb-bridge-prod" "$@"

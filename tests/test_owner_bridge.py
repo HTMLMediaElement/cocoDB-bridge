@@ -62,13 +62,36 @@ class OwnerBridgeTests(unittest.TestCase):
     def test_sa_wrapper_routes_all_work_to_production(self):
         wrapper, env = self.sa_wrapper()
         for command in ('operation', 'work-item', 'task-message', 'publish-md',
-                        'register-session', 'poll-commands', 'sweep'):
+                        'register-session', 'poll-commands'):
             with self.subTest(command=command):
                 result = subprocess.run([str(wrapper), command, 'argument'], env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)['args'], [command, 'argument'])
                 self.assertNotIn('.g0', result.stdout)
+
+    def test_sa_sweep_runs_the_issue_rollup_then_the_review_catch_up(self):
+        wrapper, env = self.sa_wrapper()
+        settings = self.root / 'hapi-settings.json'
+        settings.write_text(json.dumps({'machineId': 'machine-9'}))
+        env['COCODB_HAPI_SETTINGS'] = str(settings)
+        result = subprocess.run([str(wrapper), 'sweep'], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line)['args'] for line in result.stdout.splitlines() if line.strip()]
+        self.assertEqual(calls[0], ['sweep'])
+        self.assertEqual(calls[1][0], 'sweep-reviews')
+        self.assertIn('--machine', calls[1])
+        self.assertEqual(calls[1][calls[1].index('--machine') + 1], 'machine-9')
+        self.assertEqual(calls[1][calls[1].index('--repo') + 1], 'HTMLMediaElement/cocoDB')
+
+    def test_sa_sweep_skips_review_step_without_a_machine(self):
+        wrapper, env = self.sa_wrapper()
+        env['COCODB_HAPI_SETTINGS'] = str(self.root / 'missing.json')
+        result = subprocess.run([str(wrapper), 'sweep'], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('跳过开着的 PR 自动审阅', result.stderr)
+        self.assertEqual([json.loads(line)['args'] for line in result.stdout.splitlines() if line.strip()],
+                         [['sweep']])
 
     def test_sa_hapi_dispatch_on_by_default_and_only_zero_disables(self):
         wrapper, env = self.sa_wrapper()

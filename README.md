@@ -124,6 +124,27 @@ operation，也不要求已创建子工作项。`poll-commands` 和 `sweep` 会�
 其他角色或 `discussion` 评论不触发成果登记；暂停与活跃 Worker 的优先级保持不变。
 HAPI 的 `dispatch` / `result` 登记接口不变。
 
+## 每小时扫描的两条补漏规则
+
+sweep 原本只在 GitHub 有新事件时推进；执行者交付后若没有新评论，“审阅 → 合并”
+和“结果登记”就没人推。`sweep` 现在多走一步 `sweep-reviews`，并新增两条规则：
+
+- **开着的 PR 没人审**：`sweep-reviews` 列出仓库所有开着的 PR，`reviews` 里还没有
+  记录的逐个走一遍 `review prepare → dispatch → apply → finish`。每步都沿用原有
+  journal-first 实现，重跑只对账不重复：同一 PR 同一提交不会派两次审阅，通过后
+  只有拿到确认的合并才算数。作者族判不出的 PR（只有 bot 账号、无 `Co-Authored-By`）、
+  两轮已用满或已 `blocked` 的，扫描不猜族、不扩权重，只在结果里记 `blocked` 交给
+  人工决定。
+- **执行者已交付但未登记结果**：某工作项有 `completed` 状态、`outcome` 不是
+  `result_received` 的执行记录时，说明执行者已交付而 SA 没登记结果。扫描在**该交付
+  所在的 Issue**（不是只列着同一工作项的父 Issue）发一条签名 `owner/discussion`
+  提醒，同一个 Issue 只发一次；暂停中的工作项与仍有活跃执行的保持原状。
+
+`bin/cocodb-bridge-sa sweep` 先跑原来的 `sweep`，再跑 `sweep-reviews`；后者需要
+仓库、本地 clone 与 HAPI machine（默认取 `COCODB_REPO`、`COCODB_REPO_ROOT`、
+`~/.hapi/settings.json` 的 `machineId`，可用 `COCODB_REVIEW_MACHINE` 覆盖）。
+这一步失败只在 stderr 记一行，下一小时重试，不影响已经完成的扫描。
+
 ## HAPI adapter (two-step dispatch)
 
 Set `COCODB_JOURNAL`, `HAPI_PUBLIC_URL`, and `HAPI_ACCESS_TOKEN` (or
