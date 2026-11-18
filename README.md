@@ -281,6 +281,72 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 入口，不改变直接调用 `cocodb-bridge-prod` 的宿主管理行为；修改后需 daemon-reload 并重启
 `cocodb-sa`，不会终止已有 HAPI 会话。
 
+## 执行隔离、部署前校验与状态兼容
+
+执行者能直接改写生产目录是自动化流程自身的缺陷：只读锁靠 `chmod`，而同用户进程可以
+自己 `chmod u+w`，提示词约束更不是边界。现在三层都在流程里自动执行，不依赖监督会话事后恢复。
+
+**执行隔离（权限模型，不靠 chmod）**：SA 给执行者进程设置
+`NODE_OPTIONS=--permission --allow-fs-read=* --allow-fs-write=<各岗位目录>`，
+可写范围由面板 Execution 设置的 `workspaceRoots` 决定，默认只含工单目录
+（`sa-state/work/` 与 `cocodb-bridge-worktrees/`）。写生产 bridge 树或 `upstream/` 直接
+`ERR_ACCESS_DENIED`，与文件权限无关；岗位目录仍可写，执行者正常工作。工单目录落在
+允许范围之外时启动即拒绝，不会在无隔离状态下跑。Node 22 没有"按路径禁止"的选项
+（`--deny-fs-write` 不可用），所以用白名单而不是黑名单。
+
+**部署前校验（静态，不进模型）**：`bin/cocodb-prod-guard` 每次部署/重启前检查，
+任一条不满足即拒绝启动并把告警发到对应 Issue：
+
+- bridge 在 `main`、工作区干净、与 `origin/main` 一致（领先、落后、分叉都拒绝）；
+- 生产 SA 源码干净，且 `HEAD` 等于构建时写入 `lib/version.js` 的提交；构建自未提交
+  源码（`<sha>+dirty`）同样拒绝——那正是"跑的代码不是审过的代码"；
+- 生产代码仍处于只读锁下；
+- 部署命令指向本安装的 launcher。
+
+```sh
+bin/cocodb-prod-guard status                      # 只检查，异常退出 1
+bin/cocodb-prod-guard verify <command...>         # 检查通过才执行命令
+bin/cocodb-prod-guard start-verify                # systemd ExecStartPre 用；通过时静默
+bin/cocodb-prod-guard reap --report               # 归档证据后恢复 main 并回锁
+bin/cocodb-prod-guard watch --report              # 每小时巡检一次
+```
+
+`reap` 不丢工作：先归档（status、diff、未跟踪文件 tar、已部署提交）到
+`../cocodb-bridge-prod-integrity/archive/`（在两棵仓库之外，否则 `git stash -u`
+会把归档一起收走），执行者留在分支上的提交保存为 `rescue/<时间戳>` 分支，然后
+`checkout main` + `reset --hard origin/main` 并把只读锁重新戴上。
+
+**巡检自动化**：`deploy/prod-integrity-sweep.timer` 每小时跑一次 `watch --report`，
+输出即告警正文（含发现问题、证据目录、建议命令、`COCODB_PROD_OWNER`）。SA 本身不直接
+写 GitHub，告警经 `bin/cocodb-bridge-sa task-message` 发到相关 Issue。
+
+**状态兼容**：面板设置按版本严格校验，新版本写入的字段在旧版本读到会被丢弃而不是
+拒绝启动；丢弃的字段记入 `settings:unknown` 通知（显示字段名与来源版本），原值留在
+该版本的历史记录里，不静默丢失。这正是 11-18 那次事故的直接原因——未审阅代码写入
+`executor.sourceUrl`，重启回已审阅代码后启动失败。
+
+安装（宿主人工执行，本交付不代跑）：
+
+```sh
+install -Dm755 bin/cocodb-prod-guard ~/soft/cocodb-bridge/bin/cocodb-prod-guard
+install -Dm644 deploy/cocodb-sa-verify.conf \
+  ~/.config/systemd/user/cocodb-sa.service.d/verify.conf
+install -Dm644 deploy/prod-integrity-sweep.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now prod-integrity-sweep.timer
+```
+
+部署窗口内先 `export COCODB_PROD_DEPLOYING=1`（解锁、拉取、重建 SA 需要写生产树），
+窗口结束去掉该变量并 `bin/cocodb-prod-guard reap` 复核；平时该变量不得存在。
+
+SA 侧改动以补丁交付：`patches/sa-executor-prod-isolation-4a271c1144d7.patch`
+（`git apply` 到 `upstream/dsh-superagent-prototype`，16 文件，+223/-19）。
+
+部署顺序：`bin/cocodb-prod-lock unlock` → 拉取 bridge → 应用 SA 补丁并
+`pnpm build`（自动写 `lib/version.js`）→ `bin/cocodb-prod-lock lock` →
+`bin/cocodb-prod-guard status` 通过 → `systemctl --user restart cocodb-sa`。
+面板 Execution 设置里把 `workspaceRoots` 配上岗位目录后才重启，否则执行者写不了自己的目录。
+
 ## park 对当前 turn 的语义（main review 补充）
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。

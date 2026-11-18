@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Production-tree guard: pre-deploy verification and the hourly integrity sweep.
+
+Checking is read-only. The commands that act on the production trees are
+  verify <command> [args...]   run <command> only if verify passes; otherwise exit 1 and print the report
+  reap [--report]              restore a tree an executor left on a branch / dirty (archive first, then stash)
+  watch [--report]             run the hourly integrity sweep once (systemd timer or cron)
+  start                        start the production service behind a pre-deploy verification
+  start-verify                 the same check for a systemd `ExecStartPre`; quiet when it passes
+"Report" prints a copy-pasteable alert (title, evidence directory, findings, suggested command) on
+stdout; whoever runs it posts it to the affected Issue (cocodb-bridge-sa task-message) and tells the
+integration owner (COCODB_PROD_OWNER).
+
+Verify fails when either production tree does not match what was reviewed and deployed:
+  * bridge: must be on `main`, clean, and equal to origin/main (ahead, behind or diverged all fail);
+  * upstream SA: clean, and HEAD equal to the commit its build was made from (`lib/version.js`);
+  * production code: writable files or writable code directories mean the read-only lock is not held.
+Anomalies are archived under `$COCODB_PROD_EVIDENCE` (default `../<bridge-name>-prod-integrity/archive/`,
+outside both repositories, since a reap stashes untracked files) before anything is changed, so every
+restore is reversible.
+Runtime state (state/, assets/, sa-prod/ outside the archive) is never touched. Workers are kept out by
+the Node permission model (`executor.workspaceRoots`): their processes may write only their workspaces.
+
+Exit codes: 0 intact (or the command succeeded); 1 refused / anomalies found; 2 usage or environment error.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SA = ROOT / "upstream/dsh-superagent-prototype"
+# Outside both repositories on purpose: `git stash --include-untracked` during a reap would otherwise take the
+# archive with it.
+EVIDENCE = Path(os.environ.get("COCODB_PROD_EVIDENCE", str(ROOT.parent / f"{ROOT.name}-prod-integrity/archive")))
+SYNC_STAMP = Path(os.environ.get("COCODB_PROD_SYNC_STAMP", str(EVIDENCE.parent / "last-sync")))
+SWEEP_STAMP = EVIDENCE.parent / "last-sweep"
+GIT_TIMEOUT = 60
+LOCK = ROOT / "bin/cocodb-prod-lock"
+
+
+class Refused(Exception):
+    """An integrity or environment problem; `findings` says what was wrong."""
+
+    def __init__(self, findings: list[str]):
+        super().__init__("; ".join(findings))
+        self.findings = findings
+
+
+def fish(*argv: str, cwd: Path = ROOT, check: bool = True) -> subprocess.CompletedProcess:
+    """Run one command without a shell and without a credential prompt, capturing text output."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        done = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    except FileNotFoundError:
+        raise Refused([f"命令不存在：{argv[0]}"]) from None
+    except subprocess.TimeoutExpired:
+        raise Refused([f"命令超时（{GIT_TIMEOUT}s）：{' '.join(argv)}"]) from None
+    if check and done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip().splitlines()[-1:] or [f"exit {done.returncode}"]
+        raise Refused([f"命令失败：{' '.join(argv)}：{detail[0]}"])
+    return done
+
+
+def git(*args: str, cwd: Path = ROOT, check: bool = True) -> str:
+    return fish("git", "-C", str(cwd), *args, check=check).stdout.strip()
+
+
+def sa_exists() -> bool:
+    """The SA tree is a checkout or a worktree (`.git` may be a file); a missing tree is itself a finding."""
+    return (SA / ".git").exists()
+
+
+def branch_of(cwd: Path) -> str:
+    return git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
+
+
+def changes(cwd: Path) -> list[str]:
+    """Tracked modifications and untracked, non-ignored files, one `status --porcelain` line each."""
+    out = git("status", "--porcelain", "--untracked-files=normal", cwd=cwd, check=False)
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def build_commit() -> str:
+    """The SA commit production runs from. `lib/version.js` is stamped by the build and records uncommitted
+    source as `<sha>+dirty`; a value the tree does not match is exactly a deploy of code that was never
+    reviewed. Missing inputs are an environment error, not an integrity failure."""
+    loaded = SA / "lib/version.js"
+    if not loaded.exists():
+        raise Refused(["无法确定生产 SA 运行的是哪个提交：缺少 lib/version.js（构建时由 npm run build 写入）"])
+    value = loaded.read_text(encoding="utf-8").strip()
+    if value.endswith("+dirty"):
+        return value
+    if len(value) >= 7 and all(c in "0123456789abcdef" for c in value):
+        return value
+    raise Refused([f"lib/version.js 内容无法识别：{value[:60]}"])
+
+
+def throttled() -> bool:
+    """A sync that ran moments ago leaves main a commit behind origin for an instant; that is not a stray edit."""
+    try:
+        return time.time() - float(SYNC_STAMP.read_text(encoding="utf-8").strip()) < 600
+    except (OSError, ValueError):
+        return False
+
+
+def writable_paths() -> list[str]:
+    """Writable tracked production files and code directories: the chmod lock is not held when any is found."""
+    lock = LOCK
+    if not lock.exists():
+        return [f"{lock} 不存在，无法检查只读锁"]
+    done = fish("bash", str(lock), "status", check=False)
+    return [line.strip() for line in (done.stdout + done.stderr).splitlines()
+            if line.strip() and not line.startswith("writable tracked files:") and not line.startswith("production code")]
+
+
+def source_drift() -> list[str]:
+    """SA source that differs from the commit its build came from, including a build made of uncommitted source.
+
+    A patched source that was never rebuilt, or a rebuild from a dirty tree, is the "deployed code differs
+    from reviewed code" case; asked only when the SA tree is otherwise clean, so a dirty tree reports its
+    own files once instead of every file twice."""
+    commit = build_commit()
+    if commit.endswith("+dirty"):
+        return [f"生产 SA 构建自未提交的源码（{commit[:12]}），不是已审阅的提交"]
+    base = fish("git", "-C", str(SA), "merge-base", "HEAD", commit, check=False).stdout.strip()
+    if not base:
+        return [f"SA 源码与已部署提交 {commit[:12]} 没有共同祖先"]
+    names = git("diff", "--name-only", base, "HEAD", "--", "src", "tests", "package.json", cwd=SA, check=False).splitlines()
+    return [f"生产 SA 源码与已部署提交不一致：{name}" for name in names[:10]]
+
+
+def deployed_target(target: str) -> list[str]:
+    """Checks that a deploy command acts on this installation, not another one that happens to be installed beside it.
+
+    The launcher and the worktree root are installation-specific and always named; refusing a command that names a
+    different one keeps `verify` from approving a deploy it does not cover."""
+    problems: list[str] = []
+    for name in ("cocodb-sa-prod", "cocodb-bridge"):
+        named = [word for word in shlex.split(target) if word.startswith("/") and word.endswith(f"/{name}")]
+        if any(Path(os.path.normpath(word)) != ROOT / f"bin/{name}" for word in named):
+            problems.append(f"部署命令用的是另一个安装的 {name}：{' '.join(named)}")
+    return problems
+
+
+def verify(target: str = "") -> list[str]:
+    """Every integrity finding, collected without changing anything; empty means the trees are deployable."""
+    findings: list[str] = []
+    branch, dirty = branch_of(ROOT), changes(ROOT)
+    if branch != "main":
+        findings.append(f"生产 bridge 停在分支 {branch}，不在 main")
+    if dirty:
+        findings.append(f"生产 bridge 有 {len(dirty)} 处未提交改动：{', '.join(dirty[:5])}")
+    fish("git", "-C", str(ROOT), "fetch", "--quiet", "origin", "main", check=False)
+    ahead = git("rev-list", "--count", "origin/main..HEAD", cwd=ROOT, check=False) or "0"
+    behind = git("rev-list", "--count", "HEAD..origin/main", cwd=ROOT, check=False) or "0"
+    if ahead != "0":
+        findings.append(f"生产 bridge 比 origin/main 多 {ahead} 个提交")
+    if behind != "0" and not throttled():
+        findings.append(f"生产 bridge 比 origin/main 少 {behind} 个提交")
+    if sa_exists():
+        if not (SA / "lib/version.js").exists():
+            findings.append(f"生产 SA 没有构建（缺少 lib/version.js）：{SA}")
+        sa_changes = changes(SA)
+        if sa_changes:
+            findings.append(f"生产 SA 源码有 {len(sa_changes)} 处未提交改动：{', '.join(sa_changes[:5])}")
+        elif (SA / "lib/version.js").exists():
+            head = git("rev-parse", "HEAD", cwd=SA, check=False)
+            if head != build_commit():
+                findings.extend(source_drift())
+    else:
+        findings.append(f"生产 SA 源码目录缺失：{SA}")
+    findings.extend(writable_paths())
+    if target:
+        findings.extend(deployed_target(target))
+    return findings
+
+
+def archive(label: str) -> Path:
+    """Save what an executor left behind before changing the trees: status, branch, log, diff, untracked files."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    target = EVIDENCE / f"{label}-{stamp}"
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lines = [f"bridge branch {branch_of(ROOT)} at {git('rev-parse', 'HEAD', cwd=ROOT)}"]
+    if sa_exists():
+        lines.append(f"sa branch {branch_of(SA)} at {git('rev-parse', 'HEAD', cwd=SA)}")
+    lines.append(f"deployed commit {build_commit()}")
+    (target / "metadata.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for name, cwd in (("bridge", ROOT), ("sa", SA)):
+        if not (cwd / ".git").exists():
+            continue
+        (target / f"{name}.txt").write_text(git("status", "--porcelain=v1", "--untracked-files=normal", cwd=cwd, check=False) + "\n", encoding="utf-8")
+        (target / f"{name}.patch").write_text(git("diff", "HEAD", cwd=cwd, check=False) + "\n", encoding="utf-8")
+        untracked = [line[3:] for line in git("status", "--porcelain", "--untracked-files=all", cwd=cwd, check=False).splitlines() if line.startswith("?? ")]
+        if untracked:
+            with tarfile.open(target / f"{name}-untracked.tar", "w") as tar:
+                for member in untracked:
+                    path = cwd / member
+                    if path.is_file() and not path.is_symlink():
+                        tar.add(path, arcname=member)  # Only regular files: never follow a planted symlink out of the tree.
+    return target
+
+
+def reap() -> Path | None:
+    """Restore a production tree an executor changed: archive, then stash its work and check out main.
+
+    Nothing is lost: commits an executor made on main stay on a `rescue/…` branch, and its diff and untracked
+    files sit in the archive. The read-only lock is applied again at the end."""
+    if not changes(ROOT) and not changes(SA) and branch_of(ROOT) == "main":
+        return None
+    saved = archive("reap")
+    # The read-only lock is why production is safe from editing, and also why git cannot replace a file until it
+    # is lifted; reap lifts it, repairs, and applies it again at the end.
+    fish("bash", str(LOCK), "unlock", check=False)
+    if changes(ROOT) or branch_of(ROOT) != "main":
+        # Whatever the executor left on the branch is named before anything moves: its commits, and the commit
+        # main carried, each stay reachable under a rescue branch.
+        left, main_before = branch_of(ROOT), git("rev-parse", "main", cwd=ROOT, check=False)
+        git("stash", "push", "--include-untracked", "--message", f"prod-guard reap {saved.name}", cwd=ROOT, check=False)
+        # `-f`: the checkout must replace the files the executor edited, not refuse over them.
+        # A plain checkout is what a person would run; the unlock above is what lets it replace locked files.
+        git("checkout", "-f", "main", cwd=ROOT, check=False)
+        # The `upstream` path is a gitlink in the bridge repository, so switching branches leaves it modified and
+        # the tree only matches what was reviewed after git resets it.
+        git("reset", "--hard", "HEAD", cwd=ROOT, check=False)
+        if left != "main" and git("rev-list", "--count", f"main..{left}", cwd=ROOT, check=False) != "0":
+            git("branch", f"rescue/{saved.name}", left, cwd=ROOT, check=False)
+        synced = git("rev-parse", "origin/main", cwd=ROOT, check=False)
+        if main_before and main_before != synced:
+            git("branch", f"rescue/{saved.name}-main", main_before, cwd=ROOT, check=False)
+        # A synced production tree carries exactly origin/main, whatever branch it was left on.
+        if git("rev-parse", "HEAD", cwd=ROOT, check=False) != synced:
+            git("reset", "--hard", "origin/main", cwd=ROOT, check=False)
+    if sa_exists() and changes(SA):
+        git("stash", "push", "--include-untracked", "--message", f"prod-guard reap {saved.name}", cwd=SA, check=False)
+    fish("bash", str(LOCK), "lock", check=False)
+    return saved
+
+
+def report(label: str, findings: list[str], saved: Path | None = None) -> str:
+    lines = [f"## 生产树完整性告警（{label}）", ""] + [f"- {finding}" for finding in findings]
+    if saved is not None:
+        lines += ["", f"证据已归档：`{saved}`（git status、diff、未跟踪文件 tar、已部署提交）"]
+    lines += ["", "建议：`bin/cocodb-prod-guard reap` 归档并恢复 main，再 `bin/cocodb-prod-guard status` 复核。"]
+    owner = os.environ.get("COCODB_PROD_OWNER", "").lstrip("@")
+    if owner:
+        lines += ["", f"通知集成负责人：@{owner}"]
+    return "\n".join(lines)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="cocodb-prod-guard", description=__doc__.splitlines()[0])
+    parser.add_argument("--root", default=os.environ.get("COCODB_PROD_ROOT", ""), help="the bridge root; defaults to the tree holding this script")
+    parser.add_argument("--lock", default="", help="the lock script to ask; defaults to <root>/bin/cocodb-prod-lock")
+    sub = parser.add_subparsers(dest="mode", required=True)
+    run = sub.add_parser("verify", help="verify the production trees, then run a command only if they are intact")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    for name, text in (("reap", "archive and restore the production trees"), ("watch", "run the hourly integrity sweep"),
+                       ("start", "verify the production trees, then start the production service")):
+        sub.add_parser(name, help=text).add_argument("--report", action="store_true", help="print an alert to post on the affected Issue")
+    sub.add_parser("start-verify", help="verify for a deploy gate, printing nothing when the trees are intact")
+    sub.add_parser("status", help="check only; exit 1 when the trees are not intact")
+    # `--root` and `--lock` exist so the guard can be exercised against a scratch tree; production passes neither.
+    args = parser.parse_args(argv)
+    if args.root:
+        # Defaults follow the root, so a scratch tree keeps its own evidence and stamps. `global` must name every
+        # module-level name these assignments rebind, or those default to the import-time tree.
+        global ROOT, SA, EVIDENCE, SYNC_STAMP, SWEEP_STAMP, LOCK
+        ROOT = Path(args.root).resolve()
+        SA = ROOT / "upstream/dsh-superagent-prototype"
+        EVIDENCE = Path(os.environ.get("COCODB_PROD_EVIDENCE", "") or ROOT.parent / f"{ROOT.name}-prod-integrity/archive")
+        SYNC_STAMP = Path(os.environ.get("COCODB_PROD_SYNC_STAMP", "") or EVIDENCE.parent / "last-sync")
+        SWEEP_STAMP = EVIDENCE.parent / "last-sweep"
+        LOCK = Path(args.lock).resolve() if args.lock else ROOT / "bin/cocodb-prod-lock"
+
+    target = shlex.join(args.command) if args.mode == "verify" else ""
+    if args.mode == "start-verify":
+        # A deploy window lifts the trees on purpose: the deploy script sets this, and the sweep still checks.
+        if os.environ.get("COCODB_PROD_DEPLOYING") == "1":
+            return 0
+        findings = verify()
+        if findings:
+            print(report("部署前校验", findings), file=sys.stderr)
+            return 1
+        return 0
+    if args.mode == "start":
+        findings = verify()
+        if findings:
+            print(report("部署前校验", findings), file=sys.stderr)
+            return 1
+        service = os.environ.get("COCODB_PROD_SERVICE", "cocodb-sa.service")
+        print(f"生产树完整：bridge main@{git('rev-parse', '--short', 'HEAD')}，SA {build_commit()[:12]}；启动 {service}", file=sys.stderr)
+        return fish("systemctl", "--user", "restart", service, check=False).returncode
+    if args.mode in ("watch", "status", "reap"):
+        findings = verify(target)
+        if args.mode == "status":
+            print("\n".join(findings) if findings else "生产树完整")
+            return 1 if findings else 0
+        if args.mode == "watch":
+            SWEEP_STAMP.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            SWEEP_STAMP.write_text(str(time.time()), encoding="utf-8")
+            if findings:
+                print(report("每小时巡检", findings) if args.report else "\n".join(findings))
+            return 1 if findings else 0
+        saved = reap()
+        after = verify(target)
+        if args.report and findings:
+            print(report("巡检修复", findings, saved))
+        print(f"reaped: {saved if saved else '无需修复'}；复核{'通过' if not after else '仍有异常：' + '; '.join(after)}", file=sys.stderr)
+        return 0 if not after else 1
+    if not args.command:
+        parser.error("verify needs a command to run")
+    findings = verify(target)
+    if findings:
+        print(report("部署前校验", findings), file=sys.stderr)
+        return 1
+    print(f"生产树完整：bridge main@{git('rev-parse', '--short', 'HEAD')}，SA {build_commit()[:12]}；执行 {shlex.join(args.command)}", file=sys.stderr)
+    return subprocess.run(args.command, cwd=ROOT).returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refused as exc:
+        print("cocodb-prod-guard：" + "\n".join(exc.findings), file=sys.stderr)
+        sys.exit(2)
+    except OSError as exc:
+        print(f"cocodb-prod-guard：环境错误：{exc}", file=sys.stderr)
+        sys.exit(2)

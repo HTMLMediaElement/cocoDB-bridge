@@ -1,0 +1,10 @@
+[Unit]
+Description=每小时运行一次 cocoDB 生产树完整性巡检
+
+[Timer]
+OnCalendar=hourly
+# 开机后补跑一次：机器离线期间被改动的生产树也要在下一次巡检里被发现。
+Persistent=true
+
+[Install]
+WantedBy=timers.target

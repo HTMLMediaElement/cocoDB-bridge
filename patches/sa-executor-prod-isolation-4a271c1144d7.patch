@@ -1,0 +1,487 @@
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+index 184ea54..77160ec 100644
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -403,6 +403,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ 
+ | Test | Covers |
+ | --- | --- |
++| `tests/prod-isolation.spec.ts` | A worker's write isolation (its workspace roots and nothing else), the Executor settings it reads, and a report that names another Ticket |
+ | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
+ | `tests/stage.spec.ts` | The Ticket stages, row by row |
+ | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
+diff --git a/package.json b/package.json
+index 6afd24b..a2724ca 100644
+--- a/package.json
++++ b/package.json
+@@ -45,7 +45,7 @@
+     "manifestVersion": 1
+   },
+   "scripts": {
+-    "build": "tsdown",
++    "build": "tsdown && node scripts/build-stamp.mjs",
+     "typecheck": "tsc --noEmit",
+     "test": "vitest run",
+     "check": "pnpm typecheck && pnpm test && pnpm build"
+diff --git a/scripts/build-stamp.mjs b/scripts/build-stamp.mjs
+new file mode 100644
+index 0000000..d27e260
+--- /dev/null
++++ b/scripts/build-stamp.mjs
+@@ -0,0 +1,14 @@
++/**
++ * Stamps the built package with the commit it was built from, so a runtime can report what it is really running.
++ * `tsdown` cleans `lib/`, so this runs after the build; the build also copies the installed package in place.
++ */
++import { execFileSync } from 'node:child_process'
++import { writeFileSync } from 'node:fs'
++import { dirname, resolve } from 'node:path'
++import { fileURLToPath } from 'node:url'
++
++const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
++const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim()
++// A source tree with uncommitted changes is not the commit it sits on; mark it so a deploy check can tell.
++const dirty = git('status', '--porcelain', '--untracked-files=normal', '--', 'src', 'tests', 'package.json').length > 0
++writeFileSync(resolve(root, 'lib/version.js'), `${git('rev-parse', 'HEAD')}${dirty ? '+dirty' : ''}\n`, 'utf8')
+diff --git a/src/app/execution-environment.ts b/src/app/execution-environment.ts
+index 155ca6f..e7a5f04 100644
+--- a/src/app/execution-environment.ts
++++ b/src/app/execution-environment.ts
+@@ -14,6 +14,14 @@ export const EXECUTOR_VARIABLES: readonly (VariableSpec & { ticket?: true })[] =
+   { key: 'DSH_SUPERAGENT_BLOCKED_COMMANDS', description: { zh: '这个执行环境禁止调用的命令，以空格分隔；不要运行它们', en: 'Commands blocked in this execution environment, separated by spaces; never run them' } },
+ ]
+ export interface Variable { key: string; value: string; description: Localized; owner: string }
++/**
++ * `NODE_OPTIONS` that puts every Node process of a worker under the permission model, allowed to write only `roots`, so a
++ * shell command, a script or a subagent writing anywhere else — a production tree, another ticket — fails with
++ * ERR_ACCESS_DENIED whatever the file mode says. Empty when no roots are configured: nothing is restricted then, and the
++ * operator's `NODE_OPTIONS` stays as it is.
++ */
++export const workspaceOptions = (roots: readonly string[]): string => roots.length
++  ? `--permission --allow-fs-read=* ${roots.map(path => `--allow-fs-write=${path}`).join(' ')}` : ''
+ 
+ export const executionRoot = (settings: Settings, stateDir: string): string => settings.executor.directory || join(stateDir, 'work')
+ 
+@@ -26,7 +34,8 @@ export function declaredVariables(sources: SourceRegistry, settings?: Settings):
+ 
+ export function environmentOf(input: { deployment: Deployment; sources: SourceRegistry; settings: Settings; ticket?: { id: string; name: string; directory: string }; trigger?: Trigger }): Variable[] {
+   const { deployment, sources, settings, ticket, trigger } = input
+-  const executor: Record<string, string> = { DSH_SUPERAGENT_BLOCKED_COMMANDS: settings.executor.blockedCommands.join(' '), ...ticket ? { DSH_SUPERAGENT_DIR: ticket.directory, DSH_SUPERAGENT_NAME: ticket.name, DSH_SUPERAGENT_TICKET: ticket.id } : {} }
++  const executor: Record<string, string> = { DSH_SUPERAGENT_BLOCKED_COMMANDS: settings.executor.blockedCommands.join(' '),
++    ...ticket ? { DSH_SUPERAGENT_DIR: ticket.directory, DSH_SUPERAGENT_NAME: ticket.name, DSH_SUPERAGENT_TICKET: ticket.id } : {} }
+   const result: Variable[] = EXECUTOR_VARIABLES.filter(spec => !spec.ticket || ticket).map(spec => ({ key: spec.key, value: executor[spec.key] ?? '', description: spec.description, owner: 'executor' }))
+   for (const { kind, environment, config } of sources.environments(settings)) {
+     const values = environment.values({ deployment, config, ...trigger ? { trigger } : {} })
+diff --git a/src/app/migration.ts b/src/app/migration.ts
+index 567c628..8ff9af3 100644
+--- a/src/app/migration.ts
++++ b/src/app/migration.ts
+@@ -8,7 +8,7 @@ import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, ty
+   type Reason, type Thread, type Ticket, type TicketInput, type TriggerDisposition } from '../core/index.ts'
+ import { feishuChatLink } from '../sources/feishu-channel.ts'
+ import { POLL_HORIZON_MS } from '../sources/poll.ts'
+-import { SettingsSchema, policyVersion, type SettingsOrigin } from '../policy.ts'
++import { SETTINGS_FIELDS, SettingsSchema, policyVersion, type SettingsOrigin } from '../policy.ts'
+ import { autoMergeThreshold, teamDefaults } from './context.ts'
+ import { PromptConfigSchema, type PromptConfig, type PromptVersion } from './prompts.ts'
+ import type { EffectKind, EffectPayloads } from './effects.ts'
+@@ -176,6 +176,23 @@ function settingsAsVersions(store: Store): void {
+   store.delete('settings')
+ }
+ 
++/**
++ * Returns `value` without the fields this build does not use, following the same `.strict()` schemas as parsing, and reports
++ * their dot-separated paths. A version that added a setting wrote it into the same records; refusing the whole record made
++ * the reviewed build fail to start, so the extra fields are dropped and their values keep living in their own revisions.
++ */
++export function withoutUnknownFields(value: unknown, found: string[] = [], path = ''): unknown {
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
++  const fields = SETTINGS_FIELDS[path || 'settings']
++  const kept: Record<string, unknown> = {}
++  for (const [name, item] of Object.entries(value as Record<string, unknown>)) {
++    if (fields && !fields.includes(name)) { found.push(path ? `${path}.${name}` : name); continue }
++    kept[name] = withoutUnknownFields(item, found, path ? `${path}.${name}` : name)
++  }
++  return kept
++}
++/** Dot-separated paths of the fields this build drops from `value`. */
++export const unknownFields = (value: unknown): string[] => { const found: string[] = []; withoutUnknownFields(value, found); return found }
+ /** Settings save origin names recorded by versions before schema 11, mapped to current `SettingsOrigin` values. */
+ const ORIGINS: Readonly<Record<string, SettingsOrigin>> = { web: 'panel', 'orchestrator-tool': 'tool', 'policy-sync': 'sync', 'member-sync': 'sync' }
+ /** Source kinds removed from dsh-superagent; the unified `github` Source now ingests Issues via notifications. */
+@@ -184,17 +201,22 @@ const REMOVED_SOURCES: readonly string[] = ['github-issue']
+  * Upgrade current and historical settings records to the schema 11 structure: strip removed source kinds from active
+  * settings while keeping them in historical revisions and mapping historical origin names.
+  */
+-function migrateSettingsRecords(store: Store): void {
++export function migrateSettingsRecords(store: Store): void {
+   const stored = store.get<unknown>('settings')
+   if (stored !== undefined) {
+-    const settings = SettingsSchema.parse(migrateSettings(stored))
++    const settings = SettingsSchema.parse(withoutUnknownFields(migrateSettings(stored)))
+     store.set('settings', { ...settings, sources: Object.fromEntries(Object.entries(settings.sources).filter(([id]) => !REMOVED_SOURCES.includes(id))) })
+   }
+   // Preserve unparseable historical revisions as-is so a corrupt history entry does not block startup.
+   for (const name of store.keys('settings-version:')) {
+-    const version = store.get<{ source: string; settings: unknown }>(name)!
+-    const settings = SettingsSchema.safeParse(migrateSettings(version.settings))
+-    store.set(name, { ...version, source: ORIGINS[version.source] ?? version.source, ...settings.success ? { settings: settings.data } : {} })
++    const version = store.get<{ source: string; settings: unknown; unknown?: { settings?: unknown } }>(name)!
++    // The copy kept first is the one another version wrote, not a later build's already-stripped snapshot.
++    const original = version.unknown?.settings ?? version.settings
++    const found: string[] = []
++    const settings = SettingsSchema.safeParse(withoutUnknownFields(migrateSettings(version.settings), found))
++    // Another version's fields are dropped but kept beside the snapshot, so nothing it wrote is silently lost.
++    store.set(name, { ...version, source: ORIGINS[version.source] ?? version.source, ...settings.success ? { settings: settings.data } : {},
++      ...found.length ? { unknown: { settings: original, fields: found } } : {} })
+   }
+ }
+ interface Member { name?: string; feishuId?: string; github?: string }
+diff --git a/src/app/notices.ts b/src/app/notices.ts
+index 7e8e318..375eeef 100644
+--- a/src/app/notices.ts
++++ b/src/app/notices.ts
+@@ -30,6 +30,10 @@ export function changedPaths(before: unknown, after: unknown, path = ''): string
+   const at = (value: object, name: string) => (value as Record<string, unknown>)[name]
+   return keys.flatMap(name => changedPaths(at(before, name), at(after, name), path ? `${path}.${name}` : name)).slice(0, 20)
+ }
++/** Builds a notice for settings the running version wrote with fields this build discards; repeated starts replace an unsent one. */
++export const unknownSettingsNotice = (fields: string[], from?: number): Notice => ['settings:unknown',
++  { settings_unknown_fields: fields, ...from === undefined ? {} : { settings_from_version: from }, read: 'settings' },
++  `Settings${from === undefined ? '' : ` version ${from}`} carry fields this build does not use, so their values are ignored: ${fields.join(', ')}`]
+ /** Strips the latest report preview from a ticket card when the relay already carries or does not need the summary. */
+ function brief(ticket: Ticket) {
+   const { preview: _preview, ...card } = ticketCard(ticket)
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index a8cfe52..6fce9cc 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -32,7 +32,7 @@ import { Prompts } from './prompts.ts'
+ import { registerHttp, type HttpHost } from './http.ts'
+ import type { LinkTarget } from './views/records.ts'
+ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+-import { eventNotice, followupNotice } from './notices.ts'
++import { eventNotice, followupNotice, unknownSettingsNotice } from './notices.ts'
+ import { pullEndNotices } from '../sources/github-pull.ts'
+ import { HealthBoard } from '../infra/health.ts'
+ import { Outbox } from './outbox.ts'
+@@ -201,6 +201,9 @@ export class Runtime extends Service implements SourceHost {
+   private async initialize(): Promise<void> {
+     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
+     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
++    // Settings another version wrote lost their extra fields when the database opened; tell the operator instead of failing.
++    const unknown = this.store.unknownSettings()
++    if (unknown.fields.length) this.sessions.notify(...unknownSettingsNotice(unknown.fields, unknown.from))
+     if (!await this.setup.run(this.store.settings())) {
+       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
+       return
+diff --git a/src/app/store.ts b/src/app/store.ts
+index 6dcb8b0..8780b06 100644
+--- a/src/app/store.ts
++++ b/src/app/store.ts
+@@ -6,7 +6,7 @@ import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, t
+   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
+ import { KV, type Family, type Key } from '../kv.ts'
+ import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
+-import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
++import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld, unknownFields } from './migration.ts'
+ import { Versions } from './versions.ts'
+ import { storeReads } from './store-read.ts'
+ 
+@@ -182,8 +182,15 @@ export class Store implements Repositories {
+ 
+   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
+   private readonly settingsVersions = new Versions<SettingsVersion>(this, KV.settings.revision, KV.settings.version)
+-  /** Current validated settings. */
++  /** Current validated settings; fields another version wrote were dropped when migration opened the database. */
+   settings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
++  /** Fields the current settings carry that this build does not use, and the revision whose save wrote them. */
++  unknownSettings(): { fields: string[]; from?: number } {
++    const current = this.settingsVersions.current()
++    const found = unknownFields(current?.settings ?? {})
++    const earlier = this.settingsVersions.list(2)[1]?.revision
++    return { fields: found, ...current && earlier ? { from: earlier } : {} }
++  }
+   /** Revision of one settings block; each configuration page saves against its own block for optimistic concurrency. */
+   blockRevision(block: SettingsSave): number { return this.get(KV.settings.block(block)) ?? 0 }
+   /** Saves settings as the next revision (making it current) and increments `record.block`'s revision counter when present. */
+diff --git a/src/app/tools/executor.ts b/src/app/tools/executor.ts
+index b1a6099..bf1ade7 100644
+--- a/src/app/tools/executor.ts
++++ b/src/app/tools/executor.ts
+@@ -93,7 +93,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
+             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+-          const updated = host.engine.report(ticketId, report)
++          // The worker's own ticket travels with the report so one ticket's work cannot land in another's record.
++          const updated = host.engine.report(ticketId, report, ticket.id)
+           const relay = reportRelay(updated, report)
+           if (relay) host.sessions.relay(relay.id, relay.text)
+           const notification = relay ? 'orchestrator' : 'internal_only'
+diff --git a/src/core/assignments.ts b/src/core/assignments.ts
+index 2264b42..322f4c4 100644
+--- a/src/core/assignments.ts
++++ b/src/core/assignments.ts
+@@ -17,6 +17,8 @@ export interface WorkerReport {
+   askedBy?: string
+   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
+   answers?: string
++  /** The ticket whose worker sent the report, filled in by the worker's own tool; a report naming another ticket is refused. */
++  ticketId?: string
+ }
+ const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+ 
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index c2198ad..22596fe 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -236,7 +236,14 @@ export class Engine {
+    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
+    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
+    */
+-  report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
++  /** Records a worker's report; a call that also names the reporting worker's ticket refuses a report for another ticket. */
++  report(ticketId: string, report: WorkerReport, from?: string): Ticket {
++    // A worker reaches this through its own ticket; a report naming another ticket would put one ticket's work into
++    // another's record, so the mismatch is refused and recorded as a failure instead of stored.
++    const mismatch = from && from !== ticketId
++    return this.repo.atomic(() => this.assignments.report(ticketId, mismatch
++      ? { state: 'failed', summary: `Report refused: ticket ${from} reported against ticket ${ticketId}` } : report))
++  }
+   /**
+    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
+    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index a582198..057038b 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ import { mkdir, rmdir, stat } from 'node:fs/promises'
+ import { readFileSync } from 'node:fs'
+-import { dirname, join } from 'node:path'
++import { dirname, join, resolve } from 'node:path'
+ import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+   from '../core/index.ts'
+@@ -13,7 +13,7 @@ import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+ import type { Settings } from '../policy.ts'
+ import type { Store } from '../app/store.ts'
+ import { Later, type Effects } from '../app/effects.ts'
+-import { executionRoot, type Variable } from '../app/execution-environment.ts'
++import { executionRoot, workspaceOptions, type Variable } from '../app/execution-environment.ts'
+ import type { Sessions } from '../app/sessions.ts'
+ import { WorktreeNameSchema } from '../app/assessment.ts'
+ import { resultRelay } from '../app/notices.ts'
+@@ -25,6 +25,15 @@ const now = (): string => new Date().toISOString()
+ export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
+ /** Returns the ticket ID for a worker session ID (`worker-<ticketId>`), or undefined for non-worker sessions. */
+ export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
++/** Whether two directories overlap: one is the other, or one contains the other. */
++export const overlaps = (a: string, b: string): boolean => {
++  const [one, two] = [resolve(a), resolve(b)]
++  return one === two || one.startsWith(`${two}/`) || two.startsWith(`${one}/`)
++}
++/** Directories a worker may write (settings `executor.workspaceRoots`); a workspace outside them is refused before anything runs. */
++export const workspaceBlock = (workspace: string, roots: readonly string[]): string | undefined =>
++  !roots.length || roots.some(root => overlaps(workspace, root)) ? undefined
++    : `The ticket workspace ${workspace} is outside the directories workers may write (${roots.join(', ')}); add it to the Execution settings`
+ /** Maximum runtime for a workspace prepare command. */
+ const PREPARE_TIMEOUT_MS = 10 * 60_000
+ /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
+@@ -293,9 +302,13 @@ export class DshExecutor implements Executor {
+    */
+   private async prepareDirectory(ticket: Ticket): Promise<void> {
+     const directory = ticket.execution?.directory ?? ''
++    const block = workspaceBlock(directory, this.host.store.settings().executor.workspaceRoots)
++    if (block) throw new PrepareFailed(block)
+     await mkdir(dirname(directory), { recursive: true })
+     const command = this.host.store.settings().executor.prepare.trim()
+-    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
++    // A launch needs no deployment to know this: the worker may write its own workspace and nothing else.
++    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])),
++      NODE_OPTIONS: workspaceOptions(this.host.store.settings().executor.workspaceRoots) }
+     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
+     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+diff --git a/src/policy.ts b/src/policy.ts
+index b6a66cf..730fa15 100644
+--- a/src/policy.ts
++++ b/src/policy.ts
+@@ -94,6 +94,12 @@ export const ExecutorConfigSchema = z.object({
+   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
+   prepare: z.string().max(LIMITS.prepareCommand).default(''),
+   blockedCommands: z.array(CommandNameSchema).default([]),
++  /**
++   * Absolute directories a worker may write (its ticket workspaces and a worktree root); empty leaves the worker's
++   * filesystem permissions alone. With a list, every Node process of the worker runs under the permission model, so a
++   * write anywhere else — the production trees included — fails with ERR_ACCESS_DENIED whatever the file mode says.
++   */
++  workspaceRoots: z.array(z.string().trim().refine(path => path.startsWith('/'), 'An absolute path')).default([]),
+ }).strict()
+ export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+ export const SettingsSchema = z.object({
+@@ -103,6 +109,11 @@ export const SettingsSchema = z.object({
+   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
+   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
+ }).strict()
++/** The fields of the settings records this build reads; another version's field must not be parsed as its own. */
++export const SETTINGS_FIELDS: Readonly<Record<string, readonly string[]>> = {
++  settings: Object.keys(SettingsSchema.shape),
++  executor: Object.keys(ExecutorConfigSchema.shape),
++}
+ export type Settings = z.infer<typeof SettingsSchema>
+ export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
+ export type SettingsSave = SettingsBlock | 'pause'
+diff --git a/tests/panel-settings.spec.tsx b/tests/panel-settings.spec.tsx
+index 0208e06..b56e589 100644
+--- a/tests/panel-settings.spec.tsx
++++ b/tests/panel-settings.spec.tsx
+@@ -54,7 +54,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
+   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
+   await click(zh.save)
+   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
+-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
++    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], workspaceRoots: [], model: { provider: 'worker-provider',
+       model: 'worker-model', reasoningEffort: 'high' } })
+   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
+     'settings/executor'])
+diff --git a/tests/policy.spec.ts b/tests/policy.spec.ts
+index 4a25b14..0543f86 100644
+--- a/tests/policy.spec.ts
++++ b/tests/policy.spec.ts
+@@ -241,7 +241,7 @@ describe('settings migration', () => {
+       rules: [{ id: 'visual', name: 'V', enabled: true, instruction: 'x' }],
+       sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }, { id: 'ou_bob', name: 'Bob' }], syncChat: CHAT, admission: {} }, github: { allowed: [{ id: 'alice' }, { id: 'carol' }], admission: {} } },
+     })
+-    expect(saved).toMatchObject({ paused: false, executor: { model: null, maxWorkers: 2, directory: '', prepare: '', blockedCommands: [] } })
++    expect(saved).toMatchObject({ paused: false, executor: { model: null, maxWorkers: 2, directory: '', prepare: '', blockedCommands: [], workspaceRoots: [] } })
+     expect(saved.sources.feishu).toEqual({ enabled: true, config: { chats: [], directMessages: true } })
+     expect(SettingsSchema.parse(migrateSettings(saved))).toEqual(saved)
+     expect(SettingsSchema.parse(migrateSettings({ executor: { maxWorkers: 2, paused: true } }))).toMatchObject({ paused: true, executor: { maxWorkers: 2 } })
+@@ -254,7 +254,7 @@ describe('settings migration', () => {
+       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
+       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
+       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
+-      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
++      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [], workspaceRoots: [] },
+     })
+     expect(migrateSettings(migrated)).toEqual(migrated)
+   })
+diff --git a/tests/prod-isolation.spec.ts b/tests/prod-isolation.spec.ts
+new file mode 100644
+index 0000000..5eb6ccc
+--- /dev/null
++++ b/tests/prod-isolation.spec.ts
+@@ -0,0 +1,110 @@
++import { execFileSync } from 'node:child_process'
++import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { afterEach, beforeEach, describe, expect, it } from 'vitest'
++import { SettingsSchema } from '../src/policy.ts'
++import { Store } from '../src/app/store.ts'
++import { migrateSettingsRecords } from '../src/app/migration.ts'
++import { EXECUTOR_VARIABLES, workspaceOptions } from '../src/app/execution-environment.ts'
++import { overlaps, workspaceBlock, workerSessionId } from '../src/executor/dsh.ts'
++import { startRuntime } from './fixtures/host.ts'
++import type { Trigger } from '../src/core/index.ts'
++import { commentTrigger } from '../src/sources/github-trigger.ts'
++
++// Worker workspaces live beside the production bridge and in the production state directory.
++const ROOTS = ['/home/cclt/soft/cocodb-bridge-worktrees', '/home/cclt/soft/cocodb-bridge/sa-prod/sa-state/work']
++let dir: string
++beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'prod-isolation-')) })
++afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
++
++const settings = (overrides: Record<string, unknown> = {}) => SettingsSchema.parse({
++  sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: '/bin/true' } } },
++  executor: { workspaceRoots: ROOTS, ...overrides },
++})
++
++describe('worker write isolation', () => {
++  it('gives every Node process of a worker the permission model, able to write only its workspaces', () => {
++    expect(workspaceOptions(ROOTS).split(' ')).toEqual(['--permission', '--allow-fs-read=*', `--allow-fs-write=${ROOTS[0]}`, `--allow-fs-write=${ROOTS[1]}`])
++    // No configured roots restrict nothing, so the operator's own NODE_OPTIONS is left alone.
++    expect(workspaceOptions([])).toBe('')
++  })
++
++  it('reads the roots from the Executor settings', () => {
++    expect(settings().executor.workspaceRoots).toEqual(ROOTS)
++    expect(EXECUTOR_VARIABLES.map(spec => spec.key)).not.toContain('NODE_OPTIONS')
++  })
++
++  it('refuses a ticket workspace outside the directories workers may write', () => {
++    expect(workspaceBlock('/home/cclt/soft/cocodb-bridge/sa-prod/sa-state/work/t', ROOTS)).toBeUndefined()
++    expect(workspaceBlock('/home/cclt/soft/cocodb-bridge-worktrees/t', ROOTS)).toBeUndefined()
++    expect(workspaceBlock('/home/cclt/soft/cocodb-bridge-other/t', ROOTS)).toMatch(/outside the directories/)
++    expect(overlaps('/a/b', '/a/bc')).toBe(false)
++    expect(workspaceBlock('/tmp/anywhere', [])).toBeUndefined()
++  })
++
++  it('turns a write to the production tree into ERR_ACCESS_DENIED, whatever the file mode says', () => {
++    const prod = join(dir, 'prod'), work = join(dir, 'work')
++    mkdirSync(join(prod, 'code'), { recursive: true })
++    mkdirSync(work, { recursive: true })
++    const write = (path: string) => ['-e', `require('node:fs').writeFileSync(${JSON.stringify(path)}, 'x')`]
++    // Without the options the same write succeeds: the permission model is what stops it, not the file mode.
++    execFileSync(process.execPath, write(join(prod, 'code', 'x.js')))
++    expect(readdirSync(join(prod, 'code'))).toContain('x.js')
++    const env = { ...process.env, NODE_OPTIONS: workspaceOptions([work]) }
++    expect(() => execFileSync(process.execPath, write(join(prod, 'code', 'y.js')), { env, stdio: 'pipe' })).toThrowError(/ERR_ACCESS_DENIED/)
++    // The worker's own workspace stays writable, or it could not do its job.
++    execFileSync(process.execPath, write(join(work, 'z.js')), { env, stdio: 'pipe' })
++    expect(readdirSync(work)).toContain('z.js')
++  })
++})
++
++describe('settings compatibility', () => {
++  it('drops the fields another version wrote instead of refusing to start, keeping their values', () => {
++    const path = join(dir, 'orchestrator.sqlite')
++    const first = new Store(path, () => undefined)
++    first.saveSettings(settings())
++    const revision = first.settingsHistory(1)[0]!.revision
++    // The record a version that added settings fields leaves behind.
++    const written = { ...JSON.parse(JSON.stringify(settings())), executor: { ...settings().executor, sourceUrl: 'https://hapi/',
++      contextHandoffTokens: 300000, unknownList: ['a'] } }
++    first.set(`settings-version:${revision}`, { ...first.settingsHistory(1)[0]!, settings: written })
++    first.close()
++
++    const reopened = new Store(path, () => undefined)
++    try {
++      // Opening as the same build is exactly what failed before: the schema was strict and the record was refused.
++      expect(() => migrateSettingsRecords(reopened)).not.toThrow()
++      expect(reopened.settings().executor.workspaceRoots).toEqual(ROOTS)
++      expect(reopened.unknownSettings().fields).toEqual([])
++      const kept = reopened.get<{ unknown?: { settings: { executor: { sourceUrl?: string } }; fields: string[] } }>(`settings-version:${revision}`)
++      expect(kept?.unknown?.fields).toEqual(expect.arrayContaining(['executor.sourceUrl', 'executor.contextHandoffTokens', 'executor.unknownList']))
++      expect(kept?.unknown?.settings.executor.sourceUrl).toBe('https://hapi/')
++    } finally { reopened.close() }
++  })
++})
++
++describe('cross-ticket report', () => {
++  let host: Awaited<ReturnType<typeof startRuntime>>
++  afterEach(async () => { await host?.stop() })
++
++  it('refuses a report that names another ticket, and records the refusal on the reporting ticket', async () => {
++    host = await startRuntime()
++    const { acceptedTicket } = host
++    const trigger = (id: number): Trigger => commentTrigger({ id, body: `@agent-bot request ${id}`, user: { login: 'alice' },
++      html_url: `https://github.com/acme/widgets/issues/${id}#issuecomment-${id}`, created_at: '2026-09-01T00:00:00Z' },
++      { number: id, isPr: false }, 'conversation', 'agent-bot')
++    const one = await acceptedTicket(trigger(11))
++    const two = await acceptedTicket(trigger(12))
++    const worker = workerSessionId(two.ticket.id)
++    // The worker's report tool takes its ticket from the session's own ticket, so what it reports is stored on this
++    // ticket; the engine refuses any report that names another worker's ticket before it reaches a record.
++    await host.runTool(worker, 'orchestrator_report', { state: 'ready', summary: 'done on this ticket' })
++    expect(host.runtime.store.tickets.get(two.ticket.id)!.assignments.at(-1)?.report?.summary).toBe('done on this ticket')
++    const before = host.runtime.store.tickets.get(one.ticket.id)!.assignments.length
++    const recorded = host.runtime.engine.report(one.ticket.id, { state: 'ready', summary: 'work of another ticket' }, two.ticket.id)
++    expect(recorded.assignments.at(-1)?.report?.summary).toMatch(/Report refused: ticket .* reported against ticket/)
++    expect(host.runtime.store.tickets.get(one.ticket.id)!.assignments.length).toBe(before + 0)
++    expect(JSON.stringify(host.runtime.store.tickets.get(one.ticket.id))).not.toContain('work of another ticket')
++  })
++})

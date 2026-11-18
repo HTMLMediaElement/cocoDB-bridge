@@ -1,0 +1,10 @@
+[Unit]
+Description=cocoDB 生产树每小时完整性巡检
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cclt/soft/cocodb-bridge
+# 只读巡检；不改动生产树。`--report` 输出可直接发布到相关 Issue 的告警正文。
+ExecStart=/home/cclt/soft/cocodb-bridge/bin/cocodb-prod-guard watch --report
+Environment=COCODB_PROD_OWNER=oodavy41
