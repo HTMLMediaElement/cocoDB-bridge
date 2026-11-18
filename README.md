@@ -281,6 +281,23 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 入口，不改变直接调用 `cocodb-bridge-prod` 的宿主管理行为；修改后需 daemon-reload 并重启
 `cocodb-sa`，不会终止已有 HAPI 会话。
 
+## 生产代码只读锁与部署后回锁
+
+`bin/cocodb-prod-lock` 让生产树（bridge 仓库受管文件与 `upstream/dsh-superagent-prototype`
+的 `src`、`tests`）只读，执行者只能走独立 worktree + 补丁 + PR。部署流程必须
+`unlock → 同步 → lock`；本交付把最后一步焊进命令与检查：
+
+```sh
+bin/cocodb-prod-lock sync [git pull 参数]   # 解锁 → 拉取 bridge 与 SA → 立刻回锁 → 校验
+bin/cocodb-prod-lock status                 # 有任何可写路径即退出 1（检查不再能“通过”）
+bin/cocodb-prod-lock lock | unlock
+```
+
+`status` 同时检查文件与代码目录的可写位，SA checkout 的 `.git` 不在（或损坏）时仍检查
+bridge 仓库；`sync` 回锁后再扫一遍，残留可写即失败退出，避免“同步完却忘了回锁”。
+测试：`tests/test_prod_lock.py`（`sync` 一条命令内完成回锁、部署遗漏回锁时 `status`
+退出 1 并列出路径）。
+
 ## park 对当前 turn 的语义（main review 补充）
 
 hold 生效后，新的提示词被入账并阻断；当前正在执行的 turn 不被终止，但其后续工具调用只放行只读白名单（Read/Grep/Glob/LS/TodoWrite/WebSearch/WebFetch 及 `COCODB_READONLY_TOOLS`），其余一律拒绝（fail-closed，包括 Task/Agent 派生）。回执必须写明“当前 turn 后续写工具被拒”，不能声称当前 turn 已停止，也不能声称它照常完成。

@@ -1,0 +1,1796 @@
+diff --git a/docs/003-execution.md b/docs/003-execution.md
+index 6cb33a8..ed1546d 100644
+--- a/docs/003-execution.md
++++ b/docs/003-execution.md
+@@ -52,8 +52,40 @@ Before the first Assignment, if the Ticket directory does not exist, the prepare
+ 
+ A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+ 
++### Context limits and worker handoff
++
++A Ticket, its worker and its worker's Session are separate: a Session holds one stretch of work, and the Ticket goes on
++across Sessions. When an Executor Session's prompt reaches the configured `executor.contextHandoffTokens`, the Ticket hands
++over: the running Assignment ends as a handoff (`handedOver`), and a new Assignment takes the Ticket with a handoff note as
++its first Input. The Ticket keeps its mandate, its Threads and its Inputs, and the new assignment receives the handoff note
++as its first Input. That keeps each Session's work atomic and saves context; `0` leaves Sessions unlimited.
++
++The limit is enforced by the plugin, not by the worker reading its own transcript. DSH's `contextPressure` projection states
++the prompt the latest request cost; the Executor reads it from `agent/status` and from each step, so the handoff is queued
++whenever a request crossed the limit. One handoff is queued per Ticket at a time, and it happens once the running Session's
++last step finished, so its report and its snapshot of the worktree carry the work forward.
++
++The number means different things per agent, because its sessions grow differently. A Session that replays its transcript
++on every request (`dsh`) grows with everything it has read, so the configured count binds it and its model's capacity does
++not raise it. An agent that answers one request per turn (`standard`, the preset of worker subagents) grows only with the
++work of that request, so its limit is three quarters of the route's stated window, and never more than the configured count.
++A Session whose route states no capacity is watched against the configured count around DSH's default window.
++
++A prompt that was compacted, or whose results were pruned, shows as a fall, and its Session goes on under the limit: it
++already handed over what it could. A Session over the limit that is still rising hands over.
++
+ ### Concurrency
+ 
++Before it takes a worker slot, every start passes the stage queue: the start waits while a shared rate gate is closed, and
++while the window of its stage is full. A Ticket's stage follows its reports (`research` for a new Ticket, then `think`,
++`implement`, `verify`, and `report` for a `ready` or `dropped` report), and each stage has its own window, so a burst of one
++kind of work cannot take every worker.
++
++A provider rate limit (`429`) closes the gate for a pause that doubles with each further limit up to an hour, and halves the
++window of the stage that met it down to one. A start that goes through the gate shortens it again, and two successes give a
++halved window one place back; a limit in one stage leaves the other stages their windows. The worker health entry states the
++gate's wait and each window, so a deployment held back by a limit shows why.
++
+ A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
+ 
+ The configured concurrency limit applies to these slots, with one extra slot for a person's message or a status request. Such a wake can use the extra slot when normal slots are full, and takes the next free slot before a new launch. New work therefore cannot prevent a person from continuing an existing Ticket.
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+index 184ea54..7c3e54e 100644
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -40,6 +40,8 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
+ | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
+ | Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
+ | Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
++| Delivery | `src/executor/stage-queue.ts` | The stage queue every start passes through: a shared rate gate a provider limit widens, and per-stage windows a limit halves |
++| `src/app/notices-delivery.ts` | The message a Ticket's own conversation is owed beside that relay, sent without a worker turn: `resultNotice` for a `ready` or `dropped` report, `failedNotice` for a `failed` one, and `acceptDelivery` for the acknowledgement an accept posts, each stating a departure from the Owner workflow (`deviations`). `deliver` queues it under an id that deduplicates a retry, the Outbox reports its settlement to `record`, and `reconcile` sends hourly what a restart left unsent |
+ 
+ ### Engine
+ 
+@@ -318,6 +320,8 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `src/app/passes.ts` | Passes, the pass scheduler |
+ | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
+ | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
++| `src/executor/stage-queue.ts` | The stage queue every start passes through: a shared rate gate a provider limit widens, and per-stage windows a limit halves |
++| `src/app/notices-delivery.ts` | The automatic delivery backstop: the result, failure or Owner-workflow departure a Ticket's own conversation is owed, sent beside the relay to the main Session and reconciled hourly, once per report |
+ | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
+ | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
+ | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
+@@ -353,6 +357,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
+ | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
+ | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
++| `src/infra/context-handoff.ts` | A worker Session's context limit, read from DSH's `contextPressure` projection and never judged by the worker itself: `sessionPressure`, `contextTokens`, `trajectory`, `contextLimit`, `handoffDue`, and `handoffNote`, the note the next Session is told as a durable Input |
+ | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
+ | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
+ | `src/infra/paths.ts` | The package's root, where packaged files are |
+@@ -416,6 +421,8 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
+ | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
+ | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
++| `tests/stage-queue.spec.ts` | The stage queue: a provider limit widens the shared gate and halves a stage's window, and successes restore both slowly |
++| `tests/delivery-report.spec.ts` | The automatic delivery backstop: the result of a ready report, the reason of a failed one, the Owner-workflow departure, the session link, and the hourly scan that posts what a restart left unsent, once per report |
+ | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
+ | `tests/cache.spec.ts` | `TextCache` |
+ | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
+@@ -425,6 +432,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+ | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+ | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
++| `tests/context-handoff.spec.ts` | A worker Session's context limit: reading DSH's pressure, the limit per agent preset, and a Ticket handing over to a new worker |
+ | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
+ | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
+ | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
+diff --git a/src/app/notices-delivery.ts b/src/app/notices-delivery.ts
+new file mode 100644
+index 0000000..70dfe0c
+--- /dev/null
++++ b/src/app/notices-delivery.ts
+@@ -0,0 +1,200 @@
++/**
++ * Automatic delivery for a ticket's own conversation: the result, the failure, or the Owner-workflow deviation its owner still
++ * needs, posted without a worker turn and never twice for the same report.
++ *
++ * The main Session hears of every non-progress report as a relay and owes the owner a result or a failure message, but nothing
++ * checks that it writes one. This backstop keeps that promise deterministically: whenever a report is relayed it sends the
++ * message that report owes, its outbox id deduplicating a retry; the hourly reconciler sends the same message for a report whose
++ * relay was lost to a restart, and a settled message is recorded on the ticket so nothing is sent twice.
++ */
++import { key, latestAssignment, liveTicket, ticketOutcome, type ChannelRef, type Ticket } from '../core/index.ts'
++import { pullOf } from '../sources/github-pull.ts'
++import type { ChannelLink } from '../sources/kind.ts'
++import { workerSessionId } from '../executor/dsh.ts'
++import type { Outbox } from './outbox.ts'
++import type { Store } from './store.ts'
++
++/** The message a ticket's owner needs: its kind, the report it belongs to, and its text. */
++export interface Delivery { kind: 'result' | 'failed'; reportAt: string; text: string }
++export interface DeliveryHost {
++  readonly store: Pick<Store, 'tickets' | 'settings' | 'atomic' | 'receipts'>
++  /** Resolves the page a channel addresses, for a link in the message. */
++  readonly link: (channel: ChannelRef) => ChannelLink | undefined
++  readonly outbox: Pick<Outbox, 'send' | 'status' | 'expect'>
++}
++/** What a delivery reports; the Outbox settles it and the Runtime records the outcome on this ticket. */
++export type DeliveryNotice = Pick<Delivery, 'kind' | 'reportAt'>
++/** A summary longer than this is cut short; the ticket keeps the full text. */
++const SUMMARY_CHARS = 1200
++/** A passing provider or network failure waits this long for the executor's own retry before it is posted. */
++const PASSING_QUIET_MS = 15 * 60_000
++const END_REASON: Record<string, string> = { completed: '已完成', merged: 'PR 已合并', closed: 'PR 已关闭，未合并', dropped: '无需交付' }
++const now = (): string => new Date().toISOString()
++const chinese = (text: string): boolean => /\p{Script=Han}/u.test(text) && !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)
++/** True for a transient provider or network failure, which the executor retries on its own before it gives up. */
++export const passing = (text: string): boolean =>
++  /\b(?:408|429|50[0-4])\b|rate limit|overloaded|ECONNRESET|ETIMEDOUT|EAI_AGAIN|model budget/i.test(text)
++/** The Issue a notice links, and the repository a pull request belongs to. */
++function place(host: DeliveryHost, ticket: Ticket) {
++  const channel = ticket.channels.find(item => item.source === 'github') ?? ticket.channels[0]
++  const number = Number(channel?.address.number)
++  const config = host.store.settings().sources.github?.config as { repository?: unknown } | undefined
++  return { number: Number.isInteger(number) && number > 0 ? number : undefined, url: channel && host.link(channel)?.url,
++    repository: typeof config?.repository === 'string' ? config.repository : '' }
++}
++/** The ticket, the Issue it belongs to, and its worker Session, as lines every notice shares. */
++function facts(host: DeliveryHost, ticket: Ticket): string[] {
++  const { number, url } = place(host, ticket)
++  const lines = [`- 工单：${ticket.id}（${ticket.title}）`]
++  if (number !== undefined) lines.push(url ? `- 本 Issue：[#${number}](${url})` : `- 本 Issue：#${number}`)
++  // The Session is a link when the deployment names where Sessions open, and a name otherwise.
++  const session = workerSessionId(ticket.id)
++  const base = host.store.settings().executor.sourceUrl.replace(/\/+$/, '')
++  lines.push(`- 执行会话：${base ? `[${session}](${base}/${session})` : `\`${session}\``}`)
++  return lines
++}
++function summary(ticket: Ticket, text: string): string {
++  const body = text.trim()
++  return body.length > SUMMARY_CHARS ? `${body.slice(0, SUMMARY_CHARS)}…\n\n（全文见工单 ${ticket.id}）` : body
++}
++/**
++ * Where a live ticket departed from the Owner workflow: it never dispatched a work item, or its latest assignment was not
++ * dispatched to a HAPI executor session. An ended ticket is not checked: it can no longer follow the workflow.
++ */
++export function deviations(ticket: Ticket): string[] {
++  if (!liveTicket(ticket)) return []
++  const found: string[] = []
++  if (!ticket.execution?.workItem) found.push('未用 `work-item create` 建立工作项（没有子 Issue）')
++  if (!latestAssignment(ticket)?.hapiSession) found.push('未用 `dispatch` 派发 HAPI 执行者（没有执行会话链接）')
++  return found
++}
++/** The acknowledgement an accept posts: the request's text, followed by any departure from the Owner workflow it found. */
++export function acceptDelivery(ticket: Ticket, text: string): { text: string; deviations: string[] } {
++  const missing = deviations(ticket)
++  if (!missing.length) return { text, deviations: missing }
++  if (!chinese(text)) return { text: `${text}\n\nOwner workflow check: ${missing.join('; ')}. Ticket ${ticket.id}.`, deviations: missing }
++  return { text: `${text}\n\n自动检查（Owner 流程）：${missing.join('；')}，详见工单 ${ticket.id}。`, deviations: missing }
++}
++/**
++ * Records what a Channel already showed the person for this ticket, such as a pull request's merge or close, so the result
++ * notice does not present its state alone as a new message; the channel's own notice already carried it.
++ */
++export function deliveryProofs(ticket: Ticket): void {
++  if ((ticket.deliveryNotices ?? []).some(item => item.kind === 'ended')) return
++  ticket.deliveryNotices = [...ticket.deliveryNotices ?? [],
++    { kind: 'ended', at: now(), reportAt: latestAssignment(ticket)?.report?.at ?? ticket.updatedAt, acknowledged: true }]
++}
++/** Whether this report is already accounted for, as a success or a failure. */
++export const delivered = (ticket: Ticket, notice: DeliveryNotice): boolean =>
++  (ticket.deliveryNotices ?? []).some(item => item.kind === notice.kind && item.reportAt === notice.reportAt && item.acknowledged)
++/** Whether the ticket's owner already received a result, by this release or by an earlier one that recorded its notice. */
++const deliveredResult = (ticket: Ticket): boolean => (ticket.deliveryNotices ?? []).some(item => item.kind === 'result' && item.acknowledged)
++/**
++ * The result a `ready` or `dropped` report still owes the owner: the state, the pull request, the worker's summary, and what
++ * may follow. A ticket a person stopped owes nothing, as does one whose result went out already; an ended ticket without a
++ * report owes one only when a Channel showed its end, whose notice is the state alone.
++ */
++export function resultNotice(host: DeliveryHost, ticket: Ticket): Delivery | undefined {
++  if (deliveredResult(ticket) || ticket.ended?.outcome === 'stopped') return undefined
++  const report = latestAssignment(ticket)?.report
++  const ready = report?.state === 'ready' || report?.state === 'dropped'
++  if (!ready) return undefined
++  const state = report?.state === 'dropped' ? END_REASON.dropped! : '就绪'
++  const { repository } = place(host, ticket)
++  const pull = pullOf(ticket)
++  const lines = [`## 交付结果：${ticket.title}`, '', ...facts(host, ticket), `- 状态：${state}`]
++  if (pull !== undefined && repository) lines.push(`- PR：[#${pull}](https://github.com/${repository}/pull/${pull})`)
++  const body = summary(ticket, report?.summary ?? '')
++  if (body) lines.push('', '### 摘要', '', body)
++  const missing = deviations(ticket)
++  if (missing.length) lines.push('', '### 偏离 Owner 流程', '', ...missing.map(item => `- ${item}`))
++  // A ticket following a pull request ends with its merge or close, which ends its work too.
++  const outcome = ticketOutcome(ticket)
++  lines.push('', outcome && !ready ? `- 后续：工单已结束（${END_REASON[outcome] ?? outcome}）；需要继续请在本 Issue 留言。`
++    : ready && pull !== undefined ? '- 后续：等待审查与合并；本 Issue 的留言会回到该工单。'
++    : '- 后续：报告已就绪，等待确认；本 Issue 的留言会回到该工单。')
++  return { kind: 'result', reportAt: report.at, text: lines.join('\n') }
++}
++/**
++ * The failure a report still owes the owner: the reason, whether an acknowledgement reached the person, and the next step.
++ * A passing provider or network failure waits while the executor may retry it, and the same report is never posted twice.
++ */
++export function failedNotice(host: DeliveryHost, ticket: Ticket): Delivery | undefined {
++  if (!liveTicket(ticket)) return undefined
++  const report = latestAssignment(ticket)?.report
++  if (report?.state !== 'failed' || delivered(ticket, { kind: 'failed', reportAt: report.at })) return undefined
++  if (passing(report.summary) && Date.parse(report.at) > Date.now() - PASSING_QUIET_MS) return undefined
++  // A failure notice is itself a notice, so only another notice or a question says the person heard of the work first.
++  const takenUp = (ticket.deliveryNotices ?? []).some(item => item.acknowledged && item.kind !== 'failed') || !!ticket.attention
++  const action = ticket.attention ? '等待负责人回答后重试' : takenUp ? '已接单，等待负责人重试' : '尚未接单，等待负责人重试'
++  const lines = [`## 执行失败：${ticket.title}`, '', ...facts(host, ticket), `- 状态：失败（报告于 ${report.at}）`,
++    `- 原因：${summary(ticket, report.summary).replace(/\s+/g, ' ').slice(0, 500)}`]
++  if (ticket.attention) lines.push(`- 待确认：${ticket.attention.question}`)
++  const missing = deviations(ticket)
++  if (missing.length) lines.push('', '### 偏离 Owner 流程', '', ...missing.map(item => `- ${item}`))
++  lines.push('', `- 下一步：${action}；限流类错误由执行者自动退避重试，本告警只发一次。`)
++  return { kind: 'failed', reportAt: report.at, text: lines.join('\n') }
++}
++/** What the owner still needs for this ticket: a result, else a failure. */
++export function due(host: DeliveryHost, ticket: Ticket): Delivery | undefined {
++  return resultNotice(host, ticket) ?? failedNotice(host, ticket)
++}
++/**
++ * Sends the message a report owes, once: the Outbox receipt under the same id makes a repeated call the same message, and the
++ * Outbox settles the notice through the Runtime, which records it on the ticket.
++ * @returns the message id and its status, or undefined when nothing is due.
++ */
++export function deliver(host: DeliveryHost, ticketId: string): { id: string; status: string; kind: Delivery['kind'] } | undefined {
++  const ticket = host.store.tickets.get(ticketId)
++  if (!ticket) return undefined
++  const notice = due(host, ticket)
++  if (!notice) return undefined
++  const channel = ticket.channels.find(item => item.source === 'github') ?? ticket.channels[0]
++  if (!channel) return undefined
++  const id = key('delivery', ticket.id, notice.kind, notice.reportAt)
++  const before = host.outbox.status(id)
++  if (before) return { id, status: before, kind: notice.kind }
++  host.outbox.expect(id, { kind: notice.kind, reportAt: notice.reportAt })
++  host.store.atomic(() => { host.outbox.send({ id, channel, text: notice.text, kind: 'notice', ticketId: ticket.id }) })
++  return { id, status: host.outbox.status(id) ?? 'pending', kind: notice.kind }
++}
++/**
++ * Records that the owner received a notice, or that its conversation is gone, so it is never queued again.
++ * @returns whether it wrote a record, which is false when this report was recorded already.
++ */
++export function record(store: Pick<Store, 'tickets'>, ticketId: string, notice: DeliveryNotice, acknowledged: boolean): boolean {
++  const ticket = store.tickets.get(ticketId)
++  if (!ticket || delivered(ticket, notice)) return false
++  const kept = (ticket.deliveryNotices ?? []).filter(item => !(item.kind === notice.kind && item.reportAt === notice.reportAt))
++  ticket.deliveryNotices = [...kept, { kind: notice.kind, at: now(), reportAt: notice.reportAt, acknowledged }]
++  store.tickets.save(ticket)
++  return true
++}
++/**
++ * The hourly reconciler: sends once the message a ticket's relayed result or failure owes, which covers a relay or a send lost
++ * to a restart, and leaves a report from the last hour to the main Session, which may still send it itself. Results an earlier
++ * release delivered carry no record; a ticket whose result went out with its own receipt is found by that receipt's ticket.
++ * @returns how many messages it queued.
++ */
++export function reconcile(host: DeliveryHost): { queued: number; accounted: number } {
++  const { store } = host
++  // The scan reads the clock once, so a report it sees is judged by the same moment.
++  const cutoff = Date.now() - 60 * 60_000
++  let queued = 0, accounted = 0
++  for (const ticket of store.tickets.list()) {
++    if (ticket.ended?.outcome === 'stopped' || deliveredResult(ticket) || !due(host, ticket)) continue
++    // A delivery of this report that went out, through this release or an earlier one, is recorded rather than sent again.
++    let sent = false
++    for (const note of [resultNotice(host, ticket), failedNotice(host, ticket)]) {
++      if (!note || store.receipts.get(key('delivery', ticket.id, note.kind, note.reportAt))?.status !== 'sent') continue
++      sent = record(store, ticket.id, note, true)
++      accounted++
++    }
++    if (sent) continue
++    // A report of the last hour is the main Session's to answer: the scan waits, so its own reply is not duplicated.
++    const notice = due(host, ticket)
++    if (!notice || Date.parse(notice.reportAt) > cutoff) continue
++    if (deliver(host, ticket.id)) queued++
++  }
++  return { queued, accounted }
++}
+diff --git a/src/app/outbox.ts b/src/app/outbox.ts
+index a5f64b5..83494a2 100644
+--- a/src/app/outbox.ts
++++ b/src/app/outbox.ts
+@@ -12,6 +12,8 @@ export interface OutboxHost {
+   readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
+   readonly commands: Commands
+   paused(): boolean
++  /** Told when a delivery notice settles, so the ticket records what its owner received rather than posting it again. */
++  settled?: ((message: OutboundMessage, outcome: 'sent' | 'dropped', notice: { kind: 'result' | 'failed'; reportAt: string }) => void) | undefined
+ }
+ 
+ /**
+@@ -20,9 +22,13 @@ export interface OutboxHost {
+  * Messages wait while processing is paused or their source is unavailable, and settle as dropped when the target conversation is ignored or gone.
+  */
+ export class Outbox implements OutboxPort {
++  /** What each pending delivery notice reports, until its message settles. */
++  private readonly pending = new Map<string, { kind: 'result' | 'failed'; reportAt: string }>()
+   constructor(private readonly host: OutboxHost) {
+     host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
+   }
++  /** Notes what a delivery notice reports, so its settlement is recorded on its ticket once it is sent or never can be. */
++  expect(id: string, notice: { kind: 'result' | 'failed'; reportAt: string }): void { this.pending.set(id, notice) }
+   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
+   send(message: OutboundMessage): void {
+     // Validate IM reply length here; acknowledgements are already validated when decided.
+@@ -36,6 +42,13 @@ export class Outbox implements OutboxPort {
+     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
+   }
+   sent(): Promise<void> { return this.host.effects.idle('reply') }
++  /** Tells the host what a delivery notice settled as, and forgets it, so a later message of the same report is not confused with it. */
++  private settled(id: string, receipt: OutboundMessage, outcome: 'sent' | 'dropped'): void {
++    const notice = this.pending.get(id)
++    if (!notice) return
++    this.pending.delete(id)
++    this.host.settled?.(receipt, outcome, notice)
++  }
+   private async deliver(id: string): Promise<void> {
+     const { store, sources, commands } = this.host
+     const receipt = store.receipts.get(id)
+@@ -43,10 +56,15 @@ export class Outbox implements OutboxPort {
+     if (!sources.instance(receipt.channel.source)?.enabled) throw new Later('The Source is off or not installed')
+     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
+     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
+-    if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
++    if (!sources.channelAllowed(receipt.channel)) {
++      store.receipts.settle(receipt, 'channelIgnored')
++      this.settled(id, receipt, 'dropped')
++      return
++    }
+     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
+     const result = await sources.send(receipt, commands)
+     if (result === 'waiting') throw new Later('The Source is not installed')
+     store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
++    this.settled(id, receipt, result === 'gone' ? 'dropped' : 'sent')
+   }
+ }
+diff --git a/src/app/passes.ts b/src/app/passes.ts
+index d0c5a1e..86cb530 100644
+--- a/src/app/passes.ts
++++ b/src/app/passes.ts
+@@ -10,9 +10,16 @@ export interface PassesHost {
+   readonly lifetime: AbortSignal
+   configured(): boolean
+   closing(): boolean
++  /**
++   * The hourly delivery scan: sends the result or failure a ticket's report still owes, which covers a relay or a send lost to a
++   * restart. A failure is reported on the runtime health entry like a failed pass and cleared by the next scan that succeeds.
++   */
++  deliver(): void
+ }
+ 
+ const now = (): string => new Date().toISOString()
++/** How often the delivery scan looks for a report whose result or failure still owes its owner a message. */
++const DELIVERY_EVERY_MS = 60 * 60_000
+ 
+ /**
+  * Schedules and serializes orchestration passes that kick due `Effects` and advance `Engine` evaluations.
+@@ -21,14 +28,22 @@ const now = (): string => new Date().toISOString()
+  */
+ export class Passes {
+   private timer?: ReturnType<typeof setInterval>
++  private deliveryTimer?: ReturnType<typeof setInterval>
+   private stopped = false
+   private pumping?: Promise<void>
+   private pumpAgain?: Promise<void>
+   constructor(private readonly host: PassesHost) {}
+-  start(): void { if (!this.stopped) this.timer = setInterval(() => { this.request() }, 2000) }
++  start(): void {
++    if (this.stopped) return
++    this.timer = setInterval(() => { this.request() }, 2000)
++    // Run the delivery scan at start, so a result or failure a restart left unsent goes out without waiting for the first hour.
++    this.deliver()
++    this.deliveryTimer = setInterval(() => { this.deliver() }, DELIVERY_EVERY_MS)
++  }
+   stop(): Promise<unknown> {
+     this.stopped = true
+     clearInterval(this.timer)
++    clearInterval(this.deliveryTimer)
+     return Promise.allSettled([this.pumping, this.pumpAgain])
+   }
+   receive(trigger: Trigger): ReceiveResult {
+@@ -52,6 +67,11 @@ export class Passes {
+       if (!this.pumping && !this.pumpAgain) return
+     }
+   }
++  /** Runs one delivery scan, recording its failure on the runtime health entry. */
++  private deliver(): void {
++    if (this.stopped || this.host.closing()) return
++    try { this.host.deliver() } catch (error) { this.host.health.set({ state: 'error', detail: `A delivery scan failed: ${String(error)}`, at: now() }) }
++  }
+   /** Run one pass, coalescing concurrent callers into a single follow-up pass. */
+   async pump(): Promise<void> {
+     // Do not assess, dispatch, or send while waiting for setup; queued work waits for the restart that completes setup.
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index a8cfe52..7b59e21 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
+ import { mkdirSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { lockSync } from 'proper-lockfile'
+-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
++import { Engine, key, reasonText, type EngineForSettings, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+ import { allowedSender, settingsPolicy } from '../policy.ts'
+ import { SourceRegistry } from '../sources/registry.ts'
+ import { Commands } from '../infra/commands.ts'
+@@ -34,7 +34,9 @@ import type { LinkTarget } from './views/records.ts'
+ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+ import { eventNotice, followupNotice } from './notices.ts'
+ import { pullEndNotices } from '../sources/github-pull.ts'
++import { acceptDelivery, deliver, deliveryProofs, reconcile, record, type DeliveryHost } from './notices-delivery.ts'
+ import { HealthBoard } from '../infra/health.ts'
++import type { Projections } from '../infra/context-handoff.ts'
+ import { Outbox } from './outbox.ts'
+ import { Passes } from './passes.ts'
+ import { Setup } from './setup.ts'
+@@ -70,6 +72,10 @@ export class Runtime extends Service implements SourceHost {
+   readonly outbox: Outbox
+   readonly engine: Engine
+   readonly passes: Passes
++  /** The automatic delivery backstop: the notice a ticket's report owes, sent beside the relay to the main Session. */
++  private readonly delivery?: DeliveryHost
++  /** What the last hourly delivery scan queued and accounted for, for the status view. */
++  lastDelivery?: { queued: number; accounted: number }
+   readonly ready: Promise<void>
+   private readonly board = new HealthBoard()
+   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
+@@ -126,16 +132,22 @@ export class Runtime extends Service implements SourceHost {
+       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
+         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
++        lifetime: this.lifetime, sessions, projections: () => ctx.get('sessionProjections') as Projections | undefined,
++        closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
++      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
++        settled: (message, outcome, notice) => { this.noticeSettled(message, outcome, notice) } })
++      // The automatic backstop sends the result or failure a report owes the ticket's own conversation, beside the relay the
++      // main Session hears; its message links the repository of the channel it addresses.
++      const delivery: DeliveryHost = this.delivery = { store, outbox, link: channel => runtime.links()(channel) }
+       const { assessor, executor } = this
+       const policy = () => settingsPolicy(store.settings(), sources)
+       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
++        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
++        workflowCheck: (ticket, text) => acceptDelivery(ticket, text).text, emit: event => {
+           // Notify the main Session only about domain events it did not initiate itself.
+           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
+           if (notice) sessions.notify(...notice)
+@@ -155,13 +167,18 @@ export class Runtime extends Service implements SourceHost {
+       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
+       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
++        deliver: () => { this.lastDelivery = reconcile(delivery) },
+         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
++      sources.delivery = { deliver: ticketId => { deliver(delivery, ticketId) }, proofs: ticket => { deliveryProofs(ticket) } }
+       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
++        delivery: { deliver: ticketId => { deliver(delivery, ticketId) }, proofs: ticket => { deliveryProofs(ticket) } },
+         get deployment() { return setup.deployment }, configured: () => setup.configured(),
+         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
++        delivery: { deliver: ticketId => { deliver(delivery, ticketId) } },
++        executor: { stageOfReport: (ticketId, state) => { executor.stageOfReport(ticketId, state) } },
+         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+       this.ready = this.initialize()
+     } catch (error) {
+@@ -191,6 +208,15 @@ export class Runtime extends Service implements SourceHost {
+     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
+   }
+   checkSetup(): void { this.setup.check() }
++  /**
++   * Records a delivery notice the Outbox settled: a ticket keeps what its owner received, so the same report is not posted
++   * twice. A message a Channel dropped (a locked or deleted Issue, a chat the Source no longer reads) is recorded too, because
++   * it can never arrive.
++   */
++  private noticeSettled(message: OutboundMessage, outcome: 'sent' | 'dropped', notice: { kind: 'result' | 'failed'; reportAt: string }): void {
++    if (!message.ticketId || !this.delivery) return
++    record(this.delivery.store, message.ticketId, notice, outcome === 'sent')
++  }
+   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
+   idle(): Promise<void> { return this.passes.idle() }
+   pump(): Promise<void> { return this.passes.pump() }
+diff --git a/src/app/sessions.ts b/src/app/sessions.ts
+index 1a22388..5247bff 100644
+--- a/src/app/sessions.ts
++++ b/src/app/sessions.ts
+@@ -167,8 +167,17 @@ export class Sessions {
+   }
+   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
+   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
+-  /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
+-  relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
++  /**
++   * Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once
++   * per `requestId`. `after` runs before the relay, which is where the automatic backstop sends the message the relayed report
++   * owes the ticket's conversation, so a result or failure arrives even when the main Session writes nothing.
++   */
++  relay(requestId: string, text: string, after?: () => void): void {
++    if (after) {
++      try { after() } catch (error) { this.ctx.logger.warn('dsh-superagent could not deliver a relay notice: %s', String(error)) }
++    }
++    this.host.effects.enqueue('relay', requestId, { text })
++  }
+   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
+   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
+   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */
+diff --git a/src/app/source-context.ts b/src/app/source-context.ts
+index 6f06016..3512032 100644
+--- a/src/app/source-context.ts
++++ b/src/app/source-context.ts
+@@ -23,7 +23,9 @@ export interface SourceContextDeps {
+   /** Why setup found no Feishu bot even though the Feishu Source names a CLI. */
+   readonly feishuProblem?: SetupProblem | undefined
+   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
+-  receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
++  receive(trigger: Trigger): ReceiveResult
++  /** The automatic delivery backstop a Source may report to, once the Runtime wired it. */
++  readonly delivery?: SourceContext['delivery']
+ }
+ 
+ /**
+@@ -64,6 +66,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
+     },
+     triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0] },
+     notify: message => { deps.outbox.send(message) },
++    delivery: deps.delivery,
+     report: (entry, value) => {
+       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)
+       health.get(entry)?.set(value)
+diff --git a/src/app/tools/executor.ts b/src/app/tools/executor.ts
+index b1a6099..c1c5956 100644
+--- a/src/app/tools/executor.ts
++++ b/src/app/tools/executor.ts
+@@ -17,6 +17,10 @@ export interface ExecutorToolsHost {
+   readonly resources: ResourceHost
+   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
+   readonly github: SourceContext
++  /** The automatic backstop that posts a ticket's result or failure to its conversation. */
++  readonly delivery: { deliver(ticketId: string): void }
++  /** The Executor's queue, told the stage a report reaches so it can size the starts of that stage. */
++  readonly executor: { stageOfReport(ticketId: string, state: 'progress' | 'ready' | 'blocked' | 'failed' | 'dropped' | 'waiting'): void }
+   sendReplies(): Promise<void>
+ }
+ 
+@@ -94,8 +98,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
+             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
+           const updated = host.engine.report(ticketId, report)
++          // The report also says which stage the ticket's work is in, which the launch queue reads to size its windows.
++          host.executor.stageOfReport(ticketId, report.state)
+           const relay = reportRelay(updated, report)
+-          if (relay) host.sessions.relay(relay.id, relay.text)
++          // The report owes its owner a result or failure message, which the backstop sends even when the main Session writes none.
++          if (relay) host.sessions.relay(relay.id, relay.text, () => { host.delivery.deliver(ticketId) })
+           const notification = relay ? 'orchestrator' : 'internal_only'
+           return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
+         })
+diff --git a/src/client/execution.tsx b/src/client/execution.tsx
+index 8c01838..48ef000 100644
+--- a/src/client/execution.tsx
++++ b/src/client/execution.tsx
+@@ -77,9 +77,11 @@ export function ExecutionSettings() {
+   const { blocks, environment, sources } = useSettings().settings
+   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
+   const executor = blocks.executor.value
+-  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
++  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), contextHandoffTokens: String(executor.contextHandoffTokens),
++    blockedCommands: executor.blockedCommands.join(' ') }
+   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
+-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
++    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), contextHandoffTokens: numberOf(value.contextHandoffTokens),
++      blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+   const value = draft.value
+   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
+   const prepare = useRef<HTMLTextAreaElement>(null)
+@@ -100,6 +102,10 @@ export function ExecutionSettings() {
+             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
+               onChange={event => edit({ maxWorkers: event.target.value })} />
+           </Field>
++          <Field label={t('contextHandoffTokens')} hint={t('contextHandoffTokensHint')}>
++            <Input type="number" min={LIMITS.contextHandoffTokens.min} max={LIMITS.contextHandoffTokens.max} required
++              value={value.contextHandoffTokens} onChange={event => edit({ contextHandoffTokens: event.target.value })} />
++          </Field>
+         </div>
+         <div className="dt-form dt-block">
+           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+index d81d0d4..f5a63a7 100644
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -330,6 +330,9 @@ const TEXT = {
+   directionEvidence: ['方向证据：{evidence}', 'Evidence: {evidence}'],
+   maxWorkers: ['并行工单数', 'Concurrent Tickets'],
+   maxWorkersHint: ['超过并发上限的工单排队等待。', 'Tickets beyond the limit wait in a queue.'],
++  contextHandoffTokens: ['上下文上限（token）', 'Context limit (tokens)'],
++  contextHandoffTokensHint: ['一个执行会话的提示词达到此上限后即换代：同一工单由新会话接替，工作区与交接说明带过去。0 表示不限制。',
++    'A worker Session that reaches this prompt size hands its ticket over to a new Session, which continues in the same worktree from a handoff note. 0 leaves it unlimited.'],
+   'basis.sender': ['发起人', 'Sender'],
+   'basis.addressed': ['点名方式', 'Addressed by'],
+   'addressed.mention': ['@ 智能体', 'Mention'],
+@@ -598,6 +601,7 @@ const TEXT = {
+   'reason.channelGone': ['对话已无法接收消息', 'The conversation can no longer receive messages'],
+   'reason.channelIgnored': ['来源已不再监听这个对话', 'The Source no longer listens to this conversation'],
+   'reason.hostRestarted': ['dsh-superagent 重启', 'dsh-superagent restarted'],
++  'reason.handedOver': ['上下文达到上限，已换代', 'Handed over to a new worker at the context limit'],
+   'reason.retried': ['人工重试', 'Retried by a person'],
+   'reason.completed': ['已完成', 'Completed'],
+   'reason.dropped': ['无需处理，已关闭', 'No action needed; closed'],
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index c2198ad..0c9446b 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -237,6 +237,13 @@ export class Engine {
+    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
+    */
+   report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
++  /**
++   * The Executor's fact that a worker Session reached its context limit: the ticket's running Assignment hands over to a new
++   * one, which receives `note` first, so each Session's work stays atomic. Only a running Assignment of an open ticket hands
++   * over; `note` records what the retiring Session was told it had done.
++   * @throws UserError when the ticket is unknown, ended, or has no running Assignment.
++   */
++  handoff(ticketId: string, note: string): Ticket { return this.repo.atomic(() => this.tickets.handoffNow(ticketId, note)) }
+   /**
+    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
+    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
+@@ -267,4 +274,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
+ export type EngineForSettings = Pick<Engine, 'policyChanged'>
+ /** What the Executor tells the Engine, and what its workers ask of it. */
+ export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
++  | 'assignmentInterrupted' | 'handoff' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+diff --git a/src/core/model.ts b/src/core/model.ts
+index 5778312..680ea1e 100644
+--- a/src/core/model.ts
++++ b/src/core/model.ts
+@@ -223,6 +223,8 @@ export interface Assignment {
+   endedAt?: string
+   endedReason?: string
+   report?: { state: ReportState; summary: string; at: string }
++  /** The HAPI executor session its Owner dispatched this Assignment to, with the session URL when dispatch returned one. */
++  hapiSession?: { id: string; url?: string }
+   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
+   deliveredAt?: string
+   /**
+@@ -286,6 +288,8 @@ export interface Ticket {
+   /** Open question for a person; cleared by the executor or when the ticket ends. */
+   attention?: Attention
+   assignments: Assignment[]
++  /** How many times the ticket's work moved to a new Assignment because its worker Session reached the context limit. */
++  handoffs?: number
+   inputs: TicketInput[]
+   /** Inputs not yet handed to a running assignment. */
+   undelivered: string[]
+@@ -305,6 +309,12 @@ export interface Ticket {
+   execution?: Execution
+   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
+   delivery?: { error: string; at: string }
++  /**
++   * What the automatic delivery backstop sent or settled for this ticket, one per kind and report: a result or a failure posted
++   * to the ticket's conversation, or an end a Channel already showed a person. A result or failure present here is never sent
++   * again, whichever Assignment produced the report it belongs to.
++   */
++  deliveryNotices?: { kind: 'result' | 'failed' | 'ended'; at: string; reportAt: string; acknowledged: boolean }[]
+ }
+ /**
+  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
+@@ -312,7 +322,12 @@ export interface Ticket {
+  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
+  */
+ export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+-export interface Execution { name: string; directory: string; assignment: string }
++/**
++ * What a ticket's Executor chose. `workItem` is the bridge work item its Owner created for the Owner workflow, `undefined`
++ * until a `work-item create` ran for this ticket; `dispatchedBy` names how its latest assignment's executor session was
++ * dispatched, `hapi` for the bridge's HAPI dispatch and `native` otherwise.
++ */
++export interface Execution { name: string; directory: string; assignment: string; workItem?: string }
+ 
+ /** Whether a ticket is open: it has not ended. */
+ export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
+diff --git a/src/core/part.ts b/src/core/part.ts
+index 14d5c6d..995d991 100644
+--- a/src/core/part.ts
++++ b/src/core/part.ts
+@@ -13,6 +13,11 @@ export interface EngineOptions {
+   executor: Executor
+   outbox: Outbox
+   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
++  /**
++   * Rewrites the acknowledgement an accept posts, such as one stating a departure from the Owner workflow it found; the
++   * original text stands when it returns undefined.
++   */
++  workflowCheck?: (ticket: Ticket, text: string) => string | undefined
+   now?: () => string
+   emit?: (event: DomainEvent) => void
+ }
+diff --git a/src/core/ports.ts b/src/core/ports.ts
+index fd2c498..86f5bac 100644
+--- a/src/core/ports.ts
++++ b/src/core/ports.ts
+@@ -68,6 +68,16 @@ export interface Executor {
+   stop(ticket: Ticket, assignment: Assignment, reason: string): void
+ }
+ 
++/**
++ * Records the Owner workflow's own steps for a ticket, which the agent's narration cannot: its bridge work item, and the
++ * executor session its assignment was dispatched to. The automatic delivery backstop reads them to state a departure.
++ */
++export interface WorkflowCheck {
++  /** Records the bridge work item the Owner created for `ticketId`, such as `issue:52`. */
++  workItem(ticketId: string, workItem: string): void
++  /** Records the executor session `ticketId`'s latest assignment was dispatched to, and the URL it opens at when known. */
++  dispatched(ticketId: string, session: { id: string; url?: string }): void
++}
+ /** A message for a Channel; `ticketId` names the Ticket it is for, when there is one. */
+ export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string; acceptAcknowledgement?: boolean }
+ /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
+diff --git a/src/core/reasons.ts b/src/core/reasons.ts
+index 5960481..90cf624 100644
+--- a/src/core/reasons.ts
++++ b/src/core/reasons.ts
+@@ -17,6 +17,7 @@ export const REASONS = {
+   senderNotMember: 'The sender is not on the Source\'s list',
+   retried: 'Retried by a person',
+   hostRestarted: 'dsh-superagent restarted',
++  handedOver: 'Handed over to a new worker at the context limit',
+   stopUnknown: 'Stop target is unknown or already ended',
+   stopNotExplicit: 'A stop needs an explicit request from a sender on the list',
+   directionUnsettled: 'Implementation intent or target direction is not established, or a product/design decision is still required',
+diff --git a/src/core/replies.ts b/src/core/replies.ts
+index 8a939cc..44d56be 100644
+--- a/src/core/replies.ts
++++ b/src/core/replies.ts
+@@ -40,8 +40,10 @@ export class Replies extends EnginePart {
+    * Queue the acknowledgement an accept carries where the message that started the ticket was written, if it has a Channel
+    * and a person wrote it.
+    */
+-  acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
+-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId, acceptAcknowledgement: true })
++  acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string, amended?: string): void {
++    // `amended` is the acknowledgement as the workflow check rewrote it, such as one stating a departure from the Owner workflow.
++    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text: amended ?? text,
++      kind: 'acknowledgement', ticketId, acceptAcknowledgement: true })
+   }
+   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
+   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
+diff --git a/src/core/tickets.ts b/src/core/tickets.ts
+index 21376e1..d8983cb 100644
+--- a/src/core/tickets.ts
++++ b/src/core/tickets.ts
+@@ -50,7 +50,9 @@ export class Tickets extends EnginePart {
+     const assignment = this.newAssignment(ticket)
+     this.repo.tickets.save(ticket)
+     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
+-    if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
++    // The acknowledgement states any departure from the Owner workflow, such as no work item or no dispatched session.
++    const acknowledgement = outcome.acknowledgement && this.options.workflowCheck?.(ticket, outcome.acknowledgement)
++    if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement, acknowledgement)
+     this.options.executor.start(this.require(id), assignment)
+     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
+   }
+@@ -314,6 +316,24 @@ export class Tickets extends EnginePart {
+     this.repo.tickets.save(ticket)
+     this.letGo(ticket.id, waiting, left)
+   }
++  /**
++   * Hand a ticket's work to a new Assignment because its worker Session reached the context limit: the running Assignment ends
++   * as a handoff (not as a failure), what its worker never took is put back, and the new Assignment receives `note` first, so
++   * the ticket keeps its mandate, Inputs and thread while each Session's work stays atomic. Counted in `handoffs`, which is what
++   * the ticket records about it.
++   */
++  handoffNow(ticketId: string, note: string): Ticket {
++    const ticket = this.require(ticketId)
++    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
++    const running = runningAssignment(ticket)
++    if (!running) throw new UserError('unknownAssignment')
++    this.restart(ticket, running, 'handedOver', note)
++    const stored = this.require(ticketId)
++    stored.handoffs = (stored.handoffs ?? 0) + 1
++    // The saving `restart` made is this handoff's record too; only the count is fixed up, never the parking of its Inputs.
++    this.repo.tickets.save(stored)
++    return stored
++  }
+   /** Replace a ticket's running Assignment with a new one that receives `note` first, and queue it for launch. */
+   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
+     this.endAssignment(ticket, running, reason)
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index a582198..1d43564 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -1,5 +1,6 @@
+ /** DSH executor: manages one persistent worker session and workspace directory per ticket. */
+ import type { Context } from '@deepseek-ai/cordis'
++import { StageQueue, limited, type Stage } from './stage-queue.ts'
+ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ import { mkdir, rmdir, stat } from 'node:fs/promises'
+@@ -19,6 +20,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
+ import { resultRelay } from '../app/notices.ts'
+ import type { HealthEntry } from '../infra/health.ts'
+ import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
++import { contextLimit, contextTokens, handoffDue, handoffNote, sessionPressure, trajectory, type ContextLimit, type Projections } from '../infra/context-handoff.ts'
+ 
+ const now = (): string => new Date().toISOString()
+ /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
+@@ -27,6 +29,8 @@ export const workerSessionId = (ticketId: string): string => `worker-${ticketId}
+ export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
+ /** Maximum runtime for a workspace prepare command. */
+ const PREPARE_TIMEOUT_MS = 10 * 60_000
++/** The preset of an agent that runs one request per turn, whose prompt grows only with the work of that request. */
++const RETURNING = 'standard'
+ /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
+ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+ /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
+@@ -87,7 +91,7 @@ export interface ExecutorHost {
+   readonly context: Context
+   /** Where the Executor reports what happened to Assignments and Inputs. */
+   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
+-    | 'assignmentInterrupted'>
++    | 'assignmentInterrupted' | 'handoff'>
+   readonly store: Pick<Store, 'tickets' | 'threads' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+   /** Durable effect queue through which launches and input deliveries run. */
+   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+@@ -97,6 +101,10 @@ export interface ExecutorHost {
+   readonly lifetime: AbortSignal
+   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
+   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
++  /** DSH's session projections, through which a worker Session's context pressure is read; absent leaves Sessions unwatched. */
++  readonly projections?: () => Projections | undefined
++  /** The automatic backstop that sends a ticket's result or failure to its own conversation beside the relay to the main Session. */
++  readonly delivery?: { deliver(ticketId: string): void }
+   closing(): boolean
+   /** Whether processing is paused, which holds launches and input deliveries. */
+   paused(): boolean
+@@ -233,6 +241,11 @@ export class WorkerSlots {
+ export class DshExecutor implements Executor {
+   private readonly disposers: (() => void)[] = []
+   private readonly slots: WorkerSlots
++  /**
++   * The stage queue every start passes through: a stage's window decides how many of its tickets run at once, and a provider
++   * limit widens a shared gate and halves that window, so a burst of limited workers slows down instead of retrying into it.
++   */
++  private readonly queue: StageQueue
+   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
+   private readonly transient = new Map<string, number>()
+   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
+@@ -246,12 +259,22 @@ export class DshExecutor implements Executor {
+   private readonly stopping = new Map<string, Promise<void>>()
+   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
+   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
++  /**
++   * The worker Sessions being replaced for their context, by ticket, so one handoff is queued however many events notice the
++   * limit; cleared when the handoff is queued and cleared by a restart.
++   */
++  private readonly handoffs = new Map<string, Promise<void>>()
++  /** The highest step number of a running worker Session already watched against its context limit, by session. */
++  private readonly watchedStep = new Map<string, number>()
++  /** The worker Sessions that handed over, by session, which no later event watches again. */
++  private readonly retired = new Set<string>()
+   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
+   private readonly personal = new Map<string, string>()
+   /** The timers of workers that go on after a passing failure, which dispose clears. */
+   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
+   constructor(private readonly host: ExecutorHost) {
++    this.queue = new StageQueue(host.health)
+     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
+       () => host.store.settings().executor.maxWorkers)
+     // Each launch reserves a worker slot so launches run concurrently while slots are free.
+@@ -318,17 +341,29 @@ export class DshExecutor implements Executor {
+     const ticket = this.host.store.tickets.get(ticketId)
+     const assignment = ticket && latestAssignment(ticket)
+     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
++    // A launch waits for the stage queue as well: its stage's window and the shared rate gate, then a worker slot.
++    this.queue.reserve(ticketId, this.queue.stageOf(ticketId), this.stageLoad(ticketId))
+     this.slots.reserve(ticketId, 'launch')
+-    try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`) }
++    try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`); this.queue.passing(this.queue.stageOf(ticketId)) }
+     catch (error) {
+       // Shutdown or pause re-queues the launch for resume, and transient network/provider errors retry with backoff.
+       // A failed prepare command is not retried automatically because an existing directory counts as prepared, so retrying
+       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
+       // ticket is marked failed and waits until new human input or an explicit retry arrives.
+       if (this.host.closing() || error instanceof Later) throw error
++      if (limited(error)) this.queue.limited(this.queue.stageOf(ticketId))
+       if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
+       this.launchFailed(ticketId, assignmentId, error)
+-    } finally { this.slots.free(ticketId) }
++    } finally { this.slots.free(ticketId); this.queue.leave(ticketId) }
++  }
++  /**
++   * How many of `ticketId`'s stage already run: the open tickets in that stage whose worker holds a slot, not counting the
++   * ticket that asks.
++   */
++  private stageLoad(ticketId: string): number {
++    const stage = this.queue.stageOf(ticketId)
++    return this.host.store.tickets.open().filter(ticket => ticket.id !== ticketId && this.running(ticket)
++      && this.queue.stageOf(ticket.id) === stage).length
+   }
+   /**
+    * Delivers queued inputs to a running assignment one by one, re-reading ticket state before each delivery so delivery
+@@ -352,6 +387,7 @@ export class DshExecutor implements Executor {
+         if (!woken && !this.running(ticket)) {
+           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
+           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
++          this.queue.reserve(ticketId, this.queue.stageOf(ticketId), this.stageLoad(ticketId))
+           this.slots.reserve(ticketId, person ? 'person' : 'wake')
+           woken = true
+         }
+@@ -465,10 +501,14 @@ export class DshExecutor implements Executor {
+   private failed(ticketId: string, summary: string): void {
+     this.host.store.atomic(() => {
+       const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
+-      this.relay(resultRelay(updated, 'failed', summary))
++      this.relay(resultRelay(updated, 'failed', summary), ticketId)
+     })
+   }
+-  private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
++  /** Relays a report to the main Session, and sends what the ticket's owner needs first; `ticketId` names the ticket it is about. */
++  private relay({ id, text }: { id: string; text: string }, ticketId?: string): void {
++    const delivery = this.host.delivery
++    this.host.sessions.relay(id, text, ticketId && delivery ? () => { delivery.deliver(ticketId) } : undefined)
++  }
+   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
+     const current = () => {
+       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
+@@ -539,6 +579,15 @@ export class DshExecutor implements Executor {
+       const ticketId = ticketOfSession(agent.id)
+       if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
+     }))
++    // A worker Session that reaches its context limit hands over at once, before it takes another step on an old prompt.
++    this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
++      // A host wired without the Ticket store (as a unit test may be) has no Ticket to hand over.
++      if (status !== 'running' || !this.host.store) return
++      const ticket = this.ticketOf(agent)
++      const assignment = ticket && runningAssignment(ticket)
++      if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing() || this.handoffs.has(ticket.id)) return
++      void this.background(Promise.resolve().then(() => { this.watchContext(ticket.id, assignment.id, agent) }))
++    }))
+     // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
+     // history: a step that claimed it may be cancelled or fail before, which drops it.
+     this.disposers.push(ctx.on('session/event', (session, event) => {
+@@ -555,15 +604,29 @@ export class DshExecutor implements Executor {
+       const ticket = this.ticketOf(agent)
+       const assignment = ticket && runningAssignment(ticket)
+       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
++      // A provider limit slows the whole flow down, whether or not this turn is retried: the gate waits, and the stage window halves.
++      if (limited(error)) this.queue.limited(this.queue.stageOf(ticket.id))
+       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+     }))
+   }
++  /**
++   * Records the stage `engine.report` and the worker tools reached for `ticketId`, from the report's state: work that is ready
++   * or dropped is near its end, and a blocked or waiting report is in its thinking stage. The queue reads it so a burst of one
++   * kind of work cannot take every window.
++   */
++  stageOfReport(ticketId: string, state: 'progress' | 'ready' | 'blocked' | 'failed' | 'dropped' | 'waiting'): void {
++    const stage: Stage = state === 'ready' || state === 'dropped' ? 'report'
++      : state === 'failed' || state === 'blocked' ? 'verify'
++      : state === 'waiting' ? 'think' : 'implement'
++    this.queue.enter(ticketId, stage)
++  }
+   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
+   dispose(): void {
+     for (const dispose of this.disposers.splice(0)) dispose()
+     for (const timer of this.timers) clearTimeout(timer)
+     this.timers.clear()
++    this.handoffs.clear(); this.watchedStep.clear(); this.retired.clear()
+   }
+   /**
+    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
+@@ -609,14 +672,17 @@ export class DshExecutor implements Executor {
+       if (this.host.closing()) return
+       const ticket = this.host.store.tickets.get(ticketId)
+       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
+-      // Wait while processing is paused or no wake slot is free.
++      // Wait while processing is paused, the rate gate is closed, or no wake slot is free.
+       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
++      const wait = this.queue.wait()
++      if (wait) { this.after(Math.min(wait, SLOT_WAIT_MS), go); return }
+       const sessionId = workerSessionId(ticketId)
+       const waking = !this.running(ticket)
+       try { this.unheld(ticketId); if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+         if (!(failure instanceof Later)) throw failure
+         this.after(SLOT_WAIT_MS, go); return
+       }
++      this.queue.passing(this.queue.stageOf(ticketId))
+       const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue', () => this.unheld(ticketId))
+       void this.background(sent.then(() => { this.resuming.delete(assignmentId) }, failure => {
+         if (failure instanceof Later) { this.after(SLOT_WAIT_MS, go); return }
+@@ -649,6 +715,93 @@ export class DshExecutor implements Executor {
+       }))
+     }
+   }
++  /**
++   * The context limit of a worker Session: a one-shot agent's prompt grows only with the work of its single request, so its
++   * limit is the stated share of its route's window; a Session that replays its transcript every step (`dsh`) grows with
++   * everything it has read, so the configured prompt limit binds it and its model's capacity does not raise it.
++   */
++  private contextLimitOf(agent: Agent, pressure: { contextWindow?: number } | undefined): ContextLimit {
++    // A session read before DSH gave it a header has neither: its route states no capacity, and it is read as replaying, the
++    // tighter of the two limits.
++    const header = agent.session.header as { agentPreset?: unknown; contextWindow?: unknown } | undefined
++    const window = pressure?.contextWindow ?? header?.contextWindow
++    return contextLimit(header?.agentPreset !== RETURNING, window, this.host.store.settings().executor.contextHandoffTokens)
++  }
++  /**
++   * Reads a running worker Session's context pressure once per step, and hands its Assignment over to a new Session when the
++   * prompt reaches the limit. Called from the events that start and take a step, and from the step loop of a Session DSH does
++   * not project, so the limit binds at the next step whatever the agent does: no worker is asked to watch itself.
++   */
++  private watchContext(ticketId: string, assignmentId: string, agent: Agent): void {
++    // A Session that handed over is retired: its last measured prompt says nothing about the one replacing it.
++    if (this.handoffs.has(ticketId) || this.retired.has(agent.id)) return
++    const projections = this.host.projections?.()
++    const reading = sessionPressure(projections, agent.session)
++    if (!reading) return
++    const step = (agent.session as { step?: unknown }).step
++    if (typeof step === 'number') {
++      // A step already read is not read again, and a register that falls backwards is a new Session's first step.
++      const watched = this.watchedStep.get(agent.id) ?? -1
++      if (step <= watched) return
++      this.watchedStep.set(agent.id, step)
++    }
++    const tokens = contextTokens(reading)
++    if (!handoffDue(tokens, this.contextLimitOf(agent, reading), trajectory(reading))) return
++    this.handoff(ticketId, assignmentId, agent, tokens)
++  }
++  /**
++   * Hands over a worker Session that reached its context limit: its Assignment ends as a restart ends one, and a new
++   * Assignment takes the ticket with a handoff note, so each Session's work stays atomic. The Session itself is kept, readable
++   * and outside this ticket's further turns, as a restart keeps the one it interrupts: DSH disposes a Session through the
++   * Agent handle only its owner holds, and a ticket's worker Session identity is its Ticket's.
++   *
++   * The handoff happens once the running Session's last step finished, so its report and its snapshot of the worktree carry the
++   * work forward. A `waiting` report is recorded first, because a restart does not restart an Assignment whose report is
++   * `waiting` and no Input reached it since, while this handoff is one.
++   */
++  private handoff(ticketId: string, assignmentId: string, agent: Agent, tokens: number | undefined): void {
++    const { store } = this.host
++    const ticket = store.tickets.get(ticketId)
++    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId || this.host.closing() || this.handoffs.has(ticketId)) return
++    this.handoffs.set(ticketId, Promise.resolve())
++    const retired = agent.id
++    this.retired.add(retired)
++    const replace = async () => {
++      try {
++        await agent.whenIdle()
++        if (this.host.closing()) return
++        const current = store.tickets.get(ticketId)
++        if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignmentId) return
++        // Its jobs and subagents stop with it, and nothing of its background work wakes the ticket again.
++        const sessionId = workerSessionId(ticketId)
++        await stopBackground(this.host.context, sessionId, 'The worker Session handed over at its context limit', true).catch(() => {})
++        if (this.host.closing()) return
++        const live = store.tickets.get(ticketId)
++        if (!live || !liveTicket(live) || runningAssignment(live)?.id !== assignmentId) return
++        const limit = this.contextLimitOf(agent, sessionPressure(this.host.projections?.(), agent.session))
++        const count = (live.handoffs ?? 0) + 1
++        // One transaction: the report that makes the restart a handoff, and the restart itself with its note for the new worker.
++        store.atomic(() => {
++          this.host.engine.report(ticketId, { state: 'waiting',
++            summary: `会话上下文达到上限（${tokens === undefined ? '未测量' : tokens.toLocaleString('en-US') + ' tokens'}），交由新会话接替。` })
++          this.host.engine.handoff(ticketId, handoffNote(count, tokens, limit, live.execution?.directory ?? '', retired))
++        })
++      } catch (error) {
++        if (!this.host.closing()) this.host.health.set({ state: 'error', detail: `Handoff of ${ticketId} failed: ${String(error)}`, at: now() })
++      } finally {
++        this.handoffs.delete(ticketId)
++        this.watchedStep.delete(agent.id)
++      }
++    }
++    void this.background(replace())
++  }
++  /** Delivers a ticket's waiting Inputs to its running Assignment now, without waiting for the delivery effect queue. */
++  private async deliverNow(ticketId: string): Promise<void> {
++    const ticket = this.host.store.tickets.get(ticketId)
++    const assignment = ticket && runningAssignment(ticket)
++    if (!ticket || !assignment || !liveTicket(ticket)) return
++    await this.deliverQueued(ticketId)
++  }
+   private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
+     await agent.whenIdle()
+     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
+@@ -715,9 +868,10 @@ export class DshExecutor implements Executor {
+       const before = latestReport(current)?.summary ?? ''
+       const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+       // A quiet final after orchestrator_report is not a new status or an empty handoff.
+-      if (said) this.relay(resultRelay(updated, 'waiting', said))
++      if (said) this.relay(resultRelay(updated, 'waiting', said), ticket.id)
+       else if (!before.trim()) {
+-        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
++        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'),
++          ticket.id)
+       }
+     })
+   }
+diff --git a/src/executor/stage-queue.ts b/src/executor/stage-queue.ts
+new file mode 100644
+index 0000000..7112cc2
+--- /dev/null
++++ b/src/executor/stage-queue.ts
+@@ -0,0 +1,90 @@
++/**
++ * The queue every wake passes through: a start from this queue waits for a rate gate that a rate limit widens, and for a
++ * concurrency window that a rate limit halves. The Durable launcher runs tickets in stages (`research`, `think`, `implement`,
++ * `verify`, `report`) and each stage has its own window, so a burst of limited workers shrinks the whole flow instead of
++ * letting every stage retry into the same limit.
++ *
++ * The gate and the windows are shared by the launcher's own slots, so nothing starts while the provider is limiting. Both
++ * recover slowly after a success, which keeps a deployment from flapping against a limit it has just met.
++ */
++import type { HealthEntry } from '../infra/health.ts'
++import { Later } from '../app/effects.ts'
++
++/** The stage a ticket's work is in, from its first research to its last report. */
++export type Stage = 'research' | 'think' | 'implement' | 'verify' | 'report'
++export const STAGES: readonly Stage[] = ['research', 'think', 'implement', 'verify', 'report']
++/** The concurrency window each stage starts with: a long turn in a later stage leaves room for the earlier ones. */
++const WINDOW: Record<Stage, number> = { research: 3, think: 2, implement: 2, verify: 2, report: 3 }
++/** The gate waits this long when it opens, and opens to this much after a rate limit has passed. */
++const GATE_OPEN_MS = 15_000, GATE_STEP_MS = 15_000, GATE_MAX_MS = 60 * 60_000
++/** How many successes a halved window needs before it is whole again. */
++const RECOVER_PER_SUCCESS = 2
++/** True for the provider's own limit errors, which are the only failures the gate reacts to. */
++export const limited = (error: unknown): boolean => (error as { status?: unknown } | undefined)?.status === 429
++  || /rate limit|too many requests|\b429\b/i.test(error instanceof Error ? error.message : String(error))
++/** The clock in milliseconds, overridable for tests. */
++const now = (): number => Date.now()
++/**
++ * Splits a burst of tickets into stages, and decides when one may start: `reserve(ticketId)` throws `Later` while the gate
++ * waits or the ticket's stage window is full, and `passing`/`limited` widen the gate and halve the window a start happened in.
++ */
++export class StageQueue {
++  /** The moment the gate opens; starts are held until then. */
++  private gate = 0
++  /** How long a pass success waits after a limit, doubling with each limit seen since the last calm stretch. */
++  private gateSpan = GATE_OPEN_MS
++  private readonly windows = new Map<Stage, number>(STAGES.map(stage => [stage, WINDOW[stage]]))
++  private readonly live = new Map<string, Stage>()
++  private readonly halves = new Map<Stage, number>()
++  /** @param health - Reports the gate and the windows, which an Executor test may leave out. */
++  constructor(private readonly health?: HealthEntry) {}
++  /** The stage of `ticketId`, defaulting to the stage a new ticket starts in. */
++  stageOf(ticketId: string): Stage { return this.live.get(ticketId) ?? 'research' }
++  /** Records that `ticketId` reached `stage`, so its next start counts against that stage's window. */
++  enter(ticketId: string, stage: Stage): void { this.live.set(ticketId, stage) }
++  /** Releases the window a ticket holds, once its start no longer runs. */
++  leave(ticketId: string): void { this.live.delete(ticketId) }
++  /** How many start at once in `stage` now. */
++  window(stage: Stage): number { return this.windows.get(stage) ?? WINDOW[stage] }
++  /** How long the queue waits before the next start, in milliseconds; 0 when a start may go now. */
++  wait(): number { return Math.max(0, this.gate - now()) }
++  /**
++   * Reserves a start for `ticketId`, or throws `Later` while the gate waits or its stage window is full.
++   * @param used - How many workers `stage` already has, counted by the caller's own slots.
++   */
++  reserve(ticketId: string, stage: Stage, used: number): void {
++    const wait = this.wait()
++    if (wait) throw new Later(`Rate gate waits ${Math.ceil(wait / 1000)} s`)
++    if (used >= this.window(stage)) throw new Later(`The ${stage} window holds ${this.window(stage)}`)
++    this.live.set(ticketId, stage)
++    this.report()
++  }
++  /** A start passed: its stage's window is closer to whole, and the gate shortens its wait. */
++  passing(stage: Stage): void {
++    this.gateSpan = Math.max(GATE_OPEN_MS, Math.floor(this.gateSpan / 2))
++    const halved = (this.halves.get(stage) ?? 0)
++    if (!halved) return
++    if (++this.successes % RECOVER_PER_SUCCESS) return
++    this.halves.set(stage, halved - 1)
++    this.windows.set(stage, Math.min(WINDOW[stage], this.window(stage) + 1))
++    this.report()
++  }
++  /** A provider limit: the gate waits twice as long, and the stage's window halves, down to one. */
++  limited(stage: Stage): void {
++    this.gateSpan = Math.min(GATE_MAX_MS, this.gateSpan * 2)
++    this.gate = now() + this.gateSpan
++    this.successes = 0
++    this.halves.set(stage, (this.halves.get(stage) ?? 0) + 1)
++    this.windows.set(stage, Math.max(1, Math.floor(this.window(stage) / 2)))
++    this.report()
++  }
++  private successes = 0
++  /** Publishes the gate and the windows on the queue's health entry, so the panel shows why nothing starts. */
++  private report(): void {
++    const wait = this.wait()
++    const windows = STAGES.map(stage => `${stage} ${this.window(stage)}/${WINDOW[stage]}`).join(', ')
++    this.health?.set(wait
++      ? { state: 'ready', detail: `Rate gate waits ${Math.ceil(wait / 1000)} s; ${windows}` }
++      : { state: 'ready', detail: `Starts when a stage window has room: ${windows}` })
++  }
++}
+diff --git a/src/infra/context-handoff.ts b/src/infra/context-handoff.ts
+new file mode 100644
+index 0000000..3aca5f2
+--- /dev/null
++++ b/src/infra/context-handoff.ts
+@@ -0,0 +1,138 @@
++/**
++ * Context watch: the prompt tokens a worker Session's latest request cost against the context limit its Assignment must not
++ * exceed, and whether that limit calls for a handoff to a new worker Session.
++ *
++ * This is decided here, from what DSH measured, and never by the worker reading its own transcript: a Session that has to
++ * judge its own capacity cannot be relied on to stop, and a limit stated in a prompt is advice. A Session that reaches the
++ * limit is replaced whatever the model behind it, so every backend keeps each Session's work atomic and independent; only the
++ * limit's value is per backend.
++ */
++
++/** The trajectory a Session showed before its latest request: rising, falling (a compaction or a pruned result), or steady. */
++export type Trajectory = 'rising' | 'falling' | 'steady' | 'none'
++
++/**
++ * The limit that applies to one worker Session:
++ * - `tokens`: the prompt a request may cost before the Assignment hands over; a Session that replays its transcript each step
++ *   (`replaying`, which dsh does without its own compaction) reaches it, so these Sessions can never grow past it.
++ * - `window`: that Session's route capacity, read so the limit can be stated beside it. A one-shot agent's prompt grows only
++ *   with the work of its single request, so its limit is a share of the window instead.
++ */
++export interface ContextLimit {
++  /** Whether the Session replays its whole transcript on every request, so its prompt is the context it holds. */
++  readonly replaying: boolean
++  /** The prompt tokens at which the Assignment hands over, `undefined` when the Session's model reports no capacity. */
++  readonly tokens?: number
++  /** The route capacity the Session reports, when it reports one. */
++  readonly window?: number
++}
++
++/** A one-shot agent's handoff happens at this share of its stated window; the rest is its room to work. */
++export const CONTEXT_HANDOFF_RATIO = 0.75
++/** A Session whose route states no capacity is watched against the replaying prompt limit, or this share of DSH's default window. */
++const UNSTATED_WINDOW = 128_000
++
++/** The value of one context-pressure projection: DSH's token meter's host state, whose wire view adds `projectedTokens`. */
++export interface Pressure {
++  /** Provider-reported prompt size of the latest request: uncached input plus cache reads and writes, without its output. */
++  pressureTokens?: number
++  /** The surface's own price at that sample, whose change since is the prompt's change when no request was made. */
++  sampledSurfaceTokens?: number
++  /** The surface's own price now. */
++  surfaceTokens?: number
++  /** The newest recorded route capacity. */
++  contextWindow?: number
++  /** The next request's re-priced prompt, served by registries whose view includes it. */
++  projectedTokens?: number
++}
++
++/** DSH's `sessionProjections` service, read through an optional host so a DSH without it simply watches nothing. */
++export interface Projections {
++  stateOf?(session: unknown, key: string): unknown
++}
++
++const count = (value: unknown): number | undefined =>
++  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined
++const record = (value: unknown): Record<string, unknown> | undefined =>
++  value !== null && typeof value === 'object' ? value as Record<string, unknown> : undefined
++
++/** The context-pressure state of a Session, or `undefined` when DSH does not measure it or has not seen a request yet. */
++export function sessionPressure(projections: Projections | undefined, session: unknown): Pressure | undefined {
++  try {
++    if (typeof projections?.stateOf !== 'function') return undefined
++    const state = record(projections.stateOf(session, 'contextPressure'))
++    if (!state) return undefined
++    // DSH's registry serves host units' states; a registry that serves the wire view adds `projectedTokens`, which is used
++    // where it exists and derived from the sample where it does not.
++    const reading: Pressure = {}
++    for (const [name, value] of [['pressureTokens', state.pressureTokens], ['sampledSurfaceTokens', state.sampledSurfaceTokens],
++      ['surfaceTokens', state.surfaceTokens], ['contextWindow', state.contextWindow], ['projectedTokens', state.projectedTokens]] as const) {
++      const number = count(value)
++      if (number !== undefined) (reading as Record<string, number>)[name] = number
++    }
++    return reading.pressureTokens === undefined ? undefined : reading
++  } catch { return undefined }
++}
++
++/**
++ * The prompt the next request would carry. DSH's `projectedTokens` re-prices the provider's sample for what the surface gained
++ * since it, so a compaction shows at once; where a registry serves only the sample, the surface's own growth since the sample
++ * stands in for that gain. The larger of the sample and this estimate wins, because a handoff made too early costs a snapshot
++ * while one made too late loses the history.
++ */
++export function contextTokens(pressure: Pressure | undefined): number | undefined {
++  if (!pressure?.pressureTokens) return undefined
++  // A registry that serves the re-priced estimate answers for the next request; otherwise the surface's own growth since the
++  // sample stands in for it.
++  if (pressure.projectedTokens !== undefined) return pressure.projectedTokens
++  // A surface that shrank (a compaction or a pruned result) projects a smaller prompt, which is what lets its Session go on.
++  const gained = pressure.surfaceTokens !== undefined && pressure.sampledSurfaceTokens !== undefined
++    ? pressure.surfaceTokens - pressure.sampledSurfaceTokens : 0
++  return pressure.pressureTokens + gained
++}
++
++/** How the Session's prompt moved since its own previous request, which a compaction shows as a fall. */
++export function trajectory(reading: Pressure | undefined): Trajectory {
++  if (!reading) return 'none'
++  const next = contextTokens(reading)
++  if (next === undefined) return 'none'
++  return next > reading.pressureTokens! + 1024 ? 'rising' : next < reading.pressureTokens! - 1024 ? 'falling' : 'steady'
++}
++
++/**
++ * The limit that governs `session`: the configured replaying prompt limit, or for a one-shot agent the stated share of its
++ * window. An agent whose route states no capacity cannot bound a one-shot session, so it keeps the replaying limit against
++ * DSH's default window, which is a bound rather than a guess about its model.
++ */
++export function contextLimit(replaying: boolean, window: unknown, handoffTokens: number, ratio = CONTEXT_HANDOFF_RATIO): ContextLimit {
++  const stated = count(window)
++  // A window at or below zero is DSH's marker for a route that advertises none.
++  const capacity = stated && stated > 0 ? stated : undefined
++  const limit: ContextLimit = { replaying, ...(capacity === undefined ? {} : { window: capacity }) }
++  if (!handoffTokens) return limit
++  return { ...limit, tokens: replaying ? handoffTokens : Math.min(handoffTokens, Math.floor((capacity ?? UNSTATED_WINDOW) * ratio)) }
++}
++
++/**
++ * Whether a worker Session's prompt has reached its limit, and whether it is still rising, which together call for a handoff:
++ * a prompt at the limit that is falling or steady has already been reduced, so the Session may go on under the limit.
++ */
++export function handoffDue(tokens: number | undefined, limit: ContextLimit, movement: Trajectory): boolean {
++  if (limit.tokens === undefined || tokens === undefined) return false
++  return tokens >= limit.tokens && movement !== 'falling'
++}
++
++/**
++ * The note the next worker Session receives in place of the one that handed over: what the previous Session was told it had
++ * done, kept as a durable ticket Input so the handoff survives a restart, and the worktree it continued in.
++ */
++export function handoffNote(count: number, tokens: number | undefined, limit: ContextLimit, directory: string, raised?: string): string {
++  const reached = tokens === undefined ? 'the context limit' : `${tokens.toLocaleString('en-US')} prompt tokens`
++  const ceiling = limit.tokens === undefined ? '' : ` of its ${limit.tokens.toLocaleString('en-US')}-token limit` +
++    (limit.window === undefined ? '' : ` (the Session's window is ${limit.window.toLocaleString('en-US')})`)
++  return [
++    `Worker handoff ${count}: this Session replaced a worker whose Session reached ${reached}${ceiling}, so each Session's work stays atomic and the context is handed over deliberately.`,
++    `Its session ID was ${raised ?? 'not recorded'}. This is the same ticket, and a new Assignment of it: the worktree, its git history, the ticket directory and the PR state carry the work forward; read them before continuing and do not repeat work already done.`,
++    `Work in ${directory}.`,
++  ].join('\n')
++}
+diff --git a/src/limits.ts b/src/limits.ts
+index 75bb2b5..5a62315 100644
+--- a/src/limits.ts
++++ b/src/limits.ts
+@@ -4,6 +4,7 @@ export const LIMITS = {
+   ruleInstruction: 2000,
+   evalTimeoutSeconds: { min: 30, max: 600 },
+   maxWorkers: { min: 1, max: 16 },
++  contextHandoffTokens: { min: 0, max: 1_000_000 },
+   prepareCommand: 4000,
+   promptMaxChars: { min: 1000, max: 1_000_000 },
+   admissionContextMaxPages: { min: 1, max: 100 },
+diff --git a/src/policy.ts b/src/policy.ts
+index b6a66cf..e8c3edf 100644
+--- a/src/policy.ts
++++ b/src/policy.ts
+@@ -87,13 +87,28 @@ export const EvalConfigSchema = z.object({
+ }).strict()
+ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
+   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
+-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
++const CONTEXT_HANDOFF = LIMITS.contextHandoffTokens
++/**
++ * Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare`
++ * command, blocked commands, and the context a worker's Session may reach before its assignment is handed to a new one.
++ */
+ export const ExecutorConfigSchema = z.object({
+   model: RoleModelSchema.nullable().default(null),
+   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
++  /**
++   * Prompt tokens of a worker's Session at which its Assignment hands over to a new worker Session, keeping each Session's
++   * work atomic; `0` leaves a Session to DSH's compaction. A one-shot agent counts its stated context window instead, at its
++   * stated `contextHandoffRatio`; a replaying one (dsh) hands over at this count regardless of its model's capacity.
++   */
++  contextHandoffTokens: z.number().int().min(CONTEXT_HANDOFF.min).max(CONTEXT_HANDOFF.max).default(0),
+   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
+   prepare: z.string().max(LIMITS.prepareCommand).default(''),
+   blockedCommands: z.array(CommandNameSchema).default([]),
++  /**
++   * Where a person opens this deployment's executor Sessions, such as the HAPI web UI. A ticket's result and failure notices
++   * link `<sourceUrl>/<session id>` so the executed conversation is one click away; empty names the session without a link.
++   */
++  sourceUrl: z.union([z.literal(''), z.url()]).default(''),
+ }).strict()
+ export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+ export const SettingsSchema = z.object({
+diff --git a/src/sources/github-pull.ts b/src/sources/github-pull.ts
+index 87976b5..2576a6e 100644
+--- a/src/sources/github-pull.ts
++++ b/src/sources/github-pull.ts
+@@ -78,9 +78,12 @@ function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): voi
+  * Their subscription to the PR stays so a later human comment there resumes the ticket.
+  */
+ function closePull(ctx: SourceContext, pr: Pull): void {
+-  if (!ctx.tickets.open().some(ticket => pullsOf(ticket, true).includes(pr.number))) return
++  const following = ctx.tickets.open().filter(ticket => pullsOf(ticket, true).includes(pr.number))
++  if (!following.length) return
+   const at = pr.merged_at ?? pr.closed_at ?? new Date().toISOString()
+   ctx.tickets.threadClosed({ source: SOURCE, id: String(pr.number) }, pr.merged ? 'merged' : 'closed', at)
++  // The pull request page itself tells the person of the merge or close, so the ticket's result notice does not repeat it.
++  for (const ticket of following) ctx.delivery?.proofs(ticket)
+ }
+ /**
+  * Builds idempotent outbound notices for IM conversations when a ticket ends with its PR (selecting the last-closed PR it
+diff --git a/src/sources/host.ts b/src/sources/host.ts
+index 20f2088..4b867eb 100644
+--- a/src/sources/host.ts
++++ b/src/sources/host.ts
+@@ -61,6 +61,13 @@ export interface SourceContext {
+   }
+   triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
+   notify(message: OutboundMessage): void
++  /** The automatic delivery backstop, which posts the message a ticket's owner still needs without a worker turn. */
++  readonly delivery?: {
++    /** Sends the result, failure or deviation notice the ticket still owes, once per report. */
++    deliver(ticketId: string): void
++    /** Notes that a Channel already showed the person this ticket's end, such as a pull request's merge, so it is not posted again. */
++    proofs(ticket: Ticket): void
++  }
+   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
+   report(entry: string, health: Health): void
+ }
+diff --git a/src/sources/registry.ts b/src/sources/registry.ts
+index a4e0e77..4cb92b0 100644
+--- a/src/sources/registry.ts
++++ b/src/sources/registry.ts
+@@ -1,5 +1,5 @@
+ /** Registry of installed Source kinds, their configured instances, and the Engine's SourceScope implementation. */
+-import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Trigger } from '../core/index.ts'
++import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Ticket, Trigger } from '../core/index.ts'
+ import type { Commands } from '../infra/commands.ts'
+ import { HealthBoard, type HealthEntry } from '../infra/health.ts'
+ import { AdmissionTableSchema, type Settings } from '../policy.ts'
+@@ -13,6 +13,8 @@ import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerCont
+ export class SourceRegistry implements SourceScope {
+   private readonly kinds = new Map<string, SourceKind>()
+   private readonly health = new Map<string, HealthEntry>()
++  /** The automatic delivery backstop the Sources report to, once the Runtime wires it; a Source started alone has none. */
++  delivery?: { deliver(ticketId: string): void; proofs(ticket: Ticket): void }
+   constructor(private readonly settings: () => Settings, private readonly board: Pick<HealthBoard, 'claim'> = new HealthBoard(),
+     private readonly registered: (kind: SourceKind) => () => void = () => () => {}) {}
+ 
+diff --git a/tests/delivery-report.spec.ts b/tests/delivery-report.spec.ts
+new file mode 100644
+index 0000000..27502cf
+--- /dev/null
++++ b/tests/delivery-report.spec.ts
+@@ -0,0 +1,182 @@
++/** Automatic delivery of a ticket's result, failure, and Owner-workflow deviation, without a worker turn. */
++import { afterEach, expect, it, vi } from 'vitest'
++import { feishu, startRuntime, type Host } from './fixtures/host.ts'
++import { CliError, Commands } from '../src/infra/commands.ts'
++import { reconcile } from '../src/app/notices-delivery.ts'
++import { SettingsSchema } from '../src/policy.ts'
++
++let h: Host | undefined
++afterEach(async () => { await h?.stop(); h = undefined })
++/** Every message a Channel was asked to post, as one text, so a test reads which notices went out. */
++const notices = (): string => vi.mocked(Commands.prototype.lark).mock.calls.map(call => JSON.stringify(call)).join('\n')
++const results = (ticketId: string) => h!.runtime.store.tickets.get(ticketId)!.deliveryNotices ?? []
++/** Rewrites the latest assignment's report, as a stored ticket does; a stored record is replaced, not mutated. */
++const replaceReport = (ticket: { assignments: { report?: { state: string; summary: string; at: string } }[] },
++  change: { at: string }): void => {
++  const latest = ticket.assignments.at(-1)!
++  latest.report = { ...latest.report!, ...change }
++}
++/**
++ * Ages the latest report of `ticketId`, as a stored record is replaced rather than mutated. The harness moves the clock two
++ * hours back for a Ticket it starts, and a minute is knocked off so the scan's own reading of the clock still compares greater.
++ */
++const ageReport = (ticketId: string, hours: number): void => {
++  h!.runtime.store.atomic(() => {
++    const stored = h!.runtime.store.tickets.get(ticketId)!
++    replaceReport(stored, { at: new Date(Date.now() - hours * 60 * 60_000).toISOString() })
++    h!.runtime.store.tickets.save(stored)
++  })
++}
++const scan = () => reconcile({ store: h!.runtime.store, outbox: h!.runtime.outbox, link: channel => h!.runtime.links()(channel) })
++
++
++it('posts the result of a ready report even when the main Session writes none', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  vi.mocked(Commands.prototype.lark).mockClear()
++  const worker = `worker-${ticket.id}`
++  await h.runTool(worker, 'orchestrator_report', { state: 'ready', summary: '已修复回归，测试通过。' })
++  await h.runtime.sendReplies()
++  expect(notices()).toContain('交付结果')
++  expect(notices()).toContain('已修复回归，测试通过。')
++  expect(notices()).toContain(`worker-${ticket.id}`)
++  // The ticket records the delivery for this report, so it is never sent again.
++  expect(results(ticket.id)).toEqual([expect.objectContaining({ kind: 'result', acknowledged: true })])
++  vi.mocked(Commands.prototype.lark).mockClear()
++  scan()
++  await h.runtime.sendReplies()
++  expect(notices()).toBe('')
++})
++
++it('posts the reason of a failed report, and says whether an acknowledgement reached the person', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  vi.mocked(Commands.prototype.lark).mockClear()
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: '权限不足：无法推送分支。' })
++  await h.runtime.sendReplies()
++  expect(notices()).toContain('执行失败')
++  expect(notices()).toContain('权限不足')
++  // No acknowledgement reached the person for this ticket, which went straight to work: the notice says so.
++  expect(notices()).toContain('尚未接单，等待负责人重试')
++  await h.runtime.sendReplies()
++  expect(results(ticket.id).filter(item => item.kind === 'failed')).toHaveLength(1)
++})
++
++it('leaves a passing provider failure to the executor for a while, then posts it once', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  vi.mocked(Commands.prototype.lark).mockClear()
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'LlmError: 429: rate limit exceeded' })
++  await h.runtime.sendReplies()
++  expect(notices()).not.toContain('执行失败')
++  // An hour later the executor's retry has long failed, and the scan posts the reason once.
++  // The scan reads the clock once, so the report is aged against that one moment rather than against the harness clock.
++  ageReport(ticket.id, 2)
++  vi.mocked(Commands.prototype.lark).mockClear()
++  const scanned = scan()
++  expect(scanned).toEqual({ queued: 1, accounted: 0 })
++  expect(h.runtime.store.receipts.waiting().map((receipt: { kind: string }) => receipt.kind)).toEqual(['notice'])
++  await h.runtime.sendReplies()
++  expect(notices()).toContain('执行失败')
++})
++
++it('states the Owner-workflow departure in the acknowledgement and the result', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  // This ticket has no work item and no dispatched executor session: the acknowledgement says so.
++  const ack = vi.mocked(Commands.prototype.lark).mock.calls.map(call => JSON.stringify(call)).join('\n')
++  expect(ack).toContain('未用 `work-item create` 建立工作项')
++  expect(ack).toContain('未用 `dispatch` 派发 HAPI 执行者')
++  vi.mocked(Commands.prototype.lark).mockClear()
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: '编译失败。' })
++  await h.runtime.sendReplies()
++  expect(notices()).toContain('偏离 Owner 流程')
++  expect(notices()).toContain(ticket.id)
++})
++
++it('links the executor session when the deployment names where Sessions open', async () => {
++  h = await startRuntime()
++  const settings = h.runtime.store.settings()
++  h.runtime.store.saveSettings(SettingsSchema.parse({ ...settings,
++    executor: { ...settings.executor, sourceUrl: 'https://hapi.internal/session/' } }))
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  vi.mocked(Commands.prototype.lark).mockClear()
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: 'Done' })
++  await h.runtime.sendReplies()
++  expect(notices()).toContain(`https://hapi.internal/session/worker-${ticket.id}`)
++})
++
++it('reconciles a result an earlier release relayed but never posted, once', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: 'Done' })
++  await h.runtime.sendReplies()
++  // An earlier release recorded neither the delivery nor a receipt: the scan posts it once, and only once.
++  ageReport(ticket.id, 4)
++  h.runtime.store.atomic(() => {
++    const stored = h!.runtime.store.tickets.get(ticket.id)!
++    delete stored.deliveryNotices
++    h!.runtime.store.tickets.save(stored)
++  })
++  vi.mocked(Commands.prototype.lark).mockClear()
++  scan()
++  await h.runtime.sendReplies()
++  expect(notices()).toContain('交付结果')
++  await h.runtime.sendReplies()
++  vi.mocked(Commands.prototype.lark).mockClear()
++  scan()
++  await h.runtime.sendReplies()
++  expect(notices()).toBe('')
++})
++
++it('posts nothing for a ticket a person stopped', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: 'Done' })
++  await h.runtime.sendReplies()
++  h.runtime.store.atomic(() => {
++    const stored = h!.runtime.store.tickets.get(ticket.id)!
++    delete stored.deliveryNotices
++    stored.ended = { at: new Date().toISOString(), by: 'human', outcome: 'stopped' }
++    h!.runtime.store.tickets.save(stored)
++  })
++  await h.runtime.sendReplies()
++  vi.mocked(Commands.prototype.lark).mockClear()
++  scan()
++  await h.runtime.sendReplies()
++  expect(notices()).toBe('')
++})
++
++it('posts each newer failure once, and never the same report twice', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  vi.mocked(Commands.prototype.lark).mockClear()
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: '磁盘已满。' })
++  await h.runtime.sendReplies()
++  expect(notices().match(/执行失败/g)).toHaveLength(1)
++  vi.mocked(Commands.prototype.lark).mockClear()
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: '依赖安装失败。' })
++  await h.runtime.sendReplies()
++  expect(notices().match(/执行失败/g)).toHaveLength(1)
++  expect(notices()).toContain('依赖安装失败。')
++  await h.runtime.sendReplies()
++  expect(results(ticket.id).filter(item => item.kind === 'failed' && item.acknowledged).at(-1)).toMatchObject({ acknowledged: true })
++})
++
++it('records a message a Channel dropped, so it is never queued again', async () => {
++  h = await startRuntime()
++  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
++  vi.mocked(Commands.prototype.lark).mockClear()
++  // Feishu reports a message someone recalled with code 230011, which means the conversation can never receive it.
++  vi.mocked(Commands.prototype.lark).mockRejectedValueOnce(new CliError('The message was withdrawn', 230011))
++  await h.runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: '测试没有通过。' })
++  await h.runtime.sendReplies()
++  expect(notices()).toContain('执行失败')
++  // A conversation that can never receive the message settles it without a retry, and the ticket records that it is gone.
++  await h.runtime.sendReplies()
++  expect(results(ticket.id)).toEqual([expect.objectContaining({ kind: 'failed', acknowledged: false })])
++  vi.mocked(Commands.prototype.lark).mockClear()
++  scan()
++  await h.runtime.sendReplies()
++  expect(notices()).toBe('')
++})
+diff --git a/tests/panel-settings.spec.tsx b/tests/panel-settings.spec.tsx
+index 0208e06..99244a1 100644
+--- a/tests/panel-settings.spec.tsx
++++ b/tests/panel-settings.spec.tsx
+@@ -53,8 +53,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
+     'worker-model'); await type(effort as HTMLInputElement, 'high')
+   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
+   await click(zh.save)
+-  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
+-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
++  expect(server.settings.executor).toEqual({ maxWorkers: 5, contextHandoffTokens: 0, directory: '/srv/work',
++    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], sourceUrl: '', model: { provider: 'worker-provider',
+       model: 'worker-model', reasoningEffort: 'high' } })
+   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
+     'settings/executor'])
+diff --git a/tests/passes.spec.ts b/tests/passes.spec.ts
+index 9f921d1..c39c50d 100644
+--- a/tests/passes.spec.ts
++++ b/tests/passes.spec.ts
+@@ -8,8 +8,9 @@ function passes(closing = () => false) {
+   const health = new HealthBoard().claim('runtime', { state: 'starting', detail: '' })
+   const engine = { receive: vi.fn(() => 'stored' as const), evaluateDue: vi.fn() }
+   const effects = { kick: vi.fn(), idle: vi.fn(async () => {}) }
+-  const value = new Passes({ engine, effects, health, lifetime: new AbortController().signal, configured: () => true, closing })
+-  return { passes: value, engine, effects, health }
++  const deliver = vi.fn()
++  const value = new Passes({ engine, effects, health, deliver, lifetime: new AbortController().signal, configured: () => true, closing })
++  return { passes: value, engine, effects, health, deliver }
+ }
+ const trigger = { id: 't1', source: 'feishu', threads: [{ source: 'feishu', id: 'oc_1:om_1' }], actor: { source: 'feishu', id: 'ou_a' }, human: true,
+   at: '2026-10-01T00:00:00.000Z', text: 'hi', meta: {} } as Trigger
+diff --git a/tests/policy.spec.ts b/tests/policy.spec.ts
+index 4a25b14..98cc8c3 100644
+--- a/tests/policy.spec.ts
++++ b/tests/policy.spec.ts
+@@ -254,7 +254,7 @@ describe('settings migration', () => {
+       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
+       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
+       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
+-      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
++      executor: { model: null, maxWorkers: 5, contextHandoffTokens: 0, directory: '', prepare: '', blockedCommands: [], sourceUrl: '' },
+     })
+     expect(migrateSettings(migrated)).toEqual(migrated)
+   })
+diff --git a/tests/runtime.spec.ts b/tests/runtime.spec.ts
+index fd737f2..5299b99 100644
+--- a/tests/runtime.spec.ts
++++ b/tests/runtime.spec.ts
+@@ -231,7 +231,10 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
+   expect(runtime.store.threads.get(`feishu:${CHAT}:om_1`)?.subscriptions).toEqual([ticket.id])
+   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBe('sent')
+   const larkCalls = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args)
+-  expect(larkCalls.find(args => args[1] === '+messages-reply')).toEqual(expect.arrayContaining(['--message-id', 'om_1', '--markdown', '收到，修复回归。']))
++  // The acknowledgement states the Owner-workflow departure: this ticket has no work item and no dispatched executor session.
++  expect(larkCalls.find(args => args[1] === '+messages-reply')).toEqual(expect.arrayContaining(['--message-id', 'om_1', '--markdown',
++    expect.stringContaining('收到，修复回归。')]))
++  expect(larkCalls.find(args => args[1] === '+messages-reply')).toEqual(expect.arrayContaining([expect.stringContaining('未用 `work-item create` 建立工作项')]))
+   // The first message holds the request itself: an explicit ticket has no assignment text beyond it, and nothing to read first.
+   const first = relays(sessionId)[0]!
+   expect(first).toEqual({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
+diff --git a/tests/sources.spec.ts b/tests/sources.spec.ts
+index a66f273..4c2170c 100644
+--- a/tests/sources.spec.ts
++++ b/tests/sources.spec.ts
+@@ -40,7 +40,7 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
+   const receive = vi.fn(async (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result })
+   // Record outbound messages in the store without sending them.
+   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
+-    ready: Promise.resolve(), configured: () => true, receive, ...overrides }
++    ready: Promise.resolve(), configured: () => true, receive: trigger => { receive(trigger); return 'stored' }, ...overrides }
+   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
+   const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
+   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
+diff --git a/tests/stage-queue.spec.ts b/tests/stage-queue.spec.ts
+new file mode 100644
+index 0000000..dd13f90
+--- /dev/null
++++ b/tests/stage-queue.spec.ts
+@@ -0,0 +1,62 @@
++/** The stage queue: a rate limit widens the gate and halves a stage's window, and a success restores both slowly. */
++import { expect, it, vi } from 'vitest'
++import { Later } from '../src/app/effects.ts'
++import { StageQueue, limited } from '../src/executor/stage-queue.ts'
++import { HealthBoard } from '../src/infra/health.ts'
++
++const queue = () => {
++  const health = new HealthBoard().claim('worker', { state: 'ready', detail: '' })
++  return { queue: new StageQueue(health), health }
++}
++/** Runs `run` and returns the message of the `Later` it threw, which is how a start reports it must wait. */
++const refusal = (run: () => void): string | undefined => {
++  try { run() } catch (error) { if (error instanceof Later) return error.message; throw error }
++  return undefined
++}
++
++it('starts a ticket in its stage window and refuses a start beyond it', () => {
++  const { queue: q, health } = queue()
++  expect(refusal(() => q.reserve('a', 'research', 0))).toBeUndefined()
++  expect(refusal(() => q.reserve('b', 'research', 3))).toMatch(/research window holds 3/)
++  expect(health.get()?.detail).toContain('research 3/3')
++})
++
++it('widens the gate on a rate limit and halves that stage, then recovers after successes', () => {
++  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
++  const { queue: q } = queue()
++  q.limited('implement')
++  expect(q.window('implement')).toBe(1)
++  expect(q.wait()).toBeGreaterThan(0)
++  expect(refusal(() => q.reserve('a', 'implement', 0))).toMatch(/Rate gate waits/)
++  // The gate opens; one success needs two of them to give the stage half its window back.
++  vi.advanceTimersByTime(30_000)
++  expect(q.wait()).toBe(0)
++  expect(refusal(() => q.reserve('a', 'implement', 0))).toBeUndefined()
++  q.passing('implement')
++  expect(q.window('implement')).toBe(1)
++  q.passing('implement')
++  expect(q.window('implement')).toBe(2)
++  vi.useRealTimers()
++})
++
++it('doubles the gate while limits continue, and leaves other stages their windows', () => {
++  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
++  const { queue: q } = queue()
++  q.limited('think')
++  const first = q.wait()
++  vi.advanceTimersByTime(first)
++  q.limited('think')
++  expect(q.wait()).toBeGreaterThan(first)
++  expect(q.window('think')).toBe(1)
++  // A limit in one stage does not take another stage's window, so a burst in one does not stop the rest.
++  expect(q.window('verify')).toBe(2)
++  vi.useRealTimers()
++})
++
++it('reads the provider errors the queue reacts to, and no others', () => {
++  expect(limited({ status: 429 })).toBe(true)
++  expect(limited(new Error('LlmError: 429 TooManyRequests'))).toBe(true)
++  expect(limited(new Error('rate limit exceeded'))).toBe(true)
++  expect(limited({ status: 500 })).toBe(false)
++  expect(limited(new Error('ENOENT: no such file'))).toBe(false)
++})

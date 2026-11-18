@@ -2,24 +2,59 @@
 # Make tracked code in the production trees read-only so executors cannot edit
 # production in place (they must use a worktree + PR). The integration lead
 # unlocks only around a deploy:  cocodb-prod-lock unlock; git pull; cocodb-prod-lock lock
+# A deploy that forgets the closing lock is caught two ways: `sync` runs the lock
+# again after the pull, and `status` fails (exit 1) while anything tracked is
+# writable, so an inspection cannot pass on a production tree left open.
 # Runtime state (state/, assets/, sa-prod/) is never touched.
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 SA="$ROOT/upstream/dsh-superagent-prototype"
 mode="${1:-status}"
+# The SA tree is a checkout of the prototype; a `.git` that is a file counts too (git worktree).
+tracked_sa() { [ -e "$SA/.git" ] && git -C "$SA" ls-files -z -- src tests | sed -z "s#^#$SA/#"; return 0; }
 files() {
     git -C "$ROOT" ls-files -z | sed -z "s#^#$ROOT/#"
-    [ -d "$SA/.git" ] || [ -f "$SA/.git" ] && git -C "$SA" ls-files -z -- src tests | sed -z "s#^#$SA/#"
+    tracked_sa
 }
+# The last `[ -d ]` of a loop makes the group fail under pipefail, so each half ends with `return 0`.
 dirs() {
     for d in bridge bin tests patches sync deploy; do [ -d "$ROOT/$d" ] && find "$ROOT/$d" -type d -not -name __pycache__; done
     for d in src tests; do [ -d "$SA/$d" ] && find "$SA/$d" -type d; done
+    return 0
+}
+# Prints each tracked path that is writable: a file, or a directory holding the code, left open.
+# The test runs here rather than inside `sh -c` under xargs, whose own exit status turns a child's 1 into 123.
+writable() {
+    local path
+    while IFS= read -r -d '' path; do [ -w "$path" ] && printf '%s\n' "$path"; done < <(files | sort -zu)
+    while IFS= read -r path; do [ -n "$path" ] && [ -w "$path" ] && printf '%s\n' "$path"; done < <(dirs)
+    return 0
+}
+lock() {
+    files | xargs -0 -r chmod a-w
+    dirs | xargs -r chmod a-w
 }
 case "$mode" in
-    lock) files | xargs -0 -r chmod a-w; dirs | xargs -r chmod a-w; echo "production code locked (read-only files and code directories)" ;;
+    lock) lock; echo "production code locked (read-only files and code directories)" ;;
     unlock) dirs | xargs -r chmod u+w; files | xargs -0 -r chmod u+w; echo "production code unlocked for deploy" ;;
+    sync)
+        # Pull and lock in one step, so a deploy cannot finish with the tree still writable.
+        shift
+        dirs | xargs -r chmod u+w; files | xargs -0 -r chmod u+w
+        git -C "$ROOT" pull --ff-only "$@"
+        git -C "$SA" pull --ff-only "$@" 2>/dev/null || true
+        lock
+        left=$(writable | wc -l)
+        [ "$left" -eq 0 ] || { echo "production code is still writable after the sync: $left path(s)" >&2; exit 1; }
+        echo "production code synced and locked (read-only files and code directories)" ;;
     status)
-        writable=$(files | xargs -0 -r -I{} sh -c 'test -w "{}" && echo "{}"' | wc -l)
-        echo "writable tracked files: $writable" ;;
-    *) echo "usage: cocodb-prod-lock lock|unlock|status" >&2; exit 2 ;;
+        open=$(writable)
+        count=$(printf '%s' "$open" | grep -c . || true)
+        echo "writable tracked files: $count"
+        if [ "$count" -ne 0 ]; then
+            printf '%s\n' "$open" | head -20 >&2
+            echo "FAILED: production code is writable; run cocodb-prod-lock lock (files under src/ must be read-only)" >&2
+            exit 1
+        fi ;;
+    *) echo "usage: cocodb-prod-lock lock|unlock|sync [git-pull-args]|status" >&2; exit 2 ;;
 esac
