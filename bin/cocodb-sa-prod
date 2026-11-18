@@ -74,7 +74,8 @@ def prepare():
         {"id": "dsh-superagent", "config": {"stateDir": str(state)}},
         {"id": "agent-default-model", "config": {"provider": PROVIDER, "model": MODEL}},
         {"id": "session-title-llm", "disabled": True},
-        {"id": "llm-retry", "disabled": True},
+        # llm-retry stays enabled: provider 429/5xx are retried with exponential
+        # backoff (policy is the provider's retryPolicy in dsh-home/cordis.patch.yml).
     ]
     patch_file = PROD / "sa.patch.json"
     patch_file.write_text(json.dumps(patch, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -86,7 +87,7 @@ def prepare():
             "pollSeconds": 60, "failuresBeforeError": 3,
             "observeIssues": True, "observePulls": False, "observeComments": True, "observeCi": False}}},
         "eval": {"mode": "auto", "timeoutSeconds": 120, "model": model},
-        "executor": {"model": model, "maxWorkers": int(os.environ.get("COCODB_SA_MAX_WORKERS", "6")), "directory": "", "prepare": "",
+        "executor": {"model": model, "maxWorkers": int(os.environ.get("COCODB_SA_MAX_WORKERS", "2")), "directory": "", "prepare": "",
                      "blockedCommands": ["gh-cocodb-classic"]},
         "policy": {"rules": [{"id": "cocodb", "name": "人类授权任务", "enabled": True,
                               "instruction": RULES}], "sources": {"github": {
