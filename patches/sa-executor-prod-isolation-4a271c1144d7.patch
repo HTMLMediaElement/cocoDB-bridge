@@ -1,12 +1,12 @@
 diff --git a/docs/007-architecture.md b/docs/007-architecture.md
-index 184ea54..77160ec 100644
+index 184ea54..e029200 100644
 --- a/docs/007-architecture.md
 +++ b/docs/007-architecture.md
 @@ -403,6 +403,7 @@ Some generic modules still refer directly to GitHub or Feishu:
  
  | Test | Covers |
  | --- | --- |
-+| `tests/prod-isolation.spec.ts` | A worker's write isolation (its workspace roots and nothing else), the Executor settings it reads, and a report that names another Ticket |
++| `tests/prod-isolation.spec.ts` | A worker's write isolation (its session preset and the roots it reads), and settings another version wrote, which are dropped rather than refusing startup |
  | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
  | `tests/stage.spec.ts` | The Ticket stages, row by row |
  | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
@@ -73,7 +73,7 @@ index 155ca6f..b68f4bf 100644
    for (const { kind, environment, config } of sources.environments(settings)) {
      const values = environment.values({ deployment, config, ...trigger ? { trigger } : {} })
 diff --git a/src/app/migration.ts b/src/app/migration.ts
-index 567c628..8ff9af3 100644
+index 567c628..b69aeb0 100644
 --- a/src/app/migration.ts
 +++ b/src/app/migration.ts
 @@ -8,7 +8,7 @@ import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, ty
@@ -109,7 +109,7 @@ index 567c628..8ff9af3 100644
  /** Settings save origin names recorded by versions before schema 11, mapped to current `SettingsOrigin` values. */
  const ORIGINS: Readonly<Record<string, SettingsOrigin>> = { web: 'panel', 'orchestrator-tool': 'tool', 'policy-sync': 'sync', 'member-sync': 'sync' }
  /** Source kinds removed from dsh-superagent; the unified `github` Source now ingests Issues via notifications. */
-@@ -184,17 +201,22 @@ const REMOVED_SOURCES: readonly string[] = ['github-issue']
+@@ -184,17 +201,26 @@ const REMOVED_SOURCES: readonly string[] = ['github-issue']
   * Upgrade current and historical settings records to the schema 11 structure: strip removed source kinds from active
   * settings while keeping them in historical revisions and mapping historical origin names.
   */
@@ -118,8 +118,12 @@ index 567c628..8ff9af3 100644
    const stored = store.get<unknown>('settings')
    if (stored !== undefined) {
 -    const settings = SettingsSchema.parse(migrateSettings(stored))
-+    const settings = SettingsSchema.parse(withoutUnknownFields(migrateSettings(stored)))
++    const found: string[] = []
++    const settings = SettingsSchema.parse(withoutUnknownFields(migrateSettings(stored), found))
      store.set('settings', { ...settings, sources: Object.fromEntries(Object.entries(settings.sources).filter(([id]) => !REMOVED_SOURCES.includes(id))) })
++    // Keep what another version wrote beside the current record: it is the only place those values still exist, and
++    // `unknownSettings` reports them so an operator sees the drop instead of a setting quietly disappearing.
++    if (found.length) store.set(KV.settings.unknown, { settings: stored, fields: found })
    }
    // Preserve unparseable historical revisions as-is so a corrupt history entry does not block startup.
    for (const name of store.keys('settings-version:')) {
@@ -180,7 +184,7 @@ index a8cfe52..6fce9cc 100644
        this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
        return
 diff --git a/src/app/store.ts b/src/app/store.ts
-index 6dcb8b0..8780b06 100644
+index 6dcb8b0..9da41b8 100644
 --- a/src/app/store.ts
 +++ b/src/app/store.ts
 @@ -6,7 +6,7 @@ import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, t
@@ -192,7 +196,16 @@ index 6dcb8b0..8780b06 100644
  import { Versions } from './versions.ts'
  import { storeReads } from './store-read.ts'
  
-@@ -182,8 +182,15 @@ export class Store implements Repositories {
+@@ -22,6 +22,8 @@ export type Dropped = Receipt & { dropped: { at: string; reason: DropReason } }
+ export interface SettingsVersion {
+   revision: number; savedAt: string; source: SettingsOrigin | 'internal'; block?: SettingsSave
+   policyVersion: string; policyChanged: boolean; notified: string[]; settings: Settings
++  /** Another version's record, kept verbatim when this build had to drop fields it does not use. */
++  unknown?: { settings?: unknown; fields?: string[] }
+ }
+ /**
+  * Generated columns and partial indexes defining active working sets so passes scan only active rows.
+@@ -182,8 +184,20 @@ export class Store implements Repositories {
  
    /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
    private readonly settingsVersions = new Versions<SettingsVersion>(this, KV.settings.revision, KV.settings.version)
@@ -201,10 +214,15 @@ index 6dcb8b0..8780b06 100644
    settings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
 +  /** Fields the current settings carry that this build does not use, and the revision whose save wrote them. */
 +  unknownSettings(): { fields: string[]; from?: number } {
-+    const current = this.settingsVersions.current()
-+    const found = unknownFields(current?.settings ?? {})
-+    const earlier = this.settingsVersions.list(2)[1]?.revision
-+    return { fields: found, ...current && earlier ? { from: earlier } : {} }
++    // The current record has already been stripped to what this build parses, so the fields another version wrote are
++    // only still visible in the revision kept beside it; reading the stripped snapshot reported nothing every time.
++    // The current record was stripped when the database opened; what it carried is kept below for this report.
++    const kept = this.get(KV.settings.unknown)
++    const fields = kept?.fields?.length ? kept.fields : unknownFields(kept?.settings ?? {})
++    // The record was written before this build first saved, so no revision of ours wrote it; report the current one,
++    // which is the revision the operator's settings page will show, and say so with the fields themselves.
++    const wrote = this.settingsVersions.current()?.revision
++    return { fields, ...fields.length && wrote !== undefined ? { from: wrote } : {} }
 +  }
    /** Revision of one settings block; each configuration page saves against its own block for optimistic concurrency. */
    blockRevision(block: SettingsSave): number { return this.get(KV.settings.block(block)) ?? 0 }
@@ -257,7 +275,7 @@ index c2198ad..22596fe 100644
     * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
     * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
 diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
-index a582198..0a84633 100644
+index a582198..fea0b05 100644
 --- a/src/executor/dsh.ts
 +++ b/src/executor/dsh.ts
 @@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -303,7 +321,7 @@ index a582198..0a84633 100644
  /** Maximum runtime for a workspace prepare command. */
  const PREPARE_TIMEOUT_MS = 10 * 60_000
  /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
-@@ -293,8 +311,11 @@ export class DshExecutor implements Executor {
+@@ -293,6 +311,8 @@ export class DshExecutor implements Executor {
     */
    private async prepareDirectory(ticket: Ticket): Promise<void> {
      const directory = ticket.execution?.directory ?? ''
@@ -311,11 +329,8 @@ index a582198..0a84633 100644
 +    if (block) throw new PrepareFailed(block)
      await mkdir(dirname(directory), { recursive: true })
      const command = this.host.store.settings().executor.prepare.trim()
-+    // A launch needs no deployment to know this: the worker may write its own workspace and nothing else.
      const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
-     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
-     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-@@ -359,7 +380,8 @@ export class DshExecutor implements Executor {
+@@ -359,7 +379,8 @@ export class DshExecutor implements Executor {
          try {
            // Recreate the worker session if it was externally deleted.
            if (!this.host.context.agents.get(sessionId as SessionId)) {
@@ -325,16 +340,34 @@ index a582198..0a84633 100644
            }
            if (input) await this.deliverInput(ticket, assignment, input)
          } catch (error) {
-@@ -488,6 +510,9 @@ export class DshExecutor implements Executor {
+@@ -488,6 +509,12 @@ export class DshExecutor implements Executor {
      if (!current()) return
      const sessionId = workerSessionId(ticket.id)
      const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
 +    // The worker's tools run in this process, so the fence belongs to its session: `danger-full-access` here would leave
-+    // the production trees writable whatever the read-only lock says.
-+    this.host.context.permissionPresets.set(agent.session, workspacePreset(this.host.store.settings().executor.workspaceRoots))
++    // the production trees writable whatever the read-only lock says. An unconfigured deployment gets no fence, which
++    // the log says on every such launch instead of leaving it to be discovered.
++    const roots = this.host.store.settings().executor.workspaceRoots
++    if (!roots.length) this.host.context.logger.warn(noWorkspaceWarning())
++    this.host.context.permissionPresets.set(agent.session, workspacePreset(roots))
      if (!current()) return
      // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
      await this.stopped(ticket.id)
+diff --git a/src/kv.ts b/src/kv.ts
+index e7ed695..67e95fc 100644
+--- a/src/kv.ts
++++ b/src/kv.ts
+@@ -24,7 +24,9 @@ export const KV = {
+   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */
+   settings: { revision: record<number>('settings-revision'),
+     block: family<number, [block: SettingsSave]>('settings-block-revision:'),
+-    version: family<SettingsVersion, [revision: number]>('settings-version:') },
++    version: family<SettingsVersion, [revision: number]>('settings-version:'),
++    /** The record another version wrote, kept after its unknown fields were dropped so an operator can be told what went. */
++    unknown: record<{ settings: unknown; fields: string[] }>('settings-unknown') },
+   /** Prompts: current revision and saved prompt versions. */
+   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
+     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
 diff --git a/src/policy.ts b/src/policy.ts
 index b6a66cf..730fa15 100644
 --- a/src/policy.ts
@@ -364,6 +397,42 @@ index b6a66cf..730fa15 100644
  export type Settings = z.infer<typeof SettingsSchema>
  export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
  export type SettingsSave = SettingsBlock | 'pause'
+diff --git a/tests/core-engine.spec.ts b/tests/core-engine.spec.ts
+index b6cb7b0..fd98622 100644
+--- a/tests/core-engine.spec.ts
++++ b/tests/core-engine.spec.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it, vi } from 'vitest'
+-import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
++import { Engine, MemoryRepositories, UserError, followupOwners, latestReport, key, runningAssignment, ticketOutcome, ticketStage,
+   waitsForPerson } from '../src/core/index.ts'
+ import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
+ 
+@@ -216,6 +216,24 @@ describe('subscription fan-out', () => {
+     h.engine.assignmentStarted(ticket.id, ticket.assignments[0]!.id); h.settle()
+     expect(h.delivered).toEqual([[ticket.id, ticket.undelivered[0]!]])
+   })
++  it('refuses a report a worker makes against another ticket, and keeps it out of that ticket\'s record', () => {
++    const h = harness()
++    const mine = accepted(h)
++    const other = accepted(h, '2', 't2')
++    h.engine.report(other.ticketId!, { state: 'ready', summary: 'not mine' }, mine.ticketId)
++    // The report never lands in the ticket it named, and the refusal says which ticket made it: the one that
++    // reported keeps its own last word instead of showing another ticket's result.
++    const named = latestReport(h.repo.tickets.get(other.ticketId!)!)
++    expect(named?.summary).not.toBe('not mine')
++    expect(named).toMatchObject({ state: 'failed', summary: expect.stringContaining('Report refused') })
++    expect(latestReport(h.repo.tickets.get(mine.ticketId!)!)).toBeUndefined()
++  })
++  it('takes a worker\'s report for its own ticket unchanged', () => {
++    const h = harness()
++    const mine = accepted(h)
++    h.engine.report(mine.ticketId!, { state: 'ready', summary: 'done' }, mine.ticketId)
++    expect(latestReport(h.repo.tickets.get(mine.ticketId!)!)).toMatchObject({ state: 'ready', summary: 'done' })
++  })
+   it('does not hand a bot\'s message to an ended ticket, and still assesses it', async () => {
+     const h = harness()
+     const decision = accepted(h)
 diff --git a/tests/fixtures/host.ts b/tests/fixtures/host.ts
 index 70ace2e..36390a5 100644
 --- a/tests/fixtures/host.ts
@@ -428,10 +497,10 @@ index 4a25b14..0543f86 100644
    })
 diff --git a/tests/prod-isolation.spec.ts b/tests/prod-isolation.spec.ts
 new file mode 100644
-index 0000000..011659e
+index 0000000..731a2a2
 --- /dev/null
 +++ b/tests/prod-isolation.spec.ts
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,97 @@
 +import { execFileSync } from 'node:child_process'
 +import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 +import { tmpdir } from 'node:os'
@@ -492,6 +561,27 @@ index 0000000..011659e
 +    expect(attempt('--permission --allow-fs-read=* ' + `--allow-fs-write=${join(dir, 'elsewhere')}`)).toContain('ERR_ACCESS_DENIED')
 +    // Without the fence the same write succeeds, so the denial is the permission model and not the file mode.
 +    expect(attempt('')).toBe('written')
++  })
++
++  it('drops a field another version wrote instead of refusing to start, and reports what it dropped', () => {
++    // The 11-18 failure: unreviewed code wrote `executor.sourceUrl`; the reviewed build then would not start.
++    const written = { ...SettingsSchema.parse({}), executor: { ...SettingsSchema.parse({}).executor, sourceUrl: 'https://example.test' } }
++    expect(() => SettingsSchema.parse(written)).toThrow()
++    const store = new Store(join(dir, 's.sqlite'))
++    try {
++      // The other version's build wrote the record and its history entry; opening the database with this build migrates.
++      // Startup order: the record another version wrote is migrated first, then this build saves its own.
++      store.set('settings', written)
++      migrateSettingsRecords(store)
++      expect(() => store.settings()).not.toThrow()
++      // It starts, the value is not lost, and the operator is told the field was ignored.
++      expect(store.settings().executor.workspaceRoots).toEqual([])
++      const reported = store.unknownSettings()
++      expect(reported.fields).toContain('executor.sourceUrl')
++      // The value itself is still on record, so a later build that understands the field can recover it.
++      expect((store.get('settings-unknown') as { settings: { executor: { sourceUrl?: string } } }).settings.executor.sourceUrl)
++        .toBe('https://example.test')
++    } finally { store.close() }
 +  })
 +
 +  it('reads the roots from the Executor settings', () => {

@@ -325,8 +325,9 @@ bin/cocodb-prod-guard watch --report              # 每小时巡检一次
 
 **状态兼容**：面板设置按版本严格校验，新版本写入的字段在旧版本读到会被丢弃而不是
 拒绝启动；丢弃的字段记入 `settings:unknown` 通知（显示字段名与来源版本），原值留在
-该版本的历史记录里，不静默丢失。目前覆盖 `settings` 与 `executor` 两层——本次事故的
-`executor.sourceUrl` 正在其中；其它层级的新字段尚未纳入，需要时按同一张表登记。这正是 11-18 那次事故的直接原因——未审阅代码写入
+`settings-unknown` 记录里（含原值与字段名），后续版本可据此恢复。目前覆盖 `settings` 与
+`executor` 两层——本次事故的 `executor.sourceUrl` 正在其中；其它层级的新字段尚未纳入，
+需要时按同一张表登记。这正是 11-18 那次事故的直接原因——未审阅代码写入
 `executor.sourceUrl`，重启回已审阅代码后启动失败。
 
 安装（宿主人工执行，本交付不代跑）：
@@ -345,7 +346,7 @@ systemctl --user enable --now prod-integrity-sweep.timer
 窗口结束去掉该变量并 `bin/cocodb-prod-guard reap` 复核；平时该变量不得存在。
 
 SA 侧改动以补丁交付：`patches/sa-executor-prod-isolation-4a271c1144d7.patch`
-（`git apply` 到 `upstream/dsh-superagent-prototype`，17 文件，+209/-21）。
+（`git apply` 到 `upstream/dsh-superagent-prototype`，19 文件，+265/-23）。
 
 部署顺序：`bin/cocodb-prod-lock unlock` → 拉取 bridge → 应用 SA 补丁并
 `pnpm build`（自动写 `lib/version.js`）→ `bin/cocodb-prod-lock lock` →
