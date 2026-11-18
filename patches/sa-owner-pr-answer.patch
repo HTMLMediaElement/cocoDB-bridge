@@ -1,0 +1,239 @@
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -404,6 +404,7 @@
+ | Test | Covers |
+ | --- | --- |
+ | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
++| `tests/owner-pull-request.spec.ts` | The pull requests a worker delivered: a ticket records the ones it opened, once, and not those it only followed |
+ | `tests/stage.spec.ts` | The Ticket stages, row by row |
+ | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
+ | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
+diff --git a/src/app/context.ts b/src/app/context.ts
+--- a/src/app/context.ts
++++ b/src/app/context.ts
+@@ -22,6 +22,8 @@
+ 
+ const handoff = { shared: promptFile('handoff'), orchestrator: promptFile('handoff-orchestrator'), worker: promptFile('handoff-worker') }
+ export const handoffPolicy = (role: 'orchestrator' | 'worker'): string => `${handoff.shared}\n${handoff[role]}`
++/** The Owner's pull-request section, appended to the main Session only when an open ticket follows a worker's pull request. */
++export const ownerPullRequestPolicy = (): string => promptFile('handoff-owner-pr')
+ 
+ export const autoMergeThreshold = (lines: number): string => `it changes fewer than ${lines} lines (additions plus deletions);`
+ 
+diff --git a/src/app/prompts.ts b/src/app/prompts.ts
+--- a/src/app/prompts.ts
++++ b/src/app/prompts.ts
+@@ -2,7 +2,7 @@
+ import { z } from 'zod'
+ import { UserError, key } from '../core/index.ts'
+ import { policyVersion, type Settings, type SettingsOrigin } from '../policy.ts'
+-import { masterPrompt, workerPrompt, sharedPrompt, guides, mainAdmissionPolicy, handoffPolicy, teamDefaults, sourceSkills, cliNotes } from './context.ts'
++import { masterPrompt, workerPrompt, sharedPrompt, guides, mainAdmissionPolicy, handoffPolicy, teamDefaults, sourceSkills, cliNotes, ownerPullRequestPolicy } from './context.ts'
+ import { environmentLines, type Variable } from './execution-environment.ts'
+ import { promptsNotice } from './notices.ts'
+ import type { Sessions } from './sessions.ts'
+@@ -23,7 +23,7 @@
+ /** The built-in parts a team may override, by key: both roles' parts, the Source skills, and the generated parts' templates. */
+ const PART_KEYS = ['runtime/shared', 'runtime/orchestrator', 'runtime/worker', 'runtime/subscriptions', 'runtime/replies',
+   'runtime/dispatch', 'runtime/work', 'runtime/admission', 'runtime/handoff/orchestrator', 'runtime/handoff/worker', 'runtime/environment',
+-  'runtime/policy', 'runtime/policy/none', 'skill/feishu', 'skill/github'] as const
++  'runtime/policy', 'runtime/policy/none', 'runtime/handoff/owner-pr', 'skill/feishu', 'skill/github'] as const
+ export type PartKey = typeof PART_KEYS[number]
+ /** A team's text for a built-in part, and `base`, the key of the built-in text it was edited from. */
+ const OverrideSchema = z.object({ text: z.string(),
+@@ -58,6 +58,7 @@
+   'runtime/subscriptions': { roles: BOTH, text: `## subscriptions\n${guides.subscriptions}` },
+   'runtime/replies': { roles: BOTH, text: `## replies\n${guides.replies}` },
+   'runtime/dispatch': { roles: MAIN, text: `## dispatch\n${guides.dispatch}` }, 'runtime/work': { roles: WORKER, text: `## work\n${guides.work}` },
++  'runtime/handoff/owner-pr': { roles: MAIN, text: `## dispatch\n${ownerPullRequestPolicy()}` },
+   'runtime/admission': { roles: MAIN, text: mainAdmissionPolicy },
+   'runtime/handoff/orchestrator': { roles: MAIN, text: handoffPolicy('orchestrator') },
+   'runtime/handoff/worker': { roles: WORKER, text: handoffPolicy('worker') },
+diff --git a/src/app/sessions.ts b/src/app/sessions.ts
+--- a/src/app/sessions.ts
++++ b/src/app/sessions.ts
+@@ -13,6 +13,7 @@
+ import type { Effects } from './effects.ts'
+ import type { Variable } from './execution-environment.ts'
+ import { RetryHealth } from './retry-health.ts'
++import { ownerPullRequestPolicy } from './context.ts'
+ import { initializeRoleModel } from './role-models.ts'
+ import { bundledSkills } from './skill-files.ts'
+ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+@@ -245,7 +246,9 @@
+       const version = this.promptFor(agent, context.signal !== undefined)
+       const current = ticket && host.store.tickets.get(ticket.id)
+       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
++      // A worker's pull request is the worker's delivery: the main Session answers it as its Owner, not as its author.
++      const owned = master && host.store.tickets.open().some(ticket => (ticket.opened ?? []).length)
++      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${owned ? `${ownerPullRequestPolicy()}\n` : ''}${current ? mandateInstructions(current.mandate) : ''}`
+     }, ...(master ? { complete: true } : {}) }))
+     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
+     const skillScope = agent.ctx.inject(['skills'], scope => {
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -457,6 +457,7 @@
+   'promptPart.runtime/policy': ['策略与启用的规则', 'Policy and enabled rules'],
+   'promptPart.runtime/handoff/orchestrator': ['工单交付与人工确认（主 Session）', 'Ticket handoff and human confirmation (main Session)'],
+   'promptPart.runtime/handoff/worker': ['工单交付与人工确认（执行器）', 'Ticket handoff and human confirmation (Executor)'],
++  'promptPart.runtime/handoff/owner-pr': ['交付的 PR 由 Owner 负责（主 Session）', 'The Owner answers the worker\'s pull request (main Session)'],
+   'promptPart.runtime/policy/none': ['策略（没有启用的规则时）', 'Policy (when no rule is enabled)'],
+   'promptPart.skill/feishu': ['飞书技能', 'Feishu skill'],
+   'promptPart.skill/github': ['GitHub 技能', 'GitHub skill'],
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -52,7 +52,12 @@
+    * @throws UserError when the ticket is unknown or has ended.
+    */
+   bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
+-    return this.repo.atomic(() => this.tickets.bind(ticketId, thread, own))
++    return this.repo.atomic(() => {
++      const ticket = this.tickets.bind(ticketId, thread, own)
++      // A pull request the ticket opened is that worker's delivery, which the main Session answers as its Owner.
++      if (own) this.tickets.opened(ticketId, thread)
++      return ticket
++    })
+   }
+   /**
+    * A Source's fact that a Thread closed, such as its pull request's merge, at the time it happened. An open ticket that
+diff --git a/src/core/model.ts b/src/core/model.ts
+--- a/src/core/model.ts
++++ b/src/core/model.ts
+@@ -295,6 +295,11 @@
+    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
+    */
+   follows?: Follow[]
++  /**
++   * Pull-request numbers this ticket's worker delivered that the ticket opened, which the main Session answers as their
++   * Owner; a source-specific list, empty on Sources without pull requests.
++   */
++  opened?: number[]
+   /** People's questions the worker answered, whose answers the main Session may send. */
+   answers?: string[]
+   createdAt: string
+diff --git a/src/core/tickets.ts b/src/core/tickets.ts
+--- a/src/core/tickets.ts
++++ b/src/core/tickets.ts
+@@ -71,6 +71,21 @@
+     return ticket
+   }
+   /**
++   * Record that `thread` is a pull request this ticket's worker delivered, so the main Session answers it as its Owner.
++   * Only the Source names such Threads; others are ignored, and recording one twice changes nothing.
++   */
++  opened(ticketId: string, thread: ThreadRef): Ticket {
++    const ticket = this.require(ticketId)
++    const match = /^[^:#]+:([1-9]\d*)$/.exec(threadKey(thread))
++    if (!match) return ticket
++    const number = Number(match[1])
++    if (ticket.opened?.includes(number)) return ticket
++    ticket.opened = [...ticket.opened ?? [], number]
++    ticket.updatedAt = this.now()
++    this.repo.tickets.save(ticket)
++    return ticket
++  }
++  /**
+    * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`), unless its
+    * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
+    */
+diff --git a/tests/runtime.spec.ts b/tests/runtime.spec.ts
+--- a/tests/runtime.spec.ts
++++ b/tests/runtime.spec.ts
+@@ -583,6 +583,17 @@
+   await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: threadKey(other.trigger.threads[0]!), reason: 'no' })).rejects.toThrow('does not follow that thread')
+ })
+ 
++it('adds the Owner pull-request section to the main Session once a ticket opened a pull request the worker delivered', async () => {
++  const { ticket } = await acceptedTicket()
++  const prompt = () => (sections.get(runtime.masterId)!.text as (context: object) => string)({})
++  expect(prompt()).not.toContain('Pick the cross-family reviewer yourself')
++  runtime.engine.bindThread(ticket.id, { source: 'github', id: '7' }, true)
++  expect(prompt()).toContain('Pick the cross-family reviewer yourself')
++  // A pull request the ticket only follows is not its own delivery.
++  runtime.engine.bindThread(ticket.id, { source: 'github', id: '8' }, false)
++  expect(runtime.store.tickets.get(ticket.id)!.opened).toEqual([7])
++})
++
+ it('reports a Source that was switched on as starting until its next pass reports its health', async () => {
+   const save = (enabled: boolean) => runtime.settings.save('source:github', { enabled, config: runtime.store.settings().sources.github!.config }, runtime.store.blockRevision('source:github'), 'panel')
+   const github = async () => ((await api('GET', 'sources')).body as { id: string; health: unknown[] }[]).find(source => source.id === 'github')!.health
+diff --git a/tests/owner-pull-request.spec.ts b/tests/owner-pull-request.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/owner-pull-request.spec.ts
+@@ -0,0 +1,56 @@
++import { describe, expect, it, vi } from 'vitest'
++import { Engine, MemoryRepositories } from '../src/core/index.ts'
++import type { Candidate, EngineOptions, Executor, OutboundMessage, Policy, Trigger } from '../src/core/index.ts'
++
++const member = { source: 'chat', id: 'alice' }
++function trigger(id: string): Trigger {
++  return { id, source: 'chat', threads: [{ source: 'chat', id: 't1' }], actor: member, human: true,
++    at: `2026-09-23T00:00:${id.padStart(2, '0')}Z`, text: `message ${id}`,
++    channel: { source: 'chat', thread: 't1', address: { message: id } }, meta: {} }
++}
++/** A ticket accepted from one person's message, so a pull request can be bound to it. */
++function harness() {
++  const repo = new MemoryRepositories()
++  const outbox: OutboundMessage[] = []
++  const requests: Candidate[] = []
++  const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
++  const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60_000,
++    gate: t => !t.human ? { admissible: false, reason: 'not human' } : t.actor.id === 'alice'
++      ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } }
++      : { admissible: false, reason: 'not a member' },
++    revalidate: () => true, admitsInferred: rules => rules.length > 0 }
++  const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy: () => policy,
++    assessor: { request: candidate => { requests.push(candidate) }, release: vi.fn() }, executor,
++    outbox: { send: message => { outbox.push(message) }, status: id => outbox.some(item => item.id === id) ? 'pending' : undefined,
++      withdraw: vi.fn() }, now: () => '2026-09-23T00:01:00.000Z' } satisfies EngineOptions)
++  engine.receive(trigger('1'))
++  engine.evaluateDue()
++  const decision = engine.decide(requests.at(-1)!.triggers[0]!.id, { ...{ kind: 'accept' as const, title: 'Fix', scope: 'small', reason: 'requested' }, evalId: requests.at(-1)!.evalId })
++  const ticket = () => repo.tickets.get(decision.ticketId!)!
++  return { repo, engine, decision, ticket }
++}
++describe('a worker\'s pull request', () => {
++  it('is recorded on the ticket that opened it', () => {
++    const h = harness()
++    expect(h.ticket().opened).toBeUndefined()
++    h.engine.bindThread(h.decision.ticketId!, { source: 'gh', id: '9' }, true)
++    expect(h.ticket().opened).toEqual([9])
++  })
++  it('is recorded once and never for a pull request the ticket only follows', () => {
++    const h = harness()
++    h.engine.bindThread(h.decision.ticketId!, { source: 'gh', id: '9' }, true)
++    h.engine.bindThread(h.decision.ticketId!, { source: 'gh', id: '9' }, true)
++    h.engine.bindThread(h.decision.ticketId!, { source: 'gh', id: '10' }, false)
++    expect(h.ticket().opened).toEqual([9])
++    // A human's pull request the ticket adopted is its own too, but another thread such as an Issue is not a pull request.
++    h.engine.bindThread(h.decision.ticketId!, { source: 'github', id: '42' }, true)
++    expect(h.ticket().opened).toEqual([9, 42])
++  })
++  it('keeps the record when the source binds the same pull request again', () => {
++    const h = harness()
++    h.engine.bindThread(h.decision.ticketId!, { source: 'gh', id: '9' }, true)
++    h.engine.bindThread(h.decision.ticketId!, { source: 'gh', id: '9' }, false)
++    expect(h.ticket().opened).toEqual([9])
++    expect(h.ticket().follows).toEqual([{ thread: 'gh:9', own: true }])
++  })
++})
+diff --git a/prompts/handoff-owner-pr.md b/prompts/handoff-owner-pr.md
+new file mode 100644
+--- /dev/null
++++ b/prompts/handoff-owner-pr.md
+@@ -0,0 +1,10 @@
++A code worker's pull request is that worker's delivery to you: its result carries the PR URL or number.
++Here you are the Owner of a pull request, not the implementer.
++Read the worker's report first, so you know who authored it and what it claims; the PR thread arrives on the ticket as it is commented, reviewed or changed by CI.
++Identify the author family from the commits: the transport account is not the author, and the family comes from the commit trailers or the worker the assignment named.
++Pick the cross-family reviewer yourself under the matched rules; a reviewer of the author's family is never acceptable.
++When the family cannot be read from the commits, ask the person for the worker that delivered it instead of guessing.
++Start the review through the bridge review flow, publish the reviewer's verdict, and merge only a passing review of the commit it covers, as the matched rules say.
++Do not review the pull request yourself, implement its fixes, or speak as its author.
++A blocking verdict goes back to the author through the ticket, with the reviewer's findings; you do not rewrite the change.
++Report the reviewer, the round and the verdict for a person when the rules ask for it.

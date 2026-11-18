@@ -337,3 +337,26 @@ bin/cocodb-bridge-sa review status --repo OWNER/NAME
 - 会话内派发使用 `~/.hapi/settings.json` 的 `machineId`；`review prepare` 若被显式传入
   主机名之类的非 machineId 值，`/api/machines/<id>/spawn` 会返回 404，计划停在
   `dispatch_failed`，下一次 `review prepare` 会重新开始。
+
+### SA 侧：执行者的 PR 交给 Owner（`patches/sa-owner-pr-answer.patch`）
+
+上游 dsh-superagent 的主会话（做事的就是 Owner 这个身份）默认只当“路由 + 派发 + 转发”，
+没有一处在拿到执行者的 PR 交付时告诉它“这份 PR 由你响应”。本补丁把这件事写进提示词，
+而不是靠每次临时说明：
+
+- `Ticket` 新增 `opened: number[]`：票据 opened 了哪些 PR（`bindThread(..., own=true)` 时由
+  `Tickets.opened` 记录，去重、非 PR 线程忽略）。
+- `prompts/handoff-owner-pr.md`（新）是主会话的“Owner 处理 PR”段：把 PR 当作执行者的交付，
+  先读执行者的报告确认作者族，自己选跨族审阅者（作者族判不出就问人，不猜），经 bridge
+  review 流程派发、发布结论、只合并通过审阅的提交；不自己审、不替作者改代码。
+- 该段只在“确有执行者交付的 PR”时追加到主会话提示词，不占常驻字数；同时作为可覆盖的
+  built-in part `runtime/handoff/owner-pr` 出现在面板里。
+- 新增 `tests/owner-pull-request.spec.ts`（3 例）与 `tests/runtime.spec.ts` 一条用例。
+
+验证（在干净的上游快照上应用补丁）：
+
+```sh
+patch -p1 < patches/sa-owner-pr-answer.patch
+tsc --noEmit        # 通过
+vitest run          # 1248 通过；3 项既有失败（Feishu 事件消费、部署环境两条）在未打补丁的基线上同样失败
+```
