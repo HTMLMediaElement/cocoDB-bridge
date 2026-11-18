@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+
 from bridge import journal, message, poll, review
 
 
@@ -107,6 +108,22 @@ class ReviewReminderTests(unittest.TestCase):
             raise RuntimeError("GitHub unavailable")
         self.assertEqual(poll.owner_review_reminder(self.path, "a/b", 7, runner=broken)["status"], "skipped")
         self.assertEqual(self.sent, [])
+
+    def test_a_sweep_keeps_going_when_one_reminder_raises(self):
+        plan(self.path)
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO work_items (task_ref,work_item_id,logical_key,issue_number,title,created_at) "
+                         "VALUES ('a/b#7','issue:7','k',7,'k',1)")
+        with mock.patch.object(poll, "owner_review_reminder", side_effect=RuntimeError("boom")):
+            result = poll.sweep(self.path, runner=self.runner)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result[0]["review"], {"status": "failed", "reason": "boom"})
+
+    def test_a_sweep_finds_an_issue_that_only_has_a_review_plan(self):
+        plan(self.path)
+        with mock.patch.object(poll, "poll_commands", return_value=[]):
+            poll.sweep(self.path, runner=self.runner)
+        self.assertEqual(len(self.sent), 1)
 
     def test_reviewer_labels_come_from_the_shared_table(self):
         for key in ("deepseek", "sol61"):
