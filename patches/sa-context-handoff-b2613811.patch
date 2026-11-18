@@ -32,26 +32,28 @@ index 6cb33a8..837d594 100644
  
  A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
 diff --git a/docs/007-architecture.md b/docs/007-architecture.md
-index 184ea54..f370574 100644
+index 184ea54..7c3e54e 100644
 --- a/docs/007-architecture.md
 +++ b/docs/007-architecture.md
-@@ -40,6 +40,7 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
+@@ -40,6 +40,8 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
  | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
  | Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
  | Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
-+| Delivery | `src/app/notices-delivery.ts` | The message a Ticket's own conversation is owed beside that relay, sent without a worker turn: `resultNotice` for a `ready` or `dropped` report, `failedNotice` for a `failed` one, and `acceptDelivery` for the acknowledgement an accept posts, each stating a departure from the Owner workflow (`deviations`). `deliver` queues it under an id that deduplicates a retry, the Outbox reports its settlement to `record`, and `reconcile` sends hourly what a restart left unsent |
++| Delivery | `src/executor/stage-queue.ts` | The stage queue every start passes through: a shared rate gate a provider limit widens, and per-stage windows a limit halves |
++| `src/app/notices-delivery.ts` | The message a Ticket's own conversation is owed beside that relay, sent without a worker turn: `resultNotice` for a `ready` or `dropped` report, `failedNotice` for a `failed` one, and `acceptDelivery` for the acknowledgement an accept posts, each stating a departure from the Owner workflow (`deviations`). `deliver` queues it under an id that deduplicates a retry, the Outbox reports its settlement to `record`, and `reconcile` sends hourly what a restart left unsent |
  
  ### Engine
  
-@@ -318,6 +319,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+@@ -318,6 +320,8 @@ Some generic modules still refer directly to GitHub or Feishu:
  | `src/app/passes.ts` | Passes, the pass scheduler |
  | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
  | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
++| `src/executor/stage-queue.ts` | The stage queue every start passes through: a shared rate gate a provider limit widens, and per-stage windows a limit halves |
 +| `src/app/notices-delivery.ts` | The automatic delivery backstop: the result, failure or Owner-workflow departure a Ticket's own conversation is owed, sent beside the relay to the main Session and reconciled hourly, once per report |
  | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
  | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
  | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
-@@ -353,6 +355,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+@@ -353,6 +357,7 @@ Some generic modules still refer directly to GitHub or Feishu:
  | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
  | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
  | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
@@ -59,15 +61,16 @@ index 184ea54..f370574 100644
  | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
  | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
  | `src/infra/paths.ts` | The package's root, where packaged files are |
-@@ -416,6 +419,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+@@ -416,6 +421,8 @@ Some generic modules still refer directly to GitHub or Feishu:
  | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
  | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
  | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
++| `tests/stage-queue.spec.ts` | The stage queue: a provider limit widens the shared gate and halves a stage's window, and successes restore both slowly |
 +| `tests/delivery-report.spec.ts` | The automatic delivery backstop: the result of a ready report, the reason of a failed one, the Owner-workflow departure, the session link, and the hourly scan that posts what a restart left unsent, once per report |
  | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
  | `tests/cache.spec.ts` | `TextCache` |
  | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
-@@ -425,6 +429,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+@@ -425,6 +432,7 @@ Some generic modules still refer directly to GitHub or Feishu:
  | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
  | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
  | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
@@ -347,7 +350,7 @@ index 21376e1..d8983cb 100644
    restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
      this.endAssignment(ticket, running, reason)
 diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
-index a582198..78d62b6 100644
+index a582198..1d43564 100644
 --- a/src/executor/dsh.ts
 +++ b/src/executor/dsh.ts
 @@ -1,5 +1,6 @@
@@ -486,13 +489,14 @@ index a582198..78d62b6 100644
    private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
      const current = () => {
        if (this.host.closing()) throw new Error('dsh-superagent is stopping')
-@@ -539,6 +579,14 @@ export class DshExecutor implements Executor {
+@@ -539,6 +579,15 @@ export class DshExecutor implements Executor {
        const ticketId = ticketOfSession(agent.id)
        if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
      }))
 +    // A worker Session that reaches its context limit hands over at once, before it takes another step on an old prompt.
 +    this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
-+      if (status !== 'running') return
++      // A host wired without the Ticket store (as a unit test may be) has no Ticket to hand over.
++      if (status !== 'running' || !this.host.store) return
 +      const ticket = this.ticketOf(agent)
 +      const assignment = ticket && runningAssignment(ticket)
 +      if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing() || this.handoffs.has(ticket.id)) return
@@ -501,7 +505,7 @@ index a582198..78d62b6 100644
      // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
      // history: a step that claimed it may be cancelled or fail before, which drops it.
      this.disposers.push(ctx.on('session/event', (session, event) => {
-@@ -555,15 +603,29 @@ export class DshExecutor implements Executor {
+@@ -555,15 +604,29 @@ export class DshExecutor implements Executor {
        const ticket = this.ticketOf(agent)
        const assignment = ticket && runningAssignment(ticket)
        if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
@@ -531,7 +535,7 @@ index a582198..78d62b6 100644
    }
    /**
     * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
-@@ -609,14 +671,17 @@ export class DshExecutor implements Executor {
+@@ -609,14 +672,17 @@ export class DshExecutor implements Executor {
        if (this.host.closing()) return
        const ticket = this.host.store.tickets.get(ticketId)
        if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
@@ -550,7 +554,7 @@ index a582198..78d62b6 100644
        const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue', () => this.unheld(ticketId))
        void this.background(sent.then(() => { this.resuming.delete(assignmentId) }, failure => {
          if (failure instanceof Later) { this.after(SLOT_WAIT_MS, go); return }
-@@ -649,6 +714,93 @@ export class DshExecutor implements Executor {
+@@ -649,6 +715,93 @@ export class DshExecutor implements Executor {
        }))
      }
    }
@@ -644,7 +648,7 @@ index a582198..78d62b6 100644
    private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
      await agent.whenIdle()
      // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
-@@ -715,9 +867,10 @@ export class DshExecutor implements Executor {
+@@ -715,9 +868,10 @@ export class DshExecutor implements Executor {
        const before = latestReport(current)?.summary ?? ''
        const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
        // A quiet final after orchestrator_report is not a new status or an empty handoff.
