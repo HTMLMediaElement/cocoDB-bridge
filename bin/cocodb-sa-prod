@@ -87,8 +87,9 @@ def prepare():
             "pollSeconds": 60, "failuresBeforeError": 3,
             "observeIssues": True, "observePulls": False, "observeComments": True, "observeCi": False}}},
         "eval": {"mode": "auto", "timeoutSeconds": 120, "model": model},
-        "executor": {"model": model, "maxWorkers": int(os.environ.get("COCODB_SA_MAX_WORKERS", "2")), "directory": "", "prepare": "",
-                     "blockedCommands": ["gh-cocodb-classic"]},
+        "executor": {"model": model, "maxWorkers": int(os.environ.get("COCODB_SA_MAX_WORKERS", "2")),
+                     "contextHandoffTokens": int(os.environ.get("COCODB_SA_CONTEXT_HANDOFF_TOKENS", "300000")),
+                     "directory": "", "prepare": "", "blockedCommands": ["gh-cocodb-classic"]},
         "policy": {"rules": [{"id": "cocodb", "name": "人类授权任务", "enabled": True,
                               "instruction": RULES}], "sources": {"github": {
             "allowed": [{"id": "oodavy41"}], "bots": [],
@@ -116,6 +117,7 @@ try {
     // settings (pause state, cursors, holds) are left untouched.
     const current = store.settings();
     const executor = { ...current.executor, maxWorkers: settings.executor.maxWorkers,
+      contextHandoffTokens: settings.executor.contextHandoffTokens,
       ...(modelOverride ? { model: settings.executor.model } : {}) };
     // Admission (all oodavy41 messages are addressed to SA) and eval mode are launcher-owned too.
     store.saveSettings(SettingsSchema.parse({ ...current, executor,

@@ -267,6 +267,9 @@ systemctl --user disable --now cocodb-sa.service
 `COCODB_SA_NODE`、`COCODB_SA_RUNTIME`、`COCODB_SA_AUTH_ENV`。面板策略、hold、
 source cursor 跨重启保留，首次默认 eval=off（仍接受显式授权请求，不主动接单）。
 `COCODB_SA_START_PAUSED=1` 仅用于首次初始化时暂停执行器；随后在管理面板恢复处理。
+`COCODB_SA_CONTEXT_HANDOFF_TOKENS` 设定执行会话的上下文上限（默认 300000）：
+任一执行会话的提示词达到该上限，工单即换代——旧会话的 Assignment 结束、新会话带交接说明接替，
+每条会话的工作保持原子、上下文主动交接。设 0 关闭；面板「执行」页也可调整。
 只读前台冒烟还应设置 `COCODB_SA_READONLY=1`：此时 bridge 拒绝所有调用（包括
 可能写 Project/评论的 sweep），定时器仍正常触发并记录“只读冒烟”日志。该变量只
 拦截 bridge，不替代执行器暂停；已有状态必须先在面板暂停，避免原生执行器接单。

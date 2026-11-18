@@ -1,0 +1,916 @@
+diff --git a/docs/003-execution.md b/docs/003-execution.md
+index 6cb33a8..837d594 100644
+--- a/docs/003-execution.md
++++ b/docs/003-execution.md
+@@ -52,6 +52,28 @@ Before the first Assignment, if the Ticket directory does not exist, the prepare
+ 
+ A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+ 
++### Context limits and worker handoff
++
++A Ticket, its worker and its worker's Session are separate: a Session holds one stretch of work, and the Ticket goes on
++across Sessions. When an Executor Session's prompt reaches the configured `executor.contextHandoffTokens`, the Ticket hands
++over: the running Assignment ends as a handoff (`handedOver`), and a new Assignment takes the Ticket with a handoff note as
++its first Input. The Ticket keeps its mandate, its Threads and its Inputs, and the new assignment receives the handoff note
++as its first Input. That keeps each Session's work atomic and saves context; `0` leaves Sessions unlimited.
++
++The limit is enforced by the plugin, not by the worker reading its own transcript. DSH's `contextPressure` projection states
++the prompt the latest request cost; the Executor reads it from `agent/status` and from each step, so the handoff is queued
++whenever a request crossed the limit. One handoff is queued per Ticket at a time, and it happens once the running Session's
++last step finished, so its report and its snapshot of the worktree carry the work forward.
++
++The number means different things per agent, because its sessions grow differently. A Session that replays its transcript
++on every request (`dsh`) grows with everything it has read, so the configured count binds it and its model's capacity does
++not raise it. An agent that answers one request per turn (`standard`, the preset of worker subagents) grows only with the
++work of that request, so its limit is three quarters of the route's stated window, and never more than the configured count.
++A Session whose route states no capacity is watched against the configured count around DSH's default window.
++
++A prompt that was compacted, or whose results were pruned, shows as a fall, and its Session goes on under the limit: it
++already handed over what it could. A Session over the limit that is still rising hands over.
++
+ ### Concurrency
+ 
+ A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+index 184ea54..f370574 100644
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -40,6 +40,7 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
+ | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
+ | Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
+ | Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
++| Delivery | `src/app/notices-delivery.ts` | The message a Ticket's own conversation is owed beside that relay, sent without a worker turn: `resultNotice` for a `ready` or `dropped` report, `failedNotice` for a `failed` one, and `acceptDelivery` for the acknowledgement an accept posts, each stating a departure from the Owner workflow (`deviations`). `deliver` queues it under an id that deduplicates a retry, the Outbox reports its settlement to `record`, and `reconcile` sends hourly what a restart left unsent |
+ 
+ ### Engine
+ 
+@@ -318,6 +319,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `src/app/passes.ts` | Passes, the pass scheduler |
+ | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
+ | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
++| `src/app/notices-delivery.ts` | The automatic delivery backstop: the result, failure or Owner-workflow departure a Ticket's own conversation is owed, sent beside the relay to the main Session and reconciled hourly, once per report |
+ | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
+ | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
+ | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
+@@ -353,6 +355,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
+ | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
+ | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
++| `src/infra/context-handoff.ts` | A worker Session's context limit, read from DSH's `contextPressure` projection and never judged by the worker itself: `sessionPressure`, `contextTokens`, `trajectory`, `contextLimit`, `handoffDue`, and `handoffNote`, the note the next Session is told as a durable Input |
+ | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
+ | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
+ | `src/infra/paths.ts` | The package's root, where packaged files are |
+@@ -416,6 +419,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
+ | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
+ | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
++| `tests/delivery-report.spec.ts` | The automatic delivery backstop: the result of a ready report, the reason of a failed one, the Owner-workflow departure, the session link, and the hourly scan that posts what a restart left unsent, once per report |
+ | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
+ | `tests/cache.spec.ts` | `TextCache` |
+ | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
+@@ -425,6 +429,7 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+ | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+ | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
++| `tests/context-handoff.spec.ts` | A worker Session's context limit: reading DSH's pressure, the limit per agent preset, and a Ticket handing over to a new worker |
+ | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
+ | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
+ | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index a8cfe52..45030fe 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
+ import { mkdirSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { lockSync } from 'proper-lockfile'
+-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
++import { Engine, key, reasonText, type EngineForSettings, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+ import { allowedSender, settingsPolicy } from '../policy.ts'
+ import { SourceRegistry } from '../sources/registry.ts'
+ import { Commands } from '../infra/commands.ts'
+@@ -34,7 +34,9 @@ import type { LinkTarget } from './views/records.ts'
+ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+ import { eventNotice, followupNotice } from './notices.ts'
+ import { pullEndNotices } from '../sources/github-pull.ts'
++import { acceptDelivery, deliver, deliveryProofs, reconcile, record, type DeliveryHost } from './notices-delivery.ts'
+ import { HealthBoard } from '../infra/health.ts'
++import type { Projections } from '../infra/context-handoff.ts'
+ import { Outbox } from './outbox.ts'
+ import { Passes } from './passes.ts'
+ import { Setup } from './setup.ts'
+@@ -70,6 +72,10 @@ export class Runtime extends Service implements SourceHost {
+   readonly outbox: Outbox
+   readonly engine: Engine
+   readonly passes: Passes
++  /** The automatic delivery backstop: the notice a ticket's report owes, sent beside the relay to the main Session. */
++  private readonly delivery?: DeliveryHost
++  /** What the last hourly delivery scan queued and accounted for, for the status view. */
++  lastDelivery?: { queued: number; accounted: number }
+   readonly ready: Promise<void>
+   private readonly board = new HealthBoard()
+   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
+@@ -126,16 +132,22 @@ export class Runtime extends Service implements SourceHost {
+       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
+         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
++        lifetime: this.lifetime, sessions, projections: () => ctx.get('sessionProjections') as Projections | undefined,
++        closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
++      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
++        settled: (message, outcome, notice) => { this.noticeSettled(message, outcome, notice) } })
++      // The automatic backstop sends the result or failure a report owes the ticket's own conversation, beside the relay the
++      // main Session hears; its message links the repository of the channel it addresses.
++      const delivery: DeliveryHost = this.delivery = { store, outbox, link: channel => runtime.links()(channel) }
+       const { assessor, executor } = this
+       const policy = () => settingsPolicy(store.settings(), sources)
+       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
++        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
++        workflowCheck: (ticket, text) => acceptDelivery(ticket, text).text, emit: event => {
+           // Notify the main Session only about domain events it did not initiate itself.
+           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
+           if (notice) sessions.notify(...notice)
+@@ -155,13 +167,17 @@ export class Runtime extends Service implements SourceHost {
+       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
+       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
++        deliver: () => { this.lastDelivery = reconcile(delivery) },
+         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
++      sources.delivery = { deliver: ticketId => { deliver(delivery, ticketId) }, proofs: ticket => { deliveryProofs(ticket) } }
+       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
++        delivery: { deliver: ticketId => { deliver(delivery, ticketId) }, proofs: ticket => { deliveryProofs(ticket) } },
+         get deployment() { return setup.deployment }, configured: () => setup.configured(),
+         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
++        delivery: { deliver: ticketId => { deliver(delivery, ticketId) } },
+         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+       this.ready = this.initialize()
+     } catch (error) {
+@@ -191,6 +207,15 @@ export class Runtime extends Service implements SourceHost {
+     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
+   }
+   checkSetup(): void { this.setup.check() }
++  /**
++   * Records a delivery notice the Outbox settled: a ticket keeps what its owner received, so the same report is not posted
++   * twice. A message a Channel dropped (a locked or deleted Issue, a chat the Source no longer reads) is recorded too, because
++   * it can never arrive.
++   */
++  private noticeSettled(message: OutboundMessage, outcome: 'sent' | 'dropped', notice: { kind: 'result' | 'failed'; reportAt: string }): void {
++    if (!message.ticketId || !this.delivery) return
++    record(this.delivery.store, message.ticketId, notice, outcome === 'sent')
++  }
+   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
+   idle(): Promise<void> { return this.passes.idle() }
+   pump(): Promise<void> { return this.passes.pump() }
+diff --git a/src/client/execution.tsx b/src/client/execution.tsx
+index 8c01838..48ef000 100644
+--- a/src/client/execution.tsx
++++ b/src/client/execution.tsx
+@@ -77,9 +77,11 @@ export function ExecutionSettings() {
+   const { blocks, environment, sources } = useSettings().settings
+   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
+   const executor = blocks.executor.value
+-  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
++  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), contextHandoffTokens: String(executor.contextHandoffTokens),
++    blockedCommands: executor.blockedCommands.join(' ') }
+   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
+-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
++    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), contextHandoffTokens: numberOf(value.contextHandoffTokens),
++      blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+   const value = draft.value
+   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
+   const prepare = useRef<HTMLTextAreaElement>(null)
+@@ -100,6 +102,10 @@ export function ExecutionSettings() {
+             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
+               onChange={event => edit({ maxWorkers: event.target.value })} />
+           </Field>
++          <Field label={t('contextHandoffTokens')} hint={t('contextHandoffTokensHint')}>
++            <Input type="number" min={LIMITS.contextHandoffTokens.min} max={LIMITS.contextHandoffTokens.max} required
++              value={value.contextHandoffTokens} onChange={event => edit({ contextHandoffTokens: event.target.value })} />
++          </Field>
+         </div>
+         <div className="dt-form dt-block">
+           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+index d81d0d4..f5a63a7 100644
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -330,6 +330,9 @@ const TEXT = {
+   directionEvidence: ['方向证据：{evidence}', 'Evidence: {evidence}'],
+   maxWorkers: ['并行工单数', 'Concurrent Tickets'],
+   maxWorkersHint: ['超过并发上限的工单排队等待。', 'Tickets beyond the limit wait in a queue.'],
++  contextHandoffTokens: ['上下文上限（token）', 'Context limit (tokens)'],
++  contextHandoffTokensHint: ['一个执行会话的提示词达到此上限后即换代：同一工单由新会话接替，工作区与交接说明带过去。0 表示不限制。',
++    'A worker Session that reaches this prompt size hands its ticket over to a new Session, which continues in the same worktree from a handoff note. 0 leaves it unlimited.'],
+   'basis.sender': ['发起人', 'Sender'],
+   'basis.addressed': ['点名方式', 'Addressed by'],
+   'addressed.mention': ['@ 智能体', 'Mention'],
+@@ -598,6 +601,7 @@ const TEXT = {
+   'reason.channelGone': ['对话已无法接收消息', 'The conversation can no longer receive messages'],
+   'reason.channelIgnored': ['来源已不再监听这个对话', 'The Source no longer listens to this conversation'],
+   'reason.hostRestarted': ['dsh-superagent 重启', 'dsh-superagent restarted'],
++  'reason.handedOver': ['上下文达到上限，已换代', 'Handed over to a new worker at the context limit'],
+   'reason.retried': ['人工重试', 'Retried by a person'],
+   'reason.completed': ['已完成', 'Completed'],
+   'reason.dropped': ['无需处理，已关闭', 'No action needed; closed'],
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index c2198ad..0c9446b 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -237,6 +237,13 @@ export class Engine {
+    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
+    */
+   report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
++  /**
++   * The Executor's fact that a worker Session reached its context limit: the ticket's running Assignment hands over to a new
++   * one, which receives `note` first, so each Session's work stays atomic. Only a running Assignment of an open ticket hands
++   * over; `note` records what the retiring Session was told it had done.
++   * @throws UserError when the ticket is unknown, ended, or has no running Assignment.
++   */
++  handoff(ticketId: string, note: string): Ticket { return this.repo.atomic(() => this.tickets.handoffNow(ticketId, note)) }
+   /**
+    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
+    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
+@@ -267,4 +274,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
+ export type EngineForSettings = Pick<Engine, 'policyChanged'>
+ /** What the Executor tells the Engine, and what its workers ask of it. */
+ export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
++  | 'assignmentInterrupted' | 'handoff' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+diff --git a/src/core/model.ts b/src/core/model.ts
+index 5778312..680ea1e 100644
+--- a/src/core/model.ts
++++ b/src/core/model.ts
+@@ -223,6 +223,8 @@ export interface Assignment {
+   endedAt?: string
+   endedReason?: string
+   report?: { state: ReportState; summary: string; at: string }
++  /** The HAPI executor session its Owner dispatched this Assignment to, with the session URL when dispatch returned one. */
++  hapiSession?: { id: string; url?: string }
+   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
+   deliveredAt?: string
+   /**
+@@ -286,6 +288,8 @@ export interface Ticket {
+   /** Open question for a person; cleared by the executor or when the ticket ends. */
+   attention?: Attention
+   assignments: Assignment[]
++  /** How many times the ticket's work moved to a new Assignment because its worker Session reached the context limit. */
++  handoffs?: number
+   inputs: TicketInput[]
+   /** Inputs not yet handed to a running assignment. */
+   undelivered: string[]
+@@ -305,6 +309,12 @@ export interface Ticket {
+   execution?: Execution
+   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
+   delivery?: { error: string; at: string }
++  /**
++   * What the automatic delivery backstop sent or settled for this ticket, one per kind and report: a result or a failure posted
++   * to the ticket's conversation, or an end a Channel already showed a person. A result or failure present here is never sent
++   * again, whichever Assignment produced the report it belongs to.
++   */
++  deliveryNotices?: { kind: 'result' | 'failed' | 'ended'; at: string; reportAt: string; acknowledged: boolean }[]
+ }
+ /**
+  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
+@@ -312,7 +322,12 @@ export interface Ticket {
+  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
+  */
+ export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+-export interface Execution { name: string; directory: string; assignment: string }
++/**
++ * What a ticket's Executor chose. `workItem` is the bridge work item its Owner created for the Owner workflow, `undefined`
++ * until a `work-item create` ran for this ticket; `dispatchedBy` names how its latest assignment's executor session was
++ * dispatched, `hapi` for the bridge's HAPI dispatch and `native` otherwise.
++ */
++export interface Execution { name: string; directory: string; assignment: string; workItem?: string }
+ 
+ /** Whether a ticket is open: it has not ended. */
+ export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
+diff --git a/src/core/reasons.ts b/src/core/reasons.ts
+index 5960481..90cf624 100644
+--- a/src/core/reasons.ts
++++ b/src/core/reasons.ts
+@@ -17,6 +17,7 @@ export const REASONS = {
+   senderNotMember: 'The sender is not on the Source\'s list',
+   retried: 'Retried by a person',
+   hostRestarted: 'dsh-superagent restarted',
++  handedOver: 'Handed over to a new worker at the context limit',
+   stopUnknown: 'Stop target is unknown or already ended',
+   stopNotExplicit: 'A stop needs an explicit request from a sender on the list',
+   directionUnsettled: 'Implementation intent or target direction is not established, or a product/design decision is still required',
+diff --git a/src/core/tickets.ts b/src/core/tickets.ts
+index 21376e1..d8983cb 100644
+--- a/src/core/tickets.ts
++++ b/src/core/tickets.ts
+@@ -50,7 +50,9 @@ export class Tickets extends EnginePart {
+     const assignment = this.newAssignment(ticket)
+     this.repo.tickets.save(ticket)
+     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
+-    if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
++    // The acknowledgement states any departure from the Owner workflow, such as no work item or no dispatched session.
++    const acknowledgement = outcome.acknowledgement && this.options.workflowCheck?.(ticket, outcome.acknowledgement)
++    if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement, acknowledgement)
+     this.options.executor.start(this.require(id), assignment)
+     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
+   }
+@@ -314,6 +316,24 @@ export class Tickets extends EnginePart {
+     this.repo.tickets.save(ticket)
+     this.letGo(ticket.id, waiting, left)
+   }
++  /**
++   * Hand a ticket's work to a new Assignment because its worker Session reached the context limit: the running Assignment ends
++   * as a handoff (not as a failure), what its worker never took is put back, and the new Assignment receives `note` first, so
++   * the ticket keeps its mandate, Inputs and thread while each Session's work stays atomic. Counted in `handoffs`, which is what
++   * the ticket records about it.
++   */
++  handoffNow(ticketId: string, note: string): Ticket {
++    const ticket = this.require(ticketId)
++    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
++    const running = runningAssignment(ticket)
++    if (!running) throw new UserError('unknownAssignment')
++    this.restart(ticket, running, 'handedOver', note)
++    const stored = this.require(ticketId)
++    stored.handoffs = (stored.handoffs ?? 0) + 1
++    // The saving `restart` made is this handoff's record too; only the count is fixed up, never the parking of its Inputs.
++    this.repo.tickets.save(stored)
++    return stored
++  }
+   /** Replace a ticket's running Assignment with a new one that receives `note` first, and queue it for launch. */
+   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
+     this.endAssignment(ticket, running, reason)
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index a582198..0ddd658 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -19,6 +19,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
+ import { resultRelay } from '../app/notices.ts'
+ import type { HealthEntry } from '../infra/health.ts'
+ import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
++import { contextLimit, contextTokens, handoffDue, handoffNote, sessionPressure, trajectory, type ContextLimit, type Projections } from '../infra/context-handoff.ts'
+ 
+ const now = (): string => new Date().toISOString()
+ /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
+@@ -27,6 +28,8 @@ export const workerSessionId = (ticketId: string): string => `worker-${ticketId}
+ export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
+ /** Maximum runtime for a workspace prepare command. */
+ const PREPARE_TIMEOUT_MS = 10 * 60_000
++/** The preset of an agent that runs one request per turn, whose prompt grows only with the work of that request. */
++const RETURNING = 'standard'
+ /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
+ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+ /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
+@@ -87,7 +90,7 @@ export interface ExecutorHost {
+   readonly context: Context
+   /** Where the Executor reports what happened to Assignments and Inputs. */
+   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
+-    | 'assignmentInterrupted'>
++    | 'assignmentInterrupted' | 'handoff'>
+   readonly store: Pick<Store, 'tickets' | 'threads' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+   /** Durable effect queue through which launches and input deliveries run. */
+   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+@@ -97,6 +100,10 @@ export interface ExecutorHost {
+   readonly lifetime: AbortSignal
+   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
+   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
++  /** DSH's session projections, through which a worker Session's context pressure is read; absent leaves Sessions unwatched. */
++  readonly projections?: () => Projections | undefined
++  /** The automatic backstop that sends a ticket's result or failure to its own conversation beside the relay to the main Session. */
++  readonly delivery?: { deliver(ticketId: string): void }
+   closing(): boolean
+   /** Whether processing is paused, which holds launches and input deliveries. */
+   paused(): boolean
+@@ -246,6 +253,15 @@ export class DshExecutor implements Executor {
+   private readonly stopping = new Map<string, Promise<void>>()
+   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
+   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
++  /**
++   * The worker Sessions being replaced for their context, by ticket, so one handoff is queued however many events notice the
++   * limit; cleared when the handoff is queued and cleared by a restart.
++   */
++  private readonly handoffs = new Map<string, Promise<void>>()
++  /** The highest step number of a running worker Session already watched against its context limit, by session. */
++  private readonly watchedStep = new Map<string, number>()
++  /** The worker Sessions that handed over, by session, which no later event watches again. */
++  private readonly retired = new Set<string>()
+   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
+   private readonly personal = new Map<string, string>()
+   /** The timers of workers that go on after a passing failure, which dispose clears. */
+@@ -465,10 +481,14 @@ export class DshExecutor implements Executor {
+   private failed(ticketId: string, summary: string): void {
+     this.host.store.atomic(() => {
+       const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
+-      this.relay(resultRelay(updated, 'failed', summary))
++      this.relay(resultRelay(updated, 'failed', summary), ticketId)
+     })
+   }
+-  private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
++  /** Relays a report to the main Session, and sends what the ticket's owner needs first; `ticketId` names the ticket it is about. */
++  private relay({ id, text }: { id: string; text: string }, ticketId?: string): void {
++    const delivery = this.host.delivery
++    this.host.sessions.relay(id, text, ticketId && delivery ? () => { delivery.deliver(ticketId) } : undefined)
++  }
+   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
+     const current = () => {
+       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
+@@ -539,6 +559,14 @@ export class DshExecutor implements Executor {
+       const ticketId = ticketOfSession(agent.id)
+       if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
+     }))
++    // A worker Session that reaches its context limit hands over at once, before it takes another step on an old prompt.
++    this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
++      if (status !== 'running') return
++      const ticket = this.ticketOf(agent)
++      const assignment = ticket && runningAssignment(ticket)
++      if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing() || this.handoffs.has(ticket.id)) return
++      void this.background(Promise.resolve().then(() => { this.watchContext(ticket.id, assignment.id, agent) }))
++    }))
+     // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
+     // history: a step that claimed it may be cancelled or fail before, which drops it.
+     this.disposers.push(ctx.on('session/event', (session, event) => {
+@@ -564,6 +592,7 @@ export class DshExecutor implements Executor {
+     for (const dispose of this.disposers.splice(0)) dispose()
+     for (const timer of this.timers) clearTimeout(timer)
+     this.timers.clear()
++    this.handoffs.clear(); this.watchedStep.clear(); this.retired.clear()
+   }
+   /**
+    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
+@@ -649,6 +678,93 @@ export class DshExecutor implements Executor {
+       }))
+     }
+   }
++  /**
++   * The context limit of a worker Session: a one-shot agent's prompt grows only with the work of its single request, so its
++   * limit is the stated share of its route's window; a Session that replays its transcript every step (`dsh`) grows with
++   * everything it has read, so the configured prompt limit binds it and its model's capacity does not raise it.
++   */
++  private contextLimitOf(agent: Agent, pressure: { contextWindow?: number } | undefined): ContextLimit {
++    // A session read before DSH gave it a header has neither: its route states no capacity, and it is read as replaying, the
++    // tighter of the two limits.
++    const header = agent.session.header as { agentPreset?: unknown; contextWindow?: unknown } | undefined
++    const window = pressure?.contextWindow ?? header?.contextWindow
++    return contextLimit(header?.agentPreset !== RETURNING, window, this.host.store.settings().executor.contextHandoffTokens)
++  }
++  /**
++   * Reads a running worker Session's context pressure once per step, and hands its Assignment over to a new Session when the
++   * prompt reaches the limit. Called from the events that start and take a step, and from the step loop of a Session DSH does
++   * not project, so the limit binds at the next step whatever the agent does: no worker is asked to watch itself.
++   */
++  private watchContext(ticketId: string, assignmentId: string, agent: Agent): void {
++    // A Session that handed over is retired: its last measured prompt says nothing about the one replacing it.
++    if (this.handoffs.has(ticketId) || this.retired.has(agent.id)) return
++    const projections = this.host.projections?.()
++    const reading = sessionPressure(projections, agent.session)
++    if (!reading) return
++    const step = (agent.session as { step?: unknown }).step
++    if (typeof step === 'number') {
++      // A step already read is not read again, and a register that falls backwards is a new Session's first step.
++      const watched = this.watchedStep.get(agent.id) ?? -1
++      if (step <= watched) return
++      this.watchedStep.set(agent.id, step)
++    }
++    const tokens = contextTokens(reading)
++    if (!handoffDue(tokens, this.contextLimitOf(agent, reading), trajectory(reading))) return
++    this.handoff(ticketId, assignmentId, agent, tokens)
++  }
++  /**
++   * Hands over a worker Session that reached its context limit: its Assignment ends as a restart ends one, and a new
++   * Assignment takes the ticket with a handoff note, so each Session's work stays atomic. The Session itself is kept, readable
++   * and outside this ticket's further turns, as a restart keeps the one it interrupts: DSH disposes a Session through the
++   * Agent handle only its owner holds, and a ticket's worker Session identity is its Ticket's.
++   *
++   * The handoff happens once the running Session's last step finished, so its report and its snapshot of the worktree carry the
++   * work forward. A `waiting` report is recorded first, because a restart does not restart an Assignment whose report is
++   * `waiting` and no Input reached it since, while this handoff is one.
++   */
++  private handoff(ticketId: string, assignmentId: string, agent: Agent, tokens: number | undefined): void {
++    const { store } = this.host
++    const ticket = store.tickets.get(ticketId)
++    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId || this.host.closing() || this.handoffs.has(ticketId)) return
++    this.handoffs.set(ticketId, Promise.resolve())
++    const retired = agent.id
++    this.retired.add(retired)
++    const replace = async () => {
++      try {
++        await agent.whenIdle()
++        if (this.host.closing()) return
++        const current = store.tickets.get(ticketId)
++        if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignmentId) return
++        // Its jobs and subagents stop with it, and nothing of its background work wakes the ticket again.
++        const sessionId = workerSessionId(ticketId)
++        await stopBackground(this.host.context, sessionId, 'The worker Session handed over at its context limit', true).catch(() => {})
++        if (this.host.closing()) return
++        const live = store.tickets.get(ticketId)
++        if (!live || !liveTicket(live) || runningAssignment(live)?.id !== assignmentId) return
++        const limit = this.contextLimitOf(agent, sessionPressure(this.host.projections?.(), agent.session))
++        const count = (live.handoffs ?? 0) + 1
++        // One transaction: the report that makes the restart a handoff, and the restart itself with its note for the new worker.
++        store.atomic(() => {
++          this.host.engine.report(ticketId, { state: 'waiting',
++            summary: `会话上下文达到上限（${tokens === undefined ? '未测量' : tokens.toLocaleString('en-US') + ' tokens'}），交由新会话接替。` })
++          this.host.engine.handoff(ticketId, handoffNote(count, tokens, limit, live.execution?.directory ?? '', retired))
++        })
++      } catch (error) {
++        if (!this.host.closing()) this.host.health.set({ state: 'error', detail: `Handoff of ${ticketId} failed: ${String(error)}`, at: now() })
++      } finally {
++        this.handoffs.delete(ticketId)
++        this.watchedStep.delete(agent.id)
++      }
++    }
++    void this.background(replace())
++  }
++  /** Delivers a ticket's waiting Inputs to its running Assignment now, without waiting for the delivery effect queue. */
++  private async deliverNow(ticketId: string): Promise<void> {
++    const ticket = this.host.store.tickets.get(ticketId)
++    const assignment = ticket && runningAssignment(ticket)
++    if (!ticket || !assignment || !liveTicket(ticket)) return
++    await this.deliverQueued(ticketId)
++  }
+   private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
+     await agent.whenIdle()
+     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
+@@ -715,9 +831,10 @@ export class DshExecutor implements Executor {
+       const before = latestReport(current)?.summary ?? ''
+       const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+       // A quiet final after orchestrator_report is not a new status or an empty handoff.
+-      if (said) this.relay(resultRelay(updated, 'waiting', said))
++      if (said) this.relay(resultRelay(updated, 'waiting', said), ticket.id)
+       else if (!before.trim()) {
+-        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
++        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'),
++          ticket.id)
+       }
+     })
+   }
+diff --git a/src/limits.ts b/src/limits.ts
+index 75bb2b5..5a62315 100644
+--- a/src/limits.ts
++++ b/src/limits.ts
+@@ -4,6 +4,7 @@ export const LIMITS = {
+   ruleInstruction: 2000,
+   evalTimeoutSeconds: { min: 30, max: 600 },
+   maxWorkers: { min: 1, max: 16 },
++  contextHandoffTokens: { min: 0, max: 1_000_000 },
+   prepareCommand: 4000,
+   promptMaxChars: { min: 1000, max: 1_000_000 },
+   admissionContextMaxPages: { min: 1, max: 100 },
+diff --git a/src/policy.ts b/src/policy.ts
+index b6a66cf..e8c3edf 100644
+--- a/src/policy.ts
++++ b/src/policy.ts
+@@ -87,13 +87,28 @@ export const EvalConfigSchema = z.object({
+ }).strict()
+ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
+   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
+-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
++const CONTEXT_HANDOFF = LIMITS.contextHandoffTokens
++/**
++ * Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare`
++ * command, blocked commands, and the context a worker's Session may reach before its assignment is handed to a new one.
++ */
+ export const ExecutorConfigSchema = z.object({
+   model: RoleModelSchema.nullable().default(null),
+   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
++  /**
++   * Prompt tokens of a worker's Session at which its Assignment hands over to a new worker Session, keeping each Session's
++   * work atomic; `0` leaves a Session to DSH's compaction. A one-shot agent counts its stated context window instead, at its
++   * stated `contextHandoffRatio`; a replaying one (dsh) hands over at this count regardless of its model's capacity.
++   */
++  contextHandoffTokens: z.number().int().min(CONTEXT_HANDOFF.min).max(CONTEXT_HANDOFF.max).default(0),
+   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
+   prepare: z.string().max(LIMITS.prepareCommand).default(''),
+   blockedCommands: z.array(CommandNameSchema).default([]),
++  /**
++   * Where a person opens this deployment's executor Sessions, such as the HAPI web UI. A ticket's result and failure notices
++   * link `<sourceUrl>/<session id>` so the executed conversation is one click away; empty names the session without a link.
++   */
++  sourceUrl: z.union([z.literal(''), z.url()]).default(''),
+ }).strict()
+ export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+ export const SettingsSchema = z.object({
+diff --git a/tests/panel-settings.spec.tsx b/tests/panel-settings.spec.tsx
+index 0208e06..99244a1 100644
+--- a/tests/panel-settings.spec.tsx
++++ b/tests/panel-settings.spec.tsx
+@@ -53,8 +53,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
+     'worker-model'); await type(effort as HTMLInputElement, 'high')
+   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
+   await click(zh.save)
+-  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
+-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
++  expect(server.settings.executor).toEqual({ maxWorkers: 5, contextHandoffTokens: 0, directory: '/srv/work',
++    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], sourceUrl: '', model: { provider: 'worker-provider',
+       model: 'worker-model', reasoningEffort: 'high' } })
+   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
+     'settings/executor'])
+diff --git a/tests/policy.spec.ts b/tests/policy.spec.ts
+index 4a25b14..98cc8c3 100644
+--- a/tests/policy.spec.ts
++++ b/tests/policy.spec.ts
+@@ -254,7 +254,7 @@ describe('settings migration', () => {
+       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
+       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
+       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
+-      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
++      executor: { model: null, maxWorkers: 5, contextHandoffTokens: 0, directory: '', prepare: '', blockedCommands: [], sourceUrl: '' },
+     })
+     expect(migrateSettings(migrated)).toEqual(migrated)
+   })
+diff --git a/src/infra/context-handoff.ts b/src/infra/context-handoff.ts
+new file mode 100644
+index 0000000..a777dd7
+--- /dev/null
++++ b/src/infra/context-handoff.ts
+@@ -0,0 +1,138 @@
++/**
++ * Context watch: the prompt tokens a worker Session's latest request cost against the context limit its Assignment must not
++ * exceed, and whether that limit calls for a handoff to a new worker Session.
++ *
++ * This is decided here, from what DSH measured, and never by the worker reading its own transcript: a Session that has to
++ * judge its own capacity cannot be relied on to stop, and a limit stated in a prompt is advice. A Session that reaches the
++ * limit is replaced whatever the model behind it, so every backend keeps each Session's work atomic and independent; only the
++ * limit's value is per backend.
++ */
++
++/** The trajectory a Session showed before its latest request: rising, falling (a compaction or a pruned result), or steady. */
++export type Trajectory = 'rising' | 'falling' | 'steady' | 'none'
++
++/**
++ * The limit that applies to one worker Session:
++ * - `tokens`: the prompt a request may cost before the Assignment hands over; a Session that replays its transcript each step
++ *   (`replaying`, which dsh does without its own compaction) reaches it, so these Sessions can never grow past it.
++ * - `window`: that Session's route capacity, read so the limit can be stated beside it. A one-shot agent's prompt grows only
++ *   with the work of its single request, so its limit is a share of the window instead.
++ */
++export interface ContextLimit {
++  /** Whether the Session replays its whole transcript on every request, so its prompt is the context it holds. */
++  readonly replaying: boolean
++  /** The prompt tokens at which the Assignment hands over, `undefined` when the Session's model reports no capacity. */
++  readonly tokens?: number
++  /** The route capacity the Session reports, when it reports one. */
++  readonly window?: number
++}
++
++/** A one-shot agent's handoff happens at this share of its stated window; the rest is its room to work. */
++export const CONTEXT_HANDOFF_RATIO = 0.75
++/** A Session whose route states no capacity is watched against the replaying prompt limit, or this share of DSH's default window. */
++const UNSTATED_WINDOW = 128_000
++
++/** The value of one context-pressure projection: DSH's token meter's host state, whose wire view adds `projectedTokens`. */
++export interface Pressure {
++  /** Provider-reported prompt size of the latest request: uncached input plus cache reads and writes, without its output. */
++  pressureTokens?: number
++  /** The surface's own price at that sample, whose change since is the prompt's change when no request was made. */
++  sampledSurfaceTokens?: number
++  /** The surface's own price now. */
++  surfaceTokens?: number
++  /** The newest recorded route capacity. */
++  contextWindow?: number
++  /** The next request's re-priced prompt, served by registries whose view includes it. */
++  projectedTokens?: number
++}
++
++/** DSH's `sessionProjections` service, read through an optional host so a DSH without it simply watches nothing. */
++export interface Projections {
++  stateOf?(session: unknown, key: string): unknown
++}
++
++const count = (value: unknown): number | undefined =>
++  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined
++const record = (value: unknown): Record<string, unknown> | undefined =>
++  value !== null && typeof value === 'object' ? value as Record<string, unknown> : undefined
++
++/** The context-pressure state of a Session, or `undefined` when DSH does not measure it or has not seen a request yet. */
++export function sessionPressure(projections: Projections | undefined, session: unknown): Pressure | undefined {
++  try {
++    if (typeof projections?.stateOf !== 'function') return undefined
++    const state = record(projections.stateOf(session, 'contextPressure'))
++    if (!state) return undefined
++    // DSH's registry serves host units' states; a registry that serves the wire view adds `projectedTokens`, which is used
++    // where it exists and derived from the sample where it does not.
++    const reading: Pressure = {}
++    for (const [name, value] of [['pressureTokens', state.pressureTokens], ['sampledSurfaceTokens', state.sampledSurfaceTokens],
++      ['surfaceTokens', state.surfaceTokens], ['contextWindow', state.contextWindow], ['projectedTokens', state.projectedTokens]] as const) {
++      const number = count(value)
++      if (number !== undefined) (reading as Record<string, number>)[name] = number
++    }
++    return reading.pressureTokens === undefined ? undefined : reading
++  } catch { return undefined }
++}
++
++/**
++ * The prompt the next request would carry. DSH's `projectedTokens` re-prices the provider's sample for what the surface gained
++ * since it, so a compaction shows at once; where a registry serves only the sample, the surface's own growth since the sample
++ * stands in for that gain. The larger of the sample and this estimate wins, because a handoff made too early costs a snapshot
++ * while one made too late loses the history.
++ */
++export function contextTokens(pressure: Pressure | undefined): number | undefined {
++  if (!pressure?.pressureTokens) return undefined
++  // A registry that serves the re-priced estimate answers for the next request; otherwise the surface's own growth since the
++  // sample stands in for it.
++  if (pressure.projectedTokens !== undefined) return pressure.projectedTokens
++  // A surface that shrank (a compaction or a pruned result) projects a smaller prompt, which is what lets its Session go on.
++  const gained = pressure.surfaceTokens !== undefined && pressure.sampledSurfaceTokens !== undefined
++    ? pressure.surfaceTokens - pressure.sampledSurfaceTokens : 0
++  return pressure.pressureTokens + gained
++}
++
++/** How the Session's prompt moved since its own previous request, which a compaction shows as a fall. */
++export function trajectory(reading: Pressure | undefined): Trajectory {
++  if (!reading) return 'none'
++  const next = contextTokens(reading)
++  if (next === undefined) return 'none'
++  return next > reading.pressureTokens! + 1024 ? 'rising' : next < reading.pressureTokens! - 1024 ? 'falling' : 'steady'
++}
++
++/**
++ * The limit that governs `session`: the configured replaying prompt limit, or for a one-shot agent the stated share of its
++ * window. An agent whose route states no capacity cannot bound a one-shot session, so it keeps the replaying limit against
++ * DSH's default window, which is a bound rather than a guess about its model.
++ */
++export function contextLimit(replaying: boolean, window: unknown, handoffTokens: number, ratio = CONTEXT_HANDOFF_RATIO): ContextLimit {
++  const stated = count(window)
++  // A window at or below zero is DSH's marker for a route that advertises none.
++  const capacity = stated && stated > 0 ? stated : undefined
++  const limit: ContextLimit = { replaying, ...(capacity === undefined ? {} : { window: capacity }) }
++  if (!handoffTokens) return limit
++  return { ...limit, tokens: replaying ? handoffTokens : Math.min(handoffTokens, Math.floor((capacity ?? UNSTATED_WINDOW) * ratio)) }
++}
++
++/**
++ * Whether a worker Session's prompt has reached its limit, and whether it is still rising, which together call for a handoff:
++ * a prompt at the limit that is falling or steady has already been reduced, so the Session may go on under the limit.
++ */
++export function handoffDue(tokens: number | undefined, limit: ContextLimit, movement: Trajectory): boolean {
++  if (limit.tokens === undefined || tokens === undefined) return false
++  return tokens >= limit.tokens && movement !== 'falling'
++}
++
++/**
++ * The note the next worker Session receives in place of the one that handed over: what the previous Session was told it had
++ * done, kept as a durable ticket Input so the handoff survives a restart, and the worktree it continued in.
++ */
++export function handoffNote(count: number, tokens: number | undefined, limit: ContextLimit, directory: string, raised?: string): string {
++  const reached = tokens === undefined ? 'the context limit' : `${tokens.toLocaleString('en-US')} prompt tokens`
++  const ceiling = limit.tokens === undefined ? '' : ` of its ${limit.tokens.toLocaleString('en-US')}-token limit` +
++    (limit.window === undefined ? '' : ` (the Session's window is ${limit.window.toLocaleString('en-US')})`)
++  return [
++    `Worker handoff ${count}: this Session replaced a worker whose Session reached ${reached}${ceiling}, so each Session's work stays atomic and the context is handed over deliberately.`,
++    `Its session ID was ${raised ?? 'not recorded'}. This is the same ticket and Assignment: the worktree, its git history, the ticket directory and the PR state carry the work forward; inspect them before continuing and do not repeat completed work.`,
++    `Work in ${directory}.`,
++  ].join('\n')
++}
+diff --git a/tests/context-handoff.spec.ts b/tests/context-handoff.spec.ts
+new file mode 100644
+index 0000000..adda5fb
+--- /dev/null
++++ b/tests/context-handoff.spec.ts
+@@ -0,0 +1,141 @@
++/** A worker Session's context limit: reading its pressure, deciding the handoff, and handing over at once. */
++import { afterEach, beforeEach, describe, expect, it } from 'vitest'
++import { type ContextLimit, contextLimit, contextTokens, handoffDue, handoffNote, sessionPressure, trajectory } from '../src/infra/context-handoff.ts'
++import { latestAssignment, type Ticket } from '../src/core/index.ts'
++import { inputMessage } from '../src/executor/dsh.ts'
++import { feishu, startRuntime, type Host } from './fixtures/host.ts'
++import { waitUntil } from './fixtures/async.ts'
++
++describe('the limit and what it is read from', () => {
++  const state = (values: Record<string, number>) => ({ stateOf: (_session: unknown, key: string) => key === 'contextPressure' ? values : undefined })
++
++  it('reads the prompt the next request would carry, from the provider sample and what the surface gained since it', () => {
++    // DSH persists the sample and the surface it was taken over; the next prompt is the sample plus what the surface gained.
++    const sampled = state({ pressureTokens: 120_000, sampledSurfaceTokens: 100_000, surfaceTokens: 110_000, contextWindow: 200_000 })
++    expect(contextTokens(sessionPressure(sampled, {}))).toBe(130_000)
++    // A registry that serves the re-priced view answers for the next request directly.
++    const priced = state({ pressureTokens: 120_000, surfaceTokens: 100_000, sampledSurfaceTokens: 100_000, projectedTokens: 90_000 })
++    expect(contextTokens(sessionPressure(priced, {}))).toBe(90_000)
++  })
++
++  it('reads nothing from a Session DSH has not measured, or one whose route states no capacity, and never throws', () => {
++    expect(sessionPressure(undefined, {})).toBeUndefined()
++    expect(sessionPressure(state({ surfaceTokens: 10 }), {})).toBeUndefined()
++    expect(sessionPressure({ stateOf: () => { throw new Error('gone') } }, {})).toBeUndefined()
++    expect(contextLimit(true, undefined, 300_000)).toEqual({ replaying: true, tokens: 300_000 })
++    expect(contextLimit(true, 0, 300_000)).toEqual({ replaying: true, tokens: 300_000 })
++  })
++
++  it('shows a compaction as a fall and a step that read more as a rise', () => {
++    expect(trajectory({ pressureTokens: 200_000, sampledSurfaceTokens: 200_000, surfaceTokens: 250_000 })).toBe('rising')
++    // A compaction replaces the history: the surface after it is smaller than the one the last sample measured.
++    expect(trajectory({ pressureTokens: 300_000, sampledSurfaceTokens: 200_000, surfaceTokens: 60_000 })).toBe('falling')
++    expect(trajectory(undefined)).toBe('none')
++  })
++
++  it('binds a replaying Session at the configured prompt limit whatever its window, and a one-shot agent at a share of its window', () => {
++    const replaying = contextLimit(true, 1_000_000, 300_000)
++    expect(replaying).toEqual({ replaying: true, window: 1_000_000, tokens: 300_000 })
++    const oneShot = contextLimit(false, 200_000, 300_000)
++    expect(oneShot).toEqual({ replaying: false, window: 200_000, tokens: 150_000 })
++  })
++
++  it('hands over at the limit while the prompt rises, and lets a Session that was reduced go on', () => {
++    const limit: ContextLimit = { replaying: true, tokens: 300_000 }
++    expect(handoffDue(299_999, limit, 'rising')).toBe(false)
++    expect(handoffDue(300_000, limit, 'rising')).toBe(true)
++    expect(handoffDue(310_000, limit, 'falling')).toBe(false)
++    // No limit configured, or nothing measured, never hands over.
++    expect(handoffDue(500_000, { replaying: true }, 'rising')).toBe(false)
++    expect(handoffDue(undefined, limit, 'rising')).toBe(false)
++  })
++
++  it('states the limit and the worktree in the note the next Session is told, which is a durable Input', () => {
++    const text = handoffNote(2, 312_345, { replaying: true, window: 400_000, tokens: 300_000 }, '/work/t1', 'worker-t1')
++    expect(text).toContain('Worker handoff 2')
++    expect(text).toContain('312,345 prompt tokens of its 300,000-token limit')
++    expect(text).toContain('Work in /work/t1.')
++    expect(inputMessage({ id: 'i', kind: 'text', text, at: '' })).toBe(text)
++  })
++})
++
++describe('handing over a ticket at its context limit', () => {
++  let h: Host
++  let pressure: number | undefined
++  beforeEach(async () => {
++    pressure = undefined
++    h = await startRuntime()
++    // DSH's projection, read through the runtime's optional host: the sample a deployment would have recorded.
++    h.ctx.reflect.provide('sessionProjections', { stateOf: (_session: unknown, key: string) => key === 'contextPressure' && pressure !== undefined
++      ? { pressureTokens: pressure, sampledSurfaceTokens: pressure, surfaceTokens: pressure, contextWindow: 1_000_000 } : undefined })
++  })
++  afterEach(async () => { await h.stop() })
++
++  /** Saves the executor settings, which is how a deployment states the limit. */
++  const limit = (tokens: number) => {
++    const settings = h.runtime.store.settings()
++    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, contextHandoffTokens: tokens } })
++  }
++  const running = (ticket: Ticket) => latestAssignment(h.runtime.store.tickets.get(ticket.id)!)
++  /** A step of a worker Session that reaches this price, which DSH reports as the worker running, and the turn's end. */
++  const step = async (sessionId: string, tokens: number) => {
++    pressure = tokens
++    const agent = h.agents.get(sessionId)!
++    agent.status = 'running'
++    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
++    // The Session's turn ends while the check runs, so the handoff it queued finds it idle.
++    agent.status = 'idle'
++    await h.runtime.idle()
++  }
++
++  it('hands an assignment over to a new one with the note, keeping its mandate, Inputs and thread', async () => {
++    limit(300_000)
++    const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'))
++    const before = h.runtime.store.tickets.get(ticket.id)!
++    // A step reads more than the limit, and its turn ends: the handoff happens once the Session is idle.
++    await step(sessionId, 301_000)
++    await waitUntil(() => h.runtime.store.tickets.get(ticket.id)!.handoffs === 1)
++    const after = h.runtime.store.tickets.get(ticket.id)!
++    expect(after.handoffs).toBe(1)
++    // The Assignment handed over, not failed: a new one runs with a note that carries the work forward.
++    expect(after.assignments.length).toBe(before.assignments.length + 1)
++    expect(after.assignments.at(-2)).toMatchObject({ endedReason: 'handedOver', state: 'ended' })
++    const note = after.inputs.find(input => input.kind === 'text' && input.text.startsWith('Worker handoff 1'))
++    expect(note).toMatchObject({ kind: 'text' })
++    expect(after.mandate).toEqual(before.mandate)
++    // The ticket never ended and never asked a person anything; its worker Session continued on its thread.
++    expect(after.ended).toBeUndefined()
++    expect(after.attention).toBeUndefined()
++    expect(after.assignments.at(-2)!.report).toMatchObject({ state: 'waiting' })
++  })
++
++  it('does not hand over below the limit, or when it is not configured', async () => {
++    limit(300_000)
++    const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'))
++    await step(sessionId, 299_000)
++    await h.runtime.idle()
++    expect(h.runtime.store.tickets.get(ticket.id)!.handoffs).toBeUndefined()
++    // The configured limit is what binds: nothing hands over with none stated, however large the prompt.
++    const settings = h.runtime.store.settings()
++    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, contextHandoffTokens: 0 } })
++    await step(sessionId, 900_000)
++    await h.runtime.idle()
++    expect(h.runtime.store.tickets.get(ticket.id)!.handoffs).toBeUndefined()
++  })
++
++  it('hands over once however many events reach the limit', async () => {
++    limit(300_000)
++    const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'))
++    const agent = h.agents.get(sessionId)!
++    await step(sessionId, 400_000)
++    // Repeated steps of the same Session, and repeated events, queue no second handoff.
++    for (let index = 0; index < 4; index++) {
++      h.ctx.emit('agent/status', { agent, status: 'running' } as never)
++      agent.status = 'idle'
++      await h.runtime.idle()
++    }
++    await waitUntil(() => h.runtime.store.tickets.get(ticket.id)!.handoffs === 1)
++    await h.runtime.idle()
++    expect(h.runtime.store.tickets.get(ticket.id)!.handoffs).toBe(1)
++  })
++})
