@@ -188,6 +188,14 @@ class GuardTests(unittest.TestCase):
         # A deploy lifts the trees on purpose; the gate stands aside for that window only.
         self.assertEqual(self.guard("start-verify", env={"COCODB_PROD_DEPLOYING": "1"}).returncode, 0)
 
+    def test_the_gate_checks_the_launcher_the_unit_starts(self):
+        launcher = self.root / "bin/cocodb-sa-prod"
+        ok = self.guard("start-verify", str(launcher))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        other = self.guard("start-verify", "/opt/other/bin/cocodb-sa-prod")
+        self.assertEqual(other.returncode, 1)
+        self.assertIn("另一个安装", other.stderr)
+
     def test_the_deploy_command_must_name_this_installation_launcher(self):
         done = self.guard("verify", "/opt/other/bin/cocodb-sa-prod")
         self.assertEqual(done.returncode, 1)
