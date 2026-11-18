@@ -76,7 +76,7 @@ index 184ea54..f370574 100644
  | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
  | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 diff --git a/src/app/runtime.ts b/src/app/runtime.ts
-index a8cfe52..45030fe 100644
+index a8cfe52..7b59e21 100644
 --- a/src/app/runtime.ts
 +++ b/src/app/runtime.ts
 @@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
@@ -135,7 +135,7 @@ index a8cfe52..45030fe 100644
            // Notify the main Session only about domain events it did not initiate itself.
            const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
            if (notice) sessions.notify(...notice)
-@@ -155,13 +167,17 @@ export class Runtime extends Service implements SourceHost {
+@@ -155,13 +167,18 @@ export class Runtime extends Service implements SourceHost {
        const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
        const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
        const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
@@ -150,10 +150,11 @@ index a8cfe52..45030fe 100644
          get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
          requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
 +        delivery: { deliver: ticketId => { deliver(delivery, ticketId) } },
++        executor: { stageOfReport: (ticketId, state) => { executor.stageOfReport(ticketId, state) } },
          quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
        this.ready = this.initialize()
      } catch (error) {
-@@ -191,6 +207,15 @@ export class Runtime extends Service implements SourceHost {
+@@ -191,6 +208,15 @@ export class Runtime extends Service implements SourceHost {
      return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
    }
    checkSetup(): void { this.setup.check() }
@@ -346,10 +347,17 @@ index 21376e1..d8983cb 100644
    restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
      this.endAssignment(ticket, running, reason)
 diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
-index a582198..0ddd658 100644
+index a582198..78d62b6 100644
 --- a/src/executor/dsh.ts
 +++ b/src/executor/dsh.ts
-@@ -19,6 +19,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
+@@ -1,5 +1,6 @@
+ /** DSH executor: manages one persistent worker session and workspace directory per ticket. */
+ import type { Context } from '@deepseek-ai/cordis'
++import { StageQueue, limited, type Stage } from './stage-queue.ts'
+ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ import { mkdir, rmdir, stat } from 'node:fs/promises'
+@@ -19,6 +20,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
  import { resultRelay } from '../app/notices.ts'
  import type { HealthEntry } from '../infra/health.ts'
  import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
@@ -357,7 +365,7 @@ index a582198..0ddd658 100644
  
  const now = (): string => new Date().toISOString()
  /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
-@@ -27,6 +28,8 @@ export const workerSessionId = (ticketId: string): string => `worker-${ticketId}
+@@ -27,6 +29,8 @@ export const workerSessionId = (ticketId: string): string => `worker-${ticketId}
  export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
  /** Maximum runtime for a workspace prepare command. */
  const PREPARE_TIMEOUT_MS = 10 * 60_000
@@ -366,7 +374,7 @@ index a582198..0ddd658 100644
  /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
  const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
  /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
-@@ -87,7 +90,7 @@ export interface ExecutorHost {
+@@ -87,7 +91,7 @@ export interface ExecutorHost {
    readonly context: Context
    /** Where the Executor reports what happened to Assignments and Inputs. */
    readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
@@ -375,7 +383,7 @@ index a582198..0ddd658 100644
    readonly store: Pick<Store, 'tickets' | 'threads' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
    /** Durable effect queue through which launches and input deliveries run. */
    readonly effects: Pick<Effects, 'enqueue' | 'handle'>
-@@ -97,6 +100,10 @@ export interface ExecutorHost {
+@@ -97,6 +101,10 @@ export interface ExecutorHost {
    readonly lifetime: AbortSignal
    /** Session manager for worker sessions and for relaying worker reports to the main Session. */
    readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
@@ -386,7 +394,19 @@ index a582198..0ddd658 100644
    closing(): boolean
    /** Whether processing is paused, which holds launches and input deliveries. */
    paused(): boolean
-@@ -246,6 +253,15 @@ export class DshExecutor implements Executor {
+@@ -233,6 +241,11 @@ export class WorkerSlots {
+ export class DshExecutor implements Executor {
+   private readonly disposers: (() => void)[] = []
+   private readonly slots: WorkerSlots
++  /**
++   * The stage queue every start passes through: a stage's window decides how many of its tickets run at once, and a provider
++   * limit widens a shared gate and halves that window, so a burst of limited workers slows down instead of retrying into it.
++   */
++  private readonly queue: StageQueue
+   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
+   private readonly transient = new Map<string, number>()
+   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
+@@ -246,12 +259,22 @@ export class DshExecutor implements Executor {
    private readonly stopping = new Map<string, Promise<void>>()
    /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
    private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
@@ -402,7 +422,54 @@ index a582198..0ddd658 100644
    /** When a person's message typed into a worker's Session last started a turn, by ticket. */
    private readonly personal = new Map<string, string>()
    /** The timers of workers that go on after a passing failure, which dispose clears. */
-@@ -465,10 +481,14 @@ export class DshExecutor implements Executor {
+   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
+   constructor(private readonly host: ExecutorHost) {
++    this.queue = new StageQueue(host.health)
+     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
+       () => host.store.settings().executor.maxWorkers)
+     // Each launch reserves a worker slot so launches run concurrently while slots are free.
+@@ -318,17 +341,29 @@ export class DshExecutor implements Executor {
+     const ticket = this.host.store.tickets.get(ticketId)
+     const assignment = ticket && latestAssignment(ticket)
+     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
++    // A launch waits for the stage queue as well: its stage's window and the shared rate gate, then a worker slot.
++    this.queue.reserve(ticketId, this.queue.stageOf(ticketId), this.stageLoad(ticketId))
+     this.slots.reserve(ticketId, 'launch')
+-    try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`) }
++    try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`); this.queue.passing(this.queue.stageOf(ticketId)) }
+     catch (error) {
+       // Shutdown or pause re-queues the launch for resume, and transient network/provider errors retry with backoff.
+       // A failed prepare command is not retried automatically because an existing directory counts as prepared, so retrying
+       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
+       // ticket is marked failed and waits until new human input or an explicit retry arrives.
+       if (this.host.closing() || error instanceof Later) throw error
++      if (limited(error)) this.queue.limited(this.queue.stageOf(ticketId))
+       if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
+       this.launchFailed(ticketId, assignmentId, error)
+-    } finally { this.slots.free(ticketId) }
++    } finally { this.slots.free(ticketId); this.queue.leave(ticketId) }
++  }
++  /**
++   * How many of `ticketId`'s stage already run: the open tickets in that stage whose worker holds a slot, not counting the
++   * ticket that asks.
++   */
++  private stageLoad(ticketId: string): number {
++    const stage = this.queue.stageOf(ticketId)
++    return this.host.store.tickets.open().filter(ticket => ticket.id !== ticketId && this.running(ticket)
++      && this.queue.stageOf(ticket.id) === stage).length
+   }
+   /**
+    * Delivers queued inputs to a running assignment one by one, re-reading ticket state before each delivery so delivery
+@@ -352,6 +387,7 @@ export class DshExecutor implements Executor {
+         if (!woken && !this.running(ticket)) {
+           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
+           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
++          this.queue.reserve(ticketId, this.queue.stageOf(ticketId), this.stageLoad(ticketId))
+           this.slots.reserve(ticketId, person ? 'person' : 'wake')
+           woken = true
+         }
+@@ -465,10 +501,14 @@ export class DshExecutor implements Executor {
    private failed(ticketId: string, summary: string): void {
      this.host.store.atomic(() => {
        const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
@@ -419,7 +486,7 @@ index a582198..0ddd658 100644
    private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
      const current = () => {
        if (this.host.closing()) throw new Error('dsh-superagent is stopping')
-@@ -539,6 +559,14 @@ export class DshExecutor implements Executor {
+@@ -539,6 +579,14 @@ export class DshExecutor implements Executor {
        const ticketId = ticketOfSession(agent.id)
        if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
      }))
@@ -434,7 +501,29 @@ index a582198..0ddd658 100644
      // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
      // history: a step that claimed it may be cancelled or fail before, which drops it.
      this.disposers.push(ctx.on('session/event', (session, event) => {
-@@ -564,6 +592,7 @@ export class DshExecutor implements Executor {
+@@ -555,15 +603,29 @@ export class DshExecutor implements Executor {
+       const ticket = this.ticketOf(agent)
+       const assignment = ticket && runningAssignment(ticket)
+       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
++      // A provider limit slows the whole flow down, whether or not this turn is retried: the gate waits, and the stage window halves.
++      if (limited(error)) this.queue.limited(this.queue.stageOf(ticket.id))
+       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+     }))
+   }
++  /**
++   * Records the stage `engine.report` and the worker tools reached for `ticketId`, from the report's state: work that is ready
++   * or dropped is near its end, and a blocked or waiting report is in its thinking stage. The queue reads it so a burst of one
++   * kind of work cannot take every window.
++   */
++  stageOfReport(ticketId: string, state: 'progress' | 'ready' | 'blocked' | 'failed' | 'dropped' | 'waiting'): void {
++    const stage: Stage = state === 'ready' || state === 'dropped' ? 'report'
++      : state === 'failed' || state === 'blocked' ? 'verify'
++      : state === 'waiting' ? 'think' : 'implement'
++    this.queue.enter(ticketId, stage)
++  }
+   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
+   dispose(): void {
      for (const dispose of this.disposers.splice(0)) dispose()
      for (const timer of this.timers) clearTimeout(timer)
      this.timers.clear()
@@ -442,7 +531,26 @@ index a582198..0ddd658 100644
    }
    /**
     * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
-@@ -649,6 +678,93 @@ export class DshExecutor implements Executor {
+@@ -609,14 +671,17 @@ export class DshExecutor implements Executor {
+       if (this.host.closing()) return
+       const ticket = this.host.store.tickets.get(ticketId)
+       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
+-      // Wait while processing is paused or no wake slot is free.
++      // Wait while processing is paused, the rate gate is closed, or no wake slot is free.
+       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
++      const wait = this.queue.wait()
++      if (wait) { this.after(Math.min(wait, SLOT_WAIT_MS), go); return }
+       const sessionId = workerSessionId(ticketId)
+       const waking = !this.running(ticket)
+       try { this.unheld(ticketId); if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+         if (!(failure instanceof Later)) throw failure
+         this.after(SLOT_WAIT_MS, go); return
+       }
++      this.queue.passing(this.queue.stageOf(ticketId))
+       const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue', () => this.unheld(ticketId))
+       void this.background(sent.then(() => { this.resuming.delete(assignmentId) }, failure => {
+         if (failure instanceof Later) { this.after(SLOT_WAIT_MS, go); return }
+@@ -649,6 +714,93 @@ export class DshExecutor implements Executor {
        }))
      }
    }
@@ -536,7 +644,7 @@ index a582198..0ddd658 100644
    private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
      await agent.whenIdle()
      // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
-@@ -715,9 +831,10 @@ export class DshExecutor implements Executor {
+@@ -715,9 +867,10 @@ export class DshExecutor implements Executor {
        const before = latestReport(current)?.summary ?? ''
        const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
        // A quiet final after orchestrator_report is not a new status or an empty handoff.
@@ -549,83 +657,9 @@ index a582198..0ddd658 100644
        }
      })
    }
-diff --git a/src/limits.ts b/src/limits.ts
-index 75bb2b5..5a62315 100644
---- a/src/limits.ts
-+++ b/src/limits.ts
-@@ -4,6 +4,7 @@ export const LIMITS = {
-   ruleInstruction: 2000,
-   evalTimeoutSeconds: { min: 30, max: 600 },
-   maxWorkers: { min: 1, max: 16 },
-+  contextHandoffTokens: { min: 0, max: 1_000_000 },
-   prepareCommand: 4000,
-   promptMaxChars: { min: 1000, max: 1_000_000 },
-   admissionContextMaxPages: { min: 1, max: 100 },
-diff --git a/src/policy.ts b/src/policy.ts
-index b6a66cf..e8c3edf 100644
---- a/src/policy.ts
-+++ b/src/policy.ts
-@@ -87,13 +87,28 @@ export const EvalConfigSchema = z.object({
- }).strict()
- const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
-   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
--/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
-+const CONTEXT_HANDOFF = LIMITS.contextHandoffTokens
-+/**
-+ * Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare`
-+ * command, blocked commands, and the context a worker's Session may reach before its assignment is handed to a new one.
-+ */
- export const ExecutorConfigSchema = z.object({
-   model: RoleModelSchema.nullable().default(null),
-   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
-+  /**
-+   * Prompt tokens of a worker's Session at which its Assignment hands over to a new worker Session, keeping each Session's
-+   * work atomic; `0` leaves a Session to DSH's compaction. A one-shot agent counts its stated context window instead, at its
-+   * stated `contextHandoffRatio`; a replaying one (dsh) hands over at this count regardless of its model's capacity.
-+   */
-+  contextHandoffTokens: z.number().int().min(CONTEXT_HANDOFF.min).max(CONTEXT_HANDOFF.max).default(0),
-   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
-   prepare: z.string().max(LIMITS.prepareCommand).default(''),
-   blockedCommands: z.array(CommandNameSchema).default([]),
-+  /**
-+   * Where a person opens this deployment's executor Sessions, such as the HAPI web UI. A ticket's result and failure notices
-+   * link `<sourceUrl>/<session id>` so the executed conversation is one click away; empty names the session without a link.
-+   */
-+  sourceUrl: z.union([z.literal(''), z.url()]).default(''),
- }).strict()
- export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
- export const SettingsSchema = z.object({
-diff --git a/tests/panel-settings.spec.tsx b/tests/panel-settings.spec.tsx
-index 0208e06..99244a1 100644
---- a/tests/panel-settings.spec.tsx
-+++ b/tests/panel-settings.spec.tsx
-@@ -53,8 +53,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
-     'worker-model'); await type(effort as HTMLInputElement, 'high')
-   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
-   await click(zh.save)
--  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
--    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
-+  expect(server.settings.executor).toEqual({ maxWorkers: 5, contextHandoffTokens: 0, directory: '/srv/work',
-+    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], sourceUrl: '', model: { provider: 'worker-provider',
-       model: 'worker-model', reasoningEffort: 'high' } })
-   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
-     'settings/executor'])
-diff --git a/tests/policy.spec.ts b/tests/policy.spec.ts
-index 4a25b14..98cc8c3 100644
---- a/tests/policy.spec.ts
-+++ b/tests/policy.spec.ts
-@@ -254,7 +254,7 @@ describe('settings migration', () => {
-       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
-       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
-       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
--      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
-+      executor: { model: null, maxWorkers: 5, contextHandoffTokens: 0, directory: '', prepare: '', blockedCommands: [], sourceUrl: '' },
-     })
-     expect(migrateSettings(migrated)).toEqual(migrated)
-   })
 diff --git a/src/infra/context-handoff.ts b/src/infra/context-handoff.ts
 new file mode 100644
-index 0000000..a777dd7
+index 0000000..3aca5f2
 --- /dev/null
 +++ b/src/infra/context-handoff.ts
 @@ -0,0 +1,138 @@
@@ -763,10 +797,56 @@ index 0000000..a777dd7
 +    (limit.window === undefined ? '' : ` (the Session's window is ${limit.window.toLocaleString('en-US')})`)
 +  return [
 +    `Worker handoff ${count}: this Session replaced a worker whose Session reached ${reached}${ceiling}, so each Session's work stays atomic and the context is handed over deliberately.`,
-+    `Its session ID was ${raised ?? 'not recorded'}. This is the same ticket and Assignment: the worktree, its git history, the ticket directory and the PR state carry the work forward; inspect them before continuing and do not repeat completed work.`,
++    `Its session ID was ${raised ?? 'not recorded'}. This is the same ticket, and a new Assignment of it: the worktree, its git history, the ticket directory and the PR state carry the work forward; read them before continuing and do not repeat work already done.`,
 +    `Work in ${directory}.`,
 +  ].join('\n')
 +}
+diff --git a/src/limits.ts b/src/limits.ts
+index 75bb2b5..5a62315 100644
+--- a/src/limits.ts
++++ b/src/limits.ts
+@@ -4,6 +4,7 @@ export const LIMITS = {
+   ruleInstruction: 2000,
+   evalTimeoutSeconds: { min: 30, max: 600 },
+   maxWorkers: { min: 1, max: 16 },
++  contextHandoffTokens: { min: 0, max: 1_000_000 },
+   prepareCommand: 4000,
+   promptMaxChars: { min: 1000, max: 1_000_000 },
+   admissionContextMaxPages: { min: 1, max: 100 },
+diff --git a/src/policy.ts b/src/policy.ts
+index b6a66cf..e8c3edf 100644
+--- a/src/policy.ts
++++ b/src/policy.ts
+@@ -87,13 +87,28 @@ export const EvalConfigSchema = z.object({
+ }).strict()
+ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
+   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
+-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
++const CONTEXT_HANDOFF = LIMITS.contextHandoffTokens
++/**
++ * Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare`
++ * command, blocked commands, and the context a worker's Session may reach before its assignment is handed to a new one.
++ */
+ export const ExecutorConfigSchema = z.object({
+   model: RoleModelSchema.nullable().default(null),
+   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
++  /**
++   * Prompt tokens of a worker's Session at which its Assignment hands over to a new worker Session, keeping each Session's
++   * work atomic; `0` leaves a Session to DSH's compaction. A one-shot agent counts its stated context window instead, at its
++   * stated `contextHandoffRatio`; a replaying one (dsh) hands over at this count regardless of its model's capacity.
++   */
++  contextHandoffTokens: z.number().int().min(CONTEXT_HANDOFF.min).max(CONTEXT_HANDOFF.max).default(0),
+   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
+   prepare: z.string().max(LIMITS.prepareCommand).default(''),
+   blockedCommands: z.array(CommandNameSchema).default([]),
++  /**
++   * Where a person opens this deployment's executor Sessions, such as the HAPI web UI. A ticket's result and failure notices
++   * link `<sourceUrl>/<session id>` so the executed conversation is one click away; empty names the session without a link.
++   */
++  sourceUrl: z.union([z.literal(''), z.url()]).default(''),
+ }).strict()
+ export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+ export const SettingsSchema = z.object({
 diff --git a/tests/context-handoff.spec.ts b/tests/context-handoff.spec.ts
 new file mode 100644
 index 0000000..adda5fb
@@ -914,3 +994,31 @@ index 0000000..adda5fb
 +    expect(h.runtime.store.tickets.get(ticket.id)!.handoffs).toBe(1)
 +  })
 +})
+diff --git a/tests/panel-settings.spec.tsx b/tests/panel-settings.spec.tsx
+index 0208e06..99244a1 100644
+--- a/tests/panel-settings.spec.tsx
++++ b/tests/panel-settings.spec.tsx
+@@ -53,8 +53,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
+     'worker-model'); await type(effort as HTMLInputElement, 'high')
+   expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
+   await click(zh.save)
+-  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
+-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
++  expect(server.settings.executor).toEqual({ maxWorkers: 5, contextHandoffTokens: 0, directory: '/srv/work',
++    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], sourceUrl: '', model: { provider: 'worker-provider',
+       model: 'worker-model', reasoningEffort: 'high' } })
+   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
+     'settings/executor'])
+diff --git a/tests/policy.spec.ts b/tests/policy.spec.ts
+index 4a25b14..98cc8c3 100644
+--- a/tests/policy.spec.ts
++++ b/tests/policy.spec.ts
+@@ -254,7 +254,7 @@ describe('settings migration', () => {
+       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
+       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
+       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
+-      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
++      executor: { model: null, maxWorkers: 5, contextHandoffTokens: 0, directory: '', prepare: '', blockedCommands: [], sourceUrl: '' },
+     })
+     expect(migrateSettings(migrated)).toEqual(migrated)
+   })
