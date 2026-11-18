@@ -352,6 +352,8 @@ bin/cocodb-bridge-sa review status --repo OWNER/NAME
 - 该段只在“确有执行者交付的 PR”时追加到主会话提示词，不占常驻字数；同时作为可覆盖的
   built-in part `runtime/handoff/owner-pr` 出现在面板里。
 - 新增 `tests/owner-pull-request.spec.ts`（3 例）与 `tests/runtime.spec.ts` 一条用例。
+- `prompts/handoff-owner-pr.md` 故意不含 `{` 与 `}`：提示词装配会对 built-in part 做占位符填充，
+  未声明的花括号会让启动失败。
 
 验证（在干净的上游快照上应用补丁）：
 
