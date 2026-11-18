@@ -172,6 +172,9 @@ def parser():
     prepared.add_argument("--base-branch", default="main")
     prepared.add_argument("--repository-root")
     prepared.add_argument("--workdir")
+    retried = actions.add_parser("retry")
+    retried.add_argument("--repo", required=True)
+    retried.add_argument("--pr", type=int, required=True)
     started = actions.add_parser("dispatch")
     for name in ("repo", "contract-revision"):
         started.add_argument("--" + name, required=True)
@@ -407,6 +410,8 @@ def main(argv=None):
                 result = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,
                     args.declared_author, args.base_branch, args.repository_root,
                     args.reviewer, args.workdir)
+            elif args.review_action == "retry":
+                result = review.retry(path, args.repo, args.pr)
             elif args.review_action == "dispatch":
                 result = review.dispatch_review(path, args.repo, args.pr,
                     hapi.Client(args.hapi_url, args.access_token), args.contract_revision)

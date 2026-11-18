@@ -97,12 +97,12 @@ class ReviewReminderTests(unittest.TestCase):
         operation(self.path, "op-dead", "spawn_failed", "HTTP 404 at /api/machines/x/spawn")
         self.remind()
         self.assertIn("没有产出结论", self.sent[0])
-        self.assertIn("重新 `review prepare`", self.sent[0])
+        self.assertIn("review retry", self.sent[0])
 
     def test_a_failed_dispatch_without_its_operation_also_asks_for_recovery(self):
         plan(self.path, state="dispatch_failed", operation_id="op-missing")
         self.remind()
-        self.assertIn("重新 `review prepare`", self.sent[0])
+        self.assertIn("review retry", self.sent[0])
 
     def test_a_moved_head_asks_for_a_fresh_prepare(self):
         plan(self.path)
@@ -155,6 +155,22 @@ class ReviewReminderTests(unittest.TestCase):
         receipt = message.send(self.path, "a/b", 7, "owner", "brief", "简报",
                                sender=mock.Mock(return_value="999"))
         self.assertEqual(receipt["status"], "sent")
+
+    def test_a_verdict_that_is_not_published_yet_asks_for_apply(self):
+        plan(self.path, state="reviewed", operation_id="op-done")
+        operation(self.path, "op-done", "completed")
+        self.remind()
+        self.assertIn("尚未发布", self.sent[0])
+        self.assertIn("review apply", self.sent[0])
+
+    def test_a_finished_session_without_a_review_asks_for_a_command_that_rebuilds_it(self):
+        plan(self.path, state="dispatched", operation_id="op-done")
+        operation(self.path, "op-done", "completed")
+        self.remind()
+        self.assertIn("review retry", self.sent[0])
+        # That command is the one that actually clears the ended dispatch for a new plan.
+        review.retry(self.path, "a/b", 5)
+        self.assertIsNone(review.record(self.path, "a/b", 5)["operation_id"])
 
     def test_reviewer_labels_come_from_the_shared_table(self):
         for key in ("deepseek", "sol61"):
@@ -229,7 +245,55 @@ class PrepareToSweepTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "sent")
         self.assertIn("PR #7", self.sent[0])
 
+    def test_a_plan_only_issue_is_scanned_and_reminded_without_any_other_row(self):
+        review.prepare(self.path, "HTMLMediaElement/cocoDB", 7, None, "machine-1",
+                       repository_root=self.repo, workdir=Path(self.temp.name) / "work",
+                       runner=self.runner)
+        # Nothing else records Issue 60: no work item, no brief, no project row.
+        issues = []
+        original = self.runner
+        def scanning(command, **kwargs):
+            endpoint = command[2]
+            if "--method" in command:
+                return mock.Mock(returncode=0, stdout=json.dumps({"id": 501}))
+            if endpoint.endswith("/comments"):
+                return mock.Mock(returncode=0, stdout=json.dumps([]))
+            if "/issues/" in endpoint:
+                issues.append(int(endpoint.rsplit("/", 1)[1]))
+                return mock.Mock(returncode=0, stdout=json.dumps({"state": "open"}))
+            if endpoint.endswith("/pulls/7"):
+                return mock.Mock(returncode=0, stdout=json.dumps(self.pull))
+            return original(command, **kwargs)
+        result = poll.sweep(self.path, runner=scanning)
+        self.assertIn(60, issues)
+        self.assertNotIn(7, issues)
+        # The sweep's sender is its own mock, so the receipt is what proves the message went out.
+        self.assertEqual([entry for entry in result if entry["issue"] == 60][0]["review"]["status"], "sent")
+
     def test_a_closing_reference_to_another_repository_is_not_taken(self):
         body = "实现改动\n\nCloses other/repo#60\n"
         with mock.patch.object(review, "pages", return_value=[{"sha": self.head, "commit": {"message": body}}]):
             self.assertIsNone(review.delivery_issue("HTMLMediaElement/cocoDB", 7, runner=self.runner))
+
+
+class RetryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "journal.db"
+        journal.connect(self.path, write=True).close()
+        self.work = Path(self.temp.name) / "review"
+
+    def test_a_running_review_is_not_rebuilt(self):
+        plan(self.path, state="dispatched", operation_id="op-live")
+        operation(self.path, "op-live", "running")
+        with self.assertRaises(review.Blocked):
+            review.retry(self.path, "a/b", 5)
+        self.assertEqual(review.record(self.path, "a/b", 5)["operation_id"], "op-live")
+
+    def test_a_published_verdict_is_not_rebuilt(self):
+        plan(self.path, state="changes_requested", operation_id="op-done")
+        operation(self.path, "op-done", "completed")
+        with self.assertRaises(ValueError):
+            review.retry(self.path, "a/b", 5)
+        self.assertEqual(review.record(self.path, "a/b", 5)["state"], "changes_requested")

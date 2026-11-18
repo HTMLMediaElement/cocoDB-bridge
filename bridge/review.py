@@ -498,6 +498,27 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
             "record": planned}
 
 
+def retry(path, repo, pr):
+    """Forget a dispatch that ended without a review, so the Owner can plan and dispatch again.
+
+    `dispatch_review` refuses a plan that already names an operation, and an operation that is
+    over without a verdict would otherwise block every retry. Only a finished operation without
+    a review file is cleared; a running one and a published verdict are left alone.
+    """
+    current = _plan(path, repo, pr)
+    # A verdict already published belongs to the author's next change, not to a rebuild.
+    _check(current["state"] not in ("approved", "merged", "changes_requested", "blocked", "needs_review"),
+           "审阅已有结论，无需重建；作者的后续提交请用 review prepare")
+    if current["operation_id"]:
+        operation = journal.operation(path, current["operation_id"])
+        if operation["state"] in journal.LIVE_STATES:
+            raise Blocked("审阅会话仍在运行，先用 review await 等它结束")
+        if current["state"] == "reviewed" and current["review_path"] and Path(current["review_path"]).exists():
+            raise Blocked("审阅已出结论，先用 review apply 发布")
+    _update(path, repo, pr, operation_id=None, state="planned", last_error=None)
+    return record(path, repo, pr)
+
+
 def dispatch_review(path, repo, pr, client, contract_revision):
     """Start the reviewer in a HAPI dsh session and hand it the prepared prompt."""
     current = _plan(path, repo, pr)

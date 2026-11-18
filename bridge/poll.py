@@ -253,10 +253,10 @@ def delivered_plans(path, repo, issue, runner=None):
                             (repo,)).fetchall()
     found = []
     for row in rows:
-        if row["issue"] is None:
-            review.known_issue(path, repo, row["pr"], runner=runner)
-        if row["issue"] == issue:
-            found.append(dict(row))
+        known = row["issue"] if row["issue"] is not None else review.known_issue(
+            path, repo, row["pr"], runner=runner)
+        if known == issue:
+            found.append({**dict(row), "issue": known})
     return found
 
 
@@ -285,11 +285,14 @@ def review_outlook(path, row, head):
             return None
         if row["state"] in ("approved", "merged", "changes_requested", "blocked", "needs_review"):
             return None
+        if row["state"] == "reviewed":
+            return (f"- PR #{row['pr']}：审阅已出结论但尚未发布（第 {row['round']} 轮，"
+                    f"跨族审阅者 {reviewer_label(row)}），由 Owner 执行 `review apply`，通过后再 `review finish`")
         state = operation["state"] if operation else "记录缺失"
         error = operation.get("last_error") if operation else None
         return (f"- PR #{row['pr']}：审阅会话没有产出结论（{state}"
                 f"{'：' + error if error else ''}），"
-                f"跨族审阅者 {reviewer_label(row)}，需 Owner 重新 `review prepare` 后再 `review dispatch`")
+                f"跨族审阅者 {reviewer_label(row)}，需 Owner 执行 `review retry` 重建审阅并派发")
     if head != row["reviewed_head"]:
         return (f"- PR #{row['pr']}：审阅快照已过期（提交已变为 {head[:8]}），需重新 `review prepare`；"
                 f"跨族审阅者 {reviewer_label(row)}")
@@ -331,14 +334,22 @@ def sweep(path, runner=None):
         pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
         briefs = conn.execute("SELECT DISTINCT repo,issue FROM messages_out "
             "WHERE role='owner' AND kind='brief' AND comment_id IS NOT NULL").fetchall()
-        reviews = conn.execute("SELECT DISTINCT task_ref FROM reviews WHERE state != 'merged'").fetchall()
+        plans = conn.execute("SELECT repo,pr,issue,task_ref FROM reviews WHERE state != 'merged'").fetchall()
     refs = {(row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
             for row in rows}
     refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
     refs.update((row["repo"], row["issue"]) for row in pending)
     refs.update((row["repo"], row["issue"]) for row in briefs)
-    refs.update((row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
-                for row in reviews if row["task_ref"].rpartition("#")[2].isdigit())
+    # A plan dispatches under its PR number; the Issue it belongs to is what a reminder addresses.
+    for row in plans:
+        if row["issue"] is None:
+            review.known_issue(path, row["repo"], row["pr"], runner=runner)
+            with journal.connect(path) as conn:
+                current = conn.execute("SELECT issue FROM reviews WHERE repo=? AND pr=?",
+                                       (row["repo"], row["pr"])).fetchone()
+            row = {**dict(row), "issue": current["issue"] if current else None}
+        if row["issue"]:
+            refs.add((row["repo"], int(row["issue"])))
     output = []
     for repo, issue in sorted(refs):
         try:

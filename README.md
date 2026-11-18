@@ -331,10 +331,14 @@ bin/cocodb-bridge-sa review status --repo OWNER/NAME
   的 `Closes #N`（也可写全 `Closes OWNER/REPO#N`）。提醒发到该 Issue，而不是发到 PR 线程；
   没有 close 引用的 PR 不猜归属，留给 Owner 自己认领。旧计划第一次被扫到时按同样规则补齐。
 - 每小时 `sweep` 对“属于本 Issue、还没走完审阅”的计划发一条签名的 `owner/discussion` 提醒，
-  按真实状态分三种：尚未派发（提示 `review dispatch`）、派发过但操作已终态却无结论（提示重新
-  `review prepare` 再派发）、快照已过期（提示重新 `review prepare`）；正在跑的操作与已有结论的
-  计划不提醒，PR 已合并或关闭时也不提醒。提醒正文由状态决定，状态不变不重发
-  （`messages_out` 以 `op=review-owner` 去重）。
+  按真实状态给可执行的下一步：尚未派发 → `review dispatch`；已出结论未发布 → `review apply`
+  （通过后再 `review finish`）；派发过但会话已终态却没有结论 → `review retry` 重建后再派发；
+  快照已过期 → 重新 `review prepare`。正在跑的操作、已有发布结论的计划、已合并或关闭的 PR
+  都不提醒。提醒正文由状态决定，状态不变不重发（`messages_out` 以 `op=review-owner` 去重）。
+- 扫描目标取 `reviews.issue` 而不是 `task_ref`：`task_ref` 仍是审阅派发的标识（`repo#PR号`），
+  但提醒与扫描都按所属 Issue 走，所以“只有审阅计划、没有任何其它行”的 Issue 也能被扫到。
+- `review retry` 只清掉“已终态且没有结论”的派发记录，让 Owner 能重新 `prepare`/`dispatch`；
+  会话仍在跑或结论已发布的计划会被拒绝。
 - 提醒正文会写进 `messages_out.body`：若上一次发送结果未知（`unknown`），下一次扫描先用原正文
   恢复那一次，再组当前正文，避免未确认的发件意图卡住同线程的其它消息（例如交付简报）。
 - 派发审阅需要 HAPI 凭据：`bin/cocodb-bridge-sa review dispatch` 经 `bin/cocodb-bridge-prod`
