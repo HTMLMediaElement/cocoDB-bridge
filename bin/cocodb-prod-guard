@@ -122,8 +122,14 @@ def writable_paths() -> list[str]:
     if not lock.exists():
         return [f"{lock} 不存在，无法检查只读锁"]
     done = fish("bash", str(lock), "status", check=False)
-    return [line.strip() for line in (done.stdout + done.stderr).splitlines()
-            if line.strip() and not line.startswith("writable tracked files:") and not line.startswith("production code")]
+    if done.returncode == 0:
+        return []
+    if done.returncode not in (1,):
+        raise Refused([f"无法判定只读锁状态：cocodb-prod-lock status 退出 {done.returncode}：{(done.stderr or done.stdout).strip()[:200]}"])
+    # The lock's exit code is the verdict; its output is the evidence, so a reworded message cannot flip the result.
+    detail = [line.strip() for line in (done.stdout + done.stderr).splitlines()
+              if line.strip() and not line.startswith("writable tracked files:")]
+    return [f"生产代码仍可写（cocodb-prod-lock status 退出 {done.returncode}）"] + (detail or ["未列出路径"])
 
 
 def source_drift() -> list[str]:
@@ -135,10 +141,11 @@ def source_drift() -> list[str]:
     commit = build_commit()
     if commit.endswith("+dirty"):
         return [f"生产 SA 构建自未提交的源码（{commit[:12]}），不是已审阅的提交"]
-    base = fish("git", "-C", str(SA), "merge-base", "HEAD", commit, check=False).stdout.strip()
-    if not base:
-        return [f"SA 源码与已部署提交 {commit[:12]} 没有共同祖先"]
-    names = git("diff", "--name-only", base, "HEAD", "--", "src", "tests", "package.json", cwd=SA, check=False).splitlines()
+    # Compare the built commit with HEAD directly: a `merge-base` would equal HEAD after a rollback and hide the
+    # very case that matters, a tree running an older commit than the one it was built from.
+    if fish("git", "-C", str(SA), "merge-base", "--is-ancestor", commit, "HEAD", check=False).returncode != 0:
+        return [f"生产 SA 停在 {git('rev-parse', '--short', 'HEAD', cwd=SA, check=False)}，落后于已部署提交 {commit[:12]}"]
+    names = git("diff", "--name-only", commit, "HEAD", "--", "src", "tests", "package.json", cwd=SA, check=False).splitlines()
     return [f"生产 SA 源码与已部署提交不一致：{name}" for name in names[:10]]
 
 
@@ -297,7 +304,9 @@ def main(argv: list[str]) -> int:
     target = shlex.join(args.command) if args.mode == "verify" else ""
     if args.mode == "start-verify":
         # A deploy window lifts the trees on purpose: the deploy script sets this, and the sweep still checks.
+        # Say so loudly, because the same variable silences the gate for any unit started while it is set.
         if os.environ.get("COCODB_PROD_DEPLOYING") == "1":
+            print("部署窗口内：COCODB_PROD_DEPLOYING=1，本次启动跳过部署前校验；部署完成后请去掉该变量", file=sys.stderr)
             return 0
         # Started as `ExecStartPre`, the unit's own command is passed in, so a unit pointing at another
         # installation's launcher is refused here rather than discovered later.

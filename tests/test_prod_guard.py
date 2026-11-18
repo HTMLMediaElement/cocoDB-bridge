@@ -157,6 +157,23 @@ class GuardTests(unittest.TestCase):
         stamp.write_text(f"{int(time.time())} {self.rev('HEAD')}\n", encoding="utf-8")
         self.assertEqual(self.guard("status").returncode, 0)
 
+    def test_a_tree_rolled_back_below_its_build_commit_refuses_the_deploy(self):
+        # Running an older commit than the one built is the same failure as running an unreviewed one.
+        built = self.rev("HEAD", cwd=self.sa)
+        self.edit(self.sa / "src/a.ts", "export const a = 2\n")
+        subprocess.run([str(self.lock), "unlock"], check=True, capture_output=True)
+        self.commit("change source", cwd=self.sa)
+        # Build here: the stamp names this newer commit. Then roll the source back to what it was before.
+        newer = self.rev("HEAD", cwd=self.sa)
+        subprocess.run(["git", "-C", str(self.sa), "reset", "-q", "--hard", built], check=True, capture_output=True)
+        (self.sa / "lib/version.js").write_text(newer + "\n")
+        self.edit(self.sa / "src/a.ts", "export const a = 3\n")
+        self.commit("republish the newer stamp", cwd=self.sa)
+        subprocess.run([str(self.lock), "lock"], check=True, capture_output=True)
+        refused = self.guard("status")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("落后于已部署提交", refused.stdout)
+
     def test_a_source_change_never_built_refuses_the_deploy(self):
         self.edit(self.sa / "src/a.ts", "export const a = 2\n")
         self.commit("change source", cwd=self.sa)
