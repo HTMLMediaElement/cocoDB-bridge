@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import time
 
-from bridge import issue_tree, journal, markdown
+from bridge import issue_tree, journal, markdown, topic_scope
 
 ROLES = ("router", "owner", "worker", "control")
 KINDS = ("discussion", "brief")
@@ -140,6 +140,33 @@ def already_sent(path, repo, issue, role, kind, body, op=None):
         return conn.execute("""SELECT 1 FROM messages_out WHERE repo=? AND issue=?
             AND role=? AND kind=? AND op=? AND body_sha=? AND comment_id IS NOT NULL""",
             (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
+
+def ticket_prs(path, repo, issue):
+    """PRs this Issue's own work items bound: its review children and recorded results."""
+    with journal.connect(path) as conn:
+        rows = conn.execute("SELECT work_item_id, logical_key FROM work_items "
+                            "WHERE task_ref=?", (f"{repo}#{issue}",)).fetchall()
+    return topic_scope.bound_prs([row["work_item_id"] for row in rows] +
+                                 [row["logical_key"] for row in rows])
+
+
+def reply_scope(path, repo, issue):
+    """Attach the generated reply-scope comment under a human-facing brief; never fatal.
+
+    The person's request is answered by the reply itself; this companion states which
+    PRs belong to the Issue so the worker cannot drift onto another ticket's PRs. A
+    companion that cannot be posted is reported, not raised: the reply already stands.
+    """
+    if not topic_scope.enabled():
+        return {"status": "skipped", "reason": "disabled"}
+    text = topic_scope.facts_comment(f"{repo}#{issue}", ticket_prs(path, repo, issue))
+    if text is None:
+        return {"status": "skipped", "reason": "not an Issue"}
+    try:
+        return {"status": "sent", "comment_id": str(gh_send(repo, issue, text))}
+    except Exception as exc:
+        return {"status": "failed", "reason": str(exc)[:200]}
+
 
 def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None):
     body = markdown.guarded(body)

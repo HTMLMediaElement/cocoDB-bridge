@@ -330,6 +330,9 @@ def main(argv=None):
             body = Path(args.body_file).read_text(encoding="utf-8")
             result = message.send(path, args.repo, args.issue, args.role,
                 args.kind, body, args.operation_id)
+            if result["status"] == "sent" and args.role in ("router", "owner"):
+                # Human-facing replies carry the Issue's own reply scope below them.
+                result["reply_scope"] = message.reply_scope(path, args.repo, args.issue)
             if args.role == "router" and result["status"] == "sent":
                 result["hapi_reference"] = autoreg.router_accepted(path, args.repo, args.issue)
             if result["status"] == "sent" and args.role == "owner" and args.kind == "brief":
@@ -404,6 +407,10 @@ def main(argv=None):
                 return 3
         elif args.command == "review":
             if args.review_action == "prepare":
+                # A topic-walled Issue never prepares a review of an unbound development PR.
+                reason = review.prepared_wall_block(path, args.repo, args.pr)
+                if reason:
+                    raise review.Blocked(reason)
                 result = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,
                     args.declared_author, args.base_branch, args.repository_root,
                     args.reviewer, args.workdir)

@@ -17,6 +17,7 @@ matches the PR, so the PR must be reviewed again before it can merge.
 """
 
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ import uuid
 
 from bridge import hapi
 from bridge import issue_tree
-from bridge import journal, markdown
+from bridge import journal, markdown, topic_scope
 
 # A provider/model slug wins over the git author: HAPI workers commit as the bot
 # account and only the Co-Authored-By Name <email> tells the family.
@@ -42,6 +43,9 @@ REVIEWERS = {
 }
 REVIEWER_FOR = {"openai": "deepseek", "other": "sol61"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# The SA's own development repositories: a pull request there is never one Issue's
+# subject, so a topic-walled Issue may only review the ones it bound itself.
+DEVELOPMENT_OWNERS = ("HTMLMediaElement",)
 SAFE_DIRECTORY = re.compile(r"/[A-Za-z0-9_.\/-]+")
 FIELDS = ("task_ref", "work_item_id", "declared_author", "state", "round", "blocked",
           "worktree", "repository_root", "machine", "agent", "flavor", "model",
@@ -458,9 +462,40 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
             "record": planned}
 
 
-def dispatch_review(path, repo, pr, client, contract_revision):
-    """Start the reviewer in a HAPI dsh session and hand it the prepared prompt."""
+def wall_state_dir():
+    """Where dispatch records topic walls: `COCODB_STATE_DIR`, or beside the journal.
+
+    A caller without either setting (a bare library use, a focused test) has no walls.
+    """
+    configured = os.environ.get("COCODB_STATE_DIR")
+    if configured:
+        return Path(configured)
+    journal_path = os.environ.get("COCODB_JOURNAL")
+    return Path(journal_path).parent if journal_path else None
+
+
+def prepared_wall_block(path, repo, pr, state_dir=None):
+    """Why this PR may not be reviewed on behalf of the Issue that already planned it."""
+    current = record(path, repo, pr)
+    if current is None:
+        return None
+    return topic_scope.blocked_by_wall(state_dir or wall_state_dir(), current["task_ref"],
+                                       repo, pr, DEVELOPMENT_OWNERS)
+
+
+def refuse_walled(path, repo, pr, state_dir=None):
+    """Raise `Blocked` when this plan's Issue is walled away from this development PR."""
     current = _plan(path, repo, pr)
+    reason = topic_scope.blocked_by_wall(state_dir or wall_state_dir(), current["task_ref"],
+                                         repo, pr, DEVELOPMENT_OWNERS)
+    if reason:
+        raise Blocked(reason)
+    return current
+
+
+def dispatch_review(path, repo, pr, client, contract_revision, state_dir=None):
+    """Start the reviewer in a HAPI dsh session and hand it the prepared prompt."""
+    current = refuse_walled(path, repo, pr, state_dir)
     if current["operation_id"]:
         return {"status": "already-dispatched", "operation_id": current["operation_id"]}
     _check(current["state"] == "planned" and bool(current["review_path"])

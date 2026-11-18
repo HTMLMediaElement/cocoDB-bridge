@@ -92,11 +92,15 @@ if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
     printf 'SA 只读冒烟：跳过 bridge %s，未调用生产入口或写入 GitHub。\n' "${1:-}" >&2
     exit 2
 fi
-# New worker sessions: announce the intranet HAPI link on the sub-issue (non-fatal).
+# New worker sessions: wall the ticket to its Issue's own reply topic, then announce the
+# intranet HAPI link on the sub-issue (both non-fatal, after the dispatch already started).
 if [[ "${1:-}" == dispatch ]]; then
-    work_item=""; args=("$@")
-    for ((i = 0; i < ${#args[@]}; i++)); do
-        [[ "${args[i]}" == --work-item ]] && work_item="${args[i + 1]:-}"
+    task=""; work_item=""; args=("$@")
+    for ((i = 1; i < ${#args[@]}; i++)); do
+        case "${args[i]}" in
+            --task) task="${args[i + 1]:-}" ;;
+            --work-item) work_item="${args[i + 1]:-}" ;;
+        esac
     done
     set +e
     output=$("$ROOT/bin/cocodb-bridge-prod" "$@")
@@ -104,6 +108,7 @@ if [[ "${1:-}" == dispatch ]]; then
     set -e
     printf '%s\n' "$output"
     if (( status == 0 )); then
+        "$ROOT/bin/cocodb-prod-topic-wall" "$task" "$work_item" || true
         printf '%s' "$output" | "$ROOT/bin/cocodb-session-link" "$work_item" || true
     fi
     exit "$status"

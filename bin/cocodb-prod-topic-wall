@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Wall a freshly dispatched ticket to its own Issue and announce what that means.
+
+A person writing "同样将 pr comments 贴到这里" on one Issue means that Issue's own subject.
+A worker repointed such a request at the SA's development pull requests, so every ticket
+dispatched from a GitHub Issue now gets this check claw right after the dispatch: it reads
+the Issue, collects the PRs the ticket bound (its review children) or that the Issue body
+and comments link, records the wall that `bridge/review.py` enforces, and states it once on
+the Issue with a wall comment. Nothing is fatal here: the dispatch already started.
+
+Environment: COCODB_JOURNAL (required, the shared journal) and COCODB_GH (the gh wrapper).
+Usage: cocodb-prod-topic-wall TASK [WORK_ITEM]   (TASK is `github:owner/name#N` or `owner/name#N`)
+"""
+
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from bridge import issue_tree, journal, topic_scope  # noqa: E402
+
+
+def ticket_bindings(path, subject):
+    """`repo#number` PRs the Issue's work items already bound: its review children."""
+    with journal.connect(path, write=True) as conn:  # also creates an empty journal's schema
+        rows = conn.execute("SELECT work_item_id, logical_key FROM work_items "
+                            "WHERE task_ref=? ORDER BY created_at DESC", (subject,)).fetchall()
+    return topic_scope.bound_prs([row["work_item_id"] for row in rows] +
+                                 [row["logical_key"] for row in rows])
+
+
+def issue_text(repo, issue):
+    """The Issue body and every comment body, newest last; [] when GitHub cannot be read."""
+    texts = []
+    try:
+        texts.append((issue_tree.api(f"repos/{repo}/issues/{issue}") or {}).get("body") or "")
+        for comment in issue_tree.pages(issue_tree.api(
+                f"repos/{repo}/issues/{issue}/comments", paginate=True) or []):
+            texts.append((comment or {}).get("body") or "")
+    except Exception as exc:  # a wall read is best effort; the review tool still enforces it
+        return texts, str(exc)[:200]
+    return texts, None
+
+
+def announce(repo, issue, body):
+    """Post the wall comment unless the Issue already carries one; failures are reported."""
+    try:
+        existing = issue_tree.pages(issue_tree.api(
+            f"repos/{repo}/issues/{issue}/comments", paginate=True) or [])
+        if any(topic_scope.walls((comment or {}).get("body")) for comment in existing):
+            return {"status": "exists"}
+        sent = issue_tree.api(f"repos/{repo}/issues/{issue}/comments", "POST", {"body": body},
+                              failure="GitHub comment send failed")
+        return {"status": "sent", "comment_id": str((sent or {}).get("id") or "")}
+    except Exception as exc:
+        return {"status": "failed", "reason": str(exc)[:200]}
+
+
+def claw(task, work_item=""):
+    """Wall the Issue behind `task`; every outcome is a receipt, never an exception."""
+    subject = topic_scope.subject_of(task)
+    if subject is None:
+        return {"wall": "skipped", "reason": "task names no Issue"}
+    repo, issue = subject.split("#")
+    prs = ticket_bindings(os.environ["COCODB_JOURNAL"], subject)
+    texts, error = issue_text(repo, int(issue))
+    for text in texts:
+        for ref in topic_scope.linked_prs(text):
+            if ref not in prs:
+                prs.append(ref)
+    body = topic_scope.wall_comment(prs)
+    if body is None:
+        return {"wall": "skipped", "reason": "this Issue binds or links no PR",
+                **({"issue_read": error} if error else {})}
+    state_dir = Path(os.environ.get("COCODB_STATE_DIR") or
+                     Path(os.environ["COCODB_JOURNAL"]).parent)
+    topic_scope.record_wall(state_dir, subject, prs)
+    return {"wall": "walled", "subject": subject, "prs": prs,
+            "work_item": work_item or None, "comment": announce(repo, int(issue), body)}
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        print("usage: cocodb-prod-topic-wall TASK [WORK_ITEM]", file=sys.stderr)
+        return 2
+    try:
+        receipt = claw(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else "")
+    except Exception as exc:  # a dispatch that already started must not be undone
+        receipt = {"wall": "failed", "reason": str(exc)[:300]}
+    print("cocodb-prod-topic-wall: " + str(receipt), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
