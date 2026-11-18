@@ -138,10 +138,10 @@ index 567c628..8ff9af3 100644
  }
  interface Member { name?: string; feishuId?: string; github?: string }
 diff --git a/src/app/notices.ts b/src/app/notices.ts
-index 7e8e318..375eeef 100644
+index 7e8e318..2bd2615 100644
 --- a/src/app/notices.ts
 +++ b/src/app/notices.ts
-@@ -30,6 +30,10 @@ export function changedPaths(before: unknown, after: unknown, path = ''): string
+@@ -30,6 +30,14 @@ export function changedPaths(before: unknown, after: unknown, path = ''): string
    const at = (value: object, name: string) => (value as Record<string, unknown>)[name]
    return keys.flatMap(name => changedPaths(at(before, name), at(after, name), path ? `${path}.${name}` : name)).slice(0, 20)
  }
@@ -149,11 +149,15 @@ index 7e8e318..375eeef 100644
 +export const unknownSettingsNotice = (fields: string[], from?: number): Notice => ['settings:unknown',
 +  { settings_unknown_fields: fields, ...from === undefined ? {} : { settings_from_version: from }, read: 'settings' },
 +  `Settings${from === undefined ? '' : ` version ${from}`} carry fields this build does not use, so their values are ignored: ${fields.join(', ')}`]
++/** A worker allowed to write anywhere is the isolation being off: say so at start instead of leaving it unnoticed. */
++export const noWorkspaceNotice = (): Notice => ['settings:workspaceRoots', { read: 'settings' },
++  'No executor.workspaceRoots is set, so workers keep their inherited filesystem permissions and can write the '
++  + 'production trees; list the directories they may write in the Execution settings to isolate them.']
  /** Strips the latest report preview from a ticket card when the relay already carries or does not need the summary. */
  function brief(ticket: Ticket) {
    const { preview: _preview, ...card } = ticketCard(ticket)
 diff --git a/src/app/runtime.ts b/src/app/runtime.ts
-index a8cfe52..6fce9cc 100644
+index a8cfe52..6739370 100644
 --- a/src/app/runtime.ts
 +++ b/src/app/runtime.ts
 @@ -32,7 +32,7 @@ import { Prompts } from './prompts.ts'
@@ -161,17 +165,18 @@ index a8cfe52..6fce9cc 100644
  import type { LinkTarget } from './views/records.ts'
  import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 -import { eventNotice, followupNotice } from './notices.ts'
-+import { eventNotice, followupNotice, unknownSettingsNotice } from './notices.ts'
++import { eventNotice, followupNotice, noWorkspaceNotice, unknownSettingsNotice } from './notices.ts'
  import { pullEndNotices } from '../sources/github-pull.ts'
  import { HealthBoard } from '../infra/health.ts'
  import { Outbox } from './outbox.ts'
-@@ -201,6 +201,9 @@ export class Runtime extends Service implements SourceHost {
+@@ -201,6 +201,10 @@ export class Runtime extends Service implements SourceHost {
    private async initialize(): Promise<void> {
      // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
      this.disposers.push(registerHttp(this.ctx, this.httpHost()))
 +    // Settings another version wrote lost their extra fields when the database opened; tell the operator instead of failing.
 +    const unknown = this.store.unknownSettings()
 +    if (unknown.fields.length) this.sessions.notify(...unknownSettingsNotice(unknown.fields, unknown.from))
++    if (!this.store.settings().executor.workspaceRoots.length) this.sessions.notify(...noWorkspaceNotice())
      if (!await this.setup.run(this.store.settings())) {
        this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
        return
@@ -371,10 +376,10 @@ index 4a25b14..0543f86 100644
    })
 diff --git a/tests/prod-isolation.spec.ts b/tests/prod-isolation.spec.ts
 new file mode 100644
-index 0000000..5eb6ccc
+index 0000000..3010ca4
 --- /dev/null
 +++ b/tests/prod-isolation.spec.ts
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,119 @@
 +import { execFileSync } from 'node:child_process'
 +import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 +import { tmpdir } from 'node:os'
@@ -384,6 +389,7 @@ index 0000000..5eb6ccc
 +import { Store } from '../src/app/store.ts'
 +import { migrateSettingsRecords } from '../src/app/migration.ts'
 +import { EXECUTOR_VARIABLES, workspaceOptions } from '../src/app/execution-environment.ts'
++import { noWorkspaceNotice } from '../src/app/notices.ts'
 +import { overlaps, workspaceBlock, workerSessionId } from '../src/executor/dsh.ts'
 +import { startRuntime } from './fixtures/host.ts'
 +import type { Trigger } from '../src/core/index.ts'
@@ -404,6 +410,14 @@ index 0000000..5eb6ccc
 +  it('gives every Node process of a worker the permission model, able to write only its workspaces', () => {
 +    expect(workspaceOptions(ROOTS).split(' ')).toEqual(['--permission', '--allow-fs-read=*', `--allow-fs-write=${ROOTS[0]}`, `--allow-fs-write=${ROOTS[1]}`])
 +    // No configured roots restrict nothing, so the operator's own NODE_OPTIONS is left alone.
++    expect(workspaceOptions([])).toBe('')
++  })
++
++  it('says at start that workers are not isolated when no workspace root is configured', () => {
++    const [key, , summary] = noWorkspaceNotice()
++    expect(key).toBe('settings:workspaceRoots')
++    expect(summary).toContain('production trees')
++    // An operator's first start would otherwise leave the production trees as open as before this change.
 +    expect(workspaceOptions([])).toBe('')
 +  })
 +
