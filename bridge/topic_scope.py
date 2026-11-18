@@ -95,6 +95,22 @@ def facts_comment(subject, prs):
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + " -->")
 
 
+def facts_bindings(body):
+    """The bindings recorded in a `回复范围与话题` comment; [] when it carries none."""
+    marker = (body or "").rfind(FACTS_MARKER)
+    if marker < 0:
+        return []
+    end = body.find(" -->", marker)
+    if end < 0:
+        return []
+    try:
+        payload = json.loads(body[marker + len(FACTS_MARKER):end])
+    except ValueError:
+        return []
+    bindings = payload.get("bindings") if isinstance(payload, dict) else None
+    return [str(item) for item in bindings] if isinstance(bindings, list) else []
+
+
 def wall_comment(prs):
     """The public topic-wall note for bound PRs; None when the Issue bound none."""
     if not prs:

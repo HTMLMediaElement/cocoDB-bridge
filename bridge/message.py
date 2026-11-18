@@ -150,20 +150,40 @@ def ticket_prs(path, repo, issue):
                                  [row["logical_key"] for row in rows])
 
 
-def reply_scope(path, repo, issue):
+def existing_reply_scope(repo, issue, runner=None):
+    """The reply-scope comment already on this Issue, or None; a read failure is None too."""
+    try:
+        comments = issue_tree.pages(issue_tree.api(
+            f"repos/{repo}/issues/{issue}/comments", paginate=True, runner=runner) or [])
+    except Exception:
+        return None
+    for comment in comments:
+        if topic_scope.FACTS_MARKER in ((comment or {}).get("body") or ""):
+            return comment
+    return None
+
+
+def reply_scope(path, repo, issue, runner=None):
     """Attach the generated reply-scope comment under a human-facing brief; never fatal.
 
     The person's request is answered by the reply itself; this companion states which
-    PRs belong to the Issue so the worker cannot drift onto another ticket's PRs. A
-    companion that cannot be posted is reported, not raised: the reply already stands.
+    PRs belong to the Issue so the worker cannot drift onto another ticket's PRs. It is
+    posted once per Issue and only re-stated when the bindings actually changed, so a
+    long discussion does not fill the Issue with identical copies. A companion that
+    cannot be posted is reported, not raised: the reply already stands.
     """
     if not topic_scope.enabled():
         return {"status": "skipped", "reason": "disabled"}
-    text = topic_scope.facts_comment(f"{repo}#{issue}", ticket_prs(path, repo, issue))
+    prs = ticket_prs(path, repo, issue)
+    subject = f"{repo}#{issue}"
+    text = topic_scope.facts_comment(subject, prs)
     if text is None:
         return {"status": "skipped", "reason": "not an Issue"}
+    existing = existing_reply_scope(repo, issue, runner=runner)
+    if existing is not None and topic_scope.facts_bindings(existing["body"]) == prs:
+        return {"status": "exists", "comment_id": str((existing or {}).get("id") or "")}
     try:
-        return {"status": "sent", "comment_id": str(gh_send(repo, issue, text))}
+        return {"status": "sent", "comment_id": str(gh_send(repo, issue, text, runner=runner))}
     except Exception as exc:
         return {"status": "failed", "reason": str(exc)[:200]}
 

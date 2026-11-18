@@ -168,9 +168,10 @@ class ReplyScopeMessageTests(unittest.TestCase):
 
     def test_reply_scope_posts_one_comment_with_the_bindings(self):
         sent = []
-        with mock.patch("bridge.message.gh_send",
-                        side_effect=lambda repo, issue, body, runner=None:
-                        sent.append((repo, issue, body)) or "77"):
+        with mock.patch("bridge.message.existing_reply_scope", return_value=None), \
+                mock.patch("bridge.message.gh_send",
+                           side_effect=lambda repo, issue, body, runner=None:
+                           sent.append((repo, issue, body)) or "77"):
             result = message.reply_scope(self.path, "HTMLMediaElement/cocoDB", 42)
         self.assertEqual(result, {"status": "sent", "comment_id": "77"})
         self.assertEqual(len(sent), 1)
@@ -178,8 +179,34 @@ class ReplyScopeMessageTests(unittest.TestCase):
         self.assertIn("HTMLMediaElement/cocoDB-bridge#11", sent[0][2])
         self.assertIn("HTMLMediaElement/cocoDB-bridge#10", sent[0][2])
 
+    def test_reply_scope_is_posted_once_per_issue(self):
+        existing = {"id": 55, "body": topic_scope.facts_comment(
+            "HTMLMediaElement/cocoDB#42",
+            ["HTMLMediaElement/cocoDB-bridge#10", "HTMLMediaElement/cocoDB-bridge#11"])}
+        with mock.patch("bridge.message.existing_reply_scope", return_value=existing), \
+                mock.patch("bridge.message.gh_send") as send:
+            result = message.reply_scope(self.path, "HTMLMediaElement/cocoDB", 42)
+        self.assertEqual(result, {"status": "exists", "comment_id": "55"})
+        send.assert_not_called()
+
+    def test_reply_scope_restates_when_the_bindings_change(self):
+        stale = {"id": 55, "body": topic_scope.facts_comment(
+            "HTMLMediaElement/cocoDB#42", ["HTMLMediaElement/cocoDB-bridge#10"])}
+        with mock.patch("bridge.message.existing_reply_scope", return_value=stale), \
+                mock.patch("bridge.message.gh_send", return_value="56") as send:
+            result = message.reply_scope(self.path, "HTMLMediaElement/cocoDB", 42)
+        self.assertEqual(result, {"status": "sent", "comment_id": "56"})
+        self.assertEqual(send.call_count, 1)
+
+    def test_facts_bindings_round_trip(self):
+        body = topic_scope.facts_comment("HTMLMediaElement/cocoDB#42", ["a/b#1", "c/d#2"])
+        self.assertEqual(topic_scope.facts_bindings(body), ["a/b#1", "c/d#2"])
+        self.assertEqual(topic_scope.facts_bindings("普通回复"), [])
+        self.assertEqual(topic_scope.facts_bindings(""), [])
+
     def test_reply_scope_failure_never_raises(self):
-        with mock.patch("bridge.message.gh_send", side_effect=RuntimeError("down")):
+        with mock.patch("bridge.message.existing_reply_scope", return_value=None), \
+                mock.patch("bridge.message.gh_send", side_effect=RuntimeError("down")):
             result = message.reply_scope(self.path, "HTMLMediaElement/cocoDB", 42)
         self.assertEqual(result["status"], "failed")
         self.assertIn("down", result["reason"])
