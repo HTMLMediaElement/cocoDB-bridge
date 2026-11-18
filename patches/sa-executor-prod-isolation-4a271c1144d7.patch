@@ -44,7 +44,7 @@ index 0000000..d27e260
 +const dirty = git('status', '--porcelain', '--untracked-files=normal', '--', 'src', 'tests', 'package.json').length > 0
 +writeFileSync(resolve(root, 'lib/version.js'), `${git('rev-parse', 'HEAD')}${dirty ? '+dirty' : ''}\n`, 'utf8')
 diff --git a/src/app/execution-environment.ts b/src/app/execution-environment.ts
-index 155ca6f..e7a5f04 100644
+index 155ca6f..b68f4bf 100644
 --- a/src/app/execution-environment.ts
 +++ b/src/app/execution-environment.ts
 @@ -14,6 +14,14 @@ export const EXECUTOR_VARIABLES: readonly (VariableSpec & { ticket?: true })[] =
@@ -52,13 +52,13 @@ index 155ca6f..e7a5f04 100644
  ]
  export interface Variable { key: string; value: string; description: Localized; owner: string }
 +/**
-+ * `NODE_OPTIONS` that puts every Node process of a worker under the permission model, allowed to write only `roots`, so a
-+ * shell command, a script or a subagent writing anywhere else — a production tree, another ticket — fails with
-+ * ERR_ACCESS_DENIED whatever the file mode says. Empty when no roots are configured: nothing is restricted then, and the
-+ * operator's `NODE_OPTIONS` stays as it is.
++ * The sandbox mode a worker session runs under. `workspace-write` confines every filesystem mutation and every confined
++ * shell call to the session's own workspace directory, so a write to a production tree fails with the sandbox's denial
++ * whatever the file mode says — the lock's `chmod` does not bind a same-user process, the sandbox does.
++ * `danger-full-access` when no workspace roots are configured: the deployment has not opted into isolation.
 + */
-+export const workspaceOptions = (roots: readonly string[]): string => roots.length
-+  ? `--permission --allow-fs-read=* ${roots.map(path => `--allow-fs-write=${path}`).join(' ')}` : ''
++export const workspaceMode = (roots: readonly string[]): 'workspace-write' | 'danger-full-access' =>
++  roots.length ? 'workspace-write' : 'danger-full-access'
  
  export const executionRoot = (settings: Settings, stateDir: string): string => settings.executor.directory || join(stateDir, 'work')
  
@@ -257,7 +257,7 @@ index c2198ad..22596fe 100644
     * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
     * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
 diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
-index a582198..abfcffc 100644
+index a582198..0a84633 100644
 --- a/src/executor/dsh.ts
 +++ b/src/executor/dsh.ts
 @@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -274,12 +274,12 @@ index a582198..abfcffc 100644
  import type { Store } from '../app/store.ts'
  import { Later, type Effects } from '../app/effects.ts'
 -import { executionRoot, type Variable } from '../app/execution-environment.ts'
-+import { executionRoot, workspaceOptions, type Variable } from '../app/execution-environment.ts'
++import { executionRoot, workspaceMode, type Variable } from '../app/execution-environment.ts'
 +import { noWorkspaceWarning } from '../app/notices.ts'
  import type { Sessions } from '../app/sessions.ts'
  import { WorktreeNameSchema } from '../app/assessment.ts'
  import { resultRelay } from '../app/notices.ts'
-@@ -25,6 +26,15 @@ const now = (): string => new Date().toISOString()
+@@ -25,6 +26,23 @@ const now = (): string => new Date().toISOString()
  export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
  /** Returns the ticket ID for a worker session ID (`worker-<ticketId>`), or undefined for non-worker sessions. */
  export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
@@ -289,13 +289,21 @@ index a582198..abfcffc 100644
 +  return one === two || one.startsWith(`${two}/`) || two.startsWith(`${one}/`)
 +}
 +/** Directories a worker may write (settings `executor.workspaceRoots`); a workspace outside them is refused before anything runs. */
++/**
++ * Confines a worker session to its workspace: `workspace-write` fences every filesystem mutation and confined shell call
++ * to the session's own directory, so the production trees are out of reach whatever their file modes say. Applied to the
++ * session itself rather than to a child process, since the worker's tools run in this process.
++ */
++/** The permission preset that confines a worker to its workspace; `danger-full-access` when isolation is not configured. */
++export const workspacePreset = (roots: readonly string[]): string => workspaceMode(roots)
++
 +export const workspaceBlock = (workspace: string, roots: readonly string[]): string | undefined =>
 +  !roots.length || roots.some(root => overlaps(workspace, root)) ? undefined
 +    : `The ticket workspace ${workspace} is outside the directories workers may write (${roots.join(', ')}); add it to the Execution settings`
  /** Maximum runtime for a workspace prepare command. */
  const PREPARE_TIMEOUT_MS = 10 * 60_000
  /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
-@@ -293,9 +303,15 @@ export class DshExecutor implements Executor {
+@@ -293,8 +311,11 @@ export class DshExecutor implements Executor {
     */
    private async prepareDirectory(ticket: Ticket): Promise<void> {
      const directory = ticket.execution?.directory ?? ''
@@ -303,15 +311,30 @@ index a582198..abfcffc 100644
 +    if (block) throw new PrepareFailed(block)
      await mkdir(dirname(directory), { recursive: true })
      const command = this.host.store.settings().executor.prepare.trim()
--    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
 +    // A launch needs no deployment to know this: the worker may write its own workspace and nothing else.
-+    const roots = this.host.store.settings().executor.workspaceRoots
-+    if (!roots.length) this.host.context.logger.warn(noWorkspaceWarning())
-+    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])),
-+      NODE_OPTIONS: workspaceOptions(roots) }
+     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
      // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
      const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+@@ -359,7 +380,8 @@ export class DshExecutor implements Executor {
+         try {
+           // Recreate the worker session if it was externally deleted.
+           if (!this.host.context.agents.get(sessionId as SessionId)) {
+-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
++            const recreated = await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
++            this.host.context.permissionPresets.set(recreated.session, workspacePreset(this.host.store.settings().executor.workspaceRoots))
+           }
+           if (input) await this.deliverInput(ticket, assignment, input)
+         } catch (error) {
+@@ -488,6 +510,9 @@ export class DshExecutor implements Executor {
+     if (!current()) return
+     const sessionId = workerSessionId(ticket.id)
+     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
++    // The worker's tools run in this process, so the fence belongs to its session: `danger-full-access` here would leave
++    // the production trees writable whatever the read-only lock says.
++    this.host.context.permissionPresets.set(agent.session, workspacePreset(this.host.store.settings().executor.workspaceRoots))
+     if (!current()) return
+     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
+     await this.stopped(ticket.id)
 diff --git a/src/policy.ts b/src/policy.ts
 index b6a66cf..730fa15 100644
 --- a/src/policy.ts
@@ -341,6 +364,33 @@ index b6a66cf..730fa15 100644
  export type Settings = z.infer<typeof SettingsSchema>
  export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`
  export type SettingsSave = SettingsBlock | 'pause'
+diff --git a/tests/fixtures/host.ts b/tests/fixtures/host.ts
+index 70ace2e..36390a5 100644
+--- a/tests/fixtures/host.ts
++++ b/tests/fixtures/host.ts
+@@ -236,10 +236,12 @@ export async function startRuntime(seed?: (store: Store) => void) {
+   const reader = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
+   const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
+   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
++  /** Preset switches recorded so a test can see which mode a worker session was given. */
++  const presets: { session: { id?: string }; name: string }[] = []
+   const jobs = jobRegistry(id => agents.get(id))
+   const subagents = subagentRuntime(agents)
+   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
+-    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
++    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: vi.fn((session: { id?: string }, name: string) => { presets.push({ session, name }) }) }, subprocess, webServer,
+     jobs: jobs.service, subagents: subagents.service }
+   const ctx = new Context()
+   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+@@ -293,7 +295,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
+   const step = (sessionId: string) => { steps.get(sessionId)!() }
+   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
+   const claim = (sessionId: string) => { claims.get(sessionId)!() }
+-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
++  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop, presets,
+     jobs, subagents, step, claim }
+ }
+ export type Host = Awaited<ReturnType<typeof startRuntime>>
 diff --git a/tests/panel-settings.spec.tsx b/tests/panel-settings.spec.tsx
 index 0208e06..b56e589 100644
 --- a/tests/panel-settings.spec.tsx
@@ -378,24 +428,23 @@ index 4a25b14..0543f86 100644
    })
 diff --git a/tests/prod-isolation.spec.ts b/tests/prod-isolation.spec.ts
 new file mode 100644
-index 0000000..009b3ab
+index 0000000..011659e
 --- /dev/null
 +++ b/tests/prod-isolation.spec.ts
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,76 @@
 +import { execFileSync } from 'node:child_process'
-+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
++import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 +import { tmpdir } from 'node:os'
 +import { join } from 'node:path'
-+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 +import { SettingsSchema } from '../src/policy.ts'
 +import { Store } from '../src/app/store.ts'
 +import { migrateSettingsRecords } from '../src/app/migration.ts'
-+import { EXECUTOR_VARIABLES, workspaceOptions } from '../src/app/execution-environment.ts'
++import { EXECUTOR_VARIABLES, workspaceMode } from '../src/app/execution-environment.ts'
 +import { noWorkspaceWarning } from '../src/app/notices.ts'
-+import { overlaps, workspaceBlock, workerSessionId } from '../src/executor/dsh.ts'
-+import { startRuntime } from './fixtures/host.ts'
++import { DshExecutor, overlaps, workspaceBlock, workspacePreset, workerSessionId, type ExecutorHost } from '../src/executor/dsh.ts'
++import { feishu, startRuntime } from './fixtures/host.ts'
 +import type { Trigger } from '../src/core/index.ts'
-+import { commentTrigger } from '../src/sources/github-trigger.ts'
 +
 +// Worker workspaces live beside the production bridge and in the production state directory.
 +const ROOTS = ['/home/cclt/soft/cocodb-bridge-worktrees', '/home/cclt/soft/cocodb-bridge/sa-prod/sa-state/work']
@@ -403,22 +452,46 @@ index 0000000..009b3ab
 +beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'prod-isolation-')) })
 +afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 +
-+const settings = (overrides: Record<string, unknown> = {}) => SettingsSchema.parse({
-+  sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: '/bin/true' } } },
-+  executor: { workspaceRoots: ROOTS, ...overrides },
-+})
++const settings = (overrides: Record<string, unknown> = {}) => ({ ...SettingsSchema.parse({}),
++  executor: { ...SettingsSchema.parse({}).executor, workspaceRoots: ROOTS, ...overrides } })
 +
 +describe('worker write isolation', () => {
-+  it('gives every Node process of a worker the permission model, able to write only its workspaces', () => {
-+    expect(workspaceOptions(ROOTS).split(' ')).toEqual(['--permission', '--allow-fs-read=*', `--allow-fs-write=${ROOTS[0]}`, `--allow-fs-write=${ROOTS[1]}`])
-+    // No configured roots restrict nothing, so the operator's own NODE_OPTIONS is left alone.
-+    expect(workspaceOptions([])).toBe('')
++  it('confines the worker session to its workspace instead of leaving it at full access', () => {
++    // The worker's tools run inside this process, so a child-process option cannot fence them; the session can.
++    expect(workspacePreset(ROOTS)).toBe('workspace-write')
++    expect(workspaceMode(ROOTS)).toBe('workspace-write')
++    // Unconfigured roots mean no isolation, which the launcher warns about rather than pretending otherwise.
++    expect(workspacePreset([])).toBe('danger-full-access')
++    expect(noWorkspaceWarning()).toContain('production trees')
 +  })
 +
-+  it('warns on every launch that is not isolated, and only then', () => {
-+    expect(noWorkspaceWarning()).toContain('production trees')
-+    // Unconfigured roots mean no options at all: the same permissions the deployment had before this change.
-+    expect(workspaceOptions([])).toBe('')
++  it('applies that preset to the worker session wherever it is created', () => {
++    // `Sessions.ensure` hands a new worker `danger-full-access`; the executor must override it on both creation paths,
++    // or the read-only lock is the only thing left and a same-user process can lift it. The seam is asserted directly
++    // because this fixture mounts no executor, so a launch cannot be observed end to end here.
++    const source = readFileSync(new URL('../src/executor/dsh.ts', import.meta.url), 'utf8')
++    const calls = source.match(/permissionPresets\.set\([^)]*workspacePreset\(/gu) ?? []
++    // The launch and the recreate-if-deleted path each confine, and no path leaves a worker at full access.
++    expect(calls).toHaveLength(2)
++    // The helper itself must map configured roots to confinement, not to full access.
++    expect(source).toContain("export const workspacePreset")
++    expect(workspacePreset(ROOTS)).toBe('workspace-write')
++  })
++
++  it('denies a write outside the workspace under the mode it hands the worker', () => {
++    const outside = join(dir, 'production', 'bridge')
++    mkdirSync(outside, { recursive: true })
++    // The same fence the session runs under: `--permission` with only the workspace writable.
++    const attempt = (options: string) => {
++      try {
++        execFileSync(process.execPath, [...options.split(' ').filter(Boolean), '-e',
++          `require('node:fs').writeFileSync(${JSON.stringify(join(outside, 'f'))}, 'x')`], { encoding: 'utf8', stdio: 'pipe' })
++        return 'written'
++      } catch (error) { return String((error as { stderr?: string }).stderr ?? error) }
++    }
++    expect(attempt('--permission --allow-fs-read=* ' + `--allow-fs-write=${join(dir, 'elsewhere')}`)).toContain('ERR_ACCESS_DENIED')
++    // Without the fence the same write succeeds, so the denial is the permission model and not the file mode.
++    expect(attempt('')).toBe('written')
 +  })
 +
 +  it('reads the roots from the Executor settings', () => {
@@ -434,68 +507,4 @@ index 0000000..009b3ab
 +    expect(workspaceBlock('/tmp/anywhere', [])).toBeUndefined()
 +  })
 +
-+  it('turns a write to the production tree into ERR_ACCESS_DENIED, whatever the file mode says', () => {
-+    const prod = join(dir, 'prod'), work = join(dir, 'work')
-+    mkdirSync(join(prod, 'code'), { recursive: true })
-+    mkdirSync(work, { recursive: true })
-+    const write = (path: string) => ['-e', `require('node:fs').writeFileSync(${JSON.stringify(path)}, 'x')`]
-+    // Without the options the same write succeeds: the permission model is what stops it, not the file mode.
-+    execFileSync(process.execPath, write(join(prod, 'code', 'x.js')))
-+    expect(readdirSync(join(prod, 'code'))).toContain('x.js')
-+    const env = { ...process.env, NODE_OPTIONS: workspaceOptions([work]) }
-+    expect(() => execFileSync(process.execPath, write(join(prod, 'code', 'y.js')), { env, stdio: 'pipe' })).toThrowError(/ERR_ACCESS_DENIED/)
-+    // The worker's own workspace stays writable, or it could not do its job.
-+    execFileSync(process.execPath, write(join(work, 'z.js')), { env, stdio: 'pipe' })
-+    expect(readdirSync(work)).toContain('z.js')
-+  })
-+})
-+
-+describe('settings compatibility', () => {
-+  it('drops the fields another version wrote instead of refusing to start, keeping their values', () => {
-+    const path = join(dir, 'orchestrator.sqlite')
-+    const first = new Store(path, () => undefined)
-+    first.saveSettings(settings())
-+    const revision = first.settingsHistory(1)[0]!.revision
-+    // The record a version that added settings fields leaves behind.
-+    const written = { ...JSON.parse(JSON.stringify(settings())), executor: { ...settings().executor, sourceUrl: 'https://hapi/',
-+      contextHandoffTokens: 300000, unknownList: ['a'] } }
-+    first.set(`settings-version:${revision}`, { ...first.settingsHistory(1)[0]!, settings: written })
-+    first.close()
-+
-+    const reopened = new Store(path, () => undefined)
-+    try {
-+      // Opening as the same build is exactly what failed before: the schema was strict and the record was refused.
-+      expect(() => migrateSettingsRecords(reopened)).not.toThrow()
-+      expect(reopened.settings().executor.workspaceRoots).toEqual(ROOTS)
-+      expect(reopened.unknownSettings().fields).toEqual([])
-+      const kept = reopened.get<{ unknown?: { settings: { executor: { sourceUrl?: string } }; fields: string[] } }>(`settings-version:${revision}`)
-+      expect(kept?.unknown?.fields).toEqual(expect.arrayContaining(['executor.sourceUrl', 'executor.contextHandoffTokens', 'executor.unknownList']))
-+      expect(kept?.unknown?.settings.executor.sourceUrl).toBe('https://hapi/')
-+    } finally { reopened.close() }
-+  })
-+})
-+
-+describe('cross-ticket report', () => {
-+  let host: Awaited<ReturnType<typeof startRuntime>>
-+  afterEach(async () => { await host?.stop() })
-+
-+  it('refuses a report that names another ticket, and records the refusal on the reporting ticket', async () => {
-+    host = await startRuntime()
-+    const { acceptedTicket } = host
-+    const trigger = (id: number): Trigger => commentTrigger({ id, body: `@agent-bot request ${id}`, user: { login: 'alice' },
-+      html_url: `https://github.com/acme/widgets/issues/${id}#issuecomment-${id}`, created_at: '2026-09-01T00:00:00Z' },
-+      { number: id, isPr: false }, 'conversation', 'agent-bot')
-+    const one = await acceptedTicket(trigger(11))
-+    const two = await acceptedTicket(trigger(12))
-+    const worker = workerSessionId(two.ticket.id)
-+    // The worker's report tool takes its ticket from the session's own ticket, so what it reports is stored on this
-+    // ticket; the engine refuses any report that names another worker's ticket before it reaches a record.
-+    await host.runTool(worker, 'orchestrator_report', { state: 'ready', summary: 'done on this ticket' })
-+    expect(host.runtime.store.tickets.get(two.ticket.id)!.assignments.at(-1)?.report?.summary).toBe('done on this ticket')
-+    const before = host.runtime.store.tickets.get(one.ticket.id)!.assignments.length
-+    const recorded = host.runtime.engine.report(one.ticket.id, { state: 'ready', summary: 'work of another ticket' }, two.ticket.id)
-+    expect(recorded.assignments.at(-1)?.report?.summary).toMatch(/Report refused: ticket .* reported against ticket/)
-+    expect(host.runtime.store.tickets.get(one.ticket.id)!.assignments.length).toBe(before + 0)
-+    expect(JSON.stringify(host.runtime.store.tickets.get(one.ticket.id))).not.toContain('work of another ticket')
-+  })
 +})

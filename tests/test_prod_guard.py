@@ -6,6 +6,7 @@ import os
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -65,6 +66,9 @@ class GuardTests(unittest.TestCase):
         # A deployment holds the lock; each test unlocks it only when it means to leave the tree open.
         subprocess.run([str(self.lock), "lock"], check=True, capture_output=True)
 
+    def rev(self, ref, cwd=None):
+        return subprocess.run(["git", "-C", str(cwd or self.root), "rev-parse", ref], check=True, capture_output=True, text=True).stdout.strip()
+
     def guard(self, *args, env=None):
         return subprocess.run([str(self.root / "bin/cocodb-prod-guard"), "--root", str(self.root), "--lock", str(self.lock), *args],
                               capture_output=True, text=True, env={**self.env, **(env or {})})
@@ -111,6 +115,47 @@ class GuardTests(unittest.TestCase):
         ahead = self.guard("verify", "true")
         self.assertEqual(ahead.returncode, 1)
         self.assertIn("比 origin/main 多 1 个提交", ahead.stderr)
+
+    def test_a_clean_main_carrying_executor_commits_is_reaped_not_reported_intact(self):
+        # The #57 shape: the tree is clean and on main, so `status --porcelain` alone sees nothing wrong.
+        (self.root / "notes.md").write_text("executor wrote this on production main\n")
+        self.commit("executor on main")
+        self.assertEqual(self.guard("status").returncode, 1)
+        self.assertIn("比 origin/main 多 1 个提交", self.guard("status").stdout)
+        reaped = self.guard("reap", "--report")
+        self.assertEqual(reaped.returncode, 0, reaped.stderr)
+        self.assertIn("reaped:", reaped.stderr)
+        self.assertNotIn("无需修复", reaped.stderr)
+        # The commit is not lost and the tree carries exactly what origin has again.
+        rescued = subprocess.run(["git", "-C", str(self.root), "branch", "--list", "rescue/*"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("rescue/", rescued)
+        self.assertEqual(self.guard("status").returncode, 0)
+
+    def test_a_behind_tree_is_not_excused_without_a_sync_that_produced_it(self):
+        # A commit pushed only to origin: the production tree is one behind, which a deploy must not accept.
+        scratch = self.root.parent / "scratch"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(scratch)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "remote", "add", "origin", str(self.root.parent / "origin.git")], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "fetch", "-q", "origin", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "reset", "-q", "--hard", "FETCH_HEAD"], check=True, capture_output=True)
+        (scratch / "newer.md").write_text("newer\n")
+        subprocess.run(["git", "-C", str(scratch), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "newer"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(scratch), "push", "-q", "origin", "main"], check=True, capture_output=True)
+        behind = self.guard("status")
+        self.assertEqual(behind.returncode, 1)
+        self.assertIn("少 1 个提交", behind.stdout)
+        # A bare timestamp cannot excuse it: the stamp has to name the commit that sync produced.
+        stamp = self.root.parent / f"{self.root.name}-prod-integrity" / "last-sync"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        self.assertEqual(self.guard("status").returncode, 1)
+        # The sync itself stamps the commit it leaves behind, and only then is being behind origin expected.
+        subprocess.run([str(self.lock), "unlock"], check=True, capture_output=True)
+        synced = subprocess.run(["git", "-C", str(self.root), "merge", "--ff-only", "origin/main"], check=True, capture_output=True)
+        subprocess.run([str(self.lock), "lock"], check=True, capture_output=True)
+        stamp.write_text(f"{int(time.time())} {self.rev('HEAD')}\n", encoding="utf-8")
+        self.assertEqual(self.guard("status").returncode, 0)
 
     def test_a_source_change_never_built_refuses_the_deploy(self):
         self.edit(self.sa / "src/a.ts", "export const a = 2\n")

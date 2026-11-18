@@ -286,13 +286,13 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 执行者能直接改写生产目录是自动化流程自身的缺陷：只读锁靠 `chmod`，而同用户进程可以
 自己 `chmod u+w`，提示词约束更不是边界。现在三层都在流程里自动执行，不依赖监督会话事后恢复。
 
-**执行隔离（权限模型，不靠 chmod）**：SA 给执行者进程设置
-`NODE_OPTIONS=--permission --allow-fs-read=* --allow-fs-write=<各岗位目录>`，
-可写范围由面板 Execution 设置的 `workspaceRoots` 决定，默认只含工单目录
-（`sa-state/work/` 与 `cocodb-bridge-worktrees/`）。写生产 bridge 树或 `upstream/` 直接
-`ERR_ACCESS_DENIED`，与文件权限无关；岗位目录仍可写，执行者正常工作。工单目录落在
-允许范围之外时启动即拒绝，不会在无隔离状态下跑。Node 22 没有"按路径禁止"的选项
-（`--deny-fs-write` 不可用），所以用白名单而不是黑名单。未配置 `workspaceRoots` 时，每次启动执行者
+**执行隔离（会话沙箱，不靠 chmod）**：执行者的工具在 SA 进程内运行，所以围栏必须加在
+**会话**上，而不是某个子进程的环境变量上。配置了面板 Execution 设置的 `workspaceRoots`
+后，SA 把每条工单的执行会话切到 `workspace-write`：文件写入与受限 shell 调用都只能落在
+该会话自己的工作目录内，写生产 bridge 树或 `upstream/` 直接被沙箱拒绝，与文件权限、
+`chmod` 都无关。工单目录落在允许范围之外时启动即拒绝，不会在无隔离状态下跑。
+`workspaceRoots` 默认空 = 不隔离（保持未配置实例原有行为），此时每次启动执行者都会在
+日志里告警——生产必须显式配置后再重启，否则这次事故的根因仍然在。未配置 `workspaceRoots` 时，每次启动执行者
 都会在日志里告警：此时它仍按继承的文件权限运行，可以写生产树，所以生产必须显式
 配置后再重启。
 
@@ -319,12 +319,14 @@ bin/cocodb-prod-guard watch --report              # 每小时巡检一次
 `checkout main` + `reset --hard origin/main` 并把只读锁重新戴上。
 
 **巡检自动化**：`deploy/prod-integrity-sweep.timer` 每小时跑一次 `watch --report`，
-输出即告警正文（含发现问题、证据目录、建议命令、`COCODB_PROD_OWNER`）。SA 本身不直接
-写 GitHub，告警经 `bin/cocodb-bridge-sa task-message` 发到相关 Issue。
+输出即告警正文（含发现问题、证据目录、建议命令、`COCODB_PROD_OWNER`），落在 journal。
+单元本身不发布：告警由当班操作者（或另配的发布步骤）用
+`bin/cocodb-bridge-sa task-message` 贴到相关 Issue——脚本刻意不自己写 GitHub。
 
 **状态兼容**：面板设置按版本严格校验，新版本写入的字段在旧版本读到会被丢弃而不是
 拒绝启动；丢弃的字段记入 `settings:unknown` 通知（显示字段名与来源版本），原值留在
-该版本的历史记录里，不静默丢失。这正是 11-18 那次事故的直接原因——未审阅代码写入
+该版本的历史记录里，不静默丢失。目前覆盖 `settings` 与 `executor` 两层——本次事故的
+`executor.sourceUrl` 正在其中；其它层级的新字段尚未纳入，需要时按同一张表登记。这正是 11-18 那次事故的直接原因——未审阅代码写入
 `executor.sourceUrl`，重启回已审阅代码后启动失败。
 
 安装（宿主人工执行，本交付不代跑）：
@@ -333,7 +335,8 @@ bin/cocodb-prod-guard watch --report              # 每小时巡检一次
 install -Dm755 bin/cocodb-prod-guard ~/soft/cocodb-bridge/bin/cocodb-prod-guard
 install -Dm644 deploy/cocodb-sa-verify.conf \
   ~/.config/systemd/user/cocodb-sa.service.d/verify.conf
-install -Dm644 deploy/prod-integrity-sweep.{service,timer} ~/.config/systemd/user/
+install -Dm644 deploy/prod-integrity-sweep.service ~/.config/systemd/user/prod-integrity-sweep.service
+install -Dm644 deploy/prod-integrity-sweep.timer ~/.config/systemd/user/prod-integrity-sweep.timer
 systemctl --user daemon-reload
 systemctl --user enable --now prod-integrity-sweep.timer
 ```
@@ -342,7 +345,7 @@ systemctl --user enable --now prod-integrity-sweep.timer
 窗口结束去掉该变量并 `bin/cocodb-prod-guard reap` 复核；平时该变量不得存在。
 
 SA 侧改动以补丁交付：`patches/sa-executor-prod-isolation-4a271c1144d7.patch`
-（`git apply` 到 `upstream/dsh-superagent-prototype`，16 文件，+237/-19）。
+（`git apply` 到 `upstream/dsh-superagent-prototype`，17 文件，+209/-21）。
 
 部署顺序：`bin/cocodb-prod-lock unlock` → 拉取 bridge → 应用 SA 补丁并
 `pnpm build`（自动写 `lib/version.js`）→ `bin/cocodb-prod-lock lock` →

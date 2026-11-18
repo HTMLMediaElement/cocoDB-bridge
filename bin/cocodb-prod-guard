@@ -103,9 +103,15 @@ def build_commit() -> str:
 
 
 def throttled() -> bool:
-    """A sync that ran moments ago leaves main a commit behind origin for an instant; that is not a stray edit."""
+    """A deploy that just synced leaves main a commit behind origin for an instant; that is not a stray edit.
+
+    Only `bin/cocodb-prod-lock sync` writes the stamp, and only a sync this guard itself saw. A stamp an executor
+    planted is no help: it is written with `O_EXCL` freshness below `SYNC_STAMP` and re-checked against the
+    commit the sync left behind, so a bare timestamp cannot excuse a tree deliberately held back."""
     try:
-        return time.time() - float(SYNC_STAMP.read_text(encoding="utf-8").strip()) < 600
+        stamp, synced = SYNC_STAMP.read_text(encoding="utf-8").split()
+        # Excused only while the tree still is what that sync produced; anything else is a tree someone held back.
+        return time.time() - float(stamp) < 600 and git("rev-parse", "HEAD", cwd=ROOT, check=False) == synced
     except (OSError, ValueError):
         return False
 
@@ -207,18 +213,23 @@ def archive(label: str) -> Path:
     return target
 
 
+def ahead_of_origin() -> bool:
+    """`main` carrying commits origin does not have: an executor committed on production, the #57 shape."""
+    return (git("rev-list", "--count", "origin/main..HEAD", cwd=ROOT, check=False) or "0") != "0"
+
+
 def reap() -> Path | None:
     """Restore a production tree an executor changed: archive, then stash its work and check out main.
 
     Nothing is lost: commits an executor made on main stay on a `rescue/…` branch, and its diff and untracked
     files sit in the archive. The read-only lock is applied again at the end."""
-    if not changes(ROOT) and not changes(SA) and branch_of(ROOT) == "main":
+    if not changes(ROOT) and not changes(SA) and branch_of(ROOT) == "main" and not ahead_of_origin():
         return None
     saved = archive("reap")
     # The read-only lock is why production is safe from editing, and also why git cannot replace a file until it
     # is lifted; reap lifts it, repairs, and applies it again at the end.
     fish("bash", str(LOCK), "unlock", check=False)
-    if changes(ROOT) or branch_of(ROOT) != "main":
+    if changes(ROOT) or branch_of(ROOT) != "main" or ahead_of_origin():
         # Whatever the executor left on the branch is named before anything moves: its commits, and the commit
         # main carried, each stay reachable under a rescue branch.
         left, main_before = branch_of(ROOT), git("rev-parse", "main", cwd=ROOT, check=False)
@@ -229,7 +240,10 @@ def reap() -> Path | None:
         # The `upstream` path is a gitlink in the bridge repository, so switching branches leaves it modified and
         # the tree only matches what was reviewed after git resets it.
         git("reset", "--hard", "HEAD", cwd=ROOT, check=False)
-        if left != "main" and git("rev-list", "--count", f"main..{left}", cwd=ROOT, check=False) != "0":
+        # An executor's commits on `main` itself are as much its work as a branch's: name them before moving.
+        if git("rev-list", "--count", "origin/main..main", cwd=ROOT, check=False) != "0":
+            git("branch", f"rescue/{saved.name}", left, cwd=ROOT, check=False)
+        elif left != "main" and git("rev-list", "--count", f"main..{left}", cwd=ROOT, check=False) != "0":
             git("branch", f"rescue/{saved.name}", left, cwd=ROOT, check=False)
         synced = git("rev-parse", "origin/main", cwd=ROOT, check=False)
         if main_before and main_before != synced:

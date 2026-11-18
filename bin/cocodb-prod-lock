@@ -42,10 +42,14 @@ case "$mode" in
         shift
         dirs | xargs -r chmod u+w; files | xargs -0 -r chmod u+w
         git -C "$ROOT" pull --ff-only "$@"
-        git -C "$SA" pull --ff-only "$@" 2>/dev/null || true
+        git -C "$SA" pull --ff-only "$@" || echo "warning: the SA checkout did not fast-forward; its build stamp decides deployability" >&2
         lock
         left=$(writable | wc -l)
         [ "$left" -eq 0 ] || { echo "production code is still writable after the sync: $left path(s)" >&2; exit 1; }
+        # Record what this sync produced: the guard excuses a tree behind origin only while it is still that commit,
+        # so a stale or planted stamp cannot let a deliberately held-back tree onto the next deploy.
+        stamp="${COCODB_PROD_SYNC_STAMP:-$ROOT.parent/$(basename "$ROOT")-prod-integrity/last-sync}"
+        mkdir -p "$(dirname "$stamp")" && printf '%s %s\n' "$(date +%s)" "$(git -C "$ROOT" rev-parse HEAD)" > "$stamp"
         echo "production code synced and locked (read-only files and code directories)" ;;
     status)
         open=$(writable)
