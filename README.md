@@ -320,3 +320,20 @@ bin/cocodb-bridge-sa review status --repo OWNER/NAME
 - 结论行只接受“通过”或“有阻断意见”两种写法，`未通过`/`通过与否` 等一律按未通过处理。
 - `review prepare` 提示词要求审阅者在隔离快照里跑
   `env -u HAPI_PUBLIC_URL -u COCODB_JOURNAL python3 -m unittest discover -s tests`，不碰生产 journal 与 HAPI。
+
+### PR 的审阅由 Owner 发起（#60）
+
+执行者交付 PR 后，**响应 PR 的是 Owner，不是执行器**：Owner 读执行者的简报确认作者族、
+选择合适的跨族审阅者，再按上面的命令派发审阅、发布结论并合并。执行器只在简报里交出 PR，
+不自行决定审阅者，也不替 Owner 发布审阅结论。
+
+- 执行器的工作项是 `review:<PR>`；只要该计划还没有派发过审阅（`operation_id` 为空），
+  每小时 `sweep` 就在 PR 所在的 Issue 发一条签名的 `owner/discussion` 提醒，写明已选定的
+  审阅者与轮次，或指明审阅快照已过期需要重新 `review prepare`。同一计划内容重复时不重发
+  （`messages_out` 以 `op=review-owner` 去重），PR 已合并或关闭时不再提醒。
+- 派发审阅需要 HAPI 凭据：`bin/cocodb-bridge-sa review dispatch` 经 `bin/cocodb-bridge-prod`
+  读取 `HAPI_PUBLIC_URL` 与 `~/.hapi/settings.json` 的 `cliApiToken`，调用方不必自备
+  `HAPI_*`/`CLI_API_TOKEN` 环境变量。
+- 会话内派发使用 `~/.hapi/settings.json` 的 `machineId`；`review prepare` 若被显式传入
+  主机名之类的非 machineId 值，`/api/machines/<id>/spawn` 会返回 404，计划停在
+  `dispatch_failed`，下一次 `review prepare` 会重新开始。

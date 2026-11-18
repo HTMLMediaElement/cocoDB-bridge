@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 from datetime import datetime, timezone
-from bridge import handoff, issue_tree, journal, message
+from bridge import handoff, issue_tree, journal, message, review
 def targets(path, repo, issue, task=None, work_item=None):
     with journal.connect(path, write=True) as conn:
         rows = [dict(row) for row in conn.execute(
@@ -229,17 +229,78 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
             continue
     return results
 
+REVIEW_OWNER_NOTE = ("执行者已交付 PR，审阅由 Owner 发起：读执行者简报确认作者族，选择跨族审阅者，"
+                    "再经 bridge review 命令派发与发布；执行器不会替你选定审阅者。")
+
+def review_plans(path, repo):
+    """Every PR of this repository that a worker delivered and that has a review plan, newest first."""
+    with journal.connect(path) as conn:
+        rows = conn.execute("SELECT * FROM reviews WHERE repo=? AND state != 'merged' ORDER BY pr DESC",
+                            (repo,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def reviewer_label(row):
+    """The plan's reviewer as a person reads it, or the recorded key when it is one this build does not know."""
+    return (review.REVIEWERS.get(row["reviewer"]) or {}).get("label") or row["reviewer"] or "未选定"
+
+
+def pull_state(repo, pr, runner=None):
+    """Whether the PR is still open, and the commit that must be reviewed now."""
+    try:
+        state = issue_tree.api(f"repos/{repo}/pulls/{pr}", runner=runner)
+    except Exception:
+        return None
+    return state if isinstance(state, dict) and state.get("state") == "open" and not state.get("merged") else None
+
+
+def owner_review_reminder(path, repo, issue, runner=None):
+    """Tell the Owner, once per PR state, that a delivered PR awaits the review it must start (#60).
+
+    The PR response belongs to the Owner: it reads the worker's delivery, confirms the author
+    family and picks the cross-family reviewer. The plan's state decides the message, so a PR
+    already sent for review is not announced again until its state changes.
+    """
+    # A plan's task is the Issue whose work delivered the PR: `reviews.<repo>#<issue>`.
+    own = [row for row in review_plans(path, repo) if row["task_ref"] == f"{repo}#{issue}"]
+    pending = [row for row in own if not row["operation_id"]]
+    if not pending:
+        return {"status": "skipped"}
+    lines = []
+    for row in pending:
+        current = pull_state(repo, row["pr"], runner=runner)
+        if current is None:
+            continue
+        if current.get("head", {}).get("sha") != row["reviewed_head"]:
+            lines.append(f"- PR #{row['pr']}：审阅快照已过期（提交已变为 {str(current.get('head', {}).get('sha'))[:8]}），"
+                         f"需重新 `review prepare`；已选定的跨族审阅者：{reviewer_label(row)}")
+        elif row["state"] in ("planned", "dispatch_failed"):
+            lines.append(f"- PR #{row['pr']}：尚未派出审阅会话（第 {row['round']} 轮，"
+                         f"跨族审阅者 {reviewer_label(row)}），由 Owner 执行 `review dispatch`")
+    if not lines:
+        return {"status": "skipped"}
+    text = REVIEW_OWNER_NOTE + "\n\n" + "\n".join(lines)
+    if message.already_sent(path, repo, issue, "owner", "discussion", text, op="review-owner"):
+        return {"status": "already"}
+    receipt = message.send(path, repo, issue, "owner", "discussion", text, op="review-owner",
+                           sender=partial(message.gh_send, runner=runner), runner=runner)
+    return {"status": receipt["status"], "seq": receipt["seq"]}
+
+
 def sweep(path, runner=None):
     with journal.connect(path, write=True) as conn:
         rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
         pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
         briefs = conn.execute("SELECT DISTINCT repo,issue FROM messages_out "
             "WHERE role='owner' AND kind='brief' AND comment_id IS NOT NULL").fetchall()
+        reviews = conn.execute("SELECT DISTINCT task_ref FROM reviews WHERE state != 'merged'").fetchall()
     refs = {(row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
             for row in rows}
     refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
     refs.update((row["repo"], row["issue"]) for row in pending)
     refs.update((row["repo"], row["issue"]) for row in briefs)
+    refs.update((row["task_ref"].rsplit("#", 1)[0], int(row["task_ref"].rsplit("#", 1)[1]))
+                for row in reviews if row["task_ref"].rpartition("#")[2].isdigit())
     output = []
     for repo, issue in sorted(refs):
         try:
@@ -251,6 +312,12 @@ def sweep(path, runner=None):
                 continue
             entry = {"repo": repo, "issue": issue,
                      "events": poll_commands(path, repo, issue, runner=runner)}
+            try:
+                reminder = owner_review_reminder(path, repo, issue, runner=runner)
+                if reminder["status"] not in ("skipped", "already"):
+                    entry["review"] = reminder
+            except Exception as exc:
+                entry["review"] = {"status": "failed", "reason": str(exc)[:200]}
             with journal.connect(path, write=True) as conn:
                 failure = conn.execute("SELECT error FROM project_pending WHERE repo=? AND issue=?",
                                        (repo, issue)).fetchone()
