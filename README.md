@@ -292,9 +292,9 @@ HAPI 的 **Cursor 后端默认关闭**（计费原因）：`dispatch --agent cur
 （`sa-state/work/` 与 `cocodb-bridge-worktrees/`）。写生产 bridge 树或 `upstream/` 直接
 `ERR_ACCESS_DENIED`，与文件权限无关；岗位目录仍可写，执行者正常工作。工单目录落在
 允许范围之外时启动即拒绝，不会在无隔离状态下跑。Node 22 没有"按路径禁止"的选项
-（`--deny-fs-write` 不可用），所以用白名单而不是黑名单。未配置 `workspaceRoots` 时启动会发
-`settings:workspaceRoots` 通知——此时执行者仍按继承的文件权限运行，可以写生产树，
-所以生产必须显式配置后再重启。
+（`--deny-fs-write` 不可用），所以用白名单而不是黑名单。未配置 `workspaceRoots` 时，每次启动执行者
+都会在日志里告警：此时它仍按继承的文件权限运行，可以写生产树，所以生产必须显式
+配置后再重启。
 
 **部署前校验（静态，不进模型）**：`bin/cocodb-prod-guard` 每次部署/重启前检查，
 任一条不满足即拒绝启动并把告警发到对应 Issue：
