@@ -141,6 +141,25 @@ def already_sent(path, repo, issue, role, kind, body, op=None):
             AND role=? AND kind=? AND op=? AND body_sha=? AND comment_id IS NOT NULL""",
             (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
 
+def retry_pending_send(path, repo, issue, role, kind, op, sender=None, runner=None):
+    """Recover an earlier send of this operation whose result never reached the journal.
+
+    `send` refuses a new body while a previous one is unconfirmed, so a caller that composes
+    its text from live state must recover that body first. The recorded text is reused, so the
+    recovered comment is the one the earlier attempt signed and nothing is posted twice.
+    Returns None when this thread has no unconfirmed send for the operation, else the receipt.
+    """
+    with journal.connect(path) as conn:
+        row = conn.execute("""SELECT body FROM messages_out
+            WHERE repo=? AND issue=? AND role=? AND kind=? AND op=? ORDER BY seq DESC LIMIT 1""",
+            (repo, issue, role, kind, op or "-")).fetchone()
+    if row is None or not row["body"]:
+        return None
+    if already_sent(path, repo, issue, role, kind, row["body"], op=op):
+        return None
+    return send(path, repo, issue, role, kind, row["body"], op=op, sender=sender, runner=runner)
+
+
 def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None):
     body = markdown.guarded(body)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
@@ -168,9 +187,9 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
                                (repo, issue)).fetchone()[0]
             now = int(time.time())
             conn.execute("""INSERT INTO messages_out
-                (repo,issue,seq,role,kind,op,body_sha,comment_id,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (repo, issue, seq, role, kind, op, sha, None, now))
+                (repo,issue,seq,role,kind,op,body_sha,body,comment_id,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (repo, issue, seq, role, kind, op, sha, body, None, now))
             row = conn.execute("SELECT * FROM messages_out WHERE repo=? AND issue=? AND seq=?",
                                (repo, issue, seq)).fetchone()
         data = dict(row)

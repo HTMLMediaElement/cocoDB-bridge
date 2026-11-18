@@ -43,7 +43,7 @@ REVIEWERS = {
 REVIEWER_FOR = {"openai": "deepseek", "other": "sol61"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SAFE_DIRECTORY = re.compile(r"/[A-Za-z0-9_.\/-]+")
-FIELDS = ("task_ref", "work_item_id", "declared_author", "state", "round", "blocked",
+FIELDS = ("issue", "task_ref", "work_item_id", "declared_author", "state", "round", "blocked",
           "worktree", "repository_root", "machine", "agent", "flavor", "model",
           "permission_mode", "operation_id", "reviewer", "family", "review_path",
           "reviewed_head", "pending_review", "review_comment_id", "merged_sha",
@@ -95,6 +95,11 @@ class Blocked(Exception):
 def _check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+# A worker's PR closes its Issue: `Closes #60`, optionally qualified `Closes owner/repo#60`.
+ISSUE_CLOSE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)",
+                         re.IGNORECASE)
 
 
 def pr_view(repo, pr, runner=None):
@@ -381,8 +386,42 @@ def records(path, repo=None):
 
 # ---- prepare ---------------------------------------------------------------
 
+def delivery_issue(repo, pr, runner=None):
+    """The Issue this PR's work belongs to: the one the commit message closes, else the branch's own Issue.
+
+    A worker's PR closes the Issue it delivered. Only when no closing reference exists does the
+    plan fall back to nobody, so the Owner is reminded on a real Issue rather than on the PR.
+    """
+    try:
+        commits = pages(f"repos/{repo}/pulls/{pr}/commits", runner=runner,
+                        failure="GitHub commit list failed")
+    except Exception:
+        commits = []
+    for commit in reversed(commits):
+        message = ((commit or {}).get("commit") or {}).get("message") or ""
+        for found in ISSUE_CLOSE.finditer(message):
+            # A bare `#60` names this repository; a qualified one must name it too.
+            qualifier = found.group(1) or ""
+            if not qualifier or qualifier.lower() == repo.lower():
+                return int(found.group(2))
+    return None
+
+
+def known_issue(path, repo, pr, runner=None):
+    """The Issue a plan already knows, backfilled for plans recorded before the column existed."""
+    current = record(path, repo, pr)
+    if current is None:
+        return None
+    if current["issue"]:
+        return int(current["issue"])
+    found = delivery_issue(repo, pr, runner=runner)
+    if found:
+        _update(path, repo, pr, issue=found)
+    return found
+
+
 def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch="main",
-            repository_root=None, reviewer=None, workdir=None, runner=None):
+            repository_root=None, reviewer=None, workdir=None, runner=None, issue=None):
     """Verify the PR, pick the cross-family reviewer and export read-only snapshots."""
     _check(isinstance(repo, str) and REPOSITORY.fullmatch(repo), "repo must be OWNER/NAME")
     _check(isinstance(pr, int) and not isinstance(pr, bool) and pr > 0,
@@ -440,6 +479,7 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     prompt_file = directory / "prompt.md"
     prompt_file.write_text(build_prompt(repo, current, shown, chosen, directory), encoding="utf-8")
     values = {"repo": repo, "pr": pr, "machine": machine, "worktree": worktree,
+              "issue": issue if issue is not None else delivery_issue(repo, pr, runner=runner),
               "task_ref": f"{repo}#{pr}",
               "work_item_id": f"review:{pr}:r{round_number}:{dispatch_id}",
               "repository_root": str(root), "declared_author": declared_author,

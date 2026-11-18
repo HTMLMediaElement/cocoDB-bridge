@@ -229,15 +229,35 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
             continue
     return results
 
-REVIEW_OWNER_NOTE = ("执行者已交付 PR，审阅由 Owner 发起：读执行者简报确认作者族，选择跨族审阅者，"
+REVIEW_OWNER_NOTE = ("以下 PR 由执行者交付，审阅由 Owner 发起：读执行者的简报确认作者族，选择跨族审阅者，"
                     "再经 bridge review 命令派发与发布；执行器不会替你选定审阅者。")
 
-def review_plans(path, repo):
-    """Every PR of this repository that a worker delivered and that has a review plan, newest first."""
+RUNNING_OPERATION = ("intent", "spawning", "spawn_unknown", "delivering", "delivery_unknown", "running")
+
+
+def journal_row(path, operation_id):
+    """The dispatch operation a plan names, or None when the journal no longer has it."""
+    with journal.connect(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delivered_plans(path, repo, issue, runner=None):
+    """The review plans of PRs whose work belongs to this Issue, newest first.
+
+    Plans recorded before the Issue was part of the plan are attributed once, from the
+    closing reference in the PR's own commits, so nothing silently stops being reminded.
+    """
     with journal.connect(path) as conn:
         rows = conn.execute("SELECT * FROM reviews WHERE repo=? AND state != 'merged' ORDER BY pr DESC",
                             (repo,)).fetchall()
-    return [dict(row) for row in rows]
+    found = []
+    for row in rows:
+        if row["issue"] is None:
+            review.known_issue(path, repo, row["pr"], runner=runner)
+        if row["issue"] == issue:
+            found.append(dict(row))
+    return found
 
 
 def reviewer_label(row):
@@ -245,38 +265,56 @@ def reviewer_label(row):
     return (review.REVIEWERS.get(row["reviewer"]) or {}).get("label") or row["reviewer"] or "未选定"
 
 
-def pull_state(repo, pr, runner=None):
-    """Whether the PR is still open, and the commit that must be reviewed now."""
+def pull_head(repo, pr, runner=None):
+    """The head commit of an open PR, or None when it is closed, merged, or cannot be read now."""
     try:
         state = issue_tree.api(f"repos/{repo}/pulls/{pr}", runner=runner)
     except Exception:
         return None
-    return state if isinstance(state, dict) and state.get("state") == "open" and not state.get("merged") else None
+    if not isinstance(state, dict) or state.get("merged") or state.get("state") != "open":
+        return None
+    return (state.get("head") or {}).get("sha") or ""
+
+
+def review_outlook(path, row, head):
+    """What the Owner must do about one delivered PR, or None when it is already with a reviewer."""
+    if row["operation_id"]:
+        operation = journal_row(path, row["operation_id"])
+        # A dispatch that is over without a review is a failure to resume; one still running asks nothing.
+        if operation is not None and operation["state"] in RUNNING_OPERATION:
+            return None
+        if row["state"] in ("approved", "merged", "changes_requested", "blocked", "needs_review"):
+            return None
+        state = operation["state"] if operation else "记录缺失"
+        error = operation.get("last_error") if operation else None
+        return (f"- PR #{row['pr']}：审阅会话没有产出结论（{state}"
+                f"{'：' + error if error else ''}），"
+                f"跨族审阅者 {reviewer_label(row)}，需 Owner 重新 `review prepare` 后再 `review dispatch`")
+    if head != row["reviewed_head"]:
+        return (f"- PR #{row['pr']}：审阅快照已过期（提交已变为 {head[:8]}），需重新 `review prepare`；"
+                f"跨族审阅者 {reviewer_label(row)}")
+    return (f"- PR #{row['pr']}：尚未派出审阅会话（第 {row['round']} 轮，跨族审阅者 {reviewer_label(row)}），"
+            f"由 Owner 执行 `review dispatch`")
 
 
 def owner_review_reminder(path, repo, issue, runner=None):
-    """Tell the Owner, once per PR state, that a delivered PR awaits the review it must start (#60).
+    """Tell the Owner, once per PR state, that a delivered PR awaits the review only it may start (#60).
 
     The PR response belongs to the Owner: it reads the worker's delivery, confirms the author
-    family and picks the cross-family reviewer. The plan's state decides the message, so a PR
-    already sent for review is not announced again until its state changes.
+    family and picks the cross-family reviewer. The text is a function of the plans' states, so
+    an unchanged state repeats nothing, and an unclear earlier send is recovered with its own
+    body before a new line is composed.
     """
-    # A plan's task is the Issue whose work delivered the PR: `reviews.<repo>#<issue>`.
-    own = [row for row in review_plans(path, repo) if row["task_ref"] == f"{repo}#{issue}"]
-    pending = [row for row in own if not row["operation_id"]]
-    if not pending:
-        return {"status": "skipped"}
+    message.retry_pending_send(path, repo, issue, "owner", "discussion", "review-owner",
+                               sender=partial(message.gh_send, runner=runner), runner=runner)
     lines = []
-    for row in pending:
-        current = pull_state(repo, row["pr"], runner=runner)
-        if current is None:
+    for row in delivered_plans(path, repo, issue, runner=runner):
+        head = pull_head(repo, row["pr"], runner=runner)
+        if head is None:
             continue
-        if current.get("head", {}).get("sha") != row["reviewed_head"]:
-            lines.append(f"- PR #{row['pr']}：审阅快照已过期（提交已变为 {str(current.get('head', {}).get('sha'))[:8]}），"
-                         f"需重新 `review prepare`；已选定的跨族审阅者：{reviewer_label(row)}")
-        elif row["state"] in ("planned", "dispatch_failed"):
-            lines.append(f"- PR #{row['pr']}：尚未派出审阅会话（第 {row['round']} 轮，"
-                         f"跨族审阅者 {reviewer_label(row)}），由 Owner 执行 `review dispatch`")
+        outlook = review_outlook(path, row, head)
+        if outlook:
+            lines.append(outlook)
     if not lines:
         return {"status": "skipped"}
     text = REVIEW_OWNER_NOTE + "\n\n" + "\n".join(lines)

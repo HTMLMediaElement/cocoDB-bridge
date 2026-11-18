@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS held_inputs (
 CREATE TABLE IF NOT EXISTS messages_out (
     repo TEXT NOT NULL, issue INTEGER NOT NULL, seq INTEGER NOT NULL,
     role TEXT NOT NULL, kind TEXT NOT NULL, op TEXT NOT NULL,
-    body_sha TEXT NOT NULL, comment_id TEXT, created_at REAL NOT NULL,
+    body_sha TEXT NOT NULL, body TEXT, comment_id TEXT, created_at REAL NOT NULL,
     PRIMARY KEY(repo, issue, seq)
 );
 CREATE TABLE IF NOT EXISTS work_items (
@@ -87,7 +87,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
                     'delivery_unknown','running');
 CREATE TABLE IF NOT EXISTS reviews (
     repo TEXT NOT NULL, pr INTEGER NOT NULL,
-    task_ref TEXT, work_item_id TEXT, declared_author TEXT,
+    task_ref TEXT, issue INTEGER, work_item_id TEXT, declared_author TEXT,
     state TEXT NOT NULL, round INTEGER NOT NULL, blocked INTEGER NOT NULL,
     worktree TEXT, machine TEXT, agent TEXT, flavor TEXT, model TEXT,
     permission_mode TEXT, operation_id TEXT, repository_root TEXT,
@@ -124,7 +124,11 @@ def connect(path, write=False, writable=False):
             "work_items": {"project": "TEXT", "task_directory": "TEXT"},
             # Added after the first cross-family review plans were recorded.
             "reviews": {"repository_root": "TEXT", "reviewed_head": "TEXT",
-                        "pending_review": "TEXT"},
+                        "pending_review": "TEXT",
+                        # The Issue the delivered PR's work belongs to (#60).
+                        "issue": "INTEGER"},
+            # The signed text is kept so an unconfirmed send can be retried with its own body.
+            "messages_out": {"body": "TEXT"},
         }.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns.items():

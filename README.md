@@ -327,10 +327,16 @@ bin/cocodb-bridge-sa review status --repo OWNER/NAME
 选择合适的跨族审阅者，再按上面的命令派发审阅、发布结论并合并。执行器只在简报里交出 PR，
 不自行决定审阅者，也不替 Owner 发布审阅结论。
 
-- 执行器的工作项是 `review:<PR>`；只要该计划还没有派发过审阅（`operation_id` 为空），
-  每小时 `sweep` 就在 PR 所在的 Issue 发一条签名的 `owner/discussion` 提醒，写明已选定的
-  审阅者与轮次，或指明审阅快照已过期需要重新 `review prepare`。同一计划内容重复时不重发
-  （`messages_out` 以 `op=review-owner` 去重），PR 已合并或关闭时不再提醒。
+- `review prepare` 会把“这份 PR 的活属于哪个 Issue”记进计划的 `issue` 列：取 PR 提交里
+  的 `Closes #N`（也可写全 `Closes OWNER/REPO#N`）。提醒发到该 Issue，而不是发到 PR 线程；
+  没有 close 引用的 PR 不猜归属，留给 Owner 自己认领。旧计划第一次被扫到时按同样规则补齐。
+- 每小时 `sweep` 对“属于本 Issue、还没走完审阅”的计划发一条签名的 `owner/discussion` 提醒，
+  按真实状态分三种：尚未派发（提示 `review dispatch`）、派发过但操作已终态却无结论（提示重新
+  `review prepare` 再派发）、快照已过期（提示重新 `review prepare`）；正在跑的操作与已有结论的
+  计划不提醒，PR 已合并或关闭时也不提醒。提醒正文由状态决定，状态不变不重发
+  （`messages_out` 以 `op=review-owner` 去重）。
+- 提醒正文会写进 `messages_out.body`：若上一次发送结果未知（`unknown`），下一次扫描先用原正文
+  恢复那一次，再组当前正文，避免未确认的发件意图卡住同线程的其它消息（例如交付简报）。
 - 派发审阅需要 HAPI 凭据：`bin/cocodb-bridge-sa review dispatch` 经 `bin/cocodb-bridge-prod`
   读取 `HAPI_PUBLIC_URL` 与 `~/.hapi/settings.json` 的 `cliApiToken`，调用方不必自备
   `HAPI_*`/`CLI_API_TOKEN` 环境变量。
