@@ -136,7 +136,7 @@ def parser():
     task_message = commands.add_parser("task-message")
     task_message.add_argument("--repo", required=True)
     task_message.add_argument("--issue", type=int, required=True)
-    task_message.add_argument("--role", choices=message.ROLES, required=True)
+    task_message.add_argument("--role", choices=message.ROLES)
     task_message.add_argument("--kind", choices=message.KINDS, required=True)
     task_message.add_argument("--body-file", required=True)
     task_message.add_argument("--operation-id")
@@ -364,20 +364,26 @@ def main(argv=None):
             result["hapi_reference"] = autoreg.worker_operation(path, result)
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "task-message":
-            if args.role == "control" and os.environ.get("COCODB_OWNER_CREDENTIAL"):
-                raise ValueError("owner_cannot_claim_control_actor")
+            task_ref = f"{args.repo}#{args.issue}"
+            if os.environ.get("COCODB_OWNER_CREDENTIAL"):
+                owner.require_owner(path, task_ref, "task-message")
+                if args.role and args.role != "owner":
+                    raise ValueError("owner_role_mismatch")
+                args.role = "owner"
+            elif not args.role:
+                raise ValueError("role is required without Owner credential")
             report_data = None
             if args.report_file:
                 if args.role != "owner":
                     raise ValueError("report_file requires owner role")
                 report_data = json.loads(Path(args.report_file).read_text(encoding="utf-8"))
-                owner.record_report(path, f"{args.repo}#{args.issue}", report_data, commit=False)
+                owner.record_report(path, task_ref, report_data, commit=False)
             body = Path(args.body_file).read_text(encoding="utf-8")
             result = message.send(path, args.repo, args.issue, args.role,
                 args.kind, body, args.operation_id)
             if report_data is not None and result["status"] == "sent":
                 result["report_event"] = owner.record_report(
-                    path, f"{args.repo}#{args.issue}", report_data)
+                    path, task_ref, report_data)
             if args.role == "router" and result["status"] == "sent":
                 result["hapi_reference"] = autoreg.router_accepted(path, args.repo, args.issue)
             if result["status"] == "sent" and args.role == "owner" and args.kind == "brief":

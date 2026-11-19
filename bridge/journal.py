@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -245,6 +246,14 @@ def require_caller(conn, caller, task_ref, action="dispatch"):
     if not slot or slot["owner_epoch"] != caller.get("owner_epoch") or \
             slot["current_hapi_session_id"] != caller.get("hapi_session_id"):
         raise ValueError("stale_owner")
+    instance = conn.execute("SELECT credential_hash,role FROM owner_instances WHERE task_ref=? AND owner_epoch=?",
+                            (task_ref, slot["owner_epoch"])).fetchone()
+    credential = caller.get("credential")
+    if not instance or instance["role"] != "owner" or not credential or not instance["credential_hash"] or \
+            not hmac.compare_digest(instance["credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):
+        raise ValueError("owner_credential_invalid")
+    if caller.get("native_session_id") != slot["current_native_session_id"]:
+        raise ValueError("native_session_mismatch")
     if slot["status"] != "ready" and action not in ("inspect", "result"):
         raise ValueError("owner_not_ready")
     if root_held(conn, task_ref) and action not in ("inspect", "result"):
@@ -260,9 +269,13 @@ def check_operation_epoch(path, operation_id):
             raise ValueError("unknown operation_id")
         require_epoch(conn, row["task_ref"], row["work_item_id"], row["owner_epoch"])
         if row["caller_owner_epoch"] is not None:
-            require_caller(conn, {"kind": "owner", "task_ref": row["task_ref"],
-                "owner_epoch": row["caller_owner_epoch"],
-                "hapi_session_id": row["caller_hapi_session_id"]}, row["task_ref"])
+            slot = conn.execute("SELECT owner_epoch,current_hapi_session_id,status FROM owner_slots WHERE task_ref=?",
+                                (row["task_ref"],)).fetchone()
+            if not slot or slot["owner_epoch"] != row["caller_owner_epoch"] or \
+                    slot["current_hapi_session_id"] != row["caller_hapi_session_id"]:
+                raise ValueError("stale_owner")
+            if slot["status"] != "ready" or root_held(conn, row["task_ref"]):
+                raise ValueError("owner_not_ready")
 
 
 def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):

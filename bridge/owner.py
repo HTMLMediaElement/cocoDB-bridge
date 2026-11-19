@@ -37,9 +37,15 @@ def resolve(role, tier, runner=subprocess.run):
               "crossreview_small": "flash_amd"}.get(role)
     if not target:
         raise ValueError("unsupported role")
-    command = ["node", os.environ.get("COCODB_MODEL_RESOLVER", RESOLVER),
+    resolver_path = os.environ.get("COCODB_MODEL_RESOLVER") or RESOLVER
+    if runner is subprocess.run and not Path(resolver_path).is_file():
+        raise ValueError("resolver_unavailable")
+    command = ["node", resolver_path,
                "--target", target, "--json"]
-    result = runner(command, capture_output=True, text=True, timeout=10, check=False)
+    try:
+        result = runner(command, capture_output=True, text=True, timeout=10, check=False)
+    except OSError as exc:
+        raise ValueError("resolver_unavailable") from exc
     if result.returncode:
         raise ValueError("model_resolver_failed")
     data = json.loads(result.stdout)
@@ -104,7 +110,7 @@ def _assign(conn, data, epoch, state="authorized"):
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
     old = conn.execute("SELECT * FROM owner_assignments WHERE assignment_id=?", (assignment_id,)).fetchone()
     if old:
-        if old["ticket_id"] != ticket_id or old["task_ref"] != data["task_ref"]:
+        if old["ticket_id"] != ticket_id or old["task_ref"] != data["task_ref"] or old["owner_epoch"] != epoch:
             raise ValueError("assignment identity conflict")
         if old["state"] == "ended":
             raise ValueError("assignment_ended")
@@ -306,6 +312,19 @@ def start(path, data, client=None, resolver=resolve):
     # This bootstrap has no business task content. The real input remains durable
     # and is sent only after the hook has bound the native session.
     try:
+        info = client.get(hapi.session_path(session))
+        metadata = info.get("session", {}).get("metadata", {}) if isinstance(info, dict) else {}
+        pid = metadata.get("hostPid") if isinstance(metadata, dict) else None
+        started = metadata.get("hostStartMarker") if isinstance(metadata, dict) else None
+        if not isinstance(metadata, dict) or metadata.get("startedBy") != "runner" or metadata.get("machineId") != machine or \
+                not isinstance(pid, int) or pid <= 1 or not isinstance(started, str) or not started:
+            raise hapi.HapiError("runner_marker_unavailable", unknown=True)
+        with journal.transaction(path) as conn:
+            current = _slot(conn, task_ref)
+            if not current or current["owner_epoch"] != epoch or current["current_hapi_session_id"] != session:
+                raise ValueError("stale_owner")
+            conn.execute("UPDATE owner_instances SET process_marker=? WHERE task_ref=? AND owner_epoch=?",
+                         (f"{pid}:{started}", task_ref, epoch))
         ack = client.post(hapi.session_path(session) + "/messages", {
             "text": "cocodb-owner-bootstrap:" + slot["current_operation_id"] +
                     "\n等待身份绑定；此消息不得执行工具或业务动作。",
@@ -533,18 +552,28 @@ def flush_worker(path, operation_id, client=None):
     return {"status": status, "local_id": row["local_id"]}
 
 
-def _runner_marker():
+def _runner_marker(session):
     """Identify the HAPI process in the wrapper's ancestry without reading environ."""
     pid = os.getppid()
     for _ in range(12):
         try:
             stat = Path(f"/proc/{pid}/stat").read_text().split()
-            comm = Path(f"/proc/{pid}/comm").read_text().strip().lower()
-            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].lower()
+            argv = [item.decode("utf-8", errors="replace") for item in
+                    Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if item]
         except OSError:
             break
-        if "hapi" in comm or b"hapi" in command:
-            return f"{pid}:{stat[21]}"
+        runner = any(arg == "--started-by=runner" or
+                     (arg == "--started-by" and i + 1 < len(argv) and argv[i + 1] == "runner")
+                     for i, arg in enumerate(argv))
+        session_match = any(arg in (f"--existing-session-id={session}", f"--hapi-session-id={session}") or
+                            (arg in ("--existing-session-id", "--hapi-session-id") and
+                             i + 1 < len(argv) and argv[i + 1] == session)
+                            for i, arg in enumerate(argv))
+        if runner and session_match:
+            started = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True, text=True, timeout=2, check=False,
+                env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+            return f"{pid}:{started.stdout.strip()}" if started.returncode == 0 and started.stdout.strip() else None
         parent = int(stat[3])
         if parent <= 1 or parent == pid:
             break
@@ -552,12 +581,12 @@ def _runner_marker():
     return None
 
 
-def claim(path, data, marker=None):
+def claim(path, data):
     """Wrapper-only one-time credential claim; never logs or persists the secret."""
     session = field(data, "hapi_session_id")
     if os.environ.get("HAPI_SESSION_ID") != session:
         raise ValueError("hapi_session_env_mismatch")
-    marker = marker or _runner_marker()
+    marker = _runner_marker(session)
     if not marker:
         raise ValueError("hapi_runner_ancestry_missing")
     with journal.transaction(path) as conn:
@@ -568,31 +597,39 @@ def claim(path, data, marker=None):
         if not slot or slot["owner_epoch"] != row["owner_epoch"] or \
                 slot["current_hapi_session_id"] != session:
             raise ValueError("stale_owner")
+        if not row["process_marker"] or row["process_marker"] != marker:
+            raise ValueError("hapi_runner_marker_mismatch")
         if row["credential_hash"]:
             raise ValueError("credential_already_claimed")
         secret = os.urandom(32).hex()
-        conn.execute("""UPDATE owner_instances SET credential_hash=?,credential_issued_at=?,
-            process_marker=? WHERE task_ref=? AND owner_epoch=?""",
-            (hashlib.sha256(secret.encode()).hexdigest(), time.time(), marker,
+        conn.execute("""UPDATE owner_instances SET credential_hash=?,credential_issued_at=?
+            WHERE task_ref=? AND owner_epoch=?""",
+            (hashlib.sha256(secret.encode()).hexdigest(), time.time(),
              row["task_ref"], row["owner_epoch"]))
         return {"status": "claimed", "task_ref": row["task_ref"],
                 "owner_epoch": row["owner_epoch"], "credential": secret}
 
 
-def require_owner(path, task_ref, action, credential=None, session=None, native=None):
+def require_owner(path, task_ref, action, credential=None, session=None, native=None,
+                  expected_epoch=None, required_role="owner"):
     credential = credential or os.environ.get("COCODB_OWNER_CREDENTIAL")
     session = session or os.environ.get("HAPI_SESSION_ID")
     if not credential or not session:
         raise ValueError("owner_credential_required")
     with journal.connect(path) as conn:
         slot = _slot(conn, task_ref)
-        if not slot or slot["current_hapi_session_id"] != session:
+        if not slot or slot["current_hapi_session_id"] != session or (expected_epoch is not None and
+                slot["owner_epoch"] != expected_epoch):
             raise ValueError("stale_owner")
         instance = conn.execute("SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=?",
                                 (task_ref, slot["owner_epoch"])).fetchone()
-        if not instance or not instance["credential_hash"] or not hmac.compare_digest(
+        if not instance or instance["role"] != required_role or instance["hapi_session_id"] != session or \
+                not instance["credential_hash"] or not hmac.compare_digest(
                 instance["credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):
             raise ValueError("owner_credential_invalid")
+        environmental_epoch = os.environ.get("COCODB_OWNER_EPOCH")
+        if environmental_epoch is not None and environmental_epoch != str(slot["owner_epoch"]):
+            raise ValueError("stale_owner")
         if native and slot["current_native_session_id"] != native:
             raise ValueError("native_session_mismatch")
         allowed_status = ("ready", "held", "provisioning") if action in ("hook", "bind-native") else ("ready",)
@@ -603,7 +640,8 @@ def require_owner(path, task_ref, action, credential=None, session=None, native=
         if journal.root_held(conn, task_ref) and action not in ("inspect", "bind-native", "hook"):
             raise ValueError("owner_held")
         return {"kind": "owner", "task_ref": task_ref, "owner_epoch": slot["owner_epoch"],
-                "hapi_session_id": session}
+                "hapi_session_id": session, "native_session_id": slot["current_native_session_id"],
+                "credential": credential}
 
 
 def resume(path, task_ref, client=None):

@@ -112,7 +112,7 @@ def gh_send(repo, issue, body, runner=None):
     except (KeyError, TypeError):
         raise RuntimeError("GitHub comment response missing id") from None
 
-def reconcile_comment(path, repo, issue, seq, runner=None):
+def reconcile_comment(path, repo, issue, seq, runner=None, caller=None):
     with journal.connect(path) as conn:
         row = conn.execute("SELECT * FROM messages_out WHERE repo=? AND issue=? AND seq=?",
                            (repo, issue, seq)).fetchone()
@@ -127,7 +127,9 @@ def reconcile_comment(path, repo, issue, seq, runner=None):
         if (verified["valid"] and verified["seq"] == seq and
             (verified["role"], verified["kind"], verified["op"], body_hash(match[1])) ==
             (row["role"], row["kind"], row["op"], row["body_sha"])):
-            with journal.connect(path, write=True) as conn:
+            with journal.transaction(path) as conn:
+                if caller:
+                    journal.require_caller(conn, caller, f"{repo}#{issue}", "task-message")
                 conn.execute("UPDATE messages_out SET comment_id=? WHERE repo=? AND issue=? AND seq=?",
                              (str(comment["id"]), repo, issue, seq))
             return {"status": "sent", "seq": seq, "comment_id": str(comment["id"])}
@@ -146,6 +148,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
         raise ValueError("repo must be OWNER/NAME")
     if int(issue) <= 0 or role not in ROLES or kind not in KINDS:
         raise ValueError("invalid issue, role, or kind")
+    actor = None
     if role == "owner":
         task_ref = f"{repo}#{issue}"
         with journal.connect(path, write=True) as conn:
@@ -155,7 +158,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
                                  (repo, issue)).fetchone() is None
         if managed:
             from bridge import owner
-            owner.require_owner(path, task_ref, "task-message")
+            actor = owner.require_owner(path, task_ref, "task-message")
         if kind == "brief" or first:
             status_line = usage.line(path, task_ref)
             if status_line:
@@ -167,6 +170,8 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
     sha = body_hash(body)
     key = read_key()
     with journal.transaction(path) as conn:
+        if actor:
+            journal.require_caller(conn, actor, task_ref, "task-message")
         pending = conn.execute("""SELECT * FROM messages_out WHERE repo=? AND issue=?
             ORDER BY seq DESC LIMIT 1""", (repo, issue)).fetchone()
         if pending:
@@ -194,11 +199,16 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
         # A previous POST may have succeeded before its ID reached the journal.
         # Only retry after a successful remote listing found no matching comment.
         try:
-            reconciled = reconcile_comment(path, repo, issue, data["seq"], runner=runner)
+            reconciled = reconcile_comment(path, repo, issue, data["seq"], runner=runner,
+                                           caller=actor)
         except Exception:
             return {"status": "unknown", "seq": data["seq"], "comment_id": None}
         if reconciled["status"] == "sent":
+            if actor:
+                owner.require_owner(path, task_ref, "task-message", expected_epoch=actor["owner_epoch"])
             return reconciled
+    if actor:
+        owner.require_owner(path, task_ref, "task-message", expected_epoch=actor["owner_epoch"])
     signed = sign(body, role, kind, op, data["seq"], int(data["created_at"]), key)
     try:
         comment_id = str((sender or gh_send)(repo, issue, signed))
@@ -207,6 +217,8 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
     except Exception:
         return {"status": "unknown", "seq": data["seq"], "comment_id": None}
     with journal.transaction(path) as conn:
+        if actor:
+            journal.require_caller(conn, actor, task_ref, "task-message")
         conn.execute("""UPDATE messages_out SET comment_id=? WHERE repo=? AND issue=?
             AND seq=? AND comment_id IS NULL""", (comment_id, repo, issue, data["seq"]))
     return {"status": "sent", "seq": data["seq"], "comment_id": comment_id}
