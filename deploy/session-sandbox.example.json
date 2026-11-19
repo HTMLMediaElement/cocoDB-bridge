@@ -1,0 +1,20 @@
+{
+  "protected_ro": [
+    "/srv/cocodb/bridge",
+    "/srv/cocodb/sa-source",
+    "/srv/cocodb/releases",
+    "/srv/cocodb/deploy"
+  ],
+  "hidden": [
+    "/srv/cocodb/journal",
+    "/srv/cocodb/sa-state",
+    "/srv/cocodb/broker-private"
+  ],
+  "host_tools": [
+    "/opt/host-tools/claude-host-run"
+  ],
+  "pass_env": [
+    "LANG",
+    "TERM"
+  ]
+}
