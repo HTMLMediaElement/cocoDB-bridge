@@ -24,7 +24,7 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
     owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
-    for action in ("start", "deliver", "stop", "inspect", "bind-native"):
+    for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim"):
         command = owner_actions.add_parser(action)
         command.add_argument("--json-file", required=True)
     init = commands.add_parser("init-journal")
@@ -273,11 +273,13 @@ def main(argv=None):
                     result = action(journal.journal_path(), data, client=hapi.Client())
                 else:
                     result = action(journal.journal_path(), data)
+                if not isinstance(result, dict):
+                    raise ValueError("invalid_owner_receipt")
             except Exception as exc:
                 result = {"status": "failed", "error_code": str(exc) if isinstance(exc, ValueError)
                           else type(exc).__name__}
             print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-            return 3 if result.get("status") in ("unknown", "spawn_unknown") else \
+            return 3 if result.get("status") in ("unknown", "spawn_unknown", "provisioning") else \
                    1 if result.get("status") == "failed" else 0
         if args.command == "init-key":
             print(message.init_key())

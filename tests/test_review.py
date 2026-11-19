@@ -23,6 +23,17 @@ class FamilyTests(unittest.TestCase):
                              ("openai", ["operation:op-1"]))
             lookup.assert_called_once_with("journal", "op-1")
 
+    def test_legacy_operation_without_resolver_family_requires_manual_reviewer(self):
+        with mock.patch("bridge.review.journal.operation", return_value={
+                "task_ref": "o/r#7", "kind": "worker", "state": "completed",
+                "resolver_evidence_json": None}):
+            family, evidence = review.recorded_author_family("journal", "o/r", "op-legacy")
+        self.assertIsNone(family)
+        self.assertIn("resolver_family:unknown", evidence)
+        with self.assertRaises(review.Blocked):
+            review.select_reviewer(family, None)
+        self.assertEqual(review.select_reviewer(family, None, "deepseek"), "deepseek")
+
     def test_codex_coauthor_is_openai_family(self):
         family, evidence = review.author_family([commit("a", "实现 #1\n\nCo-Authored-By: Codex <noreply@openai.com>")])
         self.assertEqual(family, "openai")

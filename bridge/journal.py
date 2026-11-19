@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS owner_instances (
     operation_id TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL,
     superseded_by_epoch INTEGER, role TEXT NOT NULL DEFAULT 'owner',
     credential_hash TEXT, credential_issued_at REAL, process_marker TEXT,
-    migration_id TEXT,
+    migration_id TEXT, environment_probe_passed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(task_ref,owner_epoch)
 );
 CREATE TABLE IF NOT EXISTS owner_assignments (
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS owner_inputs (
 CREATE TABLE IF NOT EXISTS owner_events (
     event_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL, owner_epoch INTEGER NOT NULL,
     kind TEXT NOT NULL, input_id TEXT, assignment_id TEXT,
-    payload_json TEXT NOT NULL, created_at REAL NOT NULL
+    payload_json TEXT NOT NULL, created_at REAL NOT NULL, seq INTEGER
 );
 CREATE TABLE IF NOT EXISTS worker_outbox (
     operation_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL,
@@ -171,7 +171,8 @@ def connect(path, write=False, writable=False):
                            "resolver_evidence_json": "TEXT", "permission_mode_effective": "TEXT",
                            "spawn_request_key": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
-            "owner_instances": {"migration_id": "TEXT"},
+            "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0"},
+            "owner_events": {"seq": "INTEGER"},
             "worker_outbox": {"payload_json": "TEXT"},
             "work_items": {"project": "TEXT", "task_directory": "TEXT"},
             # Added after the first cross-family review plans were recorded.
@@ -185,7 +186,11 @@ def connect(path, write=False, writable=False):
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         conn.execute("PRAGMA user_version=9")
+        # Existing event rowids preserve insertion order during the additive migration.
+        conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS owner_events_seq ON owner_events(seq)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_migration ON owner_instances(task_ref,migration_id)")
+        conn.commit()
     else:
         mode = "rw" if writable else "ro"
         conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5)
@@ -398,8 +403,8 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
                 json.dumps({"operation_id": operation_id, "state": state,
                             "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False)))
             conn.execute("""INSERT OR IGNORE INTO owner_events
-                (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at)
-                VALUES (?,?,?,?,?,?,?,?)""", ("worker:" + operation_id, row["task_ref"],
+                (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at,seq)
+                VALUES (?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""", ("worker:" + operation_id, row["task_ref"],
                 row["caller_owner_epoch"] or 0, "worker_result", None, None,
                 json.dumps({"operation_id": operation_id, "state": state,
                             "outbox_state": out_state, "summary_sha256": digest,

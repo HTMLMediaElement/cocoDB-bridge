@@ -297,8 +297,67 @@ class OwnerContractTests(unittest.TestCase):
                          ["input-3", "input-4"])
         self.assertEqual([x["input_id"] for x in filtered["events"] if x["input_id"]],
                          ["input-3", "input-4"])
-        self.assertEqual([x["event_id"] for x in filtered["events"]],
-                         sorted(x["event_id"] for x in filtered["events"]))
+        self.assertEqual([x["seq"] for x in filtered["events"]],
+                         sorted(x["seq"] for x in filtered["events"]))
+
+    def test_inspect_cursor_uses_insert_sequence_not_event_id(self):
+        self.start()
+        with journal.transaction(self.path) as conn:
+            epoch = conn.execute("SELECT owner_epoch FROM owner_slots WHERE task_ref=?", (TASK,)).fetchone()[0]
+            for event_id in ("z-last-lexically", "a-first-lexically"):
+                conn.execute("""INSERT INTO owner_events
+                    (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
+                    VALUES (?,?,?,'accepted','{}',0,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
+                    (event_id, TASK, epoch))
+        events = owner.inspect(self.path, {"task_ref": TASK})["events"]
+        self.assertEqual([event["event_id"] for event in events[-2:]],
+                         ["z-last-lexically", "a-first-lexically"])
+        later = owner.inspect(self.path, {"task_ref": TASK,
+                                          "since_event_id": "z-last-lexically"})["events"]
+        self.assertEqual([event["event_id"] for event in later], ["a-first-lexically"])
+
+    def test_inspect_requires_client_native_authentication_and_probe(self):
+        started = self.start()
+        request = {"task_ref": TASK}
+        self.assertEqual(owner.inspect(self.path, request, self.client)["status"], "provisioning")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET status='ready',current_native_session_id='native-1'")
+        self.assertEqual(owner.inspect(self.path, request, self.client)["status"], "provisioning")
+        with mock.patch.dict("os.environ", {"HAPI_SESSION_ID": started["hapi_session_id"]}), \
+             mock.patch("bridge.owner._runner_marker", return_value="123:1"):
+            claimed = owner.claim(self.path, {"hapi_session_id": started["hapi_session_id"]})
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_instances SET native_session_id='native-1'")
+        self.assertEqual(owner.inspect(self.path, request, self.client)["status"], "provisioning")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_instances SET environment_probe_passed=1")
+        self.assertEqual(owner.inspect(self.path, request, self.client)["status"], "current")
+        self.assertEqual(owner.inspect(self.path, request)["status"], "unknown")
+        self.assertTrue(claimed["credential"])
+
+    def test_cli_inspect_without_hapi_and_stale_claim_have_nonzero_receipts(self):
+        started = self.start()
+        request = Path(self.temp.name) / "request.json"
+        request.write_text(json.dumps({"task_ref": TASK}), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
+                                           "HAPI_PUBLIC_URL": "", "HAPI_ACCESS_TOKEN": "",
+                                           "CLI_API_TOKEN": ""}):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = bridge_main(["owner", "inspect", "--json-file", str(request)])
+            self.assertEqual(code, 3)
+            self.assertEqual(json.loads(output.getvalue())["status"], "provisioning")
+        request.write_text(json.dumps({"hapi_session_id": started["hapi_session_id"]}), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
+                                           "HAPI_SESSION_ID": started["hapi_session_id"]}), \
+             mock.patch("bridge.owner._runner_marker", return_value="123:1"):
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE owner_slots SET owner_epoch=owner_epoch+1")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = bridge_main(["owner", "claim", "--json-file", str(request)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(output.getvalue()), {"status": "failed", "error_code": "stale_owner"})
 
     def test_controlled_report_projects_once_after_confirmed_message(self):
         started = self.start()
@@ -333,6 +392,9 @@ class OwnerContractTests(unittest.TestCase):
         events = owner.inspect(self.path, {"task_ref": TASK, "ticket_id": "ticket-1"})["events"]
         self.assertEqual([event["kind"] for event in events if event["kind"] in ("report", "attention")],
                          ["report", "attention"])
+        attention = next(event for event in events if event["kind"] == "attention")
+        self.assertEqual(attention["payload"]["question"], "请确认范围")
+        self.assertEqual(attention["payload"]["askedBy"], "owner")
 
     def test_hold_preserves_input_and_blocks_send(self):
         journal.set_hold(self.path, TASK, "owner", True, 1, "park:1")

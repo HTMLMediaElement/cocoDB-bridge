@@ -173,8 +173,10 @@ def recorded_author_family(path, repo, operation_id):
     except ValueError:
         evidence = {}
     family = evidence.get("family")
-    _check(family in ("openai", "claude", "deepseek"),
-           "author operation has no resolver family evidence")
+    if family not in ("openai", "claude", "deepseek"):
+        # Legacy operations predate resolver evidence. The caller must supply
+        # an explicit reviewer; no cross-family choice can be inferred.
+        return None, ["operation:" + operation_id, "resolver_family:unknown"]
     return ("openai" if family == "openai" else "other"), ["operation:" + operation_id]
 
 
@@ -193,7 +195,9 @@ def select_reviewer(family, declared_author, reviewer=None):
     """
     family = family or declared_family(declared_author)
     if family is None:
-        raise Blocked("无法判定作者族：提交来源不唯一或只有 bot 账号，需用 --declared-author 声明执行者")
+        if reviewer in REVIEWERS:
+            return reviewer
+        raise Blocked("作者族 unknown：需人工选择 --reviewer（或用 --declared-author 声明执行者）")
     chosen = REVIEWER_FOR[family]
     if reviewer:
         _check(reviewer in REVIEWERS, "reviewer must be one of " + ", ".join(sorted(REVIEWERS)))
@@ -473,8 +477,8 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
               "task_ref": review_task_ref,
               "work_item_id": f"review:{pr}:r{round_number}:{dispatch_id}",
               "repository_root": str(root), "declared_author": declared_author,
-              "reviewer": reviewer, "family": family or declared_family(declared_author),
-              "author_families": json.dumps([family or declared_family(declared_author)]),
+              "reviewer": reviewer, "family": family or declared_family(declared_author) or "unknown",
+              "author_families": json.dumps([family or declared_family(declared_author) or "unknown"]),
               "reviewer_family": chosen["family"],
               "agent": agent, "model": (json.dumps([resolved["provider"], resolved["execution_target"]],
                                          separators=(",", ":")) if agent == "dsh"
