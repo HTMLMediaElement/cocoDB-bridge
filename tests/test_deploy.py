@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -121,13 +122,41 @@ class DeployTests(unittest.TestCase):
         self.sa.mkdir()
         (self.bridge / "bin").mkdir()
         (self.bridge / "bin/bridge").write_text("#!/bin/sh\n")
+        (self.bridge / "bin/cocodb-sa-build-manifest").write_text('''#!/usr/bin/env python3
+import hashlib
+import json
+import os
+from pathlib import Path
+root = Path(__file__).resolve().parents[1]
+package = root / "upstream/dsh-superagent-prototype"
+sources = [package / name for name in ("package.json", "tsdown.config.ts", "cordis.patch.yml")]
+for folder in ("src", "prompts", "skills", "locale"):
+    sources.extend(path for path in (package / folder).rglob("*") if path.is_file())
+digest = hashlib.sha256()
+for source in sorted(sources):
+    digest.update(str(source.relative_to(package)).encode() + b"\\0")
+    digest.update(hashlib.sha256(source.read_bytes()).digest())
+built = sorted((package / "lib").glob("*.js"))
+manifest = {"packageVersion": json.loads((package / "package.json").read_text())["version"],
+            "sourceSha256": digest.hexdigest(),
+            "files": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in built}}
+target = root / "sa-templates/build-manifest.json"
+target.parent.mkdir(exist_ok=True)
+target.write_text(json.dumps(manifest) + "\\n")
+if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
+    (package / "src/index.ts").write_text("changed after manifest\\n")
+''')
         template = self.bridge / "deploy/sa-template"
         (template / "profiles/superagent").mkdir(parents=True)
         (template / "AGENTS.md").write_text("Router 准入；简单回复。\n")
         (template / "cordis.patch.yml").write_text("provider: reviewed\n")
         (template / "profiles/superagent/package.json").write_text('{"name":"reviewed"}\n')
         (template / "profiles/superagent/cordis.yml").write_text("name: reviewed\n")
-        (self.sa / "package.json").write_text('{"name":"sa"}\n')
+        (self.sa / "package.json").write_text('{"name":"sa","version":"1.0.0"}\n')
+        (self.sa / "tsdown.config.ts").write_text("export default {};\n")
+        (self.sa / "cordis.patch.yml").write_text("[]\n")
+        (self.sa / "src").mkdir()
+        (self.sa / "src/index.ts").write_text("export {};\n")
         for repo in (self.bridge, self.sa):
             git(repo, "init", "-q")
             git(repo, "add", ".")
@@ -164,12 +193,15 @@ class DeployTests(unittest.TestCase):
                        "sa": {"from": 11, "to": 11, "allowed": [[11, 11]]}},
         }
         self.service = FakeService(self)
+        self.fake_install = [sys.executable, "-c", "pass"]
+        self.fake_build = [sys.executable, "-c", "from pathlib import Path; Path('lib').mkdir(exist_ok=True); Path('lib/index.js').write_text('export {};\\n')"]
 
     def deployer(self):
         return deploy.Deployer(self.manifest, release_root=self.release_root,
                                current=self.current, journal_path=self.journal,
                                sa_state=self.sa_state, backup_root=self.backup_root,
-                               service=self.service)
+                               service=self.service, sa_install_command=self.fake_install,
+                               sa_build_command=self.fake_build)
 
     def test_success_switches_to_immutable_release(self):
         receipt = self.deployer().apply("old")
@@ -180,6 +212,12 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(receipt["service_identity"]["fake.service"]["start_marker"], "new")
         deploy._verify_frozen(self.release_root / "releases/new")
         self.assertTrue((self.release_root / "releases/new/sa-prod/dsh-home/profiles/superagent/node_modules/index.js").is_file())
+        release = self.release_root / "releases/new"
+        metadata = json.loads((release / "release.json").read_text())
+        self.assertEqual(metadata["sa_build_manifest_sha256"],
+                         deploy._sha(release / "bridge/sa-templates/build-manifest.json"))
+        self.assertEqual(deploy._verify_sa_build_manifest(release / "bridge"),
+                         metadata["sa_build_manifest_sha256"])
         with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
             self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
 
@@ -259,7 +297,8 @@ class DeployTests(unittest.TestCase):
         manager = deploy.Deployer(self.manifest, release_root=self.release_root,
                                   current=self.current, journal_path=self.journal,
                                   sa_state=self.sa_state, backup_root=self.backup_root,
-                                  service=self.service, migration_check=check)
+                                  service=self.service, migration_check=check,
+                                  sa_install_command=self.fake_install, sa_build_command=self.fake_build)
         self.assertEqual(manager.apply("old")["phase"], "committed")
         self.assertEqual(calls, ["journal", "sa"])
         with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
@@ -302,6 +341,24 @@ class DeployTests(unittest.TestCase):
         (self.bridge / "bin/bridge").write_text("changed\n")
         with self.assertRaisesRegex(deploy.DeployError, "dirty worktree"):
             self.deployer().apply("old")
+        self.assertEqual(self.service.calls, [])
+
+    def test_source_change_after_manifest_generation_is_rejected(self):
+        with mock.patch.dict(os.environ, {"COCODB_TEST_MUTATE_SOURCE": "1"}):
+            with self.assertRaisesRegex(deploy.DeployError, "SA build manifest does not match"):
+                self.deployer().apply("old")
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertFalse((self.release_root / "releases/new").exists())
+        self.assertEqual(json.loads((self.backup_root / "new/receipt.json").read_text())["phase"], "rolled_back")
+
+    def test_missing_manifest_script_fails_before_side_effects(self):
+        git(self.bridge, "rm", "bin/cocodb-sa-build-manifest")
+        git(self.bridge, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "without generator")
+        self.manifest["bridge"]["commit"] = git(self.bridge, "rev-parse", "HEAD")
+        self.manifest["bridge"]["tree"] = git(self.bridge, "rev-parse", "HEAD^{tree}")
+        with self.assertRaisesRegex(deploy.DeployError, "SA build manifest script missing"):
+            self.deployer().apply("old")
+        self.assertFalse(self.backup_root.exists())
         self.assertEqual(self.service.calls, [])
 
     def test_rollback_never_lowers_epoch_or_releases_dispatch(self):

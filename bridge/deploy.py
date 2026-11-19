@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -104,6 +105,34 @@ def _copy_tree(source: Path, target: Path) -> None:
         raise DeployError("expected ordinary source directory")
     shutil.copytree(source, target, symlinks=True)
     tree_digest(target)  # Reject escaping or .g0 symlinks.
+
+
+def _verify_sa_build_manifest(root: Path) -> str:
+    """Check the E4 manifest against the source and build in this release."""
+    package = root / "upstream/dsh-superagent-prototype"
+    target = root / "sa-templates/build-manifest.json"
+    if not target.is_file():
+        raise DeployError("SA build manifest missing: sa-templates/build-manifest.json")
+    try:
+        manifest = json.loads(target.read_text(encoding="utf-8"))
+        sources = [package / name for name in ("package.json", "tsdown.config.ts", "cordis.patch.yml")]
+        for folder in ("src", "prompts", "skills", "locale"):
+            sources.extend(path for path in (package / folder).rglob("*") if path.is_file())
+        if any(not path.is_file() for path in sources):
+            raise DeployError("SA build manifest source missing")
+        digest = hashlib.sha256()
+        for source in sorted(sources):
+            digest.update(str(source.relative_to(package)).encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(source.read_bytes()).digest())
+        built = sorted((package / "lib").glob("*.js"))
+        files = {path.name: _sha(path) for path in built}
+        if (not built or "index.js" not in files or
+                manifest["packageVersion"] != json.loads(sources[0].read_text(encoding="utf-8"))["version"] or
+                manifest["sourceSha256"] != digest.hexdigest() or manifest["files"] != files):
+            raise DeployError("SA build manifest does not match source or build")
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise DeployError("invalid SA build manifest") from exc
+    return _sha(target)
 
 
 def _sqlite_version(path: Path, *, kind: str | None = None, isolated: bool = False) -> int:
@@ -291,7 +320,8 @@ class CommandMigrationCheck:
 class Deployer:
     def __init__(self, manifest: dict, *, release_root: Path, current: Path,
                  journal_path: Path, sa_state: Path, backup_root: Path, service,
-                 migration_check=None):
+                 migration_check=None, sa_build_manifest_command=None,
+                 sa_install_command=None, sa_build_command=None):
         self.manifest = manifest
         self.release_root = release_root.absolute()
         self.current = current.absolute()
@@ -301,6 +331,9 @@ class Deployer:
         self.backup_root = backup_root.absolute()
         self.service = service
         self.migration_check = migration_check
+        self.sa_build_manifest_command = sa_build_manifest_command or ["python3", "bin/cocodb-sa-build-manifest"]
+        self.sa_install_command = sa_install_command or ["pnpm", "install", "--frozen-lockfile"]
+        self.sa_build_command = sa_build_command or ["pnpm", "build"]
         self.release_id = manifest["release_id"]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", self.release_id):
             raise DeployError("invalid release id")
@@ -351,6 +384,9 @@ class Deployer:
             raise DeployError(f"current release mismatch: {old!r} != {expected!r}")
         bridge = _validate_source(self.manifest["bridge"])
         sa = _validate_source(self.manifest["sa"])
+        if (self.sa_build_manifest_command == ["python3", "bin/cocodb-sa-build-manifest"] and
+                not (bridge / "bin/cocodb-sa-build-manifest").is_file()):
+            raise DeployError("SA build manifest script missing: bin/cocodb-sa-build-manifest")
         config = Path(self.manifest["config"]["source"]).resolve(strict=True)
         template_rel = Path(self.manifest["sa_template"]["path"])
         if template_rel.is_absolute() or ".." in template_rel.parts:
@@ -420,6 +456,19 @@ class Deployer:
         try:
             _tracked_copy(bridge, staging / "bridge")
             _tracked_copy(sa, staging / "sa")
+            package_link = staging / "bridge/upstream/dsh-superagent-prototype"
+            package_link.parent.mkdir(parents=True, exist_ok=True)
+            if package_link.exists() or package_link.is_symlink():
+                raise DeployError("SA package path already exists in bridge release")
+            package_link.symlink_to("../../sa", target_is_directory=True)
+            for command, cwd in ((self.sa_install_command, staging / "sa"),
+                                 (self.sa_build_command, staging / "sa"),
+                                 (self.sa_build_manifest_command, staging / "bridge")):
+                try:
+                    subprocess.run(command, cwd=cwd, check=True)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    raise DeployError(f"SA release preparation failed: {command[0]}") from exc
+            sa_build_manifest_sha256 = _verify_sa_build_manifest(staging / "bridge")
             _copy_tree(Path(self.manifest["config"]["source"]), staging / "config")
             template = bridge / self.manifest["sa_template"]["path"]
             _copy_tree(template, staging / "sa-prod" / "dsh-home")
@@ -435,6 +484,7 @@ class Deployer:
                 "config": {key: self.manifest["config"][key] for key in ("version", "sha256")},
                 "sa_template_sha256": self.manifest["sa_template"]["sha256"],
                 "sa_modules_sha256": self.manifest["sa_modules"]["sha256"],
+                "sa_build_manifest_sha256": sa_build_manifest_sha256,
                 "runtime": {name: {key: self.manifest["runtime"][name][key] for key in ("path", "sha256", "version")}
                             for name in ("hapi", "runner", "node", "dsh", "wrapper", "unit")},
                 "schema": self.manifest["schema"],
@@ -444,6 +494,8 @@ class Deployer:
                 "nonsecret_env_sha256": self.manifest["runtime"]["nonsecret_env_sha256"],
             }
             (staging / "release.json").write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
+            if _verify_sa_build_manifest(staging / "bridge") != sa_build_manifest_sha256:
+                raise DeployError("SA build manifest changed before release seal")
             tree_digest(staging)
             _freeze(staging)
             _verify_frozen(staging)
@@ -542,6 +594,9 @@ class Deployer:
                     if _sqlite_version(path, kind=kind) != self.manifest["schema"][kind]["to"]:
                         raise DeployError(f"{kind} schema did not reach target")
                 _verify_frozen(self.release)
+                release_metadata = json.loads((self.release / "release.json").read_text(encoding="utf-8"))
+                if _verify_sa_build_manifest(self.release / "bridge") != release_metadata["sa_build_manifest_sha256"]:
+                    raise DeployError("SA build manifest changed after release seal")
                 if tree_digest(self.release) != receipt["release_sha256"]:
                     raise DeployError("release digest changed after switch")
                 receipt["phase"] = "verified"
@@ -666,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backup-root", type=Path, default=os.environ.get("COCODB_BACKUP_ROOT"))
     parser.add_argument("--service-control", default=os.environ.get("COCODB_SERVICE_CONTROL"))
     parser.add_argument("--migration-checker", default=os.environ.get("COCODB_MIGRATION_CHECKER"))
+    parser.add_argument("--sa-build-manifest-command", default=os.environ.get("COCODB_SA_BUILD_MANIFEST_COMMAND", "python3 bin/cocodb-sa-build-manifest"))
     parser.add_argument("--service", action="append", default=[])
     parser.add_argument("--deployment-id")
     parser.add_argument("--dry-run", action="store_true")
@@ -684,7 +740,8 @@ def main(argv: list[str] | None = None) -> int:
         deployer = Deployer(manifest, release_root=args.release_root, current=args.current,
                             journal_path=args.journal, sa_state=args.sa_state,
                             backup_root=args.backup_root, service=service,
-                            migration_check=CommandMigrationCheck(args.migration_checker) if args.migration_checker else None)
+                            migration_check=CommandMigrationCheck(args.migration_checker) if args.migration_checker else None,
+                            sa_build_manifest_command=shlex.split(args.sa_build_manifest_command))
         if args.action == "status":
             if not service or not args.service:
                 raise DeployError("status requires --service-control and --service")
