@@ -370,7 +370,8 @@ class Deployer:
         for kind, actual in versions.items():
             contract = self.manifest["schema"][kind]
             edge = [actual, contract["to"]]
-            if (contract["to"] < contract["from"] or
+            if ((kind == "journal" and contract["to"] != journal.SCHEMA_VERSION) or
+                    contract["to"] < contract["from"] or
                     (actual != contract["to"] and
                      (actual != contract["from"] or edge not in contract["allowed"] or contract["to"] < actual))):
                 raise DeployError(f"incompatible {kind} schema edge: {edge}")

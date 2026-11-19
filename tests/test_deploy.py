@@ -189,7 +189,8 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
             "config": {"source": str(self.config), "version": "v1", "sha256": deploy.tree_digest(self.config)},
             "sa_template": {"path": "deploy/sa-template", "sha256": deploy.tree_digest(template)},
             "sa_modules": {"source": str(self.modules), "sha256": deploy.tree_digest(self.modules)},
-            "schema": {"journal": {"from": 0, "to": 0, "allowed": [[0, 0]]},
+            "schema": {"journal": {"from": journal.SCHEMA_VERSION, "to": journal.SCHEMA_VERSION,
+                                   "allowed": [[journal.SCHEMA_VERSION, journal.SCHEMA_VERSION]]},
                        "sa": {"from": 11, "to": 11, "allowed": [[11, 11]]}},
         }
         self.service = FakeService(self)
@@ -280,7 +281,10 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
             self.assertGreater(conn.execute("SELECT owner_epoch FROM owner_epochs WHERE task_ref='wal'").fetchone()[0], 1)
 
     def test_forward_schema_requires_and_uses_isolated_preview(self):
-        self.manifest["schema"]["journal"] = {"from": 0, "to": 1, "allowed": [[0, 1]]}
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("PRAGMA user_version=8")
+        self.manifest["schema"]["journal"] = {"from": 8, "to": journal.SCHEMA_VERSION,
+                                               "allowed": [[8, journal.SCHEMA_VERSION]]}
         self.manifest["schema"]["sa"] = {"from": 11, "to": 12, "allowed": [[11, 12]]}
         with self.assertRaisesRegex(deploy.DeployError, "forward migration checker is required"):
             self.deployer().apply("old")
@@ -293,7 +297,7 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
                     conn.execute(f"PRAGMA user_version={target}")
                 else:
                     conn.execute("UPDATE kv SET value=? WHERE key='schema'", (json.dumps(target),))
-        self.service.new_schema = {"journal": 1, "sa": 12}
+        self.service.new_schema = {"journal": journal.SCHEMA_VERSION, "sa": 12}
         manager = deploy.Deployer(self.manifest, release_root=self.release_root,
                                   current=self.current, journal_path=self.journal,
                                   sa_state=self.sa_state, backup_root=self.backup_root,
@@ -302,30 +306,58 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
         self.assertEqual(manager.apply("old")["phase"], "committed")
         self.assertEqual(calls, ["journal", "sa"])
         with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+
+    def test_old_journal_to_nine_plan_is_forward_migration(self):
+        with sqlite3.connect(self.journal) as conn:
+            for table in ("owner_slots", "owner_instances", "owner_assignments",
+                          "owner_inputs", "owner_events"):
+                conn.execute(f"DROP TABLE {table}")
+            conn.execute("PRAGMA user_version=0")
+        self.manifest["schema"]["journal"] = {"from": 0, "to": journal.SCHEMA_VERSION,
+                                               "allowed": [[0, journal.SCHEMA_VERSION]]}
+        with self.assertRaisesRegex(deploy.DeployError, "forward migration checker is required"):
+            self.deployer().plan("old")
+        manager = deploy.Deployer(self.manifest, release_root=self.release_root,
+                                  current=self.current, journal_path=self.journal,
+                                  sa_state=self.sa_state, backup_root=self.backup_root,
+                                  service=self.service, migration_check=lambda *_: None)
+        self.assertEqual(manager.plan("old")["schema"], {"journal": 0, "sa": 11})
+        self.assertFalse(self.backup_root.exists())
+        with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
 
+    def test_journal_downgrade_is_rejected(self):
+        self.manifest["schema"]["journal"] = {"from": journal.SCHEMA_VERSION, "to": 8,
+                                               "allowed": [[journal.SCHEMA_VERSION, 8]]}
+        with self.assertRaisesRegex(deploy.DeployError, "incompatible journal schema edge"):
+            self.deployer().plan("old")
+
     def test_real_sa_marker_and_unversioned_owner_journal_rejected(self):
-        self.assertEqual(self.deployer().plan("old")["schema"], {"journal": 0, "sa": 11})
+        self.assertEqual(self.deployer().plan("old")["schema"], {"journal": journal.SCHEMA_VERSION, "sa": 11})
         self.manifest["schema"]["sa"] = {"from": 0, "to": 0, "allowed": [[0, 0]]}
         with self.assertRaisesRegex(deploy.DeployError, "incompatible sa schema"):
             self.deployer().plan("old")
         self.manifest["schema"]["sa"] = {"from": 11, "to": 11, "allowed": [[11, 11]]}
         with sqlite3.connect(self.journal) as conn:
-            conn.execute("CREATE TABLE owner_assignments (id TEXT)")
+            conn.execute("PRAGMA user_version=0")
         with self.assertRaisesRegex(deploy.DeployError, "unversioned owner journal schema"):
             self.deployer().plan("old")
         with sqlite3.connect(self.journal) as conn:
             conn.execute("ALTER TABLE meta ADD COLUMN schema_version INTEGER")
             conn.execute("INSERT INTO meta (journal_id, created_at, schema_version) VALUES ('marker', 'now', 2)")
-        self.manifest["schema"]["journal"] = {"from": 2, "to": 2, "allowed": [[2, 2]]}
-        self.assertEqual(self.deployer().plan("old")["schema"]["journal"], 2)
+            conn.execute("PRAGMA user_version=2")
+        self.assertEqual(deploy._sqlite_version(self.journal, kind="journal"), 2)
         with sqlite3.connect(self.journal) as conn:
             conn.execute("PRAGMA user_version=1")
         with self.assertRaisesRegex(deploy.DeployError, "journal schema marker mismatch"):
             self.deployer().plan("old")
 
     def test_incompatible_schema_rejected_before_side_effect(self):
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("PRAGMA user_version=8")
         self.manifest["schema"]["journal"]["from"] = 3
+        self.manifest["schema"]["journal"]["allowed"] = [[3, journal.SCHEMA_VERSION]]
         with self.assertRaisesRegex(deploy.DeployError, "incompatible journal schema"):
             self.deployer().apply("old")
         self.assertFalse(self.backup_root.exists())

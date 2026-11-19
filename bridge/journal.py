@@ -144,6 +144,8 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 """
 
+SCHEMA_VERSION = 9
+
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
     if not value:
@@ -185,7 +187,7 @@ def connect(path, write=False, writable=False):
             for name, kind in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
-        conn.execute("PRAGMA user_version=9")
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         # Existing event rowids preserve insertion order during the additive migration.
         conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS owner_events_seq ON owner_events(seq)")
