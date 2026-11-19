@@ -1,0 +1,44 @@
+# cocoDB 任务工作流
+
+## 1. 接单与身份
+
+SA 的 DSH Flash 主会话是 Router：负责新请求准入、关联已有父 Issue 和简单问答。需要调查或实施的请求交给 HAPI Claude opus 档 Owner；已知子 Issue、PR、评论和 Worker 结果按持久关系直接投递到对应父 Issue 的 Owner。启用 `COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner` 时，SA 的 `HapiOwnerExecutor` 通过 bridge 的 Owner JSON v1 接口接入；bridge 不替 SA 决定何时建 Ticket。生产是否启用须核对运行配置，不能仅凭仓库代码推断。
+
+一个父 Issue 有一个当前 Owner 逻辑槽位。`owner_epoch` 随人工换代单调增加；Ticket/Assignment 是一段执行授权，可以多个附着同一 Owner。Worker 有独立 `work_item` 与 attempt。Owner idle 只表示当前 turn 空闲，不表示父任务完成。新 attempt 的 opus、sol 或 Flash 档位由 resolver 解析为当时的实际目标，并记录解析与运行证据；运行中的 attempt 沿用已解析目标。
+
+## 2. Owner 生命周期与回执
+
+SA 使用 `bin/cocodb-bridge-sa owner <动作> --json-file <请求文件>`，动作是 `start`、`deliver`、`stop`、`inspect`。请求文件传递 `task_ref` 等身份、输入 ID 和来源；`start` 还需要 Ticket/Assignment、machine、绝对目录、`role=owner`、`tier=opus` 与 `contract_revision=p9-e1`。同一父 Issue 的后续 Ticket 附着当前 Owner，不重复 spawn。`deliver` 以 `input_id`、来源事件 ID 和内容摘要去重；`inspect` 返回当前槽位、投递回执和事件游标。
+
+命令始终输出 JSON。退出码 `0` 表示命令正常返回，包括 `held`、`attached`、`delivered`、`detached` 等状态；`1` 表示 `failed`；`3` 表示 `unknown`、`spawn_unknown`、`provisioning` 或 journal schema 不兼容。必须读 JSON 的 `status`、`error_code` 和逐条 `input.state`，不能把退出码 `0` 或 Hub 接收当成 runtime 已读取、turn 完成或业务成功。
+
+首次业务输入前须有 HAPI session ID、可信 native session ID、当前 epoch 和环境探针通过。`owner inspect` 的就绪门禁为：
+
+| `status` | 含义与处理 |
+| --- | --- |
+| `current` | 当前绑定与探针通过，且使用 HAPI 对账；可继续依据输入 `invoked`/`turn_ended` 回执处理。 |
+| `provisioning` | 建立会话或认证尚未完成；保留输入，不声称已读取。 |
+| `unknown` | 会话、投递或对账未证实；先 inspect/对账，不重复 spawn 或重放不确定的外部动作。无 HAPI 客户端的只读 inspect 也可能返回此状态。 |
+| `held` | 父任务处于 park/hold；保留输入，不启动新的 Owner 业务工作。 |
+
+`park` 将新输入持久化并阻断当前受管会话的新提示；当前 turn 后续写工具受 hold gate 拒绝。`continue` 按原 `local_id` 投递尚未 `invoked` 的输入，重复控制不得重跑已有 Job。HAPI direct 输入若被 park，阻断回执应带 held input ID，详情可由 inspect 查看。Ticket 结束只执行 `stop` 的 `scope=assignment`/`reason=ticket_ended`，解除这份 assignment；Owner 继续服务同一父 Issue。人工换代才以 `scope=owner`/`reason=operator_replace` 停旧实例并提升 epoch。会话停止不自动结束构建或 BTM Job，未确认的外部动作仍需对账。
+
+## 3. Worker 与成果回流
+
+Owner 按需建立子工作项并派出受管 Worker，编码用 HAPI Codex sol 档。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
+
+Owner 经 bridge 受控出口发布讨论、阶段简报和最终成果。正式知识与成果应从本地 AGENTSDB/qmd 源可读取。`publish-md --push` 成功后 bridge 会尝试 AGENTSDB 同步并返回 `sync` 状态；发布者还须核对本地正文或 qmd 可访问。`sync` 失败不改变发布命令的成功状态，因此远端 GitHub 链接不能替代本地读取验收。
+
+## 4. PR 审阅与工作树
+
+`review prepare` 核对 PR、被审提交和作者族，导出只读快照；`review dispatch` 启动跨族审阅；`review await` 收结果；`review apply` 发布结论；`review finish` 仅在审阅通过、目标分支和提交仍匹配、合并结果已确认后合并并回收该工作树。作者族优先取 operation 的 resolver 执行证据；当前代码在缺少该证据时仍可参考提交信息或显式声明，不能把 bot 的 Git 作者当作作者族。当前选择为 OpenAI 作者交 DSH Flash，其他作者交 Codex sol。实际模型由 resolver 在派发时解析。
+
+审阅最多两轮，无阻断就结束；有阻断则修复后按变化复审。新提交使旧审阅失效。PR 仍需审阅、修复，或合并结果未确认时保留工作树；确认合并后才由 `review finish` 回收。
+
+## 5. 部署、会话保护和用量
+
+部署只经 `bin/cocodb-deploy`：先 `plan`，再用同一受控入口 `apply`；用 `status` 查看实际版本，必要时按部署 ID `rollback`。它执行版本/构建及 schema 检查、状态备份、服务切换和失败恢复；不要把 unlock→update→lock 当成部署步骤。生产目录与运行状态只由受控部署操作处理。
+
+`bin/cocodb-session-sandbox` 按配置把生产源码、部署入口等只读挂载到会话，并隔离部分宿主工具；这是防误操作边界，不承诺抵挡同宿主 UID 的主动绕过。凭证只走受控环境，不放进提示词、成果或日志。
+
+用量行来自带观察时间的状态源，供监控与汇报；7 日套餐用量不是单个 Issue 的成本，会话数不是调用次数。采集失败不阻塞成果发布，不把用量作为限流条件。
