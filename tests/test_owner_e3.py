@@ -138,17 +138,72 @@ class OwnerContractTests(unittest.TestCase):
             output = io.StringIO()
             with redirect_stdout(output):
                 code = bridge_main(["owner", "inspect", "--json-file", str(request)])
-            self.assertEqual(code, 1)  # pre-migration read-only journal is unavailable
+            self.assertEqual(code, 0)
             self.assertEqual(len(output.getvalue().splitlines()), 1)
-            self.assertEqual(json.loads(output.getvalue())["status"], "failed")
-            with journal.connect(self.path, write=True):
-                pass
+            self.assertEqual(json.loads(output.getvalue())["status"], "absent")
+            with journal.connect(self.path) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
             output = io.StringIO()
             with redirect_stdout(output):
                 code = bridge_main(["owner", "inspect", "--json-file", str(request)])
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(output.getvalue()), {"status": "absent", "owner": None,
                                                            "deliveries": [], "events": []})
+
+    def _legacy_owner_events(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.executescript("""CREATE TABLE owner_slots (
+                task_ref TEXT PRIMARY KEY, owner_epoch INTEGER NOT NULL,
+                current_hapi_session_id TEXT, current_native_session_id TEXT,
+                current_operation_id TEXT, status TEXT NOT NULL,
+                updated_at REAL NOT NULL, previous_session_id TEXT);
+                CREATE TABLE owner_events (
+                event_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL,
+                owner_epoch INTEGER NOT NULL, kind TEXT NOT NULL,
+                input_id TEXT, assignment_id TEXT,
+                payload_json TEXT NOT NULL, created_at REAL NOT NULL);
+                INSERT INTO owner_slots VALUES
+                    ('HTMLMediaElement/cocoDB#42',1,NULL,NULL,NULL,'provisioning',1,NULL);
+                INSERT INTO owner_events VALUES
+                    ('z-first','HTMLMediaElement/cocoDB#42',1,'accepted',NULL,NULL,'{}',2),
+                    ('a-second','HTMLMediaElement/cocoDB#42',1,'invoked',NULL,NULL,'{}',1);
+                PRAGMA user_version=0;""")
+
+    def test_cli_inspect_migrates_legacy_owner_events_in_insert_order(self):
+        self._legacy_owner_events()
+        request = Path(self.temp.name) / "request.json"
+        request.write_text(json.dumps({"task_ref": TASK}), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path)}):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = bridge_main(["owner", "inspect", "--json-file", str(request)])
+            self.assertEqual(code, 3)  # a provisioning Owner still needs reconciliation
+            receipt = json.loads(output.getvalue())
+            self.assertEqual(receipt["status"], "provisioning")
+            self.assertEqual([(event["event_id"], event["seq"]) for event in receipt["events"]],
+                             [("z-first", 1), ("a-second", 2)])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual([row[1] for row in conn.execute("PRAGMA table_info(owner_events)")][-1], "seq")
+
+    def test_cli_inspect_readonly_legacy_migration_is_schema_incompatible(self):
+        self._legacy_owner_events()
+        request = Path(self.temp.name) / "request.json"
+        request.write_text(json.dumps({"task_ref": TASK}), encoding="utf-8")
+        real_connect = sqlite3.connect
+        def readonly_connect(*_args, **_kwargs):
+            return real_connect(f"file:{self.path}?mode=ro", uri=True)
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path)}), \
+             mock.patch("bridge.journal.sqlite3.connect", side_effect=readonly_connect):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = bridge_main(["owner", "inspect", "--json-file", str(request)])
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(output.getvalue()),
+                         {"status": "failed", "error_code": "schema_incompatible"})
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertNotIn("seq", [row[1] for row in conn.execute("PRAGMA table_info(owner_events)")])
 
     def test_wrapper_preserves_hapi_forwarder_and_adds_owner_hooks(self):
         settings = Path(self.temp.name) / "hapi-settings.json"

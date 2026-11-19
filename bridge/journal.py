@@ -160,7 +160,7 @@ def connect(path, write=False, writable=False):
     if write:
         conn = sqlite3.connect(str(path), timeout=5)
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
+        conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
         for table, columns in {
             "operations": {"outcome": "TEXT", "result_summary_sha": "TEXT",
                            "evidence_refs": "TEXT", "finished_at": "REAL",

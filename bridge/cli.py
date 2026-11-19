@@ -267,6 +267,12 @@ def main(argv=None):
                 data = json.loads(Path(args.json_file).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("owner JSON must be object")
+                # Every Owner action, including inspect, needs the current journal schema.
+                try:
+                    with journal.connect(journal.journal_path(), write=True):
+                        pass
+                except journal.sqlite3.Error as exc:
+                    raise ValueError("schema_incompatible") from exc
                 action = getattr(owner, args.owner_action.replace("-", "_"))
                 if args.owner_action == "inspect" and os.environ.get("HAPI_PUBLIC_URL") and \
                         (os.environ.get("HAPI_ACCESS_TOKEN") or os.environ.get("CLI_API_TOKEN")):
@@ -279,7 +285,8 @@ def main(argv=None):
                 result = {"status": "failed", "error_code": str(exc) if isinstance(exc, ValueError)
                           else type(exc).__name__}
             print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-            return 3 if result.get("status") in ("unknown", "spawn_unknown", "provisioning") else \
+            return 3 if result.get("status") in ("unknown", "spawn_unknown", "provisioning") or \
+                   result.get("error_code") == "schema_incompatible" else \
                    1 if result.get("status") == "failed" else 0
         if args.command == "init-key":
             print(message.init_key())
