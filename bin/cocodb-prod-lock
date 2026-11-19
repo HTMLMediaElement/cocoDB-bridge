@@ -1,8 +1,8 @@
 #!/bin/bash
 # Make tracked code in the production trees read-only so executors cannot edit
 # production in place (they must use a worktree + PR). The integration lead
-# unlocks only around a deploy:  cocodb-prod-lock unlock; git pull; cocodb-prod-lock lock
-# Runtime state (state/, assets/, sa-prod/) is never touched.
+# Use bin/cocodb-deploy for releases. This legacy command only checks or adds
+# read-only mode; runtime state (state/, assets/, sa-prod/) is never touched.
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 SA="$ROOT/upstream/dsh-superagent-prototype"
@@ -17,9 +17,9 @@ dirs() {
 }
 case "$mode" in
     lock) files | xargs -0 -r chmod a-w; dirs | xargs -r chmod a-w; echo "production code locked (read-only files and code directories)" ;;
-    unlock) dirs | xargs -r chmod u+w; files | xargs -0 -r chmod u+w; echo "production code unlocked for deploy" ;;
+    unlock) echo "unlock is disabled; use cocodb-deploy apply" >&2; exit 2 ;;
     status)
         writable=$(files | xargs -0 -r -I{} sh -c 'test -w "{}" && echo "{}"' | wc -l)
         echo "writable tracked files: $writable" ;;
-    *) echo "usage: cocodb-prod-lock lock|unlock|status" >&2; exit 2 ;;
+    *) echo "usage: cocodb-prod-lock lock|status" >&2; exit 2 ;;
 esac
