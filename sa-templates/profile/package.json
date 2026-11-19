@@ -1,0 +1,16 @@
+{
+  "name": "dsh-profile-superagent",
+  "private": true,
+  "dependencies": {
+    "dsh-superagent": "link:__SA_PACKAGE__"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "dsh-superagent"
+      ]
+    }
+  }
+}
