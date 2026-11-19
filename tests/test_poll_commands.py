@@ -116,6 +116,22 @@ class PollCommandsTests(unittest.TestCase):
         self.assertEqual(self.poll(), [])
         self.assertEqual(len(self.sent), 1)
 
+    def test_parent_control_includes_owner_slot_and_resumes_it(self):
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("""INSERT INTO owner_slots
+                (task_ref,owner_epoch,current_operation_id,status,updated_at)
+                VALUES ('a/b#7',1,'owner-op','ready',1)""")
+        self.comment(5, "@cocoDB-bot /agent park")
+        parked = self.poll()
+        self.assertIn("owner", parked[-1]["work_items"])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT held FROM holds WHERE task_ref='a/b#7' AND work_item_id='owner'").fetchone()[0], 1)
+        self.comment(6, "@cocoDB-bot /agent continue")
+        with mock.patch("bridge.poll.owner.resume", return_value={"status": "delivered", "receipts": []}) as resume:
+            resumed = self.poll()
+        self.assertEqual(resumed[-1]["owner_resume"]["status"], "delivered")
+        resume.assert_called_once_with(self.path, "a/b#7")
+
     def test_ignore_auth_quote_edit_and_other_commands(self):
         self.comment(1, "@cocoDB-bot /agent park", login="stranger")
         self.comment(2, "> @cocoDB-bot /agent park")

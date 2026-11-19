@@ -346,7 +346,8 @@ LIVE_STATES = ("intent", "spawning", "spawn_unknown", "delivering",
                "delivery_unknown", "running")
 RESULT_STATES = {"interrupted": "cancelled", "error": "failed",
                  "finished_no_report": "completed", "result_received": "completed"}
-TERMINAL_STATES = ("completed", "failed", "cancelled", "spawn_failed", "delivery_failed")
+TERMINAL_STATES = ("completed", "failed", "cancelled", "spawn_failed", "delivery_failed",
+                   "incompatible")
 def finish_operation(path, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
     if outcome is not None and outcome not in RESULT_STATES:
         raise ValueError("invalid outcome")

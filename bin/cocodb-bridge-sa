@@ -7,8 +7,8 @@ case "${1:-}" in
     owner)
         if [[ "${2:-}" == start || "${2:-}" == deliver ]]; then
             if [[ "${COCODB_HAPI_DISPATCH:-1}" == 0 ]]; then
-                printf 'HAPI Owner 派发已关闭：%s。\n' "${2:-}" >&2
-                exit 2
+                printf '%s\n' '{"status":"failed","error_code":"hapi_dispatch_disabled"}'
+                exit 1
             fi
         fi
         ;;
@@ -74,6 +74,10 @@ fi
 # Explicit foreground-smoke mode: leave hooks/timer live but suppress all bridge
 # side effects, including sweep's possible Project/comment updates.
 if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
+    if [[ "${1:-}" == owner ]]; then
+        printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
+        exit 1
+    fi
     printf 'SA 只读冒烟：跳过 bridge %s，未调用生产入口或写入 GitHub。\n' "${1:-}" >&2
     exit 2
 fi

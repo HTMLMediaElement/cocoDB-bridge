@@ -34,6 +34,8 @@ class FakeHapi:
             raise hapi.HapiError("disconnect", unknown=True)
         if self.mode == "rate_limit":
             raise hapi.HapiError("HTTP 429", retry_after=5)
+        if self.mode == "invalid_permission":
+            raise hapi.HapiError("HTTP 400 at /spawn [invalid_permission_mode:permissionMode]")
         return {"type": "success", "sessionId": self.session_id}, "{}"
 
     def post(self, path, body, timeout=None):
@@ -84,6 +86,8 @@ class OwnerContractTests(unittest.TestCase):
         return owner.start(self.path, start_input(**kwargs), self.client, resolution)
 
     def test_start_replay_and_second_ticket_share_one_session(self):
+        with self.assertRaisesRegex(ValueError, "contract_revision_incompatible"):
+            self.start(contract_revision="p9-e0")
         first = self.start()
         self.assertEqual(first["status"], "created")
         self.assertEqual(first["input"]["state"], "accepted")
@@ -231,6 +235,57 @@ class OwnerContractTests(unittest.TestCase):
         self.assertEqual(ended["deliveries"][-1]["state"], "turn_ended")
         self.assertEqual(ended["events"][-1]["kind"], "turn_ended")
 
+    def test_provisioning_delivery_is_durable_and_inspect_filters_ticket(self):
+        self.start()
+        second = self.start(ticket_id="ticket-2", assignment_id="assignment-2",
+                            source_event_id="gh:3", input_id="input-3")
+        self.assertEqual(second["status"], "attached")
+        result = owner.deliver(self.path, {"task_ref": TASK, "ticket_id": "ticket-2",
+            "assignment_id": "assignment-2", "inputs": [delivered_input("input-4", event="gh:4")]},
+            self.client)
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(result["receipts"][0]["state"], "accepted")
+        filtered = owner.inspect(self.path, {"task_ref": TASK, "ticket_id": "ticket-2"})
+        self.assertEqual([x["input_id"] for x in filtered["deliveries"]],
+                         ["input-3", "input-4"])
+        self.assertEqual([x["input_id"] for x in filtered["events"] if x["input_id"]],
+                         ["input-3", "input-4"])
+        self.assertEqual([x["event_id"] for x in filtered["events"]],
+                         sorted(x["event_id"] for x in filtered["events"]))
+
+    def test_controlled_report_projects_once_after_confirmed_message(self):
+        started = self.start()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET status='ready',current_native_session_id='native-1'")
+        body = Path(self.temp.name) / "body.md"
+        body.write_text("阶段报告", encoding="utf-8")
+        report = Path(self.temp.name) / "report.json"
+        report.write_text(json.dumps({"task_ref": TASK, "ticket_id": "ticket-1",
+            "assignment_id": "assignment-1", "report_id": "report-1", "state": "waiting",
+            "summary": "等待用户", "question": "请确认范围"}), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
+                                            "HAPI_SESSION_ID": started["hapi_session_id"]}):
+            claimed = owner.claim(self.path, {"hapi_session_id": started["hapi_session_id"]},
+                                  marker="fake-hapi:1")
+            with mock.patch.dict("os.environ", {"COCODB_OWNER_CREDENTIAL": claimed["credential"]}), \
+                 mock.patch("bridge.cli.message.send", side_effect=[{"status": "unknown"},
+                     {"status": "sent"}, {"status": "sent"}]):
+                args = ["task-message", "--repo", "HTMLMediaElement/cocoDB", "--issue", "42",
+                        "--role", "owner", "--kind", "brief", "--body-file", str(body),
+                        "--report-file", str(report)]
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(bridge_main(args), 0)
+                self.assertNotIn("report_event", json.loads(output.getvalue()))
+                for _ in range(2):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(bridge_main(args), 0)
+                    self.assertEqual(json.loads(output.getvalue())["report_event"]["status"], "recorded")
+        events = owner.inspect(self.path, {"task_ref": TASK, "ticket_id": "ticket-1"})["events"]
+        self.assertEqual([event["kind"] for event in events if event["kind"] in ("report", "attention")],
+                         ["report", "attention"])
+
     def test_hold_preserves_input_and_blocks_send(self):
         journal.set_hold(self.path, TASK, "owner", True, 1, "park:1")
         first = self.start()
@@ -268,6 +323,16 @@ class OwnerContractTests(unittest.TestCase):
         self.client.mode = "ok"
         again = self.start()
         self.assertEqual(again["error_code"], "explicit_replace_required")
+        self.assertEqual(len(self.client.spawns), 1)
+
+    def test_incompatible_permission_is_terminal_without_fallback(self):
+        self.client.mode = "invalid_permission"
+        result = self.start()
+        self.assertEqual((result["status"], result["error_code"]),
+                         ("failed", "invalid_permission_mode"))
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT state FROM operations WHERE operation_id=?",
+                                          (result["operation_id"],)).fetchone()[0], "incompatible")
         self.assertEqual(len(self.client.spawns), 1)
 
     def test_client_retries_only_bounded_rate_limit_with_same_body(self):
@@ -391,8 +456,11 @@ class OwnerContractTests(unittest.TestCase):
         journal.update_operation(self.path, "worker-1", "running")
         journal.finish_operation(self.path, "worker-1", outcome="result_received",
                                  summary="测试通过", evidence_refs=["results/42/report.md"])
-        queued = owner.flush_worker(self.path, "worker-1", self.client)
-        self.assertEqual(queued["status"], "queued")
+        # A crash between finish_operation and the first send is recovered by inspect.
+        owner.inspect(self.path, {"task_ref": TASK}, client=self.client)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT state FROM worker_outbox WHERE operation_id='worker-1'").fetchone()[0],
+                             "queued")
         self.assertEqual(self.client.messages[-1][0], "/api/sessions/owner-session-1/messages")
         self.assertEqual(json.loads(self.client.messages[-1][1]["text"])["evidence_refs"],
                          ["results/42/report.md"])

@@ -70,6 +70,17 @@ class OwnerBridgeTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)['args'], [command, 'argument'])
                 self.assertNotIn('.g0', result.stdout)
 
+    def test_owner_wrapper_gates_keep_json_v1_exit_contract(self):
+        wrapper, env = self.sa_wrapper()
+        for flag, value, expected in (
+                ("COCODB_HAPI_DISPATCH", "0", "hapi_dispatch_disabled"),
+                ("COCODB_SA_READONLY", "1", "bridge_readonly")):
+            result = subprocess.run([str(wrapper), "owner", "start", "--json-file", "/tmp/request.json"],
+                                    env={**env, flag: value}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            self.assertEqual(json.loads(result.stdout)["error_code"], expected)
+
     def test_sa_hapi_dispatch_on_by_default_and_only_zero_disables(self):
         wrapper, env = self.sa_wrapper()
         for value in (None, '', '1', 'true', '0'):

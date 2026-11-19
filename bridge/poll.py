@@ -12,14 +12,19 @@ def targets(path, repo, issue, task=None, work_item=None):
         rows = [dict(row) for row in conn.execute(
             "SELECT task_ref,work_item_id,issue_number FROM work_items "
             "WHERE task_ref LIKE ? AND issue_number=?", (f"{repo}#%", issue))]
-        if rows:
-            return rows
         task = task or issue_tree.task_ref(repo, issue)
-        rows = [dict(row) for row in conn.execute(
-            "SELECT task_ref,work_item_id,issue_number FROM work_items WHERE task_ref=? "
-            "AND work_item_id IS NOT NULL", (task,))]
-    return rows or ([{"task_ref": task, "work_item_id": work_item, "issue_number": issue}]
-                    if task and work_item else [])
+        if not rows:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT task_ref,work_item_id,issue_number FROM work_items WHERE task_ref=? "
+                "AND work_item_id IS NOT NULL", (task,))]
+        if not rows and task and work_item:
+            rows = [{"task_ref": task, "work_item_id": work_item, "issue_number": issue}]
+        # Parent Issue controls must include the logical Owner slot even when
+        # the task has no child work item yet.
+        if conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?", (f"{repo}#{issue}",)).fetchone():
+            rows.append({"task_ref": f"{repo}#{issue}", "work_item_id": "owner",
+                         "issue_number": issue})
+    return rows
 
 def project_state(path, repo, issue, comments, runner=None, rows=None):
     rows = targets(path, repo, issue) if rows is None else rows
@@ -195,6 +200,14 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                         if hold_file:
                             command_step(path, target, ident, source, "sa_hold",
                                 partial(update_sa_hold, hold_file, f"{repo}#{child}", held))
+                        if not held and ident == "owner":
+                            try:
+                                owner_receipt = owner.resume(path, target)
+                                event["owner_resume"] = owner_receipt
+                                handoff_pending |= owner_receipt["status"] == "unknown"
+                            except Exception:
+                                event["owner_resume"] = {"status": "unknown"}
+                                handoff_pending = True
                         if not held and channel:
                             delivered = command_step(path, target, ident, source, "handoff",
                                 partial(handoff.deliver, path, target, ident, channel,

@@ -19,6 +19,16 @@ class HapiError(Exception):
         self.unknown = unknown
         self.retry_after = retry_after
 
+
+def incompatibility_code(error):
+    """Return a safe HAPI validation code that must never trigger capability fallback."""
+    match = re.search(r"\[([a-z_]{1,64})(?::[A-Za-z_]{1,64})?\]$", str(error))
+    code = match.group(1) if match else None
+    if code and ("permission" in code or "schema" in code or
+                 "backend" in code or "model" in code or "agent" in code):
+        return code
+    return None
+
 def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -346,7 +356,7 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     try:
         result, raw = client.post_with_raw(endpoint, body)
     except HapiError as exc:
-        state = "spawn_unknown" if exc.unknown else "spawn_failed"
+        state = "spawn_unknown" if exc.unknown else "incompatible" if incompatibility_code(exc) else "spawn_failed"
         journal.update_operation(path, operation_id, state, last_error=str(exc))
         return journal.operation(path, operation_id)
     if not isinstance(result, dict) or result.get("type") != "success" or not result.get("sessionId"):
@@ -411,6 +421,7 @@ def machines(client):
 
 # Non-success states that need an explicit operator step; the CLI exits non-zero.
 ALERTS = {
+    "incompatible": "HAPI 能力或模型配置不兼容（终态）：查看 last_error 并修正配置；禁止删除权限字段重试",
     "spawn_failed": "spawn 失败且未记录会话 ID（终态）：查看 last_error，修正连接或 "
                     "machine/agent/model/目录后用 retry 重新派发",
     "spawn_unknown": "spawn 结果未知（HAPI 未返回会话 ID，reconcile 无法推进）：先在 HAPI 中确认是否已出现该会话；"

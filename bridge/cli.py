@@ -140,6 +140,7 @@ def parser():
     task_message.add_argument("--kind", choices=message.KINDS, required=True)
     task_message.add_argument("--body-file", required=True)
     task_message.add_argument("--operation-id")
+    task_message.add_argument("--report-file")
     inspect = commands.add_parser("inspect")
     inspect.add_argument("operation_id")
     connection_args(inspect)
@@ -365,9 +366,18 @@ def main(argv=None):
         elif args.command == "task-message":
             if args.role == "control" and os.environ.get("COCODB_OWNER_CREDENTIAL"):
                 raise ValueError("owner_cannot_claim_control_actor")
+            report_data = None
+            if args.report_file:
+                if args.role != "owner":
+                    raise ValueError("report_file requires owner role")
+                report_data = json.loads(Path(args.report_file).read_text(encoding="utf-8"))
+                owner.record_report(path, f"{args.repo}#{args.issue}", report_data, commit=False)
             body = Path(args.body_file).read_text(encoding="utf-8")
             result = message.send(path, args.repo, args.issue, args.role,
                 args.kind, body, args.operation_id)
+            if report_data is not None and result["status"] == "sent":
+                result["report_event"] = owner.record_report(
+                    path, f"{args.repo}#{args.issue}", report_data)
             if args.role == "router" and result["status"] == "sent":
                 result["hapi_reference"] = autoreg.router_accepted(path, args.repo, args.issue)
             if result["status"] == "sent" and args.role == "owner" and args.kind == "brief":

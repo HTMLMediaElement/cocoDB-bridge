@@ -277,7 +277,7 @@ class AdapterTests(unittest.TestCase):
                          ["bypassPermissions"])
         self.assertIsNone(op["last_error"])
 
-    def test_spawn_other_validation_errors_are_not_retried(self):
+    def test_spawn_other_validation_errors_are_incompatible_and_not_retried(self):
         from bridge import hapi as hapi_module
         from bridge.hapi import HapiError
         client = self.fake_client(set())
@@ -288,7 +288,7 @@ class AdapterTests(unittest.TestCase):
         op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "dsh", "m1",
                                   "default", str(self.path), str(self.prompt), "v3",
                                   "reviewer", client)
-        self.assertEqual(op["state"], "spawn_failed")
+        self.assertEqual(op["state"], "incompatible")
         self.assertIn("model_not_allowed", op["last_error"])
 
     def test_session_name_override_and_conflict_once(self):

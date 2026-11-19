@@ -51,7 +51,13 @@ def resolve(role, tier, runner=subprocess.run):
 
 
 def _event(conn, task_ref, epoch, kind, input_id=None, assignment_id=None, payload=None):
-    event_id = uuid.uuid4().hex
+    # Lexical order is delivery order for SA's event_id cursor. The writer
+    # holds BEGIN IMMEDIATE, so a clock adjustment cannot move the cursor back.
+    previous = conn.execute("SELECT event_id FROM owner_events ORDER BY event_id DESC LIMIT 1").fetchone()
+    stamp = time.time_ns()
+    if previous and previous[0].startswith("z") and previous[0][1:21].isdigit():
+        stamp = max(stamp, int(previous[0][1:21]) + 1)
+    event_id = "z" + f"{stamp:020d}" + uuid.uuid4().hex
     conn.execute("INSERT INTO owner_events VALUES (?,?,?,?,?,?,?,?)", (event_id, task_ref,
         epoch, kind, input_id, assignment_id, json.dumps(payload or {}, ensure_ascii=False), time.time()))
     return event_id
@@ -70,7 +76,8 @@ def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held):
     row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND (input_id=? OR (source=? AND source_event_id=?))",
                        (task_ref, input_id, source, source_event_id)).fetchone()
     if row:
-        if row["input_id"] != input_id or row["payload_sha256"] != digest or row["source_event_id"] != source_event_id:
+        if row["input_id"] != input_id or row["payload_sha256"] != digest or \
+                row["source"] != source or row["source_event_id"] != source_event_id:
             raise ValueError("input identity conflict")
         return dict(row)
     cursor = conn.execute("""INSERT INTO owner_inputs
@@ -151,7 +158,8 @@ def start(path, data, client=None, resolver=resolve):
         raise ValueError("directory must be absolute")
     if data.get("role") != "owner" or data.get("tier") != "opus":
         raise ValueError("owner role/tier required")
-    field(data, "contract_revision")
+    if field(data, "contract_revision") != "p9-e1":
+        raise ValueError("contract_revision_incompatible")
     facts = data.get("facts_ref", [])
     if not isinstance(facts, list) or any(not isinstance(x, str) for x in facts):
         raise ValueError("facts_ref must be string array")
@@ -259,17 +267,23 @@ def start(path, data, client=None, resolver=resolve):
             raise ValueError("spawn_response_invalid")
     except hapi.HapiError as exc:
         status = "spawn_unknown" if exc.unknown else "failed"
-        error = "spawn_unknown" if exc.unknown else "rate_limited" if exc.retry_after is not None else "spawn_failed"
+        compatibility = hapi.incompatibility_code(exc)
+        error = "spawn_unknown" if exc.unknown else "rate_limited" if exc.retry_after is not None else \
+                compatibility or "spawn_failed"
         retry_after = exc.retry_after
         result = None
     except Exception as exc:
         status, error, result, retry_after = "failed", str(exc), None, None
+        compatibility = error.split(":", 1)[0] if error.startswith(
+            ("invalid_permission_mode", "model_resolver_schema_incompatible",
+             "model_resolver_tier_mismatch", "owner resolver runtime mismatch")) else None
     if result is None:
         with journal.transaction(path) as conn:
             conn.execute("UPDATE owner_slots SET status=?,updated_at=? WHERE task_ref=? AND owner_epoch=?",
                          ("unknown" if status == "spawn_unknown" else "stopped", time.time(), task_ref, epoch))
             conn.execute("UPDATE operations SET state=?,last_error=?,updated_at=? WHERE operation_id=?",
-                         ("spawn_unknown" if status == "spawn_unknown" else "spawn_failed", error,
+                         ("spawn_unknown" if status == "spawn_unknown" else
+                          "incompatible" if compatibility else "spawn_failed", error,
                           time.time(), slot["current_operation_id"]))
             _event(conn, task_ref, epoch, "failed", input_id, assignment_id, {"error_code": error})
         return {"status": status, "owner_epoch": epoch, "hapi_session_id": None,
@@ -332,7 +346,7 @@ def deliver(path, data, client=None):
                 for item in items]
         slot = dict(slot)
     receipts = [_deliver_one(path, row, slot, client) for row in rows]
-    return {"status": "held" if held else "unknown" if slot["status"] != "ready" or
+    return {"status": "held" if held else "unknown" if slot["status"] == "unknown" or
             any(x["state"] == "unknown" for x in receipts) else "delivered",
             "owner_epoch": slot["owner_epoch"], "receipts": receipts}
 
@@ -425,6 +439,9 @@ def stop(path, data, runner=subprocess.run):
 
 def inspect(path, data, client=None):
     task_ref = task(data)
+    ticket_id = data.get("ticket_id")
+    if ticket_id is not None:
+        field(data, "ticket_id")
     with journal.connect(path) as schema_conn:
         try:
             schema_conn.execute("SELECT 1 FROM owner_slots LIMIT 1")
@@ -434,6 +451,13 @@ def inspect(path, data, client=None):
             raise
     if client is not None:
         reconcile_inputs(path, task_ref, client)
+        with journal.connect(path) as pending_conn:
+            pending_worker = [row[0] for row in pending_conn.execute(
+                """SELECT operation_id FROM worker_outbox WHERE task_ref=?
+                AND state IN ('pending','queued','unknown') ORDER BY rowid""",
+                (task_ref,))]
+        for operation_id in pending_worker:
+            flush_worker(path, operation_id, client)
     cursor = data.get("since_event_id")
     with journal.connect(path) as conn:
         try:
@@ -446,17 +470,22 @@ def inspect(path, data, client=None):
             return {"status": "absent", "owner": None, "deliveries": [], "events": []}
         held = journal.root_held(conn, task_ref) or slot["status"] == "held"
         if cursor:
-            row = conn.execute("SELECT created_at,event_id FROM owner_events WHERE event_id=? AND task_ref=?",
+            row = conn.execute("SELECT event_id FROM owner_events WHERE event_id=? AND task_ref=?",
                                (cursor, task_ref)).fetchone()
             if not row:
                 raise ValueError("unknown since_event_id")
-            after, after_id = row
-        else:
-            after, after_id = -1, ""
-        deliveries = [dict(r) for r in conn.execute("SELECT input_id,local_id,state,source,source_event_id FROM owner_inputs WHERE task_ref=? ORDER BY id", (task_ref,))]
-        events = [dict(r) for r in conn.execute("""SELECT * FROM owner_events WHERE task_ref=?
-            AND (created_at>? OR (created_at=? AND event_id>?)) ORDER BY created_at,event_id""",
-            (task_ref, after, after, after_id))]
+        delivery_sql = "SELECT input_id,local_id,state,source,source_event_id FROM owner_inputs WHERE task_ref=?"
+        delivery_args = [task_ref]
+        event_sql = "SELECT * FROM owner_events WHERE task_ref=? AND event_id>?"
+        event_args = [task_ref, cursor or ""]
+        if ticket_id is not None:
+            delivery_sql += " AND ticket_id=?"
+            delivery_args.append(ticket_id)
+            event_sql += """ AND (assignment_id IS NULL OR assignment_id IN
+                (SELECT assignment_id FROM owner_assignments WHERE task_ref=? AND ticket_id=?))"""
+            event_args.extend((task_ref, ticket_id))
+        deliveries = [dict(r) for r in conn.execute(delivery_sql + " ORDER BY id", delivery_args)]
+        events = [dict(r) for r in conn.execute(event_sql + " ORDER BY event_id", event_args)]
         for event in events:
             event["payload"] = json.loads(event.pop("payload_json"))
         return {"status": "held" if held else "unknown" if slot["status"] in
@@ -628,6 +657,52 @@ def require_if_managed(path, task_ref, action):
     with journal.connect(path, write=True) as conn:
         managed = _slot(conn, task_ref) is not None
     return require_owner(path, task_ref, action) if managed else None
+
+
+REPORT_STATES = {"progress", "waiting", "ready", "blocked", "failed", "dropped"}
+
+
+def record_report(path, task_ref, data, commit=True):
+    """Project one confirmed Owner report to SA, keyed by its caller report ID."""
+    if not isinstance(data, dict) or data.get("task_ref") != task_ref:
+        raise ValueError("report task_ref mismatch")
+    report_id = field(data, "report_id")
+    ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
+    state, summary = field(data, "state"), field(data, "summary")
+    if state not in REPORT_STATES:
+        raise ValueError("invalid report state")
+    question = data.get("question")
+    if question is not None and (not isinstance(question, str) or not question.strip()):
+        raise ValueError("invalid report question")
+    actor = require_owner(path, task_ref, "report")
+    payload = {"report_id": report_id, "state": state, "summary": summary}
+    for key in ("question", "askedBy", "answers"):
+        if key in data:
+            payload[key] = data[key]
+    with journal.transaction(path) as conn:
+        journal.require_caller(conn, actor, task_ref)
+        assignment = conn.execute("""SELECT 1 FROM owner_assignments WHERE task_ref=?
+            AND ticket_id=? AND assignment_id=? AND owner_epoch=? AND state!='ended'""",
+            (task_ref, ticket_id, assignment_id, actor["owner_epoch"])).fetchone()
+        if not assignment:
+            raise ValueError("report assignment not active")
+        for row in conn.execute("SELECT event_id,assignment_id,payload_json FROM owner_events WHERE task_ref=? AND kind='report'",
+                                (task_ref,)):
+            previous = json.loads(row["payload_json"])
+            if previous.get("report_id") == report_id:
+                if row["assignment_id"] != assignment_id or previous != payload:
+                    raise ValueError("report identity conflict")
+                return {"status": "recorded", "event_id": row["event_id"]}
+        if not commit:
+            return {"status": "validated"}
+        event_id = _event(conn, task_ref, actor["owner_epoch"], "report",
+                          assignment_id=assignment_id, payload=payload)
+        if question:
+            _event(conn, task_ref, actor["owner_epoch"], "attention",
+                   assignment_id=assignment_id, payload=payload)
+        conn.execute("UPDATE owner_assignments SET last_report_event_id=? WHERE assignment_id=?",
+                     (event_id, assignment_id))
+        return {"status": "recorded", "event_id": event_id}
 
 
 def _turn_finished(client, session_id, local_id):
