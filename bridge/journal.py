@@ -23,6 +23,48 @@ CREATE TABLE IF NOT EXISTS owner_epochs (
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, owner_epoch INTEGER NOT NULL,
     PRIMARY KEY(task_ref, work_item_id)
 );
+CREATE TABLE IF NOT EXISTS owner_slots (
+    task_ref TEXT PRIMARY KEY, owner_epoch INTEGER NOT NULL DEFAULT 0,
+    current_hapi_session_id TEXT, current_native_session_id TEXT,
+    current_operation_id TEXT, status TEXT NOT NULL CHECK(status IN
+    ('provisioning','ready','held','replacing','unknown','stopped')),
+    updated_at REAL NOT NULL, previous_session_id TEXT
+);
+CREATE TABLE IF NOT EXISTS owner_instances (
+    task_ref TEXT NOT NULL, owner_epoch INTEGER NOT NULL,
+    hapi_session_id TEXT UNIQUE, native_session_id TEXT UNIQUE,
+    operation_id TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL,
+    superseded_by_epoch INTEGER, role TEXT NOT NULL DEFAULT 'owner',
+    credential_hash TEXT, credential_issued_at REAL, process_marker TEXT,
+    migration_id TEXT,
+    PRIMARY KEY(task_ref,owner_epoch)
+);
+CREATE TABLE IF NOT EXISTS owner_assignments (
+    ticket_id TEXT NOT NULL, assignment_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN
+    ('authorized','active','waiting','ended')), last_report_event_id TEXT,
+    UNIQUE(ticket_id,assignment_id)
+);
+CREATE TABLE IF NOT EXISTS owner_inputs (
+    id INTEGER PRIMARY KEY, task_ref TEXT NOT NULL, owner_epoch INTEGER NOT NULL,
+    ticket_id TEXT, assignment_id TEXT, input_id TEXT NOT NULL,
+    source TEXT NOT NULL, source_event_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL, text TEXT NOT NULL, local_id TEXT UNIQUE,
+    state TEXT NOT NULL CHECK(state IN
+    ('accepted','queued','invoked','turn_ended','held','unknown','failed')),
+    received_at REAL NOT NULL, invoked_at REAL, finished_at REAL,
+    UNIQUE(task_ref,source,source_event_id), UNIQUE(task_ref,input_id)
+);
+CREATE TABLE IF NOT EXISTS owner_events (
+    event_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL, owner_epoch INTEGER NOT NULL,
+    kind TEXT NOT NULL, input_id TEXT, assignment_id TEXT,
+    payload_json TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worker_outbox (
+    operation_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL,
+    owner_epoch INTEGER, target_hapi_session_id TEXT, local_id TEXT UNIQUE,
+    state TEXT NOT NULL, delivered_at REAL, payload_json TEXT
+);
 CREATE TABLE IF NOT EXISTS holds (
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
     held INTEGER NOT NULL CHECK(held IN (0,1)), control_seq INTEGER NOT NULL,
@@ -90,8 +132,10 @@ CREATE TABLE IF NOT EXISTS reviews (
     task_ref TEXT, work_item_id TEXT, declared_author TEXT,
     state TEXT NOT NULL, round INTEGER NOT NULL, blocked INTEGER NOT NULL,
     worktree TEXT, machine TEXT, agent TEXT, flavor TEXT, model TEXT,
-    permission_mode TEXT, operation_id TEXT, repository_root TEXT,
-    reviewer TEXT, family TEXT, review_path TEXT, reviewed_head TEXT,
+    permission_mode TEXT, requested_tier TEXT, effort TEXT,
+    resolver_evidence_json TEXT, operation_id TEXT, repository_root TEXT,
+    reviewer TEXT, family TEXT, author_families TEXT, reviewer_family TEXT,
+    review_path TEXT, reviewed_head TEXT,
     pending_review TEXT, review_comment_id TEXT,
     merged_sha TEXT, merge_method TEXT, worktree_status TEXT, last_error TEXT,
     created_at REAL NOT NULL, updated_at REAL NOT NULL,
@@ -119,17 +163,28 @@ def connect(path, write=False, writable=False):
         for table, columns in {
             "operations": {"outcome": "TEXT", "result_summary_sha": "TEXT",
                            "evidence_refs": "TEXT", "finished_at": "REAL",
-                           "owner_epoch": "INTEGER"},
+                           "owner_epoch": "INTEGER", "kind": "TEXT DEFAULT 'worker'",
+                           "caller_hapi_session_id": "TEXT", "caller_owner_epoch": "INTEGER",
+                           "resolved_model": "TEXT", "requested_tier": "TEXT",
+                           "actual_model": "TEXT", "model_evidence": "TEXT", "effort": "TEXT",
+                           "resolver_evidence_json": "TEXT", "permission_mode_effective": "TEXT",
+                           "spawn_request_key": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
+            "owner_instances": {"migration_id": "TEXT"},
+            "worker_outbox": {"payload_json": "TEXT"},
             "work_items": {"project": "TEXT", "task_directory": "TEXT"},
             # Added after the first cross-family review plans were recorded.
             "reviews": {"repository_root": "TEXT", "reviewed_head": "TEXT",
-                        "pending_review": "TEXT"},
+                        "pending_review": "TEXT", "author_families": "TEXT",
+                        "reviewer_family": "TEXT", "requested_tier": "TEXT",
+                        "effort": "TEXT", "resolver_evidence_json": "TEXT"},
         }.items():
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        conn.execute("PRAGMA user_version=9")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_migration ON owner_instances(task_ref,migration_id)")
     else:
         mode = "rw" if writable else "ro"
         conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5)
@@ -170,6 +225,32 @@ def require_epoch(conn, task_ref, work_item_id, owner_epoch):
         raise ValueError(f"stale owner_epoch {owner_epoch} < current {current} "
                          f"for {task_ref}/{work_item_id}")
 
+def root_held(conn, task_ref):
+    row = conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id='owner'",
+                       (task_ref,)).fetchone()
+    return bool(row and row[0])
+
+def require_caller(conn, caller, task_ref, action="dispatch"):
+    """Check an already verified actor against the current root slot in this transaction."""
+    if caller is None:
+        raise ValueError("caller_required")
+    if caller.get("kind") == "control":
+        if action == "dispatch" and conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
+                                                (task_ref,)).fetchone():
+            raise ValueError("control_cannot_dispatch_managed_worker")
+        return None
+    if caller.get("kind") != "owner" or caller.get("task_ref") != task_ref:
+        raise ValueError("owner_identity_mismatch")
+    slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,)).fetchone()
+    if not slot or slot["owner_epoch"] != caller.get("owner_epoch") or \
+            slot["current_hapi_session_id"] != caller.get("hapi_session_id"):
+        raise ValueError("stale_owner")
+    if slot["status"] != "ready" and action not in ("inspect", "result"):
+        raise ValueError("owner_not_ready")
+    if root_held(conn, task_ref) and action not in ("inspect", "result"):
+        raise ValueError("owner_held")
+    return slot
+
 
 def check_operation_epoch(path, operation_id):
     with transaction(path) as conn:
@@ -178,6 +259,10 @@ def check_operation_epoch(path, operation_id):
         if row is None:
             raise ValueError("unknown operation_id")
         require_epoch(conn, row["task_ref"], row["work_item_id"], row["owner_epoch"])
+        if row["caller_owner_epoch"] is not None:
+            require_caller(conn, {"kind": "owner", "task_ref": row["task_ref"],
+                "owner_epoch": row["caller_owner_epoch"],
+                "hapi_session_id": row["caller_hapi_session_id"]}, row["task_ref"])
 
 
 def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
@@ -285,6 +370,26 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
             evidence_refs=?, finished_at=?, updated_at=?, last_error=? WHERE operation_id=?""",
             (state, outcome, digest, refs, now, now,
              f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
+        if row["kind"] == "worker":
+            slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?",
+                                (row["task_ref"],)).fetchone()
+            current = bool(slot and row["caller_owner_epoch"] is not None and
+                           row["caller_owner_epoch"] == slot["owner_epoch"])
+            out_state = "pending" if current else "stale_evidence"
+            conn.execute("""INSERT OR IGNORE INTO worker_outbox
+                (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json)
+                VALUES (?,?,?,?,?,?,?)""", (operation_id, row["task_ref"],
+                row["caller_owner_epoch"], slot["current_hapi_session_id"] if current else None,
+                "cocodb-worker-" + operation_id, out_state,
+                json.dumps({"operation_id": operation_id, "state": state,
+                            "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False)))
+            conn.execute("""INSERT OR IGNORE INTO owner_events
+                (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at)
+                VALUES (?,?,?,?,?,?,?,?)""", ("worker:" + operation_id, row["task_ref"],
+                row["caller_owner_epoch"] or 0, "worker_result", None, None,
+                json.dumps({"operation_id": operation_id, "state": state,
+                            "outbox_state": out_state, "summary_sha256": digest,
+                            "evidence_refs": list(evidence_refs)}, ensure_ascii=False), now))
         return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
                                  (operation_id,)).fetchone())
 def pending_inputs(path, task_ref, work_item_id):
@@ -316,9 +421,16 @@ def latest_operation(path, slot_id):
                            "ORDER BY attempt_no DESC LIMIT 1", (slot_id,)).fetchone()
     return dict(row) if row else None
 
-def start_operation(path, values, parent_operation_id=None, adopt=False):
+def start_operation(path, values, parent_operation_id=None, adopt=False, caller=None):
     """Atomically attach to a live slot or persist a new spawn intent."""
     with transaction(path) as conn:
+        # Existing legacy operations remain readable and finishable. New managed
+        # worker attempts require a current Owner; maintenance uses control actor.
+        if caller is not None:
+            require_caller(conn, caller, values["task_ref"])
+        elif conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
+                          (values["task_ref"],)).fetchone():
+            raise ValueError("caller_required")
         row = conn.execute("SELECT * FROM operations WHERE slot_id=? AND state IN "
                            "('intent','spawning','spawn_unknown','delivering',"
                            "'delivery_unknown','running')", (values["slot_id"],)).fetchone()
@@ -338,13 +450,21 @@ def start_operation(path, values, parent_operation_id=None, adopt=False):
         now = time.time()
         conn.execute("""INSERT INTO operations
             (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
-             state,request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             state,request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch,
+             kind,caller_hapi_session_id,caller_owner_epoch,resolved_model,requested_tier,
+             effort,resolver_evidence_json,permission_mode_effective,spawn_request_key)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (values["operation_id"], values["slot_id"], values["task_ref"],
              values["work_item_id"], 1 if not previous else previous["attempt_no"] + 1,
              parent_operation_id, "intent", values["request_fingerprint"],
              values["machine_id"], values["local_id"], now, now,
-             current_epoch(conn, values["task_ref"], values["work_item_id"])))
+             current_epoch(conn, values["task_ref"], values["work_item_id"]),
+             values.get("kind", "worker"), caller.get("hapi_session_id") if caller and
+             caller.get("kind") == "owner" else None,
+             caller.get("owner_epoch") if caller and caller.get("kind") == "owner" else None,
+             values.get("resolved_model"), values.get("requested_tier"), values.get("effort"),
+             values.get("resolver_evidence_json"), values.get("permission_mode_effective"),
+             values.get("spawn_request_key")))
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
         return dict(row), True

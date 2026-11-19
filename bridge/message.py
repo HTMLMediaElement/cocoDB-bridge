@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import time
 
-from bridge import issue_tree, journal, markdown
+from bridge import issue_tree, journal, markdown, usage
 
 ROLES = ("router", "owner", "worker", "control")
 KINDS = ("discussion", "brief")
@@ -142,11 +142,25 @@ def already_sent(path, repo, issue, role, kind, body, op=None):
             (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
 
 def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None):
-    body = markdown.guarded(body)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("repo must be OWNER/NAME")
     if int(issue) <= 0 or role not in ROLES or kind not in KINDS:
         raise ValueError("invalid issue, role, or kind")
+    if role == "owner":
+        task_ref = f"{repo}#{issue}"
+        with journal.connect(path, write=True) as conn:
+            managed = conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
+                                   (task_ref,)).fetchone() is not None
+            first = conn.execute("SELECT 1 FROM messages_out WHERE repo=? AND issue=? AND role='owner' AND comment_id IS NOT NULL",
+                                 (repo, issue)).fetchone() is None
+        if managed:
+            from bridge import owner
+            owner.require_owner(path, task_ref, "task-message")
+        if kind == "brief" or first:
+            status_line = usage.line(path, task_ref)
+            if status_line:
+                body = body.rstrip() + "\n\n" + status_line
+    body = markdown.guarded(body)
     op = op or "-"
     if not re.fullmatch(r"[^\s]+", op):
         raise ValueError("invalid operation ID")

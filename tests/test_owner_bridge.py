@@ -88,25 +88,21 @@ class OwnerBridgeTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(result.stdout)['args'], [command])
 
-    def test_sa_dispatch_forces_unattended_permission_mode(self):
+    def test_sa_dispatch_preserves_explicit_permission_mode(self):
         wrapper, env = self.sa_wrapper()
-        cases = ((['--agent', 'codex', '--permission-mode', 'default'], 'yolo'),
-                 (['--agent=codex', '--permission-mode=autoReview'], 'yolo'),
-                 (['--agent', 'codex'], 'yolo'),
-                 (['--agent', 'claude', '--permission-mode', 'default'], 'bypassPermissions'),
-                 (['--agent=dsh', '--permission-mode=autoReview'], None),
-                 (['--agent', 'dsh'], None))
-        for args, expected in cases:
+        cases = (['--agent', 'codex', '--permission-mode', 'yolo'],
+                 ['--agent=codex', '--permission-mode=autoReview'],
+                 ['--agent', 'codex'],
+                 ['--agent', 'claude', '--permission-mode', 'bypassPermissions'],
+                 ['--agent=dsh', '--permission-mode=autoReview'],
+                 ['--agent', 'dsh'])
+        for args in cases:
             with self.subTest(args=args):
                 result = subprocess.run([str(wrapper), 'dispatch', *args], env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 passed = json.loads(result.stdout)['args']
-                if expected is None:   # dsh modes are handled centrally by HAPI fallback
-                    self.assertEqual(passed, ['dispatch', *args])
-                else:
-                    self.assertEqual(passed[-2:], ['--permission-mode', expected])
-                    self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
+                self.assertEqual(passed, ['dispatch', *args])
 
     def test_review_dispatch_leaves_permission_fallback_to_hapi(self):
         wrapper, env = self.sa_wrapper()

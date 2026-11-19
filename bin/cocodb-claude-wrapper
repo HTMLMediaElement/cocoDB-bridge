@@ -1,4 +1,52 @@
-#!/usr/bin/env bash
-set -euo pipefail
-exec "${COCODB_UPSTREAM_CLAUDE:-/home/cclt/.local/bin/claude-hapi-wrapper}" "$@" \
-  --settings /home/cclt/soft/cocodb-bridge/bridge/settings/hold-hooks.json
+#!/usr/bin/env python3
+"""HAPI_CLAUDE_PATH wrapper: retain HAPI settings and add Owner hooks."""
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bridge import journal, owner
+
+
+def main():
+    upstream = os.environ.get("COCODB_UPSTREAM_CLAUDE", "/home/cclt/.local/bin/claude-hapi-wrapper")
+    argv = sys.argv[1:]
+    session = os.environ.get("HAPI_SESSION_ID")
+    direct_settings = str(Path(__file__).resolve().parents[1] / "bridge/settings/hold-hooks.json")
+    if not session or not os.environ.get("COCODB_JOURNAL"):
+        os.execv(upstream, [upstream, *argv, "--settings", direct_settings])
+    claimed = owner.claim(journal.journal_path(), {"hapi_session_id": session})
+    if claimed["status"] == "direct":
+        os.execv(upstream, [upstream, *argv, "--settings", direct_settings])
+    settings_index = next((i for i, value in enumerate(argv) if value == "--settings"), None)
+    if settings_index is None or settings_index + 1 >= len(argv):
+        raise ValueError("HAPI --settings not present; Owner hook unavailable")
+    settings = json.loads(Path(argv[settings_index + 1]).read_text(encoding="utf-8"))
+    hooks = settings.setdefault("hooks", {})
+    command = shlex.quote(str(Path(__file__).with_name("cocodb-owner-hook")))
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
+        item = {"hooks": [{"type": "command", "command": command}]}
+        if event != "UserPromptSubmit":
+            item["matcher"] = "*"
+        hooks.setdefault(event, []).append(item)
+    folder = Path(tempfile.mkdtemp(prefix="cocodb-owner-settings-"))
+    os.chmod(folder, 0o700)
+    target = folder / "settings.json"
+    target.write_text(json.dumps(settings), encoding="utf-8")
+    os.chmod(target, 0o600)
+    argv[settings_index + 1] = str(target)
+    os.environ["COCODB_OWNER_CREDENTIAL"] = claimed["credential"]
+    os.environ["COCODB_OWNER_TASK_REF"] = claimed["task_ref"]
+    os.environ["COCODB_OWNER_EPOCH"] = str(claimed["owner_epoch"])
+    os.execv(upstream, [upstream, *argv])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("Owner wrapper refused: " + type(exc).__name__, file=sys.stderr)
+        raise SystemExit(1)

@@ -17,10 +17,16 @@ from bridge import message
 from bridge import issue_tree
 from bridge import poll
 from bridge import review
+from bridge import owner
 
 def parser():
     root = argparse.ArgumentParser(prog="cocodb-bridge")
     commands = root.add_subparsers(dest="command", required=True)
+    owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
+    owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
+    for action in ("start", "deliver", "stop", "inspect", "bind-native"):
+        command = owner_actions.add_parser(action)
+        command.add_argument("--json-file", required=True)
     init = commands.add_parser("init-journal")
     init.add_argument("--force-empty", action="store_true")
     init.add_argument("--reason")
@@ -70,7 +76,9 @@ def parser():
             command.add_argument("operation_id")
         for name in ("agent", "model", "permission-mode", "dir", "prompt-file",
                      "contract-revision", "role"):
-            command.add_argument("--" + name, required=True)
+            command.add_argument("--" + name, required=name not in
+                                 ("agent", "model", "permission-mode"))
+        command.add_argument("--tier")
         command.add_argument("--session-name")
         connection_args(command)
 
@@ -168,7 +176,8 @@ def parser():
     prepared.add_argument("--pr", type=int, required=True)
     prepared.add_argument("--worktree")
     prepared.add_argument("--declared-author")
-    prepared.add_argument("--reviewer", choices=("deepseek", "sol61"))
+    prepared.add_argument("--reviewer", choices=("deepseek", "sol"))
+    prepared.add_argument("--author-operation-id")
     prepared.add_argument("--base-branch", default="main")
     prepared.add_argument("--repository-root")
     prepared.add_argument("--workdir")
@@ -252,6 +261,23 @@ def work_item_references(path, args, result):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "owner":
+            try:
+                data = json.loads(Path(args.json_file).read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("owner JSON must be object")
+                action = getattr(owner, args.owner_action.replace("-", "_"))
+                if args.owner_action == "inspect" and os.environ.get("HAPI_PUBLIC_URL") and \
+                        (os.environ.get("HAPI_ACCESS_TOKEN") or os.environ.get("CLI_API_TOKEN")):
+                    result = action(journal.journal_path(), data, client=hapi.Client())
+                else:
+                    result = action(journal.journal_path(), data)
+            except Exception as exc:
+                result = {"status": "failed", "error_code": str(exc) if isinstance(exc, ValueError)
+                          else type(exc).__name__}
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+            return 3 if result.get("status") in ("unknown", "spawn_unknown") else \
+                   1 if result.get("status") == "failed" else 0
         if args.command == "init-key":
             print(message.init_key())
             return 0
@@ -284,6 +310,8 @@ def main(argv=None):
                     raise ValueError("issue handoff requires --repo and --issue")
             journal.set_hold(path, args.task_ref, args.work_item_id,
                              args.command == "park", args.control_seq, args.source_event_id)
+            if args.work_item_id == "owner" and args.command == "continue":
+                print(json.dumps(owner.resume(path, args.task_ref), ensure_ascii=False))
             if args.command == "continue" and args.handoff:
                 client = (hapi.Client(args.hapi_url, args.access_token)
                           if args.handoff == "hapi" else None)
@@ -317,6 +345,10 @@ def main(argv=None):
                        if args.summary_file else None)
             result = journal.finish_operation(path, args.operation_id,
                 outcome=args.outcome, summary=summary, evidence_refs=args.evidence_ref)
+            try:
+                result["owner_delivery"] = owner.flush_worker(path, args.operation_id)
+            except Exception as exc:
+                result["owner_delivery"] = {"status": "pending", "reason": type(exc).__name__}
             result["sync"] = finish_sync()
             result["project"] = operation_project(path, result, waiting_on="Owner",
                                                    next_action="审阅成果")
@@ -324,9 +356,15 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "cancel":
             result = journal.finish_operation(path, args.operation_id, reason=args.reason)
+            try:
+                result["owner_delivery"] = owner.flush_worker(path, args.operation_id)
+            except Exception as exc:
+                result["owner_delivery"] = {"status": "pending", "reason": type(exc).__name__}
             result["hapi_reference"] = autoreg.worker_operation(path, result)
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "task-message":
+            if args.role == "control" and os.environ.get("COCODB_OWNER_CREDENTIAL"):
+                raise ValueError("owner_cannot_claim_control_actor")
             body = Path(args.body_file).read_text(encoding="utf-8")
             result = message.send(path, args.repo, args.issue, args.role,
                 args.kind, body, args.operation_id)
@@ -341,6 +379,8 @@ def main(argv=None):
             if args.work_command == "list":
                 result = issue_tree.work_item_list(path, args.task)
             else:
+                owner.require_if_managed(path, issue_tree.task_ref(args.repo, args.parent),
+                                         "work-item create")
                 result = issue_tree.create_work_item(path, args.repo, args.parent, args.key,
                     args.title, Path(args.body_file).read_text(encoding="utf-8"), args.role,
                     project=args.project)
@@ -351,6 +391,7 @@ def main(argv=None):
             print(json.dumps(issue_tree.project_execution(path, args.org, args.project, args.repo,
                 args.issue, args.hold == "true", args.active_turn), ensure_ascii=False))
         elif args.command == "publish-md":
+            owner.require_if_managed(path, args.task, "publish-md")
             result = issue_tree.publish_md(path, args.results_repo, args.task,
                 args.work_item, args.file, args.message, push=args.push)
             if result["status"] == "published":
@@ -377,13 +418,32 @@ def main(argv=None):
             client = hapi.Client(args.hapi_url, args.access_token)
             if args.command in ("dispatch", "retry"):
                 previous = None if args.command == "dispatch" else previous
+                target_task = args.task if previous is None else previous["task_ref"]
+                caller = (owner.require_owner(path, target_task, "dispatch")
+                          if os.environ.get("COCODB_OWNER_CREDENTIAL") else None)
+                agent, model, permission_mode = args.agent, args.model, args.permission_mode
+                effort = tier = evidence = None
+                if caller:
+                    tier = args.tier or ("sol" if args.role == "code" else "flash")
+                    evidence = owner.resolve(args.role, tier)
+                    agent = {"codex": "codex", "claude": "claude", "dsh": "dsh"}.get(evidence["runtime"])
+                    if not agent:
+                        raise ValueError("resolver_runtime_incompatible")
+                    model = (json.dumps([evidence["provider"], evidence["execution_target"]],
+                                        separators=(",", ":")) if agent == "dsh"
+                             else evidence["execution_target"])
+                    permission_mode = "yolo" if agent == "codex" else \
+                                      "bypassPermissions" if agent == "claude" else "default"
+                    effort = evidence["effort"]
                 result = hapi.dispatch(path,
                     args.task if previous is None else previous["task_ref"],
                     args.work_item if previous is None else previous["work_item_id"],
                     args.machine if previous is None else previous["machine_id"],
-                    args.agent, args.model, args.permission_mode, args.dir,
+                    agent, model, permission_mode, args.dir,
                     args.prompt_file, args.contract_revision, args.role, client,
-                    None if previous is None else previous["operation_id"], args.session_name)
+                    None if previous is None else previous["operation_id"], args.session_name,
+                    caller=caller, effort=effort, requested_tier=tier,
+                    resolver_evidence=evidence)
                 if result["state"] in ("running", "delivering"):
                     result["project"] = operation_project(path, result, status="In Progress",
                                                            waiting_on="Worker")
@@ -406,7 +466,7 @@ def main(argv=None):
             if args.review_action == "prepare":
                 result = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,
                     args.declared_author, args.base_branch, args.repository_root,
-                    args.reviewer, args.workdir)
+                    args.reviewer, args.workdir, author_operation_id=args.author_operation_id)
             elif args.review_action == "dispatch":
                 result = review.dispatch_review(path, args.repo, args.pr,
                     hapi.Client(args.hapi_url, args.access_token), args.contract_revision)

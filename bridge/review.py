@@ -17,6 +17,7 @@ matches the PR, so the PR must be reviewed again before it can merge.
 """
 
 from pathlib import Path
+import json
 import re
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ import uuid
 from bridge import hapi
 from bridge import issue_tree
 from bridge import journal, markdown
+from bridge import owner
 
 # A provider/model slug wins over the git author: HAPI workers commit as the bot
 # account and only the Co-Authored-By Name <email> tells the family.
@@ -33,19 +35,21 @@ OPENAI_HINTS = ("codex", "openai", "gpt", "sol")
 OPENAI_EMAIL_DOMAINS = ("openai.com",)
 COAUTHOR = re.compile(r"^Co-Authored-By:\s*(.+?)\s*<([^>]+)>\s*$", re.M)
 TRANSPORT_AUTHORS = re.compile(r"^hapi$|@hapi\.run$", re.I)
-# openai-family authors get DeepSeek V4.1 Flash, every other family gets sol61.
+# Reviewer identities only; model IDs and backend are resolved for each attempt.
 REVIEWERS = {
-    "deepseek": {"label": "DeepSeek V4.1 Flash", "agent": "dsh", "family": "openai",
-                 "model": '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]'},
-    "sol61": {"label": "sol61", "agent": "dsh", "family": "other",
-              "model": '["amdai-sol61","gpt-6.1-sol"]'},
+    "deepseek": {"label": "DeepSeek V4.1 Flash", "family": "other",
+                 "role": "crossreview_small", "tier": "flash"},
+    "sol": {"label": "Codex sol", "family": "openai",
+            "role": "code", "tier": "sol"},
 }
-REVIEWER_FOR = {"openai": "deepseek", "other": "sol61"}
+REVIEWER_FOR = {"openai": "deepseek", "other": "sol"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SAFE_DIRECTORY = re.compile(r"/[A-Za-z0-9_.\/-]+")
 FIELDS = ("task_ref", "work_item_id", "declared_author", "state", "round", "blocked",
           "worktree", "repository_root", "machine", "agent", "flavor", "model",
-          "permission_mode", "operation_id", "reviewer", "family", "review_path",
+          "permission_mode", "requested_tier", "effort", "resolver_evidence_json",
+          "operation_id", "reviewer", "family", "author_families",
+          "reviewer_family", "review_path",
           "reviewed_head", "pending_review", "review_comment_id", "merged_sha",
           "merge_method", "worktree_status", "last_error")
 MAX_ROUNDS = 2
@@ -65,7 +69,7 @@ PROMPT = """# 跨族审阅：{name} PR #{pr[number]}
 ```
 # 跨族审阅：{name} PR #{pr[number]} {pr[title]}
 
-- 审阅者：{label}（HAPI dsh 会话）
+- 审阅者：{label}（HAPI 会话）
 - 审阅对象：{sha} → {pr[base_ref]}
 - 结论：通过 | 有阻断意见
 
@@ -156,6 +160,22 @@ def author_family(commits):
     if not commits or "unknown" in families:
         return None, evidence
     return (families.pop(), evidence) if len(families) == 1 else (None, evidence)
+
+
+def recorded_author_family(path, repo, operation_id):
+    """Prefer execution evidence over commit trailers or a bot git identity."""
+    op = journal.operation(path, operation_id)
+    _check(op["task_ref"].startswith(repo + "#") and op["kind"] == "worker",
+           "author operation does not belong to this repository")
+    _check(op["state"] in journal.TERMINAL_STATES, "author operation is still live")
+    try:
+        evidence = json.loads(op["resolver_evidence_json"] or "{}")
+    except ValueError:
+        evidence = {}
+    family = evidence.get("family")
+    _check(family in ("openai", "claude", "deepseek"),
+           "author operation has no resolver family evidence")
+    return ("openai" if family == "openai" else "other"), ["operation:" + operation_id]
 
 
 def declared_family(declared_author):
@@ -382,7 +402,8 @@ def records(path, repo=None):
 # ---- prepare ---------------------------------------------------------------
 
 def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch="main",
-            repository_root=None, reviewer=None, workdir=None, runner=None):
+            repository_root=None, reviewer=None, workdir=None, runner=None,
+            author_operation_id=None):
     """Verify the PR, pick the cross-family reviewer and export read-only snapshots."""
     _check(isinstance(repo, str) and REPOSITORY.fullmatch(repo), "repo must be OWNER/NAME")
     _check(isinstance(pr, int) and not isinstance(pr, bool) and pr > 0,
@@ -416,10 +437,19 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     if blocked >= MAX_ROUNDS or round_number > MAX_ROUNDS:
         raise Blocked("已用满两轮阻断修改，需 Owner 决定")
     dispatch_id = uuid.uuid4().hex
-    family, evidence = author_family(pages(f"repos/{repo}/pulls/{pr}/commits", runner=runner,
-                                           failure="GitHub commit list failed"))
+    if author_operation_id:
+        family, evidence = recorded_author_family(path, repo, author_operation_id)
+        review_task_ref = journal.operation(path, author_operation_id)["task_ref"]
+    else:
+        family, evidence = author_family(pages(f"repos/{repo}/pulls/{pr}/commits", runner=runner,
+                                               failure="GitHub commit list failed"))
+        review_task_ref = f"{repo}#{pr}"
+    owner.require_if_managed(path, review_task_ref, "review prepare")
     reviewer = select_reviewer(family, declared_author, reviewer)
     chosen = REVIEWERS[reviewer]
+    resolved = owner.resolve(chosen["role"], chosen["tier"])
+    agent = {"codex": "codex", "dsh": "dsh"}.get(resolved["runtime"])
+    _check(agent is not None, "review resolver returned unsupported runtime")
     root = Path(repository_root or tool_root()).resolve()
     base_dir = (Path(workdir) if workdir else
                 root / "state" / "reviews" / f"{repo.rsplit('/', 1)[-1]}-{pr}")
@@ -440,11 +470,18 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     prompt_file = directory / "prompt.md"
     prompt_file.write_text(build_prompt(repo, current, shown, chosen, directory), encoding="utf-8")
     values = {"repo": repo, "pr": pr, "machine": machine, "worktree": worktree,
-              "task_ref": f"{repo}#{pr}",
+              "task_ref": review_task_ref,
               "work_item_id": f"review:{pr}:r{round_number}:{dispatch_id}",
               "repository_root": str(root), "declared_author": declared_author,
-              "reviewer": reviewer, "family": family or chosen["family"],
-              "agent": chosen["agent"], "model": chosen["model"],
+              "reviewer": reviewer, "family": family or declared_family(declared_author),
+              "author_families": json.dumps([family or declared_family(declared_author)]),
+              "reviewer_family": chosen["family"],
+              "agent": agent, "model": (json.dumps([resolved["provider"], resolved["execution_target"]],
+                                         separators=(",", ":")) if agent == "dsh"
+                                         else resolved["execution_target"]),
+              "permission_mode": "yolo" if agent == "codex" else "default",
+              "requested_tier": chosen["tier"], "effort": resolved["effort"],
+              "resolver_evidence_json": json.dumps(resolved, ensure_ascii=False),
               "review_path": str(directory / "review.md"), "state": "planned",
               "round": round_number, "blocked": blocked,
               "reviewed_head": current["head_sha"], "operation_id": None,
@@ -468,11 +505,14 @@ def dispatch_review(path, repo, pr, client, contract_revision):
            "prepare the review first")
     directory = Path(current["review_path"]).parent
     reviewer = REVIEWERS[current["reviewer"]]
+    caller = owner.require_if_managed(path, current["task_ref"], "review dispatch")
     result = hapi.dispatch(
         path, current["task_ref"], current["work_item_id"], current["machine"], current["agent"],
         current["model"], current.get("permission_mode") or "default", str(directory),
         str(directory / "prompt.md"), contract_revision, "reviewer", client,
-        session_name_override=f"[{repo.rsplit('/', 1)[-1]}#{pr}] 跨族审阅：{reviewer['label']}")
+        session_name_override=f"[{repo.rsplit('/', 1)[-1]}#{pr}] 跨族审阅：{reviewer['label']}",
+        effort=current["effort"], requested_tier=current["requested_tier"],
+        resolver_evidence=json.loads(current["resolver_evidence_json"]), caller=caller)
     _update(path, repo, pr, operation_id=result["operation_id"],
             state="dispatch_failed" if result["state"] in journal.TERMINAL_STATES else "dispatched")
     return {"status": "dispatched", "operation_id": result["operation_id"],
@@ -520,6 +560,7 @@ def await_review(path, repo, pr, client, deadline, interval=10):
 def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
     """Publish the verdict for the recorded commit; two blocking rounds stop the flow."""
     current = _plan(path, repo, pr)
+    owner.require_if_managed(path, current["task_ref"], "review apply")
     state = pr_view(repo, pr, runner=runner)
     if state["head_sha"] != current["reviewed_head"]:
         # The author pushed after the snapshot was taken: that review is stale.
@@ -546,7 +587,7 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
     index = text.find("\n---\n<!-- cocodb-bridge-review:")
     body = ((text if index < 0 else text[:index].rstrip() + "\n") +
             f"\n\n---\n<!-- cocodb-bridge-review:{run_tag} -->\n"
-            f"审阅者：{reviewer['label']}（HAPI dsh 会话，跨族审阅）；"
+            f"审阅者：{reviewer['label']}（HAPI 会话，跨族审阅）；"
             f"审阅对象：`{current['reviewed_head'][:8]}`（`{current['family']}` 族的作者）。"
             f"评审由 cocoDB-bot 代为发布。")
     event, outcome = {"approved": ("APPROVE", "approved"),
@@ -581,6 +622,7 @@ def finish(path, repo, pr, base_branch="main", methods=("squash", "merge", "reba
            runner=None):
     """Merge the reviewed commit, then recycle exactly that branch's worktree."""
     current = _plan(path, repo, pr)
+    owner.require_if_managed(path, current["task_ref"], "review finish")
     state = pr_view(repo, pr, runner=runner)
     if not state["merged"]:
         if state["state"] != "open":

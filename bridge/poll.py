@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 from datetime import datetime, timezone
-from bridge import handoff, issue_tree, journal, message
+from bridge import handoff, issue_tree, journal, message, owner
 def targets(path, repo, issue, task=None, work_item=None):
     with journal.connect(path, write=True) as conn:
         rows = [dict(row) for row in conn.execute(
@@ -134,12 +134,21 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
         event = {"comment_id": comment_id}
         if comment.get("updated_at") != comment.get("created_at"):
             event["status"] = "edited comment ignored"
-        elif author.get("type") == "Bot":
+        elif author.get("type") == "Bot" or message.verify(body)["valid"]:
             event["status"] = "ignored"
         else:
             command = message.parse_command(body, author.get("login"))
             if command is None:
-                event["status"] = "ignored"
+                parents = set(item["task_ref"] for item in items)
+                parents.add(thread)
+                with journal.connect(path, write=True) as conn:
+                    known = [ref for ref in parents if conn.execute(
+                        "SELECT 1 FROM owner_slots WHERE task_ref=?", (ref,)).fetchone()]
+                if len(known) == 1 and body.strip():
+                    routed = owner.ingest(path, known[0], "github", str(comment_id), body)
+                    event.update(status=routed["status"], owner_input=routed.get("receipt"))
+                else:
+                    event["status"] = "ignored"
             elif command["action"] not in ("park", "continue"):
                 event["status"] = "not implemented in W3-a"
             else:

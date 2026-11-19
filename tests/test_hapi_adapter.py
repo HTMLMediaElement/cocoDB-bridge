@@ -204,7 +204,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(op["state"], "running")
         self.assertEqual(len(self.state["spawns"]), 1)
         self.assertEqual(self.state["spawns"][0], {"directory": str(self.path),
-            "agent": "claude", "model": "m1", "permissionMode": "bypassPermissions"})
+            "agent": "claude", "model": "m1", "permissionMode": "bypassPermissions",
+            "effort": "high", "startingMode": "remote"})
         self.assertEqual(self.state["messages"][0],
                          {"text": "answer OK", "localId": op["local_id"]})
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
@@ -254,7 +255,7 @@ class AdapterTests(unittest.TestCase):
 
         return Client()
 
-    def test_spawn_options_drop_a_refused_value(self):
+    def test_dsh_omits_unsupported_permission_mode(self):
         from bridge import hapi as hapi_module
         client = self.fake_client({"default"})
         op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "dsh", "m1",
@@ -262,8 +263,8 @@ class AdapterTests(unittest.TestCase):
                                   "reviewer", client)
         self.assertEqual(op["state"], "running")
         self.assertEqual([item.get("permissionMode") for item in client.attempts],
-                         ["default", None])
-        self.assertIn("spawned without it", op["last_error"])
+                         [None])
+        self.assertIsNone(op["last_error"])
 
     def test_spawn_keeps_an_accepted_permission_mode(self):
         from bridge import hapi as hapi_module
