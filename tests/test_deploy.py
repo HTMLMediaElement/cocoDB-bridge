@@ -1,0 +1,300 @@
+"""Isolated release deployment: no real service or production path is used."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from bridge import deploy, journal
+
+
+def git(path, *args):
+    return subprocess.run(["git", "-C", str(path), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+class FakeService:
+    def __init__(self, fixture):
+        self.fixture = fixture
+        self.held = False
+        self.calls = []
+        self.fail_new_health = False
+        self.mutate_new_state = False
+        self.fail_new_restart = False
+        self.new_schema = None
+
+    def hold(self):
+        self.calls.append("hold")
+        self.held = True
+
+    def quiesce(self):
+        self.calls.append("quiesce")
+
+    def restart(self):
+        self.calls.append("restart")
+        if self.fail_new_restart and self.fixture.current.resolve().name == "new":
+            raise deploy.DeployError("fake restart failed")
+        if self.new_schema is not None and self.fixture.current.resolve().name == "new":
+            for database in (self.fixture.journal, self.fixture.sa_state / "orchestrator.sqlite"):
+                with sqlite3.connect(database) as conn:
+                    conn.execute(f"PRAGMA user_version={self.new_schema}")
+        if self.mutate_new_state and self.fixture.current.resolve().name == "new":
+            with sqlite3.connect(self.fixture.journal) as conn:
+                conn.execute("UPDATE owner_epochs SET owner_epoch=7")
+            with sqlite3.connect(self.fixture.sa_state / "orchestrator.sqlite") as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS changed (x INTEGER)")
+                conn.execute("INSERT INTO changed VALUES (1)")
+
+    def healthy(self):
+        self.calls.append("health")
+        return not (self.fail_new_health and self.fixture.current.resolve().name == "new")
+
+    def verify(self, release_id):
+        self.calls.append("verify")
+        return self.fixture.current.resolve().name == release_id
+
+    def inspect(self):
+        self.calls.append("status")
+        return {"fake.service": {"pid": 1, "start_marker": self.fixture.current.resolve().name,
+                                 "executable": "/fixture/service", "version": "v1"}}
+
+    def release(self):
+        self.calls.append("release")
+        self.held = False
+
+
+class DeployTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.release_root = self.root / "published"
+        self.release_root.mkdir()
+        (self.release_root / "releases" / "old").mkdir(parents=True)
+        deploy._freeze(self.release_root / "releases" / "old")
+        self.current = self.release_root / "current"
+        self.current.symlink_to("releases/old")
+        self.backup_root = self.root / "backups"
+        self.journal = self.root / "state/journal.sqlite"
+        self.journal.parent.mkdir()
+        with journal.connect(self.journal, write=True) as conn:
+            conn.execute("INSERT INTO owner_epochs VALUES (?,?,?)", ("task", "item", 2))
+        self.sa_state = self.root / "sa-prod/sa-state"
+        self.sa_state.mkdir(parents=True)
+        with sqlite3.connect(self.sa_state / "orchestrator.sqlite") as conn:
+            conn.execute("CREATE TABLE settings (value TEXT)")
+            conn.execute("INSERT INTO settings VALUES ('old')")
+        (self.sa_state / "hold.json").write_text('{"held":true}')
+        self.bridge = self.root / "bridge-repo"
+        self.sa = self.root / "sa-repo"
+        self.bridge.mkdir()
+        self.sa.mkdir()
+        (self.bridge / "bin").mkdir()
+        (self.bridge / "bin/bridge").write_text("#!/bin/sh\n")
+        template = self.bridge / "deploy/sa-template"
+        (template / "profiles/superagent").mkdir(parents=True)
+        (template / "AGENTS.md").write_text("Router 准入；简单回复。\n")
+        (template / "cordis.patch.yml").write_text("provider: reviewed\n")
+        (template / "profiles/superagent/package.json").write_text('{"name":"reviewed"}\n')
+        (template / "profiles/superagent/cordis.yml").write_text("name: reviewed\n")
+        (self.sa / "package.json").write_text('{"name":"sa"}\n')
+        for repo in (self.bridge, self.sa):
+            git(repo, "init", "-q")
+            git(repo, "add", ".")
+            git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        self.config = self.root / "config-v1"
+        self.config.mkdir()
+        (self.config / "config.json").write_text('{"version":1}\n')
+        self.modules = self.root / "modules"
+        self.modules.mkdir()
+        (self.modules / "index.js").write_text("export default 1;\n")
+        runtime_files = self.root / "runtime-files"
+        runtime_files.mkdir()
+        runtime = {}
+        for name in ("hapi", "runner", "node", "dsh", "wrapper", "unit"):
+            asset = runtime_files / name
+            asset.write_text(f"reviewed {name}\n")
+            runtime[name] = {"path": str(asset), "sha256": deploy._sha(asset), "version": "v1"}
+        runtime["model_resolver_version"] = "v1"
+        runtime["router_migration_marker"] = "router-v1"
+        runtime["env_names"] = ["NONSECRET_SETTING"]
+        runtime["nonsecret_env"] = {"NONSECRET_SETTING": "v1"}
+        runtime["nonsecret_env_sha256"] = hashlib.sha256(json.dumps(runtime["nonsecret_env"], sort_keys=True).encode()).hexdigest()
+        self.manifest = {
+            "release_id": "new",
+            "runtime": runtime,
+            "bridge": {"source": str(self.bridge), "commit": git(self.bridge, "rev-parse", "HEAD"),
+                       "tree": git(self.bridge, "rev-parse", "HEAD^{tree}")},
+            "sa": {"source": str(self.sa), "commit": git(self.sa, "rev-parse", "HEAD"),
+                   "tree": git(self.sa, "rev-parse", "HEAD^{tree}")},
+            "config": {"source": str(self.config), "version": "v1", "sha256": deploy.tree_digest(self.config)},
+            "sa_template": {"path": "deploy/sa-template", "sha256": deploy.tree_digest(template)},
+            "sa_modules": {"source": str(self.modules), "sha256": deploy.tree_digest(self.modules)},
+            "schema": {"journal": {"from": 0, "to": 0, "allowed": [[0, 0]]},
+                       "sa": {"from": 0, "to": 0, "allowed": [[0, 0]]}},
+        }
+        self.service = FakeService(self)
+
+    def deployer(self):
+        return deploy.Deployer(self.manifest, release_root=self.release_root,
+                               current=self.current, journal_path=self.journal,
+                               sa_state=self.sa_state, backup_root=self.backup_root,
+                               service=self.service)
+
+    def test_success_switches_to_immutable_release(self):
+        receipt = self.deployer().apply("old")
+        self.assertEqual(receipt["phase"], "committed")
+        self.assertEqual(self.current.resolve().name, "new")
+        self.assertFalse(self.service.held)
+        self.assertIn("release", self.service.calls)
+        self.assertEqual(receipt["service_identity"]["fake.service"]["start_marker"], "new")
+        deploy._verify_frozen(self.release_root / "releases/new")
+        self.assertTrue((self.release_root / "releases/new/sa-prod/dsh-home/profiles/superagent/node_modules/index.js").is_file())
+        with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+
+    def test_health_failure_restores_release_state_and_keeps_dispatch_held(self):
+        self.service.fail_new_health = True
+        self.service.mutate_new_state = True
+        with self.assertRaisesRegex(deploy.DeployError, "health check failed"):
+            self.deployer().apply("old")
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertTrue(self.service.held)
+        with sqlite3.connect(self.sa_state / "orchestrator.sqlite") as conn:
+            self.assertEqual(conn.execute("SELECT value FROM settings").fetchone()[0], "old")
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='changed'").fetchone())
+        receipt = json.loads((self.backup_root / "new/receipt.json").read_text())
+        self.assertEqual(receipt["phase"], "rolled_back")
+        self.assertTrue(receipt["manual_confirmation_required"])
+        self.assertIn("delivery", receipt["unknown_external"])
+        self.assertNotIn("release", self.service.calls)
+
+    def test_explicit_rollback_after_commit_keeps_gate_held(self):
+        manager = self.deployer()
+        manager.apply("old")
+        receipt = manager.rollback()
+        self.assertEqual(receipt["phase"], "rolled_back")
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertTrue(self.service.held)
+        self.assertTrue(receipt["manual_confirmation_required"])
+
+    def test_forward_schema_requires_and_uses_isolated_preview(self):
+        for kind in ("journal", "sa"):
+            self.manifest["schema"][kind] = {"from": 0, "to": 1, "allowed": [[0, 1]]}
+        with self.assertRaisesRegex(deploy.DeployError, "forward migration checker is required"):
+            self.deployer().apply("old")
+        self.assertFalse(self.backup_root.exists())
+        calls = []
+        def check(kind, database, target, source):
+            calls.append(kind)
+            with sqlite3.connect(database) as conn:
+                conn.execute(f"PRAGMA user_version={target}")
+        self.service.new_schema = 1
+        manager = deploy.Deployer(self.manifest, release_root=self.release_root,
+                                  current=self.current, journal_path=self.journal,
+                                  sa_state=self.sa_state, backup_root=self.backup_root,
+                                  service=self.service, migration_check=check)
+        self.assertEqual(manager.apply("old")["phase"], "committed")
+        self.assertEqual(calls, ["journal", "sa"])
+        with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_incompatible_schema_rejected_before_side_effect(self):
+        self.manifest["schema"]["journal"]["from"] = 3
+        with self.assertRaisesRegex(deploy.DeployError, "incompatible journal schema"):
+            self.deployer().apply("old")
+        self.assertFalse(self.backup_root.exists())
+        self.assertEqual(self.service.calls, [])
+
+    def test_runtime_digest_mismatch_rejected(self):
+        self.manifest["runtime"]["hapi"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(deploy.DeployError, "hapi runtime digest mismatch"):
+            self.deployer().apply("old")
+        self.assertEqual(self.service.calls, [])
+
+    def test_dirty_worktree_rejected(self):
+        (self.bridge / "bin/bridge").write_text("changed\n")
+        with self.assertRaisesRegex(deploy.DeployError, "dirty worktree"):
+            self.deployer().apply("old")
+        self.assertEqual(self.service.calls, [])
+
+    def test_rollback_never_lowers_epoch_or_releases_dispatch(self):
+        self.service.fail_new_health = True
+        self.service.mutate_new_state = True
+        with self.assertRaises(deploy.DeployError):
+            self.deployer().apply("old")
+        with sqlite3.connect(self.journal) as conn:
+            epoch = conn.execute("SELECT owner_epoch FROM owner_epochs WHERE task_ref='task' AND work_item_id='item'").fetchone()[0]
+        self.assertGreater(epoch, 7)
+        self.assertTrue(self.service.held)
+
+    def test_backup_failure_keeps_original_state_and_pointer(self):
+        with mock.patch.object(deploy, "_copy_state", side_effect=deploy.DeployError("fake snapshot failed")):
+            with self.assertRaisesRegex(deploy.DeployError, "fake snapshot failed"):
+                self.deployer().apply("old")
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertTrue(self.service.held)
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("SELECT owner_epoch FROM owner_epochs").fetchone()[0], 2)
+        self.assertEqual(json.loads((self.backup_root / "new/receipt.json").read_text())["phase"], "rolled_back")
+
+    def test_restart_failure_rolls_back_after_pointer_switch(self):
+        self.service.fail_new_restart = True
+        with self.assertRaisesRegex(deploy.DeployError, "fake restart failed"):
+            self.deployer().apply("old")
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertTrue(self.service.held)
+        self.assertEqual(json.loads((self.backup_root / "new/receipt.json").read_text())["phase"], "rolled_back")
+
+    def test_incomplete_receipt_recovers_once_without_new_deployment(self):
+        manager = self.deployer()
+        plan = manager.plan("old")
+        manager.backup.mkdir(parents=True)
+        deploy._sqlite_backup(self.journal, manager.backup / "journal.sqlite")
+        deploy._copy_state(self.sa_state, manager.backup / "sa-state")
+        receipt = {**plan, "phase": "switched", "backup_complete": True,
+                   "backup_journal_sha256": deploy._sha(manager.backup / "journal.sqlite"),
+                   "backup_sa_sha256": deploy.tree_digest(manager.backup / "sa-state"),
+                   "dispatch_held": True, "unknown_external": []}
+        deploy._atomic_json(manager.receipt_path, receipt)
+        manager.release.mkdir(parents=True)
+        manager._switch("new")
+        self.service.held = True
+        first = manager.apply("old")
+        self.assertEqual(first["phase"], "rolled_back")
+        self.assertEqual(self.current.resolve().name, "old")
+        calls = list(self.service.calls)
+        self.assertEqual(manager.apply("old")["phase"], "rolled_back")
+        self.assertEqual(self.service.calls, calls)
+        self.assertTrue(self.service.held)
+
+    def test_dry_run_has_no_side_effects(self):
+        manifest = self.root / "reviewed.json"
+        manifest.write_text(json.dumps(self.manifest))
+        output = io.StringIO()
+        before_state = {p.relative_to(self.root).as_posix(): (p.stat().st_mtime_ns, deploy._sha(p))
+                        for directory in (self.journal.parent, self.sa_state) for p in directory.rglob("*") if p.is_file()}
+        argv = ["apply", "--dry-run", "--manifest", str(manifest),
+                "--expect-current", "old", "--release-root", str(self.release_root),
+                "--current", str(self.current), "--journal", str(self.journal),
+                "--sa-state", str(self.sa_state), "--backup-root", str(self.backup_root)]
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(deploy.main(argv), 0)
+        self.assertEqual(json.loads(output.getvalue())["new_release"], "new")
+        self.assertFalse(self.backup_root.exists())
+        self.assertFalse((self.release_root / "releases/new").exists())
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertEqual(self.service.calls, [])
+        after_state = {p.relative_to(self.root).as_posix(): (p.stat().st_mtime_ns, deploy._sha(p))
+                       for directory in (self.journal.parent, self.sa_state) for p in directory.rglob("*") if p.is_file()}
+        self.assertEqual(after_state, before_state)
+
+
+if __name__ == "__main__":
+    unittest.main()
