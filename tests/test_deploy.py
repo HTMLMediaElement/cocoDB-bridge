@@ -28,6 +28,10 @@ class FakeService:
         self.mutate_new_state = False
         self.fail_new_restart = False
         self.new_schema = None
+        self.fail_old_restart_once = False
+        self.open_wal_on_new_restart = False
+        self.open_connection = None
+        self.stop_receipts = []
 
     def hold(self):
         self.calls.append("hold")
@@ -36,20 +40,37 @@ class FakeService:
     def quiesce(self):
         self.calls.append("quiesce")
 
+    def stop(self):
+        self.calls.append("stop")
+        self.stop_receipts.append(json.loads((self.fixture.backup_root / "new/receipt.json").read_text()))
+        if self.open_connection is not None:
+            self.open_connection.close()
+            self.open_connection = None
+
     def restart(self):
         self.calls.append("restart")
         if self.fail_new_restart and self.fixture.current.resolve().name == "new":
             raise deploy.DeployError("fake restart failed")
+        if self.fail_old_restart_once and self.fixture.current.resolve().name == "old":
+            self.fail_old_restart_once = False
+            raise deploy.DeployError("fake old restart failed")
         if self.new_schema is not None and self.fixture.current.resolve().name == "new":
-            for database in (self.fixture.journal, self.fixture.sa_state / "orchestrator.sqlite"):
-                with sqlite3.connect(database) as conn:
-                    conn.execute(f"PRAGMA user_version={self.new_schema}")
+            with sqlite3.connect(self.fixture.journal) as conn:
+                conn.execute(f"PRAGMA user_version={self.new_schema['journal']}")
+            with sqlite3.connect(self.fixture.sa_state / "orchestrator.sqlite") as conn:
+                conn.execute("UPDATE kv SET value=? WHERE key='schema'", (json.dumps(self.new_schema["sa"]),))
+        if self.open_wal_on_new_restart and self.fixture.current.resolve().name == "new":
+            self.open_connection = sqlite3.connect(self.fixture.journal)
+            self.open_connection.execute("PRAGMA journal_mode=WAL")
+            self.open_connection.execute("INSERT INTO owner_epochs VALUES ('wal', 'open', 1)")
+            self.open_connection.commit()
         if self.mutate_new_state and self.fixture.current.resolve().name == "new":
             with sqlite3.connect(self.fixture.journal) as conn:
                 conn.execute("UPDATE owner_epochs SET owner_epoch=7")
             with sqlite3.connect(self.fixture.sa_state / "orchestrator.sqlite") as conn:
                 conn.execute("CREATE TABLE IF NOT EXISTS changed (x INTEGER)")
                 conn.execute("INSERT INTO changed VALUES (1)")
+            self.fixture.sa_hold.write_text('{"held":false}')
 
     def healthy(self):
         self.calls.append("health")
@@ -88,9 +109,12 @@ class DeployTests(unittest.TestCase):
         self.sa_state = self.root / "sa-prod/sa-state"
         self.sa_state.mkdir(parents=True)
         with sqlite3.connect(self.sa_state / "orchestrator.sqlite") as conn:
+            conn.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO kv VALUES ('schema', '11')")
             conn.execute("CREATE TABLE settings (value TEXT)")
             conn.execute("INSERT INTO settings VALUES ('old')")
-        (self.sa_state / "hold.json").write_text('{"held":true}')
+        self.sa_hold = self.sa_state.parent / "sa-hold.json"
+        self.sa_hold.write_text('{"held":true}')
         self.bridge = self.root / "bridge-repo"
         self.sa = self.root / "sa-repo"
         self.bridge.mkdir()
@@ -137,7 +161,7 @@ class DeployTests(unittest.TestCase):
             "sa_template": {"path": "deploy/sa-template", "sha256": deploy.tree_digest(template)},
             "sa_modules": {"source": str(self.modules), "sha256": deploy.tree_digest(self.modules)},
             "schema": {"journal": {"from": 0, "to": 0, "allowed": [[0, 0]]},
-                       "sa": {"from": 0, "to": 0, "allowed": [[0, 0]]}},
+                       "sa": {"from": 11, "to": 11, "allowed": [[11, 11]]}},
         }
         self.service = FakeService(self)
 
@@ -173,6 +197,8 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(receipt["phase"], "rolled_back")
         self.assertTrue(receipt["manual_confirmation_required"])
         self.assertIn("delivery", receipt["unknown_external"])
+        self.assertEqual(self.sa_hold.read_text(), '{"held":true}')
+        self.assertEqual(receipt["backup_sa_hold_sha256"], deploy._sha(self.backup_root / "new/sa-hold.json"))
         self.assertNotIn("release", self.service.calls)
 
     def test_explicit_rollback_after_commit_keeps_gate_held(self):
@@ -183,10 +209,41 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(self.current.resolve().name, "old")
         self.assertTrue(self.service.held)
         self.assertTrue(receipt["manual_confirmation_required"])
+        self.assertTrue(receipt["dispatch_held"])
+
+    def test_explicit_rollback_failure_is_resumable_with_durable_gate(self):
+        manager = self.deployer()
+        manager.apply("old")
+        self.service.fail_old_restart_once = True
+        with self.assertRaisesRegex(deploy.DeployError, "fake old restart failed"):
+            manager.rollback()
+        pending = json.loads(manager.receipt_path.read_text())
+        self.assertEqual(pending["phase"], "rollback_pending")
+        self.assertEqual(pending["rollback_stage"], "restart")
+        self.assertTrue(pending["dispatch_held"])
+        self.assertTrue(pending["manual_confirmation_required"])
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertEqual(manager.rollback()["phase"], "rolled_back")
+        self.assertTrue(self.service.held)
+
+    def test_rollback_stops_wal_owner_before_restoring(self):
+        self.service.open_wal_on_new_restart = True
+        self.service.fail_new_health = True
+        with self.assertRaisesRegex(deploy.DeployError, "health check failed"):
+            self.deployer().apply("old")
+        self.assertIn("stop", self.service.calls)
+        self.assertIsNone(self.service.open_connection)
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertEqual(self.service.stop_receipts[0]["rollback_stage"], "stop")
+        self.assertTrue(self.service.stop_receipts[0]["dispatch_held"])
+        self.assertTrue(self.service.stop_receipts[0]["manual_confirmation_required"])
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            self.assertGreater(conn.execute("SELECT owner_epoch FROM owner_epochs WHERE task_ref='wal'").fetchone()[0], 1)
 
     def test_forward_schema_requires_and_uses_isolated_preview(self):
-        for kind in ("journal", "sa"):
-            self.manifest["schema"][kind] = {"from": 0, "to": 1, "allowed": [[0, 1]]}
+        self.manifest["schema"]["journal"] = {"from": 0, "to": 1, "allowed": [[0, 1]]}
+        self.manifest["schema"]["sa"] = {"from": 11, "to": 12, "allowed": [[11, 12]]}
         with self.assertRaisesRegex(deploy.DeployError, "forward migration checker is required"):
             self.deployer().apply("old")
         self.assertFalse(self.backup_root.exists())
@@ -194,8 +251,11 @@ class DeployTests(unittest.TestCase):
         def check(kind, database, target, source):
             calls.append(kind)
             with sqlite3.connect(database) as conn:
-                conn.execute(f"PRAGMA user_version={target}")
-        self.service.new_schema = 1
+                if kind == "journal":
+                    conn.execute(f"PRAGMA user_version={target}")
+                else:
+                    conn.execute("UPDATE kv SET value=? WHERE key='schema'", (json.dumps(target),))
+        self.service.new_schema = {"journal": 1, "sa": 12}
         manager = deploy.Deployer(self.manifest, release_root=self.release_root,
                                   current=self.current, journal_path=self.journal,
                                   sa_state=self.sa_state, backup_root=self.backup_root,
@@ -204,6 +264,26 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(calls, ["journal", "sa"])
         with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_real_sa_marker_and_unversioned_owner_journal_rejected(self):
+        self.assertEqual(self.deployer().plan("old")["schema"], {"journal": 0, "sa": 11})
+        self.manifest["schema"]["sa"] = {"from": 0, "to": 0, "allowed": [[0, 0]]}
+        with self.assertRaisesRegex(deploy.DeployError, "incompatible sa schema"):
+            self.deployer().plan("old")
+        self.manifest["schema"]["sa"] = {"from": 11, "to": 11, "allowed": [[11, 11]]}
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("CREATE TABLE owner_assignments (id TEXT)")
+        with self.assertRaisesRegex(deploy.DeployError, "unversioned owner journal schema"):
+            self.deployer().plan("old")
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("ALTER TABLE meta ADD COLUMN schema_version INTEGER")
+            conn.execute("INSERT INTO meta (journal_id, created_at, schema_version) VALUES ('marker', 'now', 2)")
+        self.manifest["schema"]["journal"] = {"from": 2, "to": 2, "allowed": [[2, 2]]}
+        self.assertEqual(self.deployer().plan("old")["schema"]["journal"], 2)
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("PRAGMA user_version=1")
+        with self.assertRaisesRegex(deploy.DeployError, "journal schema marker mismatch"):
+            self.deployer().plan("old")
 
     def test_incompatible_schema_rejected_before_side_effect(self):
         self.manifest["schema"]["journal"]["from"] = 3

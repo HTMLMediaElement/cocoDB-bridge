@@ -106,7 +106,7 @@ def _copy_tree(source: Path, target: Path) -> None:
     tree_digest(target)  # Reject escaping or .g0 symlinks.
 
 
-def _sqlite_version(path: Path, *, isolated: bool = False) -> int:
+def _sqlite_version(path: Path, *, kind: str | None = None, isolated: bool = False) -> int:
     if not path.is_file():
         raise DeployError(f"missing SQLite database: {path}")
     if isolated:
@@ -117,11 +117,42 @@ def _sqlite_version(path: Path, *, isolated: bool = False) -> int:
                 source = Path(str(path) + suffix)
                 if source.is_file():
                     shutil.copy2(source, Path(str(copy) + suffix))
-            return _sqlite_version(copy)
+            return _sqlite_version(copy, kind=kind)
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
         if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise DeployError(f"SQLite quick_check failed: {path}")
-        return conn.execute("PRAGMA user_version").fetchone()[0]
+        if kind == "sa":
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").fetchone():
+                raise DeployError("SA schema marker kv.schema is missing")
+            row = conn.execute("SELECT value FROM kv WHERE key='schema'").fetchone()
+            if row is None:
+                raise DeployError("SA schema marker kv.schema is missing")
+            try:
+                version = json.loads(row[0])
+            except (TypeError, ValueError) as exc:
+                raise DeployError("invalid SA schema marker") from exc
+            if type(version) is not int or version < 0:
+                raise DeployError("invalid SA schema marker")
+            return version
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if kind == "journal":
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            required = {"meta", "bindings", "owner_epochs", "operations", "reviews"}
+            if not required <= tables:
+                raise DeployError("incomplete bridge journal schema")
+            meta_columns = {row[1] for row in conn.execute("PRAGMA table_info(meta)")}
+            if "schema_version" in meta_columns:
+                marks = {row[0] for row in conn.execute("SELECT schema_version FROM meta WHERE schema_version IS NOT NULL")}
+                if len(marks) > 1:
+                    raise DeployError("conflicting journal meta schema markers")
+                if marks:
+                    marker = marks.pop()
+                    if type(marker) is not int or marker < 0 or (version and marker != version):
+                        raise DeployError("journal schema marker mismatch")
+                    version = marker
+            if version == 0 and any(name.startswith("owner_") and name != "owner_epochs" for name in tables):
+                raise DeployError("unversioned owner journal schema")
+        return version
 
 
 def _sqlite_backup(source: Path, target: Path) -> None:
@@ -224,6 +255,9 @@ class CommandService:
 
     def hold(self): self._call("hold")
     def quiesce(self): self._call("quiesce")
+    def stop(self):
+        for service in self.services:
+            self._call("stop", service)
     def release(self): self._call("release")
     def restart(self):
         for service in self.services:
@@ -263,6 +297,7 @@ class Deployer:
         self.current = current.absolute()
         self.journal_path = journal_path.absolute()
         self.sa_state = sa_state.absolute()
+        self.sa_hold = self.sa_state.parent / "sa-hold.json"
         self.backup_root = backup_root.absolute()
         self.service = service
         self.migration_check = migration_check
@@ -297,12 +332,14 @@ class Deployer:
         _fsync_dir(self.release_root)
 
     def _validate_schema(self, journal_file: Path, sa_file: Path, *, isolated: bool = False) -> dict:
-        versions = {"journal": _sqlite_version(journal_file, isolated=isolated),
-                    "sa": _sqlite_version(sa_file, isolated=isolated)}
+        versions = {"journal": _sqlite_version(journal_file, kind="journal", isolated=isolated),
+                    "sa": _sqlite_version(sa_file, kind="sa", isolated=isolated)}
         for kind, actual in versions.items():
             contract = self.manifest["schema"][kind]
             edge = [actual, contract["to"]]
-            if actual != contract["from"] or edge not in contract["allowed"] or contract["to"] < actual:
+            if (contract["to"] < contract["from"] or
+                    (actual != contract["to"] and
+                     (actual != contract["from"] or edge not in contract["allowed"] or contract["to"] < actual))):
                 raise DeployError(f"incompatible {kind} schema edge: {edge}")
             if contract["to"] > actual and self.migration_check is None:
                 raise DeployError(f"{kind} forward migration checker is required")
@@ -457,6 +494,13 @@ class Deployer:
                 self.service.quiesce()
                 _sqlite_backup(self.journal_path, self.backup / "journal.sqlite")
                 _copy_state(self.sa_state, self.backup / "sa-state")
+                if self.sa_hold.is_symlink():
+                    raise DeployError("SA hold symlink forbidden")
+                if self.sa_hold.is_file():
+                    shutil.copy2(self.sa_hold, self.backup / "sa-hold.json")
+                    receipt["backup_sa_hold_sha256"] = _sha(self.backup / "sa-hold.json")
+                else:
+                    receipt["backup_sa_hold_sha256"] = None
                 receipt["backup_journal_sha256"] = _sha(self.backup / "journal.sqlite")
                 receipt["backup_sa_sha256"] = tree_digest(self.backup / "sa-state")
                 receipt["phase"] = "backup"
@@ -472,14 +516,14 @@ class Deployer:
                     if self.migration_check:
                         self.migration_check("journal", check_db, self.manifest["schema"]["journal"]["to"],
                                              Path(self.manifest["bridge"]["source"]))
-                    if _sqlite_version(check_db) != self.manifest["schema"]["journal"]["to"]:
+                    if _sqlite_version(check_db, kind="journal") != self.manifest["schema"]["journal"]["to"]:
                         raise DeployError("journal migration preview did not reach target")
                     sa_check = Path(check_dir) / "orchestrator.sqlite"
                     _sqlite_backup(self.backup / "sa-state/orchestrator.sqlite", sa_check)
                     if self.migration_check:
                         self.migration_check("sa", sa_check, self.manifest["schema"]["sa"]["to"],
                                              Path(self.manifest["sa"]["source"]))
-                    if _sqlite_version(sa_check) != self.manifest["schema"]["sa"]["to"]:
+                    if _sqlite_version(sa_check, kind="sa") != self.manifest["schema"]["sa"]["to"]:
                         raise DeployError("SA migration preview did not reach target")
                 self._build_release(Path(self.manifest["bridge"]["source"]).resolve(),
                                     Path(self.manifest["sa"]["source"]).resolve())
@@ -495,7 +539,7 @@ class Deployer:
                     raise DeployError("service release identity mismatch")
                 receipt["service_identity"] = self.service.inspect()
                 for kind, path in (("journal", self.journal_path), ("sa", self.sa_state / "orchestrator.sqlite")):
-                    if _sqlite_version(path) != self.manifest["schema"][kind]["to"]:
+                    if _sqlite_version(path, kind=kind) != self.manifest["schema"][kind]["to"]:
                         raise DeployError(f"{kind} schema did not reach target")
                 _verify_frozen(self.release)
                 if tree_digest(self.release) != receipt["release_sha256"]:
@@ -509,6 +553,7 @@ class Deployer:
                 return receipt
             except BaseException as exc:
                 receipt["phase"] = "rollback_pending"
+                receipt["manual_confirmation_required"] = True
                 receipt["error"] = type(exc).__name__ + ": " + str(exc)
                 _atomic_json(self.receipt_path, receipt)
                 if receipt["dispatch_held"]:
@@ -520,32 +565,65 @@ class Deployer:
                 raise
 
     def _restore(self, receipt: dict, *, switched: bool) -> None:
+        receipt["phase"] = "rollback_pending"
+        receipt["manual_confirmation_required"] = True
+        receipt["unknown_external"] = ["delivery", "job", "pr", "hapi_session"]
+        receipt["rollback_stage"] = "hold"
+        _atomic_json(self.receipt_path, receipt)
+        try:
+            self._restore_steps(receipt, switched=switched)
+        except BaseException as exc:
+            receipt["rollback_error"] = type(exc).__name__ + ": " + str(exc)
+            _atomic_json(self.receipt_path, receipt)
+            raise
+
+    def _restore_steps(self, receipt: dict, *, switched: bool) -> None:
         self.service.hold()
+        receipt["dispatch_held"] = True
+        receipt["rollback_stage"] = "quiesce"
+        _atomic_json(self.receipt_path, receipt)
         self.service.quiesce()
         snapshot = self.backup / "journal.sqlite"
         if not receipt.get("backup_complete"):
             # Failure before a complete backup: live state has not been touched.
             receipt["phase"] = "rolled_back"
-            receipt["manual_confirmation_required"] = True
+            receipt.pop("rollback_error", None)
+            receipt.pop("rollback_stage", None)
             _atomic_json(self.receipt_path, receipt)
             return
         if _sha(snapshot) != receipt.get("backup_journal_sha256") or tree_digest(self.backup / "sa-state") != receipt.get("backup_sa_sha256"):
             raise DeployError("backup digest mismatch")
-        observed = _epoch_marks(self.journal_path)
+        hold_digest = receipt.get("backup_sa_hold_sha256")
+        if hold_digest is not None and _sha(self.backup / "sa-hold.json") != hold_digest:
+            raise DeployError("SA hold backup digest mismatch")
         before = _epoch_marks(snapshot)
         actual = self._current()
         if actual not in (self.release_id, receipt["old_release"]):
             raise DeployError("current changed during rollback")
+        receipt["rollback_stage"] = "stop"
+        _atomic_json(self.receipt_path, receipt)
+        self.service.stop()  # Contract: all services have closed their SQLite handles.
+        observed = _epoch_marks(self.journal_path)
         if switched or actual == self.release_id:
+            receipt["rollback_stage"] = "switch"
+            _atomic_json(self.receipt_path, receipt)
             self._switch(receipt["old_release"])
-        for suffix in ("-wal", "-shm"):
-            Path(str(self.journal_path) + suffix).unlink(missing_ok=True)
+        receipt["rollback_stage"] = "restore_state"
+        _atomic_json(self.receipt_path, receipt)
         _sqlite_backup(snapshot, self.journal_path)
         shutil.rmtree(self.sa_state)
         _copy_state(self.backup / "sa-state", self.sa_state)
+        if "backup_sa_hold_sha256" not in receipt:
+            pass  # Legacy receipt: the external hold was never snapshotted.
+        elif hold_digest is None:
+            self.sa_hold.unlink(missing_ok=True)
+        else:
+            temporary_hold = self.sa_hold.with_name(self.sa_hold.name + ".restore-" + self.release_id)
+            shutil.copy2(self.backup / "sa-hold.json", temporary_hold)
+            os.replace(temporary_hold, self.sa_hold)
         _invalidate_epochs(self.journal_path, before, observed)
-        receipt["unknown_external"] = ["delivery", "job", "pr", "hapi_session"]
-        receipt["manual_confirmation_required"] = True
+        receipt["rollback_stage"] = "restart"
+        _atomic_json(self.receipt_path, receipt)
         self.service.restart()
         if not self.service.healthy():
             raise DeployError("previous release unhealthy after rollback")
@@ -554,6 +632,8 @@ class Deployer:
         receipt["rollback_service_identity"] = self.service.inspect()
         _verify_frozen(self.current.resolve())
         receipt["phase"] = "rolled_back"
+        receipt.pop("rollback_error", None)
+        receipt.pop("rollback_stage", None)
         _atomic_json(self.receipt_path, receipt)
 
     def rollback(self) -> dict:
@@ -566,6 +646,10 @@ class Deployer:
                 return receipt
             if receipt["phase"] == "committed" and self._current() != self.release_id:
                 raise DeployError("committed release is no longer current")
+            if receipt["phase"] not in ("committed", "rollback_pending"):
+                raise DeployError("deployment is not ready for explicit rollback")
+            if self._current() not in (self.release_id, receipt["old_release"]):
+                raise DeployError("current changed during rollback")
             self._restore(receipt, switched=self._current() == self.release_id)
             return receipt
 
@@ -605,8 +689,8 @@ def main(argv: list[str] | None = None) -> int:
             if not service or not args.service:
                 raise DeployError("status requires --service-control and --service")
             current_release = deployer._current()
-            result = {"current": current_release, "journal_schema": _sqlite_version(args.journal, isolated=True),
-                      "sa_schema": _sqlite_version(args.sa_state / "orchestrator.sqlite", isolated=True),
+            result = {"current": current_release, "journal_schema": _sqlite_version(args.journal, kind="journal", isolated=True),
+                      "sa_schema": _sqlite_version(args.sa_state / "orchestrator.sqlite", kind="sa", isolated=True),
                       "service_identity": service.inspect(),
                       "service_identity_ok": bool(current_release and service.verify(current_release))}
         elif args.action == "plan" or args.dry_run:
