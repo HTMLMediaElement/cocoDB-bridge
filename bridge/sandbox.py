@@ -190,6 +190,7 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
                 "HOST_RUN" in upper or key in BLOCKED_ENV_NAMES or key == "TMPDIR"):
             raise SandboxError("pass_env includes a reserved name")
     argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-user",
+            "--uid", str(os.getuid()), "--gid", str(os.getgid()),
             "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
             "--clearenv"]
@@ -207,7 +208,7 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     if role == "owner":
         for key in ("COCODB_JOURNAL", "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_TASK_REF",
                     "COCODB_OWNER_EPOCH", "HAPI_SESSION_ID", "COCODB_JOURNAL_REGISTRY",
-                    "COCODB_OWNER_PROBE_COMMAND"):
+                    "COCODB_OWNER_PROBE_COMMAND", "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME"):
             if key in source_env:
                 argv.extend(("--setenv", key, source_env[key]))
     argv.extend(("--chdir", str(worktree_path), "--", *command))

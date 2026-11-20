@@ -150,6 +150,27 @@ class SandboxTests(unittest.TestCase):
                 self.assertNotIn("CLAUDE_HOST_RUN", argv)
                 self.assertEqual(argv[-3:], ["/bin/sh", "-c", "true"])
 
+    def test_all_roles_keep_host_uid_and_gid(self):
+        expected = ["--unshare-user", "--uid", str(os.getuid()),
+                    "--gid", str(os.getgid())]
+        for role in ("owner", "codex_worker", "dsh_worker", "sa_native"):
+            with self.subTest(role=role):
+                argv = self.build(role=role)
+                start = argv.index("--unshare-user")
+                self.assertEqual(argv[start:start + len(expected)], expected)
+
+    def test_claude_runtime_environment_is_owner_only(self):
+        env = {"CLAUDE_BACKEND": "backend-test", "CLAUDE_GUARD_RUNTIME": "guard-test"}
+        for role in ("owner", "codex_worker", "dsh_worker", "sa_native"):
+            with self.subTest(role=role):
+                argv = self.build(role=role, environ=env)
+                triples = list(zip(argv, argv[1:], argv[2:]))
+                for key, value in env.items():
+                    if role == "owner":
+                        self.assertIn(("--setenv", key, value), triples)
+                    else:
+                        self.assertNotIn(key, argv)
+
     def test_owner_only_passes_journal_registry_and_probe_command(self):
         env = {"COCODB_JOURNAL_REGISTRY": "/tmp/registry.json",
                "COCODB_OWNER_PROBE_COMMAND": "/bin/probe"}
