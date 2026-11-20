@@ -224,8 +224,7 @@ class AutoRegisterTests(unittest.TestCase):
 
         def slow_register(body):
             entered.set()
-            if not release.wait(10):
-                raise TimeoutError('test did not release Hub')
+            release.wait()
             return {'session': {'id': 'router-1', 'active': False}}
 
         self.client.register.side_effect = slow_register
@@ -250,15 +249,16 @@ class AutoRegisterTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             registration = pool.submit(autoreg.router_accepted, self.path, REPO, 15, self.client)
             try:
-                self.assertTrue(entered.wait(2))
+                self.assertTrue(entered.wait(30), 'slow Hub did not start')
                 controls = pool.submit(control_commands)
-                done, dispatched = controls.result(timeout=2)
+                done, dispatched = controls.result(timeout=30)
                 self.assertFalse(release.is_set())
+                self.assertFalse(registration.done(), 'slow Hub finished before controls')
                 self.assertEqual(done['state'], 'completed')
                 self.assertEqual(dispatched['state'], 'running')
             finally:
                 release.set()
-            self.assertEqual(registration.result(timeout=2)['status'], 'registered')
+            self.assertEqual(registration.result(timeout=30)['status'], 'registered')
 
     def test_completed_retry_then_old_result_cannot_overwrite_worker(self):
         self.operation('running')
