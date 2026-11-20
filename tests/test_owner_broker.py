@@ -62,7 +62,9 @@ class BrokerTests(unittest.TestCase):
             prompt_path = dispatched.call_args.args[8]
         self.assertEqual(result["status"], "ok")
         self.assertNotIn("host-token", json.dumps(result))
-        self.assertNotIn("last_error", result["result"])
+        self.assertEqual(result["result"]["last_error"], "[REDACTED] [REDACTED]")
+        self.assertEqual(result["result"]["project"], {"status": "skipped"})
+        self.assertEqual(result["result"]["hapi_reference"], {"status": "ok"})
         self.assertEqual(dispatched.call_args.args[3], "m")
         self.assertFalse(Path(prompt_path).exists())
         self.assertEqual(dispatched.call_args.kwargs["caller"], {"kind": "owner"})
@@ -192,12 +194,13 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(self.call("dispatch", {**params, "machine": "other"})
                              ["error_code"], "invalid_machine")
 
-    def test_action_receipts_use_allowlist_and_redaction(self):
+    def test_action_receipts_preserve_business_fields_and_redact_secrets(self):
         hostname, home = socket.gethostname(), str(Path.home())
         dirty = {"operation_id": "op", "state": "spawn_failed", "task_ref": "org/repo#1",
                  "work_item_id": "issue:2", "resolved_model": hostname,
                  "last_error": "host-token valid", "machine_id": "secret-host-cclt",
                  "hapi_url": "https://secret-host-cclt", "resolver_evidence_json": "host-token",
+                 "caller_owner_epoch": 2,
                  "project": {"title": "other session title"}, "hapi_reference": {"host": home},
                  "worktree": home, "dir": home, "host": "secret-host-cclt",
                  "displayName": "secret-host-cclt", "homeDir": home,
@@ -221,18 +224,25 @@ class BrokerTests(unittest.TestCase):
                        self.call("reconcile", {"operation_id": "op"}),
                        self.call("reconcile", {"operation_id": "op",
                                                "redeliver_prompt": "again"})]
-        self.assertEqual(set(replies[1]["result"]), set(broker.INSPECT_FIELDS))
-        for reply in replies:
+        for index, reply in enumerate(replies):
             self.assertIn(reply["status"], ("ok", "alert"), reply)
+            result = reply["result"]
+            self.assertEqual(set(result), set(inspect if index == 1 else dirty))
+            self.assertEqual(result["last_error"], "[REDACTED] [REDACTED]")
+            self.assertEqual(result["caller_owner_epoch"], 2)
+            self.assertEqual(result["hapi_url"], "https://secret-host-cclt")
+            self.assertEqual(result["resolved_model"], hostname)
+            self.assertEqual(result["worktree"], home)
+            self.assertEqual(result["workspaceRoots"], [home])
+            self.assertEqual(result["project"], {"title": "other session title"})
+            self.assertEqual(result["hapi_reference"], {"host": home})
+            self.assertEqual(result["token"], "[REDACTED]")
+            self.assertEqual(result["credential"], "[REDACTED]")
             serialized = json.dumps(reply)
-            for secret in (hostname, home, "secret-host-cclt", "host-token",
-                           "other session title", "valid"):
+            for secret in ("host-token", "valid"):
                 self.assertNotIn(secret, serialized)
-            for field in ("machine_id", "hapi_url", "last_error", "homeDir",
-                          "displayName", "workspaceRoots", "token", "credential"):
-                self.assertNotIn(field, reply["result"])
-        for reply in (replies[0], replies[2], replies[3]):
-            self.assertTrue(set(reply["result"]) <= set(broker.OPERATION_FIELDS))
+        self.assertEqual(replies[1]["result"]["assistant_text"],
+                         f"safe {hostname} {home} [REDACTED] [REDACTED]")
 
     def test_cli_dispatch_without_machine_is_broker_only(self):
         prompt = Path(self.temp.name) / "prompt.md"

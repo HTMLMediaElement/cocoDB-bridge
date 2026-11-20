@@ -21,11 +21,6 @@ PROCESS_TIMEOUT = 60
 ACTIONS = {"dispatch", "inspect", "reconcile"}
 DISPATCH_REQUIRED = {"work_item", "dir", "prompt", "contract_revision", "role"}
 DISPATCH_OPTIONAL = {"machine", "tier", "agent", "model", "permission_mode", "session_name", "retry_operation_id"}
-INSPECT_FIELDS = ("operation_id", "assistant_text", "completed")
-OPERATION_FIELDS = ("operation_id", "slot_id", "task_ref", "work_item_id", "state",
-                    "hapi_session_id", "local_id", "owner_epoch", "requested_tier",
-                    "effort", "resolved_model", "permission_mode_effective",
-                    "created_at", "updated_at")
 
 
 class BrokerError(ValueError):
@@ -110,14 +105,6 @@ def _machine_id(client, requested):
     if len(active) != 1:
         raise BrokerError("machine_unavailable")
     return active[0]
-
-
-def _visible_result(action, raw):
-    if not isinstance(raw, dict):
-        raise BrokerError("operation_failed")
-    fields = INSPECT_FIELDS if action == "inspect" else OPERATION_FIELDS
-    return {field: raw[field] for field in fields if field in raw and
-            (raw[field] is None or isinstance(raw[field], (str, int, float, bool)))}
 
 
 def _scrub(value, secrets):
@@ -287,7 +274,7 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
         result = _execute(path, action, auth, data["params"], caller, client)
         warning = hapi.alert(result) if action in ("dispatch", "reconcile") else None
         response = {"status": "alert" if warning else "ok",
-                    "result": _visible_result(action, result)}
+                    "result": result}
         if warning:
             response["warning"] = warning
             response["exit_code"] = 3
@@ -305,7 +292,7 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
                    "stale_owner", "owner_credential_invalid", "owner_credential_required",
                    "owner_not_ready", "owner_native_unbound", "owner_held"} else "operation_failed"
         response = {"status": "failed", "error_code": code, "exit_code": 1}
-    secrets = (credential, socket.gethostname(), str(Path.home()))
+    secrets = (credential,)
     for field in ("result", "warning"):
         if field in response:
             response[field] = _scrub(response[field], secrets)
