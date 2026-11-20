@@ -4,12 +4,14 @@ This is a guard against accidental writes by processes that stay in the
 namespace. It is not a security boundary against the same host UID.
 """
 
+from contextlib import closing
 import glob
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 
 
 ROLES = frozenset({"owner", "codex_worker", "dsh_worker", "sa_native"})
@@ -24,6 +26,91 @@ BLOCKED_ENV_NAMES = frozenset({"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS",
 
 class SandboxError(ValueError):
     """The requested session cannot be launched with the configured boundary."""
+
+
+def _worker_config(config_path):
+    try:
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SandboxError("sandbox configuration unavailable or invalid") from exc
+    if not isinstance(config, dict):
+        raise SandboxError("sandbox configuration must be an object")
+    return config
+
+
+def _worker_session_id(environ, ppid_cmdline=None):
+    session = environ.get("HAPI_SESSION_ID")
+    if session:
+        return session
+    if ppid_cmdline is None:
+        try:
+            ppid_cmdline = Path(f"/proc/{os.getppid()}/cmdline").read_bytes()
+        except OSError:
+            return None
+    parts = (ppid_cmdline.split(b"\0") if isinstance(ppid_cmdline, bytes)
+             else ppid_cmdline)
+    args = [part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
+            for part in parts]
+    for index, arg in enumerate(args):
+        if arg == "--hapi-session-id" and index + 1 < len(args):
+            return args[index + 1] or None
+        if arg.startswith("--hapi-session-id="):
+            return arg.partition("=")[2] or None
+    return None
+
+
+def managed_worker_session(config_path, cwd, *, environ=None, ppid_cmdline=None):
+    """Identify a managed HAPI worker without changing the journal."""
+    env = os.environ if environ is None else environ
+    if not config_path:
+        return False
+    config = _worker_config(config_path)
+    journal = env.get("COCODB_JOURNAL")
+    if not journal or not Path(journal).exists():
+        return False
+    session_id = _worker_session_id(env, ppid_cmdline)
+    roots = _paths(config, "allowed_worktree_roots")
+    worktree = Path(cwd).resolve()
+    inside = any(worktree == root or root in worktree.parents for root in roots)
+    try:
+        with closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=5.0)) as conn:
+            if session_id and (conn.execute(
+                    "SELECT 1 FROM operations WHERE hapi_session_id=? AND work_item_id!='owner' LIMIT 1",
+                    (session_id,)).fetchone() or conn.execute(
+                    "SELECT 1 FROM bindings WHERE session_id=? AND work_item_id!='owner' "
+                    "AND mode='managed' LIMIT 1", (session_id,)).fetchone()):
+                return True
+            return inside and conn.execute(
+                "SELECT 1 FROM operations WHERE state='spawning' AND work_item_id!='owner' LIMIT 1"
+            ).fetchone() is not None
+    except sqlite3.Error as exc:
+        if inside or session_id:
+            raise SandboxError("worker journal unavailable or invalid") from exc
+        return False
+
+
+def worker_upstream(config_path, role, *, environ=None, which=shutil.which):
+    """Resolve an unmanaged session's executable without altering its environment."""
+    env = os.environ if environ is None else environ
+    if role not in ("codex_worker", "dsh_worker"):
+        raise SandboxError("unknown worker role")
+    override = "COCODB_UPSTREAM_CODEX" if role == "codex_worker" else "COCODB_UPSTREAM_DSH"
+    candidate = env.get(override)
+    if not candidate and config_path:
+        commands = _worker_config(config_path).get("worker_commands", {})
+        if not isinstance(commands, dict):
+            raise SandboxError("worker_commands must be a role map")
+        candidate = commands.get(role)
+    if not candidate:
+        candidate = which("codex" if role == "codex_worker" else "dsh")
+    if not candidate:
+        raise SandboxError("worker command is required")
+    upstream = _path(candidate, "worker command", directory=False)
+    if upstream.name in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+        raise SandboxError("worker command points to a sandbox shim")
+    if not os.access(upstream, os.X_OK):
+        raise SandboxError("worker command is not executable")
+    return str(upstream)
 
 
 def _path(value, label, *, directory=None):
@@ -220,12 +307,7 @@ def worker_argv(config_path, role, cwd, command):
     """Validate a runner worktree and return launcher arguments for one worker."""
     if role not in ("codex_worker", "dsh_worker"):
         raise SandboxError("unknown worker role")
-    try:
-        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SandboxError("sandbox configuration unavailable or invalid") from exc
-    if not isinstance(config, dict):
-        raise SandboxError("sandbox configuration must be an object")
+    config = _worker_config(config_path)
     roots = _paths(config, "allowed_worktree_roots")
     worktree = _path(str(cwd), "worktree", directory=True)
     if not any(worktree == root or root in worktree.parents for root in roots):

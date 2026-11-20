@@ -2,12 +2,16 @@ import json
 import errno
 import os
 from pathlib import Path
+import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from bridge.sandbox import SandboxError, build_argv, worker_argv
+from bridge.sandbox import (SandboxError, build_argv, managed_worker_session,
+                            worker_argv)
 
 
 class SandboxTests(unittest.TestCase):
@@ -46,6 +50,21 @@ class SandboxTests(unittest.TestCase):
         config = json.loads(self.config.read_text())
         config.pop("home_mode", None)
         config.update(changes)
+        self.config.write_text(json.dumps(config))
+
+    def worker_journal(self, operations=(), bindings=()):
+        path = Path(self.temp.name) / "journal.sqlite"
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE operations (hapi_session_id TEXT, work_item_id TEXT, state TEXT)")
+            conn.execute("CREATE TABLE bindings (session_id TEXT, work_item_id TEXT, mode TEXT)")
+            conn.executemany("INSERT INTO operations VALUES (?,?,?)", operations)
+            conn.executemany("INSERT INTO bindings VALUES (?,?,?)", bindings)
+        return path
+
+    def worker_config(self, commands):
+        config = json.loads(self.config.read_text())
+        config["allowed_worktree_roots"] = [str(self.worktree)]
+        config["worker_commands"] = commands
         self.config.write_text(json.dumps(config))
 
     def test_real_home_default_and_environment(self):
@@ -301,12 +320,11 @@ class SandboxTests(unittest.TestCase):
                         "open(os.environ['FAKE_BWRAP_OUTPUT'],'w').write(json.dumps(sys.argv[1:]))\n")
         fake.chmod(0o755)
         output = root / "worker-argv.json"
-        config = json.loads(self.config.read_text())
-        config["allowed_worktree_roots"] = [str(self.worktree)]
-        config["worker_commands"] = {"codex_worker": "/bin/true", "dsh_worker": "/bin/true"}
-        self.config.write_text(json.dumps(config))
+        self.worker_config({"codex_worker": "/bin/true", "dsh_worker": "/bin/true"})
+        journal = self.worker_journal(operations=[("worker-session", "worker-1", "running")])
         env = {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
-               "FAKE_BWRAP_OUTPUT": str(output), "COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}
+               "FAKE_BWRAP_OUTPUT": str(output), "COCODB_SESSION_SANDBOX_CONFIG": str(self.config),
+               "COCODB_JOURNAL": str(journal), "HAPI_SESSION_ID": "worker-session"}
         for shim, role, argument in (("cocodb-codex-sandboxed", "codex_worker", "app-server"),
                                      ("cocodb-dsh-sandboxed", "dsh_worker", "--profile")):
             path = Path(__file__).resolve().parents[1] / "bin" / shim
@@ -321,6 +339,7 @@ class SandboxTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("outside allowed roots", result.stderr)
+        config = json.loads(self.config.read_text())
         config["home_mode"] = {"codex_worker": "real", "dsh_worker": "real"}
         self.config.write_text(json.dumps(config))
         for shim, argument in (("cocodb-codex-sandboxed", "app-server"),
@@ -332,6 +351,156 @@ class SandboxTests(unittest.TestCase):
             argv = json.loads(output.read_text())
             self.assertIn(("--setenv", "HOME", env["HOME"]), list(zip(argv, argv[1:], argv[2:])))
             self.assertNotIn(("--bind", env["HOME"], env["HOME"]), list(zip(argv, argv[1:], argv[2:])))
+
+    def _shim_case(self):
+        root = Path(self.temp.name)
+        upstream = root / "upstream"
+        upstream.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                            "print(json.dumps({'args': sys.argv[1:], "
+                            "'custom': os.environ.get('CUSTOM_SENTINEL'), "
+                            "'journal': os.environ.get('COCODB_JOURNAL')}))\n")
+        upstream.chmod(0o755)
+        fake_bin = root / "fake-bin"
+        fake_bin.mkdir()
+        fake = fake_bin / "bwrap"
+        fake.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                        "open(os.environ['FAKE_BWRAP_OUTPUT'], 'w').write(json.dumps(sys.argv[1:]))\n")
+        fake.chmod(0o755)
+        marker = root / "bwrap-argv.json"
+        self.worker_config({"codex_worker": str(upstream), "dsh_worker": str(upstream)})
+        env = {**os.environ, "COCODB_SESSION_SANDBOX_CONFIG": str(self.config),
+               "CUSTOM_SENTINEL": "kept", "FAKE_BWRAP_OUTPUT": str(marker),
+               "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "")}
+        env.pop("HAPI_SESSION_ID", None)
+        return env, marker
+
+    def _run_shim(self, shim, cwd, env, *args):
+        path = Path(__file__).resolve().parents[1] / "bin" / shim
+        return subprocess.run([sys.executable, str(path), *args], cwd=cwd,
+                              env=env, capture_output=True, text=True)
+
+    def test_unmanaged_worker_shims_pass_through_with_and_without_journal(self):
+        env, marker = self._shim_case()
+        journal = self.worker_journal(operations=[("owner-session", "owner", "spawning"),
+                                                  ("other-worker", "worker-1", "running")])
+        for shim in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+            for cwd, use_journal, args in ((self.prod, True, ("--profile", "acp")),
+                                           (self.prod, False, ("--version",)),
+                                           (self.worktree, True, ("--version",))):
+                with self.subTest(shim=shim, cwd=cwd, journal=use_journal):
+                    marker.unlink(missing_ok=True)
+                    case_env = {**env}
+                    if use_journal:
+                        case_env["COCODB_JOURNAL"] = str(journal)
+                    else:
+                        case_env.pop("COCODB_JOURNAL", None)
+                    result = self._run_shim(shim, cwd, case_env, *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout),
+                                     {"args": list(args), "custom": "kept",
+                                      "journal": str(journal) if use_journal else None})
+                    self.assertFalse(marker.exists())
+        missing = Path(self.temp.name) / "missing.sqlite"
+        env["COCODB_JOURNAL"] = str(missing)
+        result = self._run_shim("cocodb-codex-sandboxed", self.prod, env, "--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(missing.exists())
+
+    def test_worker_shims_spawning_operation_enters_sandbox(self):
+        env, marker = self._shim_case()
+        journal = self.worker_journal(operations=[(None, "worker-1", "spawning")])
+        env["COCODB_JOURNAL"] = str(journal)
+        for shim, role in (("cocodb-codex-sandboxed", "codex_worker"),
+                           ("cocodb-dsh-sandboxed", "dsh_worker")):
+            with self.subTest(shim=shim):
+                marker.unlink(missing_ok=True)
+                result = self._run_shim(shim, self.worktree, env, "--version")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = json.loads(marker.read_text())
+                self.assertIn(("--setenv", "PATH", env["PATH"]),
+                              list(zip(argv, argv[1:], argv[2:])))
+                self.assertEqual(argv[-2:], [str(Path(self.temp.name) / "upstream"), "--version"])
+
+    def test_worker_shims_spawning_operation_passes_expected_role(self):
+        env, _ = self._shim_case()
+        env["COCODB_JOURNAL"] = str(self.worker_journal(
+            operations=[(None, "worker-1", "spawning")]))
+        for shim, role in (("cocodb-codex-sandboxed", "codex_worker"),
+                           ("cocodb-dsh-sandboxed", "dsh_worker")):
+            with self.subTest(shim=shim):
+                path = Path(__file__).resolve().parents[1] / "bin" / shim
+                main = runpy.run_path(str(path), run_name="shim_test")["main"]
+                with mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(Path, "cwd", return_value=self.worktree), \
+                     mock.patch("os.execv", side_effect=RuntimeError("executed")) as execv, \
+                     mock.patch.object(sys, "argv", [str(path), "--version"]):
+                    with self.assertRaisesRegex(RuntimeError, "executed"):
+                        main()
+                launcher, argv = execv.call_args.args
+                self.assertEqual(launcher, str(path.with_name("cocodb-session-sandbox")))
+                self.assertEqual(argv[argv.index("--role") + 1], role)
+
+    def test_worker_shims_match_operation_or_binding_and_reject_outside_root(self):
+        env, marker = self._shim_case()
+        journal = self.worker_journal(operations=[("op-session", "worker-1", "running")],
+                                      bindings=[("binding-session", "worker-2", "managed")])
+        env["COCODB_JOURNAL"] = str(journal)
+        for shim in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+            for session in ("op-session", "binding-session"):
+                with self.subTest(shim=shim, session=session):
+                    marker.unlink(missing_ok=True)
+                    case_env = {**env, "HAPI_SESSION_ID": session}
+                    result = self._run_shim(shim, self.worktree, case_env, "--version")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(marker.exists())
+                    marker.unlink()
+                    result = self._run_shim(shim, self.prod, case_env, "--version")
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("outside allowed roots", result.stderr)
+                    self.assertFalse(marker.exists())
+
+    def test_worker_session_id_from_parent_cmdline(self):
+        journal = self.worker_journal(operations=[("parent-session", "worker-1", "running")])
+        self.worker_config({"codex_worker": "/bin/true", "dsh_worker": "/bin/true"})
+        env = {"COCODB_JOURNAL": str(journal)}
+        for cmdline in (b"hapi\0codex\0--hapi-session-id\0parent-session\0",
+                        b"hapi\0codex\0--hapi-session-id=parent-session\0"):
+            with self.subTest(cmdline=cmdline):
+                self.assertTrue(managed_worker_session(self.config, self.worktree,
+                                                       environ=env, ppid_cmdline=cmdline))
+        self.assertFalse(managed_worker_session(self.config, self.worktree, environ=env,
+                                                ppid_cmdline=b"hapi\0codex\0--version\0"))
+
+    def test_worker_shims_reject_recursive_upstream_and_bad_journal(self):
+        env, marker = self._shim_case()
+        journal = Path(self.temp.name) / "invalid.sqlite"
+        journal.write_text("not sqlite")
+        env["COCODB_JOURNAL"] = str(journal)
+        for shim, override in (("cocodb-codex-sandboxed", "COCODB_UPSTREAM_CODEX"),
+                               ("cocodb-dsh-sandboxed", "COCODB_UPSTREAM_DSH")):
+            with self.subTest(shim=shim):
+                case_env = {**env, override: str(Path(__file__).resolve().parents[1] / "bin" / shim)}
+                result = self._run_shim(shim, self.prod, case_env, "--version")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("sandbox shim", result.stderr)
+                result = self._run_shim(shim, self.worktree, env, "--version")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("journal", result.stderr)
+                self.assertFalse(marker.exists())
+                case_env["HAPI_SESSION_ID"] = "unknown-session"
+                result = self._run_shim(shim, self.prod, case_env, "--version")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("journal", result.stderr)
+
+    def test_worker_shims_reject_invalid_config(self):
+        env, marker = self._shim_case()
+        self.config.write_text("{bad")
+        for shim in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+            with self.subTest(shim=shim):
+                result = self._run_shim(shim, self.prod, env, "--version")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("configuration", result.stderr)
+                self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
