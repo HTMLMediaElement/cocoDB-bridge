@@ -7,9 +7,27 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 from bridge import issue_tree, journal
+
+DEFAULT_JOURNAL = Path("/home/cclt/soft/cocodb-bridge/state/journal.sqlite")
+
 def registry_path():
+    configured = os.environ.get("COCODB_JOURNAL_REGISTRY")
+    if configured:
+        target = Path(configured)
+        if not target.is_absolute():
+            raise ValueError("COCODB_JOURNAL_REGISTRY must be an absolute path")
+        return target
     return Path.home() / ".config/cocodb-bridge/journal-registry.json"
+
+def _require_isolated_registry():
+    configured = os.environ.get("COCODB_JOURNAL")
+    if (configured and Path(configured).resolve() != DEFAULT_JOURNAL
+            and not os.environ.get("COCODB_JOURNAL_REGISTRY")):
+        raise ValueError("隔离 journal 需要独立登记文件：请设置 COCODB_JOURNAL_REGISTRY")
+
 def read_registry(path=None):
+    if path is None:
+        _require_isolated_registry()
     target = Path(path) if path else registry_path()
     return json.loads(target.read_text(encoding="utf-8")) if target.exists() else None
 
@@ -56,6 +74,7 @@ def _prior_trace(state_dir, runner):
                 return "Project Execution is nonempty"
     return None
 def verify(path, conn, registry=None):
+    _require_isolated_registry()
     record = registry if registry is not None else read_registry()
     if record is None:
         return
@@ -68,9 +87,10 @@ def verify(path, conn, registry=None):
                          + " actual=" + str(values.get("journal_id")))
 def init_journal(path, registry=None, state_dir=None, runner=None, force=False, reason=None):
     path = Path(path)
-    target = Path(registry) if registry else registry_path()
     state_dir = Path(state_dir) if state_dir else Path(__file__).resolve().parents[1] / "state"
     try:
+        _require_isolated_registry()
+        target = Path(registry) if registry else registry_path()
         if force != bool(reason and reason.strip()):
             raise ValueError("--force-empty requires --reason, and --reason requires --force-empty")
         record = read_registry(target)

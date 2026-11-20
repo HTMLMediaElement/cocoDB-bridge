@@ -60,6 +60,7 @@ class ProdWrapperEnvironmentTests(unittest.TestCase):
         self.assertEqual(env["HAPI_PUBLIC_URL"], "http://192.168.20.187:3006")
         self.assertEqual(env["COCODB_JOURNAL"],
                          "/home/cclt/soft/cocodb-bridge/state/journal.sqlite")
+        self.assertEqual(env["COCODB_JOURNAL_REGISTRY"], "")
         self.assertEqual(env["COCODB_HMAC_KEY_FILE"],
                          "/home/cclt/.config/cocodb-bridge/hmac.key")
         self.assertEqual(env["COCODB_GH"], str(self.root / "bin/gh-cocodb-agent"))
@@ -80,6 +81,7 @@ class ProdWrapperEnvironmentTests(unittest.TestCase):
         isolated = self.root / "isolated"
         overrides = {"HAPI_PUBLIC_URL": "http://127.0.0.1:33307",
                      "COCODB_JOURNAL": str(isolated / "journal.sqlite"),
+                     "COCODB_JOURNAL_REGISTRY": str(isolated / "journal-registry.json"),
                      "COCODB_HMAC_KEY_FILE": str(isolated / "hmac.key"),
                      "COCODB_HAPI_TOKEN_FILE": str(isolated / "settings.json"),
                      "COCODB_RESULTS_REPO": str(isolated / "assets"),

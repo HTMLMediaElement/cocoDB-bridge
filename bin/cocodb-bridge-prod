@@ -3,6 +3,7 @@ set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 export HAPI_PUBLIC_URL="${HAPI_PUBLIC_URL:-http://192.168.20.187:3006}"
 export COCODB_JOURNAL="${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}"
+export COCODB_JOURNAL_REGISTRY="${COCODB_JOURNAL_REGISTRY:-}"
 install -d -m 700 "$(dirname "$COCODB_JOURNAL")"
 export COCODB_PROJECT_PAUSED_OPTION="${COCODB_PROJECT_PAUSED_OPTION:-Paused}"
 export COCODB_HMAC_KEY_FILE="${COCODB_HMAC_KEY_FILE:-/home/cclt/.config/cocodb-bridge/hmac.key}"
