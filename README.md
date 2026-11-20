@@ -22,4 +22,6 @@ SA 任务执行器通过 `COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner` 选择这�
 - `bin/cocodb-deploy plan|apply|status|rollback`：受控发布的单一入口。发布、备份、兼容检查、切换与恢复由该工具编排。
 - `python3 -m unittest discover -s tests -v`：bridge 本地测试。
 
+隔离调用 `bin/cocodb-bridge-sa` 时，可显式设置 `HAPI_PUBLIC_URL`、`COCODB_JOURNAL`、`COCODB_HMAC_KEY_FILE`、`COCODB_GH`、`COCODB_RESULTS_REPO`、`COCODB_PROJECT_ORG`、`COCODB_PROJECT_NUMBER`、`COCODB_CONTRACT_REF` 和 `COCODB_PROJECT_PAUSED_OPTION`；`COCODB_HAPI_TOKEN_FILE` 指向含 `cliApiToken` 的 HAPI 设置 JSON。未设置时沿用生产默认值。令牌从文件读取，不在命令行传值。
+
 会话的只读挂载旨在防误操作，不能作为同宿主 UID 的强安全边界。用量状态只监控和报告，不对任务限流。发布到远端的 Markdown 成果还须确认本地 AGENTSDB/qmd 可读取，远端推送成功本身不能证明本地检索已同步。

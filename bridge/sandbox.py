@@ -55,7 +55,7 @@ def _overlap(a, b):
 
 def _mount_mask(argv, path):
     if path.is_dir():
-        argv.extend(("--tmpfs", str(path)))
+        argv.extend(("--tmpfs", str(path), "--remount-ro", str(path)))
     else:
         argv.extend(("--ro-bind", "/dev/null", str(path)))
 

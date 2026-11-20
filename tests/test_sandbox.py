@@ -47,6 +47,8 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn(("--ro-bind", "/", "/"), triples)
                 self.assertIn(("--ro-bind", str(self.prod), str(self.prod)), triples)
                 self.assertIn(("--tmpfs", str(self.secret)), list(zip(argv, argv[1:])))
+                self.assertIn(("--tmpfs", str(self.secret), "--remount-ro", str(self.secret)),
+                              list(zip(argv, argv[1:], argv[2:], argv[3:])))
                 self.assertIn(("--ro-bind", "/dev/null", str(self.tool)), triples)
                 for path in (self.worktree, self.home, self.tmp):
                     self.assertIn(("--bind", str(path), str(path)), triples)
@@ -90,6 +92,7 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(home.is_dir())
         self.assertTrue(tmp.is_dir())
         self.assertLess(argv.index("--tmpfs"), argv.index("--bind"))
+        self.assertLess(argv.index("--remount-ro"), argv.index("--bind"))
         self.assertIn(("--bind", str(self.secret), str(self.secret)), list(zip(argv, argv[1:], argv[2:])))
         self.assertIn(("--setenv", "COCODB_JOURNAL", str(self.secret / "journal.sqlite")),
                       list(zip(argv, argv[1:], argv[2:])))

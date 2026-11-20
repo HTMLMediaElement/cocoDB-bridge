@@ -1,23 +1,23 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
-export HAPI_PUBLIC_URL=http://192.168.20.187:3006
-install -d -m 700 /home/cclt/soft/cocodb-bridge/state
-export COCODB_JOURNAL=/home/cclt/soft/cocodb-bridge/state/journal.sqlite
-export COCODB_PROJECT_PAUSED_OPTION=Paused
-export COCODB_HMAC_KEY_FILE=/home/cclt/.config/cocodb-bridge/hmac.key
-export COCODB_GH="$ROOT/bin/gh-cocodb-agent"
-export COCODB_RESULTS_REPO=/home/cclt/soft/cocodb-bridge/assets
-export COCODB_PROJECT_ORG=HTMLMediaElement
-export COCODB_PROJECT_NUMBER=1
-export COCODB_CONTRACT_REF=https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
+export HAPI_PUBLIC_URL="${HAPI_PUBLIC_URL:-http://192.168.20.187:3006}"
+export COCODB_JOURNAL="${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}"
+install -d -m 700 "$(dirname "$COCODB_JOURNAL")"
+export COCODB_PROJECT_PAUSED_OPTION="${COCODB_PROJECT_PAUSED_OPTION:-Paused}"
+export COCODB_HMAC_KEY_FILE="${COCODB_HMAC_KEY_FILE:-/home/cclt/.config/cocodb-bridge/hmac.key}"
+export COCODB_GH="${COCODB_GH:-$ROOT/bin/gh-cocodb-agent}"
+export COCODB_RESULTS_REPO="${COCODB_RESULTS_REPO:-/home/cclt/soft/cocodb-bridge/assets}"
+export COCODB_PROJECT_ORG="${COCODB_PROJECT_ORG:-HTMLMediaElement}"
+export COCODB_PROJECT_NUMBER="${COCODB_PROJECT_NUMBER:-1}"
+export COCODB_CONTRACT_REF="${COCODB_CONTRACT_REF:-https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md}"
 if [[ ${1:-} != init-journal ]]; then
     if ! init_result=$("$ROOT/bin/cocodb-bridge" init-journal); then
         printf '%s\n' "$init_result" >&2
         exit 1
     fi
 fi
-HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' /home/cclt/.hapi/settings.json)
+HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "${COCODB_HAPI_TOKEN_FILE:-/home/cclt/.hapi/settings.json}")
 export HAPI_ACCESS_TOKEN
 export CLI_API_TOKEN="$HAPI_ACCESS_TOKEN"
 exec "$ROOT/bin/cocodb-bridge" "$@"

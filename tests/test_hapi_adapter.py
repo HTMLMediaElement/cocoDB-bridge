@@ -605,10 +605,17 @@ class AdapterTests(unittest.TestCase):
 
     def test_operations_and_machines_leave_journal_unchanged(self):
         self.dispatch()
+        # Normalize pending WAL pages before comparing the main file's bytes.
+        # Closing a later read connection may otherwise checkpoint them.
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
 
         def snapshot():
-            with sqlite3.connect(self.journal) as conn:
+            conn = sqlite3.connect(self.journal)
+            try:
                 return tuple(conn.iterdump())
+            finally:
+                conn.close()
 
         before = snapshot()
         before_bytes = self.journal.read_bytes()
