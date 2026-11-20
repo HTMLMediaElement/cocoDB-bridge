@@ -1,6 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+if [[ -n ${COCODB_OWNER_BROKER_SOCKET:-} && -n ${COCODB_OWNER_CREDENTIAL:-} ]]; then
+    case "${1:-}" in
+        dispatch|retry|inspect|reconcile|redeliver)
+            export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+            exec python3 -m bridge.owner_broker client "$@"
+            ;;
+        owner|adopt|machines|register-session|sync-native|sweep|poll-commands|review)
+            printf '%s\n' '{"status":"failed","error_code":"unknown_action"}'
+            exit 1
+            ;;
+    esac
+fi
 # Gate before loading credentials or touching the journal. History registration
 # and read-only inspection are not dispatch and remain available by default.
 case "${1:-}" in

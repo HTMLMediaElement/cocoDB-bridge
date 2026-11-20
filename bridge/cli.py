@@ -71,7 +71,7 @@ def parser():
         if first:
             command.add_argument("--task", required=True)
             command.add_argument("--work-item", required=True)
-            command.add_argument("--machine", required=True)
+            command.add_argument("--machine")
         else:
             command.add_argument("operation_id")
         for name in ("agent", "model", "permission-mode", "dir", "prompt-file",
@@ -436,6 +436,8 @@ def main(argv=None):
             print(json.dumps(hapi.bind_native(path, args.operation_id, args.native_session_id),
                              ensure_ascii=False))
         elif args.command in ("dispatch", "retry", "reconcile", "redeliver", "sync-native"):
+            if args.command == "dispatch" and not args.machine:
+                raise ValueError("machine is required for direct dispatch")
             if args.command == "retry":
                 previous = journal.operation(path, args.operation_id)
                 if previous["state"] in journal.LIVE_STATES:

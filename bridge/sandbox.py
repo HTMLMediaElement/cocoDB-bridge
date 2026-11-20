@@ -208,7 +208,8 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     if role == "owner":
         for key in ("COCODB_JOURNAL", "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_TASK_REF",
                     "COCODB_OWNER_EPOCH", "HAPI_SESSION_ID", "COCODB_JOURNAL_REGISTRY",
-                    "COCODB_OWNER_PROBE_COMMAND", "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME"):
+                    "COCODB_OWNER_PROBE_COMMAND", "COCODB_OWNER_BROKER_SOCKET",
+                    "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME"):
             if key in source_env:
                 argv.extend(("--setenv", key, source_env[key]))
     argv.extend(("--chdir", str(worktree_path), "--", *command))

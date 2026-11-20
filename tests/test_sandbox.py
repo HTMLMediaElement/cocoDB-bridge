@@ -171,6 +171,17 @@ class SandboxTests(unittest.TestCase):
                     else:
                         self.assertNotIn(key, argv)
 
+    def test_owner_broker_socket_is_owner_only(self):
+        env = {"COCODB_OWNER_BROKER_SOCKET": "/tmp/owner-broker/broker.sock"}
+        for role in ("owner", "codex_worker", "dsh_worker", "sa_native"):
+            argv = self.build(role=role, environ=env)
+            triples = list(zip(argv, argv[1:], argv[2:]))
+            entry = ("--setenv", "COCODB_OWNER_BROKER_SOCKET", env["COCODB_OWNER_BROKER_SOCKET"])
+            if role == "owner":
+                self.assertIn(entry, triples)
+            else:
+                self.assertNotIn(entry, triples)
+
     def test_owner_only_passes_journal_registry_and_probe_command(self):
         env = {"COCODB_JOURNAL_REGISTRY": "/tmp/registry.json",
                "COCODB_OWNER_PROBE_COMMAND": "/bin/probe"}

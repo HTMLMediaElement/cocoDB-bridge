@@ -18,7 +18,11 @@ if [[ ${1:-} != init-journal ]]; then
         exit 1
     fi
 fi
-HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "${COCODB_HAPI_TOKEN_FILE:-/home/cclt/.hapi/settings.json}")
-export HAPI_ACCESS_TOKEN
-export CLI_API_TOKEN="$HAPI_ACCESS_TOKEN"
+if [[ -z ${COCODB_OWNER_BROKER_SOCKET:-} || -z ${COCODB_OWNER_CREDENTIAL:-} ]]; then
+    HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "${COCODB_HAPI_TOKEN_FILE:-/home/cclt/.hapi/settings.json}")
+    export HAPI_ACCESS_TOKEN
+    export CLI_API_TOKEN="$HAPI_ACCESS_TOKEN"
+else
+    unset HAPI_ACCESS_TOKEN CLI_API_TOKEN
+fi
 exec "$ROOT/bin/cocodb-bridge" "$@"
