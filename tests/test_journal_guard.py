@@ -82,6 +82,52 @@ class JournalGuardTests(unittest.TestCase):
         self.assertEqual(self.init(runner=runner)["status"], "verified")
         runner.assert_not_called()
 
+    def test_default_registry_path_is_unchanged(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.root),
+                                       "COCODB_JOURNAL_REGISTRY": ""}):
+            self.assertEqual(journal_guard.registry_path(),
+                             self.root / ".config/cocodb-bridge/journal-registry.json")
+
+    def test_isolated_registry_initializes_and_verifies_without_home_access(self):
+        home = self.root / "home"
+        home.mkdir()
+        environment = {"HOME": str(home), "COCODB_JOURNAL": str(self.path),
+                       "COCODB_JOURNAL_REGISTRY": str(self.registry)}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch("bridge.journal_guard.Path.home",
+                           side_effect=AssertionError("HOME registry accessed")):
+            self.assertEqual(journal_guard.registry_path(), self.registry)
+            self.assertEqual(journal_guard.init_journal(
+                self.path, state_dir=self.state)["status"], "created")
+            with journal.connect(self.path) as conn:
+                journal_guard.verify(self.path, conn)
+            self.assertEqual(journal_guard.init_journal(
+                self.path, state_dir=self.state)["status"], "verified")
+        self.assertTrue(self.registry.exists())
+        self.assertFalse((home / ".config/cocodb-bridge/journal-registry.json").exists())
+
+    def test_isolated_journal_without_registry_refuses_before_home_access(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.root),
+                                       "COCODB_JOURNAL": str(self.path),
+                                       "COCODB_JOURNAL_REGISTRY": ""}), \
+                mock.patch("bridge.journal_guard.Path.home",
+                           side_effect=AssertionError("HOME registry accessed")):
+            result = journal_guard.init_journal(self.path, state_dir=self.state)
+            self.assertEqual(result["status"], "refused")
+            self.assertIn("隔离 journal 需要独立登记文件", result["reason"])
+            with self.assertRaisesRegex(ValueError, "隔离 journal 需要独立登记文件"):
+                journal_guard.verify(self.path, None)
+            with self.assertRaisesRegex(ValueError, "隔离 journal 需要独立登记文件"):
+                journal_guard.read_registry()
+        self.assertFalse(self.path.exists())
+
+    def test_registry_override_requires_absolute_path(self):
+        with mock.patch.dict(os.environ, {"COCODB_JOURNAL_REGISTRY": "relative.json"}):
+            with self.assertRaisesRegex(ValueError, "absolute path"):
+                journal_guard.registry_path()
+            self.assertIn("absolute path", journal_guard.init_journal(
+                self.path, state_dir=self.state)["reason"])
+
     def test_prior_local_traces_refuse_without_creating(self):
         cursor = self.state / "last_sync_sha"
         cursor.parent.mkdir(parents=True)
@@ -151,7 +197,9 @@ class JournalGuardTests(unittest.TestCase):
         registry.write_text(json.dumps({"path": "/missing/old.sqlite",
                                         "journal_id": "old", "created_at": "old"}))
         result = subprocess.run([str(local_script), "status"],
-            env={**os.environ, "HOME": str(self.root)}, text=True, capture_output=True)
+            env={**os.environ, "HOME": str(self.root), "COCODB_JOURNAL": str(self.path),
+                 "COCODB_JOURNAL_REGISTRY": str(registry)},
+            text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('"status": "refused"', result.stderr)
         self.assertIn("/missing/old.sqlite", result.stderr)

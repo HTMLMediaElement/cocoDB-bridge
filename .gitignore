@@ -6,3 +6,5 @@ __pycache__/
 state/
 assets/
 sa-prod/
+!sa-templates/AGENTS.md
+!sa-templates/dsh-home/AGENTS.md

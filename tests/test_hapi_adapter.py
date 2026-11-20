@@ -204,7 +204,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(op["state"], "running")
         self.assertEqual(len(self.state["spawns"]), 1)
         self.assertEqual(self.state["spawns"][0], {"directory": str(self.path),
-            "agent": "claude", "model": "m1", "permissionMode": "bypassPermissions"})
+            "agent": "claude", "model": "m1", "permissionMode": "bypassPermissions",
+            "effort": "high", "startingMode": "remote"})
         self.assertEqual(self.state["messages"][0],
                          {"text": "answer OK", "localId": op["local_id"]})
         self.assertEqual(op["hapi_url"], self.base + "/sessions/hapi-1")
@@ -254,7 +255,7 @@ class AdapterTests(unittest.TestCase):
 
         return Client()
 
-    def test_spawn_options_drop_a_refused_value(self):
+    def test_dsh_omits_unsupported_permission_mode(self):
         from bridge import hapi as hapi_module
         client = self.fake_client({"default"})
         op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "dsh", "m1",
@@ -262,8 +263,8 @@ class AdapterTests(unittest.TestCase):
                                   "reviewer", client)
         self.assertEqual(op["state"], "running")
         self.assertEqual([item.get("permissionMode") for item in client.attempts],
-                         ["default", None])
-        self.assertIn("spawned without it", op["last_error"])
+                         [None])
+        self.assertIsNone(op["last_error"])
 
     def test_spawn_keeps_an_accepted_permission_mode(self):
         from bridge import hapi as hapi_module
@@ -276,7 +277,7 @@ class AdapterTests(unittest.TestCase):
                          ["bypassPermissions"])
         self.assertIsNone(op["last_error"])
 
-    def test_spawn_other_validation_errors_are_not_retried(self):
+    def test_spawn_other_validation_errors_are_incompatible_and_not_retried(self):
         from bridge import hapi as hapi_module
         from bridge.hapi import HapiError
         client = self.fake_client(set())
@@ -287,7 +288,7 @@ class AdapterTests(unittest.TestCase):
         op = hapi_module.dispatch(self.journal, "T", "W", "machine-1", "dsh", "m1",
                                   "default", str(self.path), str(self.prompt), "v3",
                                   "reviewer", client)
-        self.assertEqual(op["state"], "spawn_failed")
+        self.assertEqual(op["state"], "incompatible")
         self.assertIn("model_not_allowed", op["last_error"])
 
     def test_session_name_override_and_conflict_once(self):
@@ -604,10 +605,17 @@ class AdapterTests(unittest.TestCase):
 
     def test_operations_and_machines_leave_journal_unchanged(self):
         self.dispatch()
+        # Normalize pending WAL pages before comparing the main file's bytes.
+        # Closing a later read connection may otherwise checkpoint them.
+        with sqlite3.connect(self.journal) as conn:
+            self.assertEqual(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
 
         def snapshot():
-            with sqlite3.connect(self.journal) as conn:
+            conn = sqlite3.connect(self.journal)
+            try:
                 return tuple(conn.iterdump())
+            finally:
+                conn.close()
 
         before = snapshot()
         before_bytes = self.journal.read_bytes()

@@ -14,9 +14,20 @@ import uuid
 from bridge import journal
 
 class HapiError(Exception):
-    def __init__(self, message, unknown=False):
+    def __init__(self, message, unknown=False, retry_after=None):
         super().__init__(message)
         self.unknown = unknown
+        self.retry_after = retry_after
+
+
+def incompatibility_code(error):
+    """Return a safe HAPI validation code that must never trigger capability fallback."""
+    match = re.search(r"\[([a-z_]{1,64})(?::[A-Za-z_]{1,64})?\]$", str(error))
+    code = match.group(1) if match else None
+    if code and ("permission" in code or "schema" in code or
+                 "backend" in code or "model" in code or "agent" in code):
+        return code
+    return None
 
 def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -65,7 +76,13 @@ class Client:
             # Never copy arbitrary HTTP error bodies: they may echo credentials.
             # Only a machine-readable validation code is attached; it carries no input.
             reason = f"HTTP {exc.code} at {path}" + self._validation_code(exc)
-            raise HapiError(reason, unknown=exc.code >= 500) from None
+            delay = None
+            if exc.code == 429:
+                try:
+                    delay = max(0, int(exc.headers.get("Retry-After", "1")))
+                except (TypeError, ValueError, AttributeError):
+                    delay = 1
+            raise HapiError(reason, unknown=exc.code >= 500, retry_after=delay) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             raise HapiError(f"transport failure at {path}: {type(exc).__name__}",
                             unknown=True) from None
@@ -99,26 +116,25 @@ class Client:
         return self._request("POST", "/cli/sessions", body, "cli")[1]
 
     def post(self, path, body, timeout=None):
-        return self._request("POST", path, body, timeout=timeout)[1]
+        for attempt in range(2):
+            try:
+                return self._request("POST", path, body, timeout=timeout)[1]
+            except HapiError as exc:
+                if exc.retry_after is None or attempt or exc.retry_after > 2:
+                    raise
+                time.sleep(exc.retry_after)
 
     def post_with_raw(self, path, body, allowed=()):
-        """POST, dropping a spawn option the agent refuses (validation 400).
-
-        The last body actually sent is kept on self.last_body so the caller can tell
-        what the agent accepted. Nothing from the refused request is journalled.
-        """
+        """POST exactly the requested capability set; validation errors are final."""
         self.last_body = dict(body)
-        for _ in range(8):
+        for attempt in range(2):
             try:
                 _, parsed, raw = self._request("POST", path, self.last_body)
                 return parsed, raw
             except HapiError as exc:
-                refused = _refused_option(exc, self.last_body) if allowed and \
-                    "HTTP 400" in str(exc) else None
-                if refused is None:
+                if exc.retry_after is None or attempt or exc.retry_after > 2:
                     raise
-                self.last_body.pop(refused)
-        raise HapiError(f"HTTP 400 at {path} [spawn-options-refused]")
+                time.sleep(exc.retry_after)
 
     def get(self, path):
         return self._request("GET", path)[1]
@@ -256,6 +272,7 @@ def _send(path, client, op, prompt, handoff=False):
             return "sent" if isinstance(response, dict) and response.get("ok") is True else "unknown"
         except Exception:
             return "unknown"
+    journal.check_operation_epoch(path, op["operation_id"])
     journal.update_operation(path, op["operation_id"], "delivering")
     try:
         response = client.post(endpoint, {"text": prompt, "localId": op["local_id"]})
@@ -275,25 +292,27 @@ def _send(path, client, op, prompt, handoff=False):
                                  last_error=str(exc))
     return journal.operation(path, op["operation_id"])
 
-# HAPI validates spawn options per agent: dsh takes no permissionMode at all, and an
-# interactive claude backend only accepts bypassPermissions in SDK mode.
-PERMISSION_FALLBACKS = ("permissionMode",)
-
-
-def _refused_option(error, body):
-    """Return the body key a validation 400 blames, or None when it is unreadable."""
-    text = str(error)
-    # Only HAPI's own validation code is journalled; the free-text message may quote
-    # request input, so it is never probed for option names.
-    if "invalid_permission_mode" in text and "permissionMode" in body:
-        return "permissionMode"
-    return None
+def spawn_body(directory, agent, model, permission_mode, effort=None):
+    body = {"directory": directory, "agent": agent, "model": model,
+            "startingMode": "remote"}
+    if agent == "claude":
+        if permission_mode not in ("default", "acceptEdits", "auto", "bypassPermissions", "plan"):
+            raise ValueError("invalid_permission_mode:claude")
+        body.update(permissionMode=permission_mode, effort=effort or "high")
+    elif agent == "codex":
+        if permission_mode not in ("default", "read-only", "autoReview", "yolo"):
+            raise ValueError("invalid_permission_mode:codex")
+        body.update(permissionMode=permission_mode, modelReasoningEffort=effort or "high")
+    elif agent != "dsh":
+        raise ValueError("unsupported HAPI agent")
+    return body
 
 
 def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
              client, parent_operation_id=None, session_name_override=None,
-             allowed=PERMISSION_FALLBACKS):
+             allowed=(), caller=None, effort=None, requested_tier=None,
+             resolver_evidence=None):
     for name, value in (("task", task_ref), ("work-item", work_item_id),
                         ("machine", machine_id), ("agent", agent), ("model", model),
                         ("permissionMode", permission_mode), ("directory", directory),
@@ -302,6 +321,7 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     if not os.path.isabs(directory):
         # The runner resolves relative paths against its own cwd, not the caller's.
         raise ValueError("directory must be an absolute path on the HAPI machine")
+    body = spawn_body(directory, agent, model, permission_mode, effort)
     prompt = Path(prompt_file).read_text(encoding="utf-8")
     required(prompt, "prompt")
     operation_id = str(uuid.uuid4())
@@ -310,7 +330,11 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
               "local_id": "cocodb-" + operation_id,
               "request_fingerprint": fingerprint(contract_revision, role, agent, model,
                                                  permission_mode, directory, prompt)}
-    op, created = journal.start_operation(path, values, parent_operation_id)
+    values.update(resolved_model=model, requested_tier=requested_tier, effort=effort,
+                  resolver_evidence_json=json.dumps(resolver_evidence) if resolver_evidence else None,
+                  permission_mode_effective=permission_mode,
+                  spawn_request_key=values["request_fingerprint"])
+    op, created = journal.start_operation(path, values, parent_operation_id, caller=caller)
     if not created:
         return op
     if getattr(client, "jwt", "") is None:
@@ -329,18 +353,10 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
         raise
     journal.update_operation(path, operation_id, "spawning")
     endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
-    permission_note = None
     try:
-        body = {"directory": directory, "agent": agent, "model": model,
-                "permissionMode": permission_mode}
-        result, raw = client.post_with_raw(endpoint, body, allowed)
-        sent = getattr(client, "last_body", None)
-        if isinstance(sent, dict) and "permissionMode" not in sent:
-            # The agent has no permission modes; whatever it does is its own default.
-            permission_note = (f"permissionMode {permission_mode!r} refused and dropped; "
-                               f"spawned without it")
+        result, raw = client.post_with_raw(endpoint, body)
     except HapiError as exc:
-        state = "spawn_unknown" if exc.unknown else "spawn_failed"
+        state = "spawn_unknown" if exc.unknown else "incompatible" if incompatibility_code(exc) else "spawn_failed"
         journal.update_operation(path, operation_id, state, last_error=str(exc))
         return journal.operation(path, operation_id)
     if not isinstance(result, dict) or result.get("type") != "success" or not result.get("sessionId"):
@@ -352,6 +368,7 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
     # Recheck after spawn using the immutable intent epoch, never a new owner's epoch.
     try:
+        journal.check_operation_epoch(path, operation_id)
         journal.bind(path, session_id, task_ref, work_item_id, "managed", op["owner_epoch"])
     except ValueError as exc:
         journal.update_operation(path, operation_id, "spawn_failed",
@@ -359,8 +376,7 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
         raise
     warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
     _send(path, client, journal.operation(path, operation_id), prompt)
-    notes = "; ".join(item for item in (permission_note, warning) if item) or None
-    return record_warning(path, operation_id, notes)
+    return record_warning(path, operation_id, warning)
 
 def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
           session_name_override=None):
@@ -405,6 +421,7 @@ def machines(client):
 
 # Non-success states that need an explicit operator step; the CLI exits non-zero.
 ALERTS = {
+    "incompatible": "HAPI 能力或模型配置不兼容（终态）：查看 last_error 并修正配置；禁止删除权限字段重试",
     "spawn_failed": "spawn 失败且未记录会话 ID（终态）：查看 last_error，修正连接或 "
                     "machine/agent/model/目录后用 retry 重新派发",
     "spawn_unknown": "spawn 结果未知（HAPI 未返回会话 ID，reconcile 无法推进）：先在 HAPI 中确认是否已出现该会话；"

@@ -1,9 +1,29 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+if [[ -n ${COCODB_OWNER_BROKER_SOCKET:-} && -n ${COCODB_OWNER_CREDENTIAL:-} ]]; then
+    case "${1:-}" in
+        dispatch|retry|inspect|reconcile|redeliver)
+            export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+            exec python3 -m bridge.owner_broker client "$@"
+            ;;
+        owner|adopt|machines|register-session|sync-native|sweep|poll-commands|review)
+            printf '%s\n' '{"status":"failed","error_code":"unknown_action"}'
+            exit 1
+            ;;
+    esac
+fi
 # Gate before loading credentials or touching the journal. History registration
 # and read-only inspection are not dispatch and remain available by default.
 case "${1:-}" in
+    owner)
+        if [[ "${2:-}" == start || "${2:-}" == deliver ]]; then
+            if [[ "${COCODB_HAPI_DISPATCH:-1}" == 0 ]]; then
+                printf '%s\n' '{"status":"failed","error_code":"hapi_dispatch_disabled"}'
+                exit 1
+            fi
+        fi
+        ;;
     dispatch|adopt|retry|redeliver|review)
         # Cross-family review starts a HAPI dsh session too, so it passes the same gate.
         action="$1"; [[ "${1:-}" == review ]] && action="${2:-review}"
@@ -40,32 +60,9 @@ case "${1:-}" in
         printf 'cocodb SA bridge：执行 %s（事件 poll / 每小时 sweep）\n' "$1" >&2
         ;;
 esac
-# Workers must run unattended: force a no-approval permission mode per flavor,
-# whatever the caller passed (codex: yolo, claude: bypassPermissions). Unsupported
-# modes (including dsh review dispatch) use bridge.hapi.PERMISSION_FALLBACKS.
+# Spawn capabilities are validated in bridge.hapi against the selected backend.
+# Never rewrite the caller's permission mode after resolution.
 if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]]; then
-    agent=""; args=("$@"); out=()
-    for ((i = 0; i < ${#args[@]}; i++)); do
-        case "${args[i]}" in
-            --agent) agent="${args[i + 1]:-}" ;;
-            --agent=*) agent="${args[i]#--agent=}" ;;
-        esac
-    done
-    case "${agent,,}" in
-        codex) forced=yolo ;;
-        claude) forced=bypassPermissions ;;
-        *) forced="" ;;
-    esac
-    if [[ -n "$forced" ]]; then
-        for ((i = 0; i < ${#args[@]}; i++)); do
-            case "${args[i]}" in
-                --permission-mode) i=$((i + 1)) ;;
-                --permission-mode=*) ;;
-                *) out+=("${args[i]}") ;;
-            esac
-        done
-        set -- "${out[@]}" --permission-mode "$forced"
-    fi
     # Worker prompt budget: the Owner's remit stays short; the fixed execution
     # environment notice is appended here so it never has to be restated.
     args=("$@")
@@ -78,7 +75,7 @@ if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]];
             printf '执行者指令过长：%s 字，上限 %s 字。请只写目标、范围、验收标准和必要链接，执行环境说明会自动附加。\n' "$size" "$limit" >&2
             exit 2
         fi
-        dir="$ROOT/state/prompts"; install -d -m 700 "$dir"
+        dir="${COCODB_PROMPTS_DIR:-$(dirname "${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}")/prompts}"; install -d -m 700 "$dir"
         find "$dir" -type f -mtime +1 -delete 2>/dev/null || true
         merged=$(mktemp "$dir/remit-XXXXXX.md")
         { cat "$remit"; printf '\n\n%s\n' "$(cat "$ROOT/deploy/worker-notice.md")"; } > "$merged"
@@ -89,6 +86,10 @@ fi
 # Explicit foreground-smoke mode: leave hooks/timer live but suppress all bridge
 # side effects, including sweep's possible Project/comment updates.
 if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
+    if [[ "${1:-}" == owner ]]; then
+        printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
+        exit 1
+    fi
     printf 'SA 只读冒烟：跳过 bridge %s，未调用生产入口或写入 GitHub。\n' "${1:-}" >&2
     exit 2
 fi

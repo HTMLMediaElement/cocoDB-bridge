@@ -15,6 +15,25 @@ def commit(sha, message, login="cocoDB-bot"):
 
 
 class FamilyTests(unittest.TestCase):
+    def test_recorded_author_family_uses_operation_evidence(self):
+        with mock.patch("bridge.review.journal.operation", return_value={
+                "task_ref": "o/r#7", "kind": "worker", "state": "completed",
+                "resolver_evidence_json": '{"family":"openai"}'}) as lookup:
+            self.assertEqual(review.recorded_author_family("journal", "o/r", "op-1"),
+                             ("openai", ["operation:op-1"]))
+            lookup.assert_called_once_with("journal", "op-1")
+
+    def test_legacy_operation_without_resolver_family_requires_manual_reviewer(self):
+        with mock.patch("bridge.review.journal.operation", return_value={
+                "task_ref": "o/r#7", "kind": "worker", "state": "completed",
+                "resolver_evidence_json": None}):
+            family, evidence = review.recorded_author_family("journal", "o/r", "op-legacy")
+        self.assertIsNone(family)
+        self.assertIn("resolver_family:unknown", evidence)
+        with self.assertRaises(review.Blocked):
+            review.select_reviewer(family, None)
+        self.assertEqual(review.select_reviewer(family, None, "deepseek"), "deepseek")
+
     def test_codex_coauthor_is_openai_family(self):
         family, evidence = review.author_family([commit("a", "实现 #1\n\nCo-Authored-By: Codex <noreply@openai.com>")])
         self.assertEqual(family, "openai")
@@ -43,7 +62,7 @@ class FamilyTests(unittest.TestCase):
         family, _ = review.author_family([commit("a", "x\n\nCo-Authored-By: Codex <a@b>"),
                                           commit("b", "y\n\nCo-Authored-By: Claude <a@b>")])
         self.assertIsNone(family)
-        self.assertEqual(review.select_reviewer(family, "claude"), "sol61")
+        self.assertEqual(review.select_reviewer(family, "claude"), "sol")
         self.assertEqual(review.select_reviewer(None, "codex"), "deepseek")
         with self.assertRaises(review.Blocked):
             review.select_reviewer(None, None)
@@ -60,9 +79,9 @@ class FamilyTests(unittest.TestCase):
 
     def test_reviewer_choice(self):
         self.assertEqual(review.select_reviewer("openai", None), "deepseek")
-        self.assertEqual(review.select_reviewer("other", None), "sol61")
-        self.assertEqual(review.REVIEWERS["deepseek"]["agent"], "dsh")
-        self.assertEqual(review.REVIEWERS["sol61"]["agent"], "dsh")
+        self.assertEqual(review.select_reviewer("other", None), "sol")
+        self.assertEqual(review.REVIEWERS["deepseek"]["role"], "crossreview_small")
+        self.assertEqual(review.REVIEWERS["sol"]["role"], "code")
 
     def test_verdict_parsing(self):
         self.assertEqual(review.parse_verdict("- 结论：通过"), "approved")
@@ -99,6 +118,14 @@ class ReviewFlowTests(unittest.TestCase):
             "html_url": "https://example/7", "body": "PR 说明"}
 
     def setUp(self):
+        patcher = mock.patch("bridge.review.owner.resolve", side_effect=lambda role, tier: {
+            "runtime": "codex" if role == "code" else "dsh",
+            "provider": None if role == "code" else "amdai-deepseek-v4.1-flash",
+            "execution_target": "gpt-6.1-sol" if role == "code" else "DeepSeek-V4.1-Flash",
+            "effort": "high", "requested_tier": tier,
+            "schema_version": "model-resolution/v1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -185,20 +212,20 @@ class ReviewFlowTests(unittest.TestCase):
             self.complete_review()
         return review.apply_review(self.path, "o/r", 7, review_file, **kwargs)
 
-    def test_prepare_selects_sol61_for_claude_author_and_exports_snapshots(self):
+    def test_prepare_selects_sol_for_claude_author_and_exports_snapshots(self):
         result = self.prepare()
         self.assertEqual(result["status"], "planned")
-        self.assertEqual(result["reviewer"], "sol61")
+        self.assertEqual(result["reviewer"], "Codex sol")
         self.assertEqual(result["family"], "其他族")
         prompt = (self.work / "prompt.md").read_text(encoding="utf-8")
         self.assertIn("diff -ru", prompt)
-        self.assertIn("sol61", prompt)
+        self.assertIn("Codex sol", prompt)
         self.assertIn("不设行数上限", prompt)   # review is by design, not by line count
         self.assertEqual((self.work / "head/README.md").read_text(), "main\nchange\n")
         self.assertEqual((self.work / "base/README.md").read_text(), "main\n")
         record = review.record(self.path, "o/r", 7)
         self.assertEqual((record["state"], record["reviewer"], record["round"]),
-                         ("planned", "sol61", 1))
+                         ("planned", "sol", 1))
         self.assertEqual(record["reviewed_head"], self.head_sha)
 
     def test_openai_author_is_reviewed_by_deepseek(self):
@@ -223,9 +250,9 @@ class ReviewFlowTests(unittest.TestCase):
             result = review.dispatch_review(self.path, "o/r", 7, client, "rev-1")
         self.assertEqual(result["operation_id"], "op-1")
         args = dispatch.call_args.args
-        self.assertEqual(args[4], "dsh")
-        self.assertEqual(args[5], '["amdai-sol61","gpt-6.1-sol"]')
-        self.assertEqual(args[6], "default")
+        self.assertEqual(args[4], "codex")
+        self.assertEqual(args[5], "gpt-6.1-sol")
+        self.assertEqual(args[6], "yolo")
         self.assertEqual(args[8], str(self.work / "prompt.md"))
         self.assertEqual(review.record(self.path, "o/r", 7)["state"], "dispatched")
         self.assertEqual(review.dispatch_review(self.path, "o/r", 7, client, "rev-1")["status"],
@@ -256,7 +283,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(record["round"], 1)
         self.assertEqual(self.reviews[0]["event"], "APPROVE")
         self.assertEqual(self.reviews[0]["commit_id"], self.head_sha)
-        self.assertIn("sol61", self.reviews[0]["body"])
+        self.assertIn("Codex sol", self.reviews[0]["body"])
         self.assertIn("cocodb-bridge-review:", self.reviews[0]["body"])
         # A second apply is a no-op: one review per round.
         again = self.apply(self.work / "review.md",
@@ -397,14 +424,14 @@ class ReviewFlowTests(unittest.TestCase):
         with self.assertRaises(review.Blocked):
             review.select_reviewer(None, None)
         self.assertEqual(review.select_reviewer(None, "codex"), "deepseek")
-        self.assertEqual(review.select_reviewer(None, "claude"), "sol61")
+        self.assertEqual(review.select_reviewer(None, "claude"), "sol")
 
     def test_a_same_family_reviewer_override_is_refused(self):
         with self.assertRaises(review.Blocked):
-            review.select_reviewer("openai", None, "deepseek")
+            review.select_reviewer("openai", None, "sol")
         with self.assertRaises(review.Blocked):
-            review.select_reviewer("other", None, "sol61")
-        self.assertEqual(review.select_reviewer("openai", None, "sol61"), "sol61")
+            review.select_reviewer("other", None, "deepseek")
+        self.assertEqual(review.select_reviewer("openai", None, "deepseek"), "deepseek")
 
     def test_repeat_apply_publishes_one_review_per_round(self):
         planned = self.prepare()

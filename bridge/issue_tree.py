@@ -73,8 +73,12 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
         raise ValueError("work item requires owner role and safe key")
     if not title.strip():
         raise ValueError("title is required")
+    from bridge import owner
+    actor = owner.require_if_managed(path, task, "work-item create")
     vault_task.root(project) if project else None  # Owner judges the project; exists check
     with journal.transaction(path) as conn:
+        if actor:
+            journal.require_caller(conn, actor, task, "work-item create")
         existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
                                 (task, key)).fetchone()
         fresh = existing is None
@@ -107,6 +111,8 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
             return {"status": "unknown", "task_ref": task, "logical_key": key}
         signed = message.sign(body, "owner", "brief", f"work-item:{key}",
                               row["rowid"], int(row["created_at"]), message.read_key())
+        if actor:
+            owner.require_owner(path, task, "work-item create", expected_epoch=actor["owner_epoch"])
         try:
             issue = api(f"repos/{repo}/issues", "POST",
                         {"title": title, "body": signed, "type": "Task"}, runner=runner)
@@ -115,12 +121,16 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
         attached = False
     try:
         if not attached:
+            if actor:
+                owner.require_owner(path, task, "work-item create", expected_epoch=actor["owner_epoch"])
             api(f"repos/{repo}/issues/{parent}/sub_issues", "POST",
                 {"sub_issue_id": issue["id"]}, runner=runner)
         number, node_id = int(issue["number"]), issue["node_id"]
     except Exception:
         return {"status": "unknown", "task_ref": task, "logical_key": key}
-    with journal.connect(path, write=True) as conn:
+    with journal.transaction(path) as conn:
+        if actor:
+            journal.require_caller(conn, actor, task, "work-item create")
         conn.execute("UPDATE work_items SET work_item_id=?,issue_number=?,issue_node_id=? "
                      "WHERE task_ref=? AND logical_key=?",
                      (f"issue:{number}", number, node_id, task, key))
@@ -284,6 +294,8 @@ def git(directory, *args):
         raise RuntimeError("git command failed")
     return result.stdout.strip()
 def publish_md(path, results_repo, task, work_item, source, commit_message, push=False):
+    from bridge import owner as owner_module
+    actor = owner_module.require_if_managed(path, task, "publish-md")
     configured = os.environ.get("COCODB_RESULTS_REPO")
     root = Path(results_repo or configured or "").resolve()
     if not results_repo and not configured:
@@ -306,6 +318,8 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
     if not target.parent.resolve().is_relative_to(root) or target.is_symlink():
         raise ValueError("result path escapes repository")
     target.write_text(markdown.guarded(source.read_text(encoding="utf-8")), encoding="utf-8")
+    if actor:
+        owner_module.require_owner(path, task, "publish-md", expected_epoch=actor["owner_epoch"])
     git(root, "add", "-f", "--", str(relative))  # mirrored vault .gitignore whitelists /*, which hides results/
     git(root, "-c", "user.name=cocoDB-bot",
         "-c", "user.email=cocoDB-bot@users.noreply.github.com",
@@ -314,6 +328,8 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
     ref = f"git:{sha}:{relative.as_posix()}"
     result = {"commit_sha": sha, "path": relative.as_posix(), "evidence_ref": ref}
     if push:
+        if actor:
+            owner_module.require_owner(path, task, "publish-md", expected_epoch=actor["owner_epoch"])
         try:
             origin = git(root, "remote", "get-url", "origin")
             repo = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", origin)

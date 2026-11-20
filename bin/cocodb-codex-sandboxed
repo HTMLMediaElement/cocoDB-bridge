@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""HAPI Codex app-server executable shim."""
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bridge.sandbox import SandboxError, managed_worker_session, worker_argv, worker_upstream
+
+
+def main():
+    try:
+        config = os.environ.get("COCODB_SESSION_SANDBOX_CONFIG")
+        if managed_worker_session(config, Path.cwd()):
+            args = worker_argv(config, "codex_worker", Path.cwd(), sys.argv[1:])
+            launcher = str(Path(__file__).with_name("cocodb-session-sandbox"))
+            os.execv(launcher, [launcher, *args])
+        upstream = worker_upstream(config, "codex_worker")
+        os.execv(upstream, [upstream, *sys.argv[1:]])
+    except (OSError, SandboxError) as exc:
+        print("Codex sandbox refused: " + str(exc), file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

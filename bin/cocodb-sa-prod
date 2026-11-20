@@ -1,26 +1,16 @@
 #!/usr/bin/env python3
 """Prepare the local SA deployment, then replace this process with foreground DSH."""
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PROD = ROOT / "sa-prod"
-RULES = """# cocoDB 生产 SuperAgent
-
-只接 HTMLMediaElement/cocoDB 中 oodavy41 的需求；身份 cocoDB-bot。规范：https://github.com/HTMLMediaElement/cocoDB/blob/main/projects/agentsdb-refine/tasks/active/task-aofc-goal-orchestration-research-20261024/WORKFLOW.md
-- Router 只接单开工单，不执行、不发言。
-- Owner 按父 Issue 切子 Issue（cocodb-bridge-sa work-item create），用 dispatch 派 HAPI 执行者，简报只写本 Issue。
-- 调度者只调度、集成、验收；调查、重复、开发派给 codex 或 dsh。
-- 读 Jira/Confluence：派 HAPI dsh 执行者（V4.1 Flash）用 $amd-atlassian 只读；在线写入须人逐条确认。
-- GitHub 写入只经 cocodb-bridge-sa（task-message、publish-md）。中文写作，不用内部代号，链接用 [说明](URL)。
-- 已授权的工作直接推进，不重复向人确认；人只用 /agent park、/agent continue 控制。
-- PR 跨族审阅：openai 系作者由 V4.1 Flash 审，其他由 sol61 审；通过且测试通过由 bot 合并，阻断退回，最多两轮。
-- 不读取、不输出凭据。
-"""
+PROD = Path(os.environ.get("COCODB_SA_PROD_DIR", str(ROOT / "sa-prod")))
+RULES = (ROOT / "sa-templates/AGENTS.md").read_text(encoding="utf-8")
 
 # Use the pinned local runtime, not a worker shim inherited from a DSH session.
 NODE = os.environ.get("COCODB_SA_NODE", "/home/cclt/.nvm/versions/node/v22.22.0/bin/node")
@@ -35,35 +25,88 @@ def prepare():
         raise ValueError("此入口不接受位置参数；用 COCODB_SA_* 环境变量配置")
     if "cursor" in PROVIDER.lower():
         raise ValueError("生产 SA 不配置 Cursor provider")
+    task_executor = os.environ.get("COCODB_SA_TASK_EXECUTOR", "")
+    if task_executor not in ("", "bridge_hapi_owner"):
+        raise ValueError("COCODB_SA_TASK_EXECUTOR 值无效")
+    if task_executor == "bridge_hapi_owner" and (PROVIDER != "amdai-deepseek-v4.1-flash" or MODEL != "DeepSeek-V4.1-Flash"):
+        raise ValueError("HAPI Owner 模式的 DSH Router 只能使用 Flash")
     os.umask(0o077)
     home = PROD / "dsh-home"
     state = PROD / "sa-state"
     profile = home / "profiles/superagent"
-    source = ROOT / ".g0/sa/dsh-home"
+    templates = ROOT / "sa-templates"
     for directory in (profile, state):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for target in (PROD / "AGENTS.md", home / "AGENTS.md"):
-        if not target.exists():
-            target.write_text(RULES, encoding="utf-8")
+    for source, target in ((templates / "AGENTS.md", PROD / "AGENTS.md"),
+                           (templates / "dsh-home/AGENTS.md", home / "AGENTS.md")):
+        if not source.is_file():
+            raise ValueError(f"受版本管理的生产规则模板缺失：{source.relative_to(templates)}")
+        rules = source.read_text(encoding="utf-8")
+        if not target.exists() or target.read_text(encoding="utf-8") != rules:
+            target.write_text(rules, encoding="utf-8")
     hold = PROD / "sa-hold.json"
     if not hold.exists():
         hold.write_text('{"held_threads": []}\n', encoding="utf-8")
     provider_file = home / "cordis.patch.yml"
-    if not provider_file.exists():
-        definitions = (source / "cordis.patch.yml").read_text(encoding="utf-8")
-        # Only the reviewed provider block is copied, never credentials/session data.
-        if "cursor" in definitions.lower():
-            raise ValueError("隔离 provider 定义含 Cursor，拒绝复制")
-        provider_file.write_text(definitions, encoding="utf-8")
-    if "cursor" in provider_file.read_text(encoding="utf-8").lower():
+    template = templates / "dsh-home/cordis.patch.yml"
+    if not template.is_file():
+        raise ValueError("受版本管理的生产 provider 模板缺失")
+    provider_text = template.read_text(encoding="utf-8")
+    if "cursor" in provider_text.lower():
         raise ValueError("生产 provider 定义不得包含 Cursor")
+    if task_executor == "bridge_hapi_owner":
+        providers = re.findall(r"^      ([A-Za-z0-9_.-]+):$", provider_text, re.MULTILINE)
+        if providers != [PROVIDER] or f"- id: {MODEL}" not in provider_text:
+            raise ValueError("HAPI Owner 模式的 DSH provider 定义只允许 Flash")
+    if not provider_file.is_file() or provider_file.read_text(encoding="utf-8") != provider_text:
+        provider_file.write_text(provider_text, encoding="utf-8")
+    package = ROOT / "upstream/dsh-superagent-prototype"
+    manifest_file = templates / "build-manifest.json"
+    if not manifest_file.is_file():
+        raise ValueError("SA 构建清单缺失：sa-templates/build-manifest.json")
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    package_file = package / "package.json"
+    if not package_file.is_file() or json.loads(package_file.read_text(encoding="utf-8")).get("version") != manifest["packageVersion"]:
+        raise ValueError("SA package 版本与构建清单不匹配")
+    sources = [package / name for name in ("package.json", "tsdown.config.ts", "cordis.patch.yml")]
+    for folder in ("src", "prompts", "skills", "locale"):
+        sources.extend(path for path in (package / folder).rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for source in sorted(sources):
+        digest.update(str(source.relative_to(package)).encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+    if digest.hexdigest() != manifest["sourceSha256"]:
+        raise ValueError("SA 受版本管理的源码与构建清单不匹配")
+    lib = package / "lib"
+    if not lib.is_dir():
+        raise ValueError("SA tsdown 构建产物缺失：请先构建对应版本")
+    for name, expected in manifest["files"].items():
+        built = lib / name
+        if not built.is_file() or hashlib.sha256(built.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"SA tsdown 构建产物缺失或版本不匹配：{name}")
+    if {p.name for p in lib.glob("*.js")} != set(manifest["files"]):
+        raise ValueError("SA tsdown 构建产物集合与版本清单不匹配")
     for name in ("package.json", "cordis.yml"):
+        source = templates / "dsh-home/profiles/superagent" / name
+        if not source.is_file():
+            raise ValueError(f"受版本管理的生产 profile 模板缺失：{name}")
+        content = source.read_text(encoding="utf-8").replace("__SA_PACKAGE__", str(package))
         target = profile / name
-        if not target.exists():
-            shutil.copyfile(source / "profiles/superagent" / name, target)
+        if not target.is_file() or target.read_text(encoding="utf-8") != content:
+            target.write_text(content, encoding="utf-8")
     modules = profile / "node_modules"
-    if not modules.exists():
-        modules.symlink_to(source / "profiles/superagent/node_modules", target_is_directory=True)
+    if modules.is_symlink():
+        modules.unlink()
+    modules.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if any(entry.name != "dsh-superagent" for entry in modules.iterdir()):
+        raise ValueError("生产 profile 模块目录含未受管理的条目")
+    bundle = modules / "dsh-superagent"
+    if bundle.is_symlink() and bundle.resolve() != package.resolve():
+        bundle.unlink()
+    if not bundle.exists():
+        bundle.symlink_to(package, target_is_directory=True)
+    if not bundle.is_symlink() or bundle.resolve() != package.resolve():
+        raise ValueError("生产 profile 模块必须指向对应 SA 构建产物")
     if (profile / "cordis.patch.yml").exists():
         raise ValueError("生产 profile 不允许隐式 cordis.patch.yml；只使用本入口的无 probe patch")
     port = int(os.environ.get("COCODB_SA_PORT", "33184"))
@@ -102,36 +145,41 @@ import { Store } from './upstream/dsh-superagent-prototype/src/app/store.ts';
 import { SettingsSchema } from './upstream/dsh-superagent-prototype/src/policy.ts';
 import { KV } from './upstream/dsh-superagent-prototype/src/kv.ts';
 let input = ''; for await (const chunk of process.stdin) input += chunk;
-const { state, settings, rules, modelOverride } = JSON.parse(input);
+const { state, settings, rules, modelOverride, hapiOwner } = JSON.parse(input);
+const routerConfig = hapiOwner ? (await import('./upstream/dsh-superagent-prototype/src/app/router-contract.ts')).routerPrompts()
+  : { communication: rules, scope: rules, delivery: rules, skills: {} };
+const activeText = config => JSON.stringify({ communication: config?.communication, scope: config?.scope,
+  delivery: config?.delivery, skills: config?.skills,
+  overrides: Object.fromEntries(Object.entries(config?.overrides ?? {}).map(([name, part]) => [name, part.text])) });
 const store = new Store(state + '/orchestrator.sqlite');
 try {
   if (store.get(KV.settings.revision) === undefined) {
     store.saveSettings(SettingsSchema.parse(settings));
     store.set(KV.prompts.version(1), { revision: 1, previousRevision: null,
-      savedAt: new Date().toISOString(), source: 'internal', config: {
-        communication: rules, scope: rules, delivery: rules, skills: {} } });
+      savedAt: new Date().toISOString(), source: 'internal', config: routerConfig });
     store.set(KV.prompts.revision, 1);
   } else {
     // Fields owned by this launcher are re-applied on every start; panel-owned
     // settings (pause state, cursors, holds) are left untouched.
     const current = store.settings();
     const executor = { ...current.executor, maxWorkers: settings.executor.maxWorkers,
-      ...(modelOverride ? { model: settings.executor.model } : {}) };
+      ...(modelOverride || hapiOwner ? { model: settings.executor.model } : {}) };
     // Admission (all oodavy41 messages are addressed to SA) and eval mode are launcher-owned too.
     store.saveSettings(SettingsSchema.parse({ ...current, executor,
-      eval: { ...current.eval, mode: settings.eval.mode, ...(modelOverride ? { model: settings.eval.model } : {}) },
+      eval: { ...current.eval, mode: settings.eval.mode, ...(modelOverride || hapiOwner ? { model: settings.eval.model } : {}) },
       policy: { ...current.policy, rules: settings.policy.rules, sources: settings.policy.sources } }));
     const revision = store.get(KV.prompts.revision) ?? 0;
     const latest = revision ? store.get(KV.prompts.version(revision)) : undefined;
-    if (!latest || latest.config.communication !== rules) {
+    if (!latest || activeText(latest.config) !== activeText(routerConfig)) {
       store.set(KV.prompts.version(revision + 1), { revision: revision + 1, previousRevision: revision || null,
-        savedAt: new Date().toISOString(), source: 'internal', config: {
-          communication: rules, scope: rules, delivery: rules, skills: {} } });
+        savedAt: new Date().toISOString(), source: 'internal', config: routerConfig });
       store.set(KV.prompts.revision, revision + 1);
     }
   }
+  if (hapiOwner) store.set('router-contract-migration', 1);
 } finally { store.close(); }
 """
+    model_resolver = os.environ.get("COCODB_MODEL_RESOLVER")
     env = dict(os.environ)
     for key in list(env):
         if key.startswith(("DSH_", "COCODB_", "HAPI_")) or key in ("GH_TOKEN", "GITHUB_TOKEN", "CLI_API_TOKEN", "NODE_OPTIONS"):
@@ -140,12 +188,18 @@ try {
                COCODB_SA_HOLD_FILE=str(hold), COCODB_BRIDGE_SA=str(ROOT / "bin/cocodb-bridge-sa"),
                COCODB_HAPI_DISPATCH=os.environ.get("COCODB_HAPI_DISPATCH", "1"),
                COCODB_SA_READONLY=os.environ.get("COCODB_SA_READONLY", "0"),
+               COCODB_SA_TASK_EXECUTOR=os.environ.get("COCODB_SA_TASK_EXECUTOR", ""),
+               COCODB_SA_OWNER_DIRECTORY=os.environ.get("COCODB_SA_OWNER_DIRECTORY", str(Path.home())),
+               COCODB_SA_HAPI_MACHINE_ID=os.environ.get("COCODB_SA_HAPI_MACHINE_ID", ""),
                COCODB_HUMAN="oodavy41", PYTHONDONTWRITEBYTECODE="1",
                PATH=str(ROOT / "bin") + ":" + str(Path(NODE).parent) + ":" + env.get("PATH", ""),
                NO_PROXY="127.0.0.1,localhost,192.168.20.187", no_proxy="127.0.0.1,localhost,192.168.20.187")
+    if model_resolver is not None:
+        env["COCODB_MODEL_RESOLVER"] = model_resolver
     subprocess.run([NODE, "--experimental-transform-types", "--input-type=module", "-e", bootstrap],
                    cwd=ROOT, env=env, input=json.dumps({"state": str(state), "settings": settings,
-                   "rules": RULES, "modelOverride": "COCODB_SA_PROVIDER" in os.environ or "COCODB_SA_MODEL" in os.environ}),
+                   "rules": RULES, "hapiOwner": env["COCODB_SA_TASK_EXECUTOR"] == "bridge_hapi_owner",
+                   "modelOverride": "COCODB_SA_PROVIDER" in os.environ or "COCODB_SA_MODEL" in os.environ}),
                    text=True, check=True)
     print(f"cocodb SA：GitHub=HTMLMediaElement/cocoDB bot=cocoDB-bot human=oodavy41；模型={PROVIDER}/{MODEL}", flush=True)
     print(f"cocodb SA：COCODB_BRIDGE_SA={env['COCODB_BRIDGE_SA']}；GitHub 事件 poll 与每小时 sweep 已启用；HAPI={env['COCODB_HAPI_DISPATCH']}；HAPI Cursor 后端关闭；SA Cursor provider 未配置", flush=True)

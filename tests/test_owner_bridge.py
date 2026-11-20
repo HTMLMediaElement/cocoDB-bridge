@@ -57,6 +57,7 @@ class OwnerBridgeTests(unittest.TestCase):
         (probe / 'backend_choice.py').write_text('def effective(root):\n    return "official"\n')
         (probe / 'runtime.py').write_text('ROOT = "."\n')
         return wrapper, {'PATH': os.environ['PATH'], 'HOME': str(self.root),
+                         'COCODB_JOURNAL': str(self.root / 'journal.sqlite'),
                          'COCODB_CLAUDE_BACKEND_DIR': str(probe)}
 
     def test_sa_wrapper_routes_all_work_to_production(self):
@@ -69,6 +70,17 @@ class OwnerBridgeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)['args'], [command, 'argument'])
                 self.assertNotIn('.g0', result.stdout)
+
+    def test_owner_wrapper_gates_keep_json_v1_exit_contract(self):
+        wrapper, env = self.sa_wrapper()
+        for flag, value, expected in (
+                ("COCODB_HAPI_DISPATCH", "0", "hapi_dispatch_disabled"),
+                ("COCODB_SA_READONLY", "1", "bridge_readonly")):
+            result = subprocess.run([str(wrapper), "owner", "start", "--json-file", "/tmp/request.json"],
+                                    env={**env, flag: value}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            self.assertEqual(json.loads(result.stdout)["error_code"], expected)
 
     def test_sa_hapi_dispatch_on_by_default_and_only_zero_disables(self):
         wrapper, env = self.sa_wrapper()
@@ -88,25 +100,21 @@ class OwnerBridgeTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(result.stdout)['args'], [command])
 
-    def test_sa_dispatch_forces_unattended_permission_mode(self):
+    def test_sa_dispatch_preserves_explicit_permission_mode(self):
         wrapper, env = self.sa_wrapper()
-        cases = ((['--agent', 'codex', '--permission-mode', 'default'], 'yolo'),
-                 (['--agent=codex', '--permission-mode=autoReview'], 'yolo'),
-                 (['--agent', 'codex'], 'yolo'),
-                 (['--agent', 'claude', '--permission-mode', 'default'], 'bypassPermissions'),
-                 (['--agent=dsh', '--permission-mode=autoReview'], None),
-                 (['--agent', 'dsh'], None))
-        for args, expected in cases:
+        cases = (['--agent', 'codex', '--permission-mode', 'yolo'],
+                 ['--agent=codex', '--permission-mode=autoReview'],
+                 ['--agent', 'codex'],
+                 ['--agent', 'claude', '--permission-mode', 'bypassPermissions'],
+                 ['--agent=dsh', '--permission-mode=autoReview'],
+                 ['--agent', 'dsh'])
+        for args in cases:
             with self.subTest(args=args):
                 result = subprocess.run([str(wrapper), 'dispatch', *args], env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 passed = json.loads(result.stdout)['args']
-                if expected is None:   # dsh modes are handled centrally by HAPI fallback
-                    self.assertEqual(passed, ['dispatch', *args])
-                else:
-                    self.assertEqual(passed[-2:], ['--permission-mode', expected])
-                    self.assertEqual(sum(a.startswith('--permission-mode') for a in passed), 1)
+                self.assertEqual(passed, ['dispatch', *args])
 
     def test_review_dispatch_leaves_permission_fallback_to_hapi(self):
         wrapper, env = self.sa_wrapper()
@@ -136,9 +144,8 @@ class OwnerBridgeTests(unittest.TestCase):
         self.assertIn('执行者指令过长', result.stderr)
 
     def test_prompt_text_budgets_do_not_grow(self):
-        import re
         root = Path(__file__).resolve().parents[1]
-        rules = re.search(r'RULES = """(.*?)"""', (root / 'bin/cocodb-sa-prod').read_text(), re.S).group(1)
+        rules = (root / 'sa-templates/AGENTS.md').read_text(encoding='utf-8')
         self.assertLessEqual(len(rules.encode()), 1100)  # standing Router/Owner rules
         self.assertLessEqual(len((root / 'deploy/worker-notice.md').read_text(encoding='utf-8')), 200)
 
