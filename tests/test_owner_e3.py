@@ -56,7 +56,8 @@ class FakeHapi:
         if path.endswith("/messages"):
             return {"messages": self.turn_messages}
         return {"session": {"thinking": False, "metadata": {"hostPid": 123,
-            "hostStartMarker": "1", "startedBy": "runner", "machineId": "machine-1"}}}
+            "hostStartMarker": "1", "startedBy": "runner", "machineId": "machine-1"},
+            "active": getattr(self, "active", True)}}
 
 
 def resolution(role, tier):
@@ -215,6 +216,7 @@ class OwnerContractTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
                                             "HAPI_SESSION_ID": "session-1"}), \
              mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]), \
+             mock.patch("bridge.owner.is_managed_session", return_value=True), \
              mock.patch("bridge.owner.claim", return_value={"status": "claimed",
                  "credential": "test-secret", "task_ref": TASK, "owner_epoch": 1}), \
              mock.patch("os.execv", side_effect=RuntimeError("captured")) as executed:
@@ -250,6 +252,7 @@ class OwnerContractTests(unittest.TestCase):
                                              "COCODB_SESSION_SANDBOX_CONFIG": str(config)}), \
              mock.patch("pathlib.Path.cwd", return_value=worktree), \
              mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]), \
+             mock.patch("bridge.owner.is_managed_session", return_value=True), \
              mock.patch("bridge.owner.claim", return_value=claim), \
              mock.patch("os.execv", side_effect=RuntimeError("captured")) as executed:
             with self.assertRaisesRegex(RuntimeError, "captured"):
@@ -299,6 +302,50 @@ class OwnerContractTests(unittest.TestCase):
         self.assertEqual(row["credential_hash"], hashlib.sha256(claimed["credential"].encode()).hexdigest())
         self.assertNotEqual(row["credential_hash"], claimed["credential"])
         self.assertEqual(row["process_marker"], "123:1")
+
+    def test_wrapper_settings_validation_precedes_one_time_claim(self):
+        started = self.start()
+        session = started["hapi_session_id"]
+        wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "bin/cocodb-claude-wrapper"), run_name="test")
+        settings = Path(self.temp.name) / "settings.json"
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
+                                           "HAPI_SESSION_ID": session}, clear=True), \
+             mock.patch("bridge.owner._runner_marker", return_value="123:1"), \
+             mock.patch("os.execv", side_effect=RuntimeError("captured")):
+            for args in ([], ["--settings", str(settings)]):
+                with self.subTest(args=args), mock.patch("sys.argv", ["wrapper", *args]):
+                    with self.assertRaises(ValueError):
+                        wrapper["main"]()
+                    with journal.connect(self.path) as conn:
+                        self.assertIsNone(conn.execute("SELECT credential_hash FROM owner_instances").fetchone()[0])
+            settings.write_text("not JSON")
+            with mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]):
+                with self.assertRaises(ValueError):
+                    wrapper["main"]()
+            with journal.connect(self.path) as conn:
+                self.assertIsNone(conn.execute("SELECT credential_hash FROM owner_instances").fetchone()[0])
+            settings.write_text("{}")
+            with mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]):
+                with self.assertRaisesRegex(RuntimeError, "captured"):
+                    wrapper["main"]()
+                with journal.connect(self.path) as conn:
+                    self.assertIsNotNone(conn.execute("SELECT credential_hash FROM owner_instances").fetchone()[0])
+                with self.assertRaisesRegex(ValueError, "credential_already_claimed"):
+                    wrapper["main"]()
+
+    def test_wrapper_unmanaged_session_uses_direct_branch(self):
+        self.start()
+        wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "bin/cocodb-claude-wrapper"), run_name="test")
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
+                                           "HAPI_SESSION_ID": "unmanaged"}, clear=True), \
+             mock.patch("sys.argv", ["wrapper", "--model", "sonnet"]), \
+             mock.patch("bridge.owner.claim") as claim, \
+             mock.patch("os.execv", side_effect=RuntimeError("direct")):
+            with self.assertRaisesRegex(RuntimeError, "direct"):
+                wrapper["main"]()
+            claim.assert_not_called()
 
     def test_missing_runner_marker_blocks_first_query(self):
         with mock.patch.object(self.client, "get", return_value={"session": {"metadata": {}}}):
@@ -426,6 +473,61 @@ class OwnerContractTests(unittest.TestCase):
         self.assertEqual(owner.inspect(self.path, request, self.client)["status"], "current")
         self.assertEqual(owner.inspect(self.path, request)["status"], "unknown")
         self.assertTrue(claimed["credential"])
+
+    def test_inspect_terminal_launch_exit_marks_spawn_failed_once(self):
+        started = self.start()
+        self.client.turn_messages = [{"seq": seq, "role": "agent", "content": {"type": "event",
+            "data": {"type": "message", "message": "Process exited unexpectedly: code 1"}}}
+            for seq in (2, 3)] + [{"seq": 4, "role": "agent", "content": {"type": "event",
+            "data": {"type": "message", "message": "Process exited unexpectedly 3 times in a row: "
+                     "Claude Code process exited with code 1. Dropping the queued message"}}}]
+        result = owner.inspect(self.path, {"task_ref": TASK}, client=self.client)
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["owner"]["status"], "unknown")
+        with journal.connect(self.path) as conn:
+            op = conn.execute("SELECT state,last_error FROM operations WHERE operation_id=?",
+                              (started["operation_id"],)).fetchone()
+        self.assertEqual((op["state"], op["last_error"]), ("spawn_failed", "owner_process_exited"))
+        failed = [event for event in result["events"] if event["kind"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["payload"]["error_code"], "owner_process_exited")
+        self.assertIn("Process exited unexpectedly", failed[0]["payload"]["detail"])
+        again = owner.inspect(self.path, {"task_ref": TASK}, client=self.client)
+        self.assertEqual(len([event for event in again["events"] if event["kind"] == "failed"]), 1)
+
+    def test_inspect_single_launch_exit_retries_until_inactive(self):
+        started = self.start()
+        self.client.turn_messages = [{"role": "agent", "content": {"type": "event",
+            "data": {"type": "message", "message": "Process exited unexpectedly: code 1"}}}]
+        self.assertEqual(owner.inspect(self.path, {"task_ref": TASK}, self.client)["status"], "provisioning")
+        self.client.active = False
+        self.assertEqual(owner.inspect(self.path, {"task_ref": TASK}, self.client)["status"], "unknown")
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT state FROM operations WHERE operation_id=?",
+                                          (started["operation_id"],)).fetchone()[0], "spawn_failed")
+
+    def test_inspect_ready_slot_ignores_launch_exit(self):
+        started = self.start()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET status='ready',current_native_session_id='native-1'")
+        self.client.turn_messages = [{"role": "agent", "content": {"type": "event",
+            "data": {"type": "message", "message": "Process exited unexpectedly 3 times in a row"}}}]
+        owner.inspect(self.path, {"task_ref": TASK}, self.client)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM owner_slots").fetchone()[0], "ready")
+            self.assertNotEqual(conn.execute("SELECT state FROM operations WHERE operation_id=?",
+                                             (started["operation_id"],)).fetchone()[0], "spawn_failed")
+
+    def test_inspect_launch_exit_lookup_failure_keeps_provisioning(self):
+        self.start()
+        original_get = self.client.get
+        def failed_messages(path):
+            if path.endswith("/messages"):
+                raise hapi.HapiError("temporary disconnect", unknown=True)
+            return original_get(path)
+        with mock.patch.object(self.client, "get", side_effect=failed_messages):
+            self.assertEqual(owner.inspect(self.path, {"task_ref": TASK}, self.client)["status"],
+                             "provisioning")
 
     def test_cli_inspect_without_hapi_and_stale_claim_have_nonzero_receipts(self):
         started = self.start()

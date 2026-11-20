@@ -45,13 +45,21 @@ def main():
     direct_settings = str(Path(__file__).resolve().parents[1] / "bridge/settings/hold-hooks.json")
     if not session or not os.environ.get("COCODB_JOURNAL"):
         _exec_claude(upstream, [*argv, "--settings", direct_settings])
-    claimed = owner.claim(journal.journal_path(), {"hapi_session_id": session})
-    if claimed["status"] == "direct":
+        return
+    path = journal.journal_path()
+    if not owner.is_managed_session(path, session):
         _exec_claude(upstream, [*argv, "--settings", direct_settings])
+        return
     settings_index = next((i for i, value in enumerate(argv) if value == "--settings"), None)
     if settings_index is None or settings_index + 1 >= len(argv):
         raise ValueError("HAPI --settings not present; Owner hook unavailable")
-    settings = json.loads(Path(argv[settings_index + 1]).read_text(encoding="utf-8"))
+    try:
+        settings = json.loads(Path(argv[settings_index + 1]).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("HAPI --settings unavailable or invalid") from exc
+    if not isinstance(settings, dict):
+        raise ValueError("HAPI --settings must contain an object")
+    claimed = owner.claim(path, {"hapi_session_id": session})
     hooks = settings.setdefault("hooks", {})
     command = shlex.quote(str(Path(__file__).with_name("cocodb-owner-hook")))
     for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):

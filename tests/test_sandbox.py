@@ -150,6 +150,17 @@ class SandboxTests(unittest.TestCase):
                 self.assertNotIn("CLAUDE_HOST_RUN", argv)
                 self.assertEqual(argv[-3:], ["/bin/sh", "-c", "true"])
 
+    def test_owner_only_passes_journal_registry_and_probe_command(self):
+        env = {"COCODB_JOURNAL_REGISTRY": "/tmp/registry.json",
+               "COCODB_OWNER_PROBE_COMMAND": "/bin/probe"}
+        owner_argv = self.build(role="owner", environ=env)
+        for key, value in env.items():
+            with self.subTest(key=key):
+                self.assertIn(("--setenv", key, value),
+                              list(zip(owner_argv, owner_argv[1:], owner_argv[2:])))
+                for role in ("codex_worker", "dsh_worker"):
+                    self.assertNotIn(key, self.build(role=role, environ=env))
+
     def test_rejects_protected_or_broad_worktree(self):
         inside = self.prod / "inside"
         inside.mkdir()

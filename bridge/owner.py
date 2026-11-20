@@ -104,6 +104,18 @@ def _slot(conn, task_ref):
     return conn.execute("SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,)).fetchone()
 
 
+def is_managed_session(path, session):
+    """Check whether a HAPI session belongs to an Owner without claiming it."""
+    with journal.connect(path) as conn:
+        try:
+            return conn.execute("SELECT 1 FROM owner_instances WHERE hapi_session_id=?",
+                                (session,)).fetchone() is not None
+        except journal.sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return False
+            raise
+
+
 def _assign(conn, data, epoch, state="authorized"):
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
     old = conn.execute("SELECT * FROM owner_assignments WHERE assignment_id=?", (assignment_id,)).fetchone()
@@ -454,6 +466,76 @@ def stop(path, data, runner=subprocess.run):
     return receipt
 
 
+def _launch_exit_detail(client, session_id):
+    """Return a short terminal launch error, or None while HAPI may still retry."""
+    endpoint = hapi.session_path(session_id)
+    try:
+        response = client.get(endpoint + "/messages")
+        messages = response["messages"]
+        if not isinstance(messages, list):
+            return None
+        single_exit = None
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content", {})
+            if isinstance(content, str):
+                try:
+                    content = json.loads(content)
+                except ValueError:
+                    continue
+            if not isinstance(content, dict):
+                continue
+            role = item.get("role") or content.get("role")
+            if role != "agent":
+                continue
+            event = content.get("content", content) if isinstance(content, dict) else None
+            if not isinstance(event, dict) or event.get("type") != "event":
+                continue
+            data = event.get("data")
+            if not isinstance(data, dict) or data.get("type") != "message":
+                continue
+            message = data.get("message")
+            if not isinstance(message, str) or "Process exited unexpectedly" not in message:
+                continue
+            if "3 times in a row" in message or "Dropping the queued message" in message:
+                return message.replace("\n", " ")[:160]
+            single_exit = message.replace("\n", " ")[:160]
+        if single_exit is not None:
+            info = client.get(endpoint)
+            session = info.get("session", info)
+            if isinstance(session, dict) and session.get("active") is False:
+                return single_exit
+    except (hapi.HapiError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    return None
+
+
+def _reconcile_launch_exit(path, task_ref, client):
+    with journal.connect(path) as conn:
+        slot = _slot(conn, task_ref)
+        if not slot or slot["status"] != "provisioning" or slot["current_native_session_id"] is not None or \
+                not slot["current_hapi_session_id"] or not slot["current_operation_id"]:
+            return
+        epoch, session, operation_id = (slot["owner_epoch"], slot["current_hapi_session_id"],
+                                        slot["current_operation_id"])
+    detail = _launch_exit_detail(client, session)
+    if detail is None:
+        return
+    with journal.transaction(path) as conn:
+        slot = _slot(conn, task_ref)
+        if not slot or slot["owner_epoch"] != epoch or slot["status"] != "provisioning" or \
+                slot["current_native_session_id"] is not None or \
+                slot["current_hapi_session_id"] != session or slot["current_operation_id"] != operation_id:
+            return
+        now = time.time()
+        conn.execute("UPDATE owner_slots SET status='unknown',updated_at=? WHERE task_ref=?", (now, task_ref))
+        conn.execute("""UPDATE operations SET state='spawn_failed',last_error='owner_process_exited',
+            updated_at=? WHERE operation_id=?""", (now, operation_id))
+        _event(conn, task_ref, epoch, "failed", payload={"error_code": "owner_process_exited",
+                                                    "detail": detail})
+
+
 def inspect(path, data, client=None):
     task_ref = task(data)
     ticket_id = data.get("ticket_id")
@@ -467,6 +549,7 @@ def inspect(path, data, client=None):
                 raise ValueError("schema_incompatible") from exc
             raise
     if client is not None:
+        _reconcile_launch_exit(path, task_ref, client)
         reconcile_inputs(path, task_ref, client)
         with journal.connect(path) as pending_conn:
             pending_worker = [row[0] for row in pending_conn.execute(
