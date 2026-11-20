@@ -214,7 +214,9 @@ class OwnerContractTests(unittest.TestCase):
         wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                      "bin/cocodb-claude-wrapper"), run_name="test")
         with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
-                                            "HAPI_SESSION_ID": "session-1"}), \
+                                            "HAPI_SESSION_ID": "session-1",
+                                            "CLAUDE_GUARD_RUNTIME": "direct-guard-runtime.json"},
+                             clear=True), \
              mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]), \
              mock.patch("bridge.owner.is_managed_session", return_value=True), \
              mock.patch("bridge.owner.claim", return_value={"status": "claimed",
@@ -226,6 +228,7 @@ class OwnerContractTests(unittest.TestCase):
             self.assertEqual(merged["hooks"]["SessionStart"][0]["hooks"][0]["command"],
                              "hapi hook-forwarder")
             self.assertEqual(set(merged["hooks"]), {"SessionStart", "UserPromptSubmit", "PreToolUse"})
+            self.assertEqual(os.environ["CLAUDE_GUARD_RUNTIME"], "direct-guard-runtime.json")
         with mock.patch.dict("os.environ", {"HAPI_SESSION_ID": ""}), \
              mock.patch("sys.argv", ["wrapper", "--model", "sonnet"]), \
              mock.patch("os.execv", side_effect=RuntimeError("direct")) as direct:
@@ -249,7 +252,9 @@ class OwnerContractTests(unittest.TestCase):
                  "owner_epoch": 1, "worktree": str(worktree)}
         with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
                                              "HAPI_SESSION_ID": "session-1",
-                                             "COCODB_SESSION_SANDBOX_CONFIG": str(config)}), \
+                                             "COCODB_SESSION_SANDBOX_CONFIG": str(config),
+                                             "COCODB_OWNER_GUARD_RUNTIME": "owner-guard-runtime.json",
+                                             "CLAUDE_GUARD_RUNTIME": "direct-guard-runtime.json"}), \
              mock.patch("pathlib.Path.cwd", return_value=worktree), \
              mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]), \
              mock.patch("bridge.owner.is_managed_session", return_value=True), \
@@ -257,6 +262,7 @@ class OwnerContractTests(unittest.TestCase):
              mock.patch("os.execv", side_effect=RuntimeError("captured")) as executed:
             with self.assertRaisesRegex(RuntimeError, "captured"):
                 wrapper["main"]()
+            self.assertEqual(os.environ["CLAUDE_GUARD_RUNTIME"], "owner-guard-runtime.json")
             args = executed.call_args.args[1]
             self.assertEqual(args[args.index("--role") + 1], "owner")
             self.assertEqual(args[args.index("--worktree") + 1], str(worktree))
@@ -346,6 +352,59 @@ class OwnerContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "direct"):
                 wrapper["main"]()
             claim.assert_not_called()
+
+    def test_wrapper_direct_sessions_bypass_owner_sandbox_and_guard_override(self):
+        wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "bin/cocodb-claude-wrapper"), run_name="test")
+        upstream = "/fake/claude"
+        direct_settings = str(Path(__file__).resolve().parents[1] /
+                              "bridge/settings/hold-hooks.json")
+        for name, session, journal_path, guard_runtime in (
+                ("no session", None, str(self.path), "direct-guard-runtime.json"),
+                ("no journal", "session-1", None, None),
+                ("unmanaged", "unmanaged", str(self.path), "direct-guard-runtime.json")):
+            with self.subTest(name=name):
+                env = {"COCODB_UPSTREAM_CLAUDE": upstream,
+                       "COCODB_SESSION_SANDBOX_CONFIG": "/fake/sandbox.json",
+                       "COCODB_OWNER_GUARD_RUNTIME": "owner-guard-runtime.json"}
+                if session is not None:
+                    env["HAPI_SESSION_ID"] = session
+                if journal_path is not None:
+                    env["COCODB_JOURNAL"] = journal_path
+                if guard_runtime is not None:
+                    env["CLAUDE_GUARD_RUNTIME"] = guard_runtime
+                with mock.patch.dict("os.environ", env, clear=True), \
+                     mock.patch("sys.argv", ["wrapper", "--model", "sonnet"]), \
+                     mock.patch("bridge.owner.is_managed_session", return_value=False), \
+                     mock.patch("bridge.owner.claim") as claim, \
+                     mock.patch("os.execv", side_effect=RuntimeError("direct")) as executed:
+                    with self.assertRaisesRegex(RuntimeError, "direct"):
+                        wrapper["main"]()
+                    executed.assert_called_once_with(upstream, [upstream, "--model", "sonnet",
+                                                                "--settings", direct_settings])
+                    claim.assert_not_called()
+                    self.assertEqual(os.environ.get("CLAUDE_GUARD_RUNTIME"), guard_runtime)
+
+    def test_wrapper_sandbox_rejects_missing_or_unclaimed_owner_slot(self):
+        wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "bin/cocodb-claude-wrapper"), run_name="test")
+        settings = Path(self.temp.name) / "settings.json"
+        settings.write_text("{}")
+        with mock.patch.dict("os.environ", {"COCODB_SESSION_SANDBOX_CONFIG": "/fake/sandbox.json",
+                                            "COCODB_JOURNAL": str(self.path),
+                                            "HAPI_SESSION_ID": "session-1"},
+                             clear=True), mock.patch("os.execv") as executed:
+            for claimed in (None, {}, {"status": "pending"}):
+                with self.subTest(claimed=claimed):
+                    with self.assertRaisesRegex(ValueError, "managed Owner slot required for sandbox"):
+                        wrapper["_exec_claude"]("/fake/claude", [], claimed)
+                    with mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]), \
+                         mock.patch("bridge.owner.is_managed_session", return_value=True), \
+                         mock.patch("bridge.owner.claim", return_value=claimed) as claim:
+                        with self.assertRaisesRegex(ValueError, "managed Owner slot required for sandbox"):
+                            wrapper["main"]()
+                        claim.assert_called_once_with(self.path, {"hapi_session_id": "session-1"})
+            executed.assert_not_called()
 
     def test_missing_runner_marker_blocks_first_query(self):
         with mock.patch.object(self.client, "get", return_value={"session": {"metadata": {}}}):

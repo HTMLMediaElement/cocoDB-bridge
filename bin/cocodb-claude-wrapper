@@ -44,11 +44,11 @@ def main():
     session = os.environ.get("HAPI_SESSION_ID")
     direct_settings = str(Path(__file__).resolve().parents[1] / "bridge/settings/hold-hooks.json")
     if not session or not os.environ.get("COCODB_JOURNAL"):
-        _exec_claude(upstream, [*argv, "--settings", direct_settings])
+        os.execv(upstream, [upstream, *argv, "--settings", direct_settings])
         return
     path = journal.journal_path()
     if not owner.is_managed_session(path, session):
-        _exec_claude(upstream, [*argv, "--settings", direct_settings])
+        os.execv(upstream, [upstream, *argv, "--settings", direct_settings])
         return
     settings_index = next((i for i, value in enumerate(argv) if value == "--settings"), None)
     if settings_index is None or settings_index + 1 >= len(argv):
@@ -60,6 +60,9 @@ def main():
     if not isinstance(settings, dict):
         raise ValueError("HAPI --settings must contain an object")
     claimed = owner.claim(path, {"hapi_session_id": session})
+    if os.environ.get("COCODB_SESSION_SANDBOX_CONFIG") is not None and \
+            (not claimed or claimed.get("status") != "claimed"):
+        raise ValueError("managed Owner slot required for sandbox")
     hooks = settings.setdefault("hooks", {})
     command = shlex.quote(str(Path(__file__).with_name("cocodb-owner-hook")))
     for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
@@ -76,6 +79,9 @@ def main():
     os.environ["COCODB_OWNER_CREDENTIAL"] = claimed["credential"]
     os.environ["COCODB_OWNER_TASK_REF"] = claimed["task_ref"]
     os.environ["COCODB_OWNER_EPOCH"] = str(claimed["owner_epoch"])
+    owner_guard_runtime = os.environ.get("COCODB_OWNER_GUARD_RUNTIME")
+    if owner_guard_runtime:
+        os.environ["CLAUDE_GUARD_RUNTIME"] = owner_guard_runtime
     _exec_claude(upstream, argv, claimed)
 
 
