@@ -13,6 +13,16 @@
   "host_tools": [
     "/opt/host-tools/claude-host-run"
   ],
+  "writable_exceptions": {
+    "owner": ["/srv/cocodb/journal"]
+  },
+  "allowed_worktree_roots": [
+    "/srv/cocodb/worktrees"
+  ],
+  "worker_commands": {
+    "codex_worker": "/usr/local/bin/codex",
+    "dsh_worker": "/usr/local/bin/dsh"
+  },
   "pass_env": [
     "LANG",
     "TERM"

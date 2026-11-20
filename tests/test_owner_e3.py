@@ -231,6 +231,36 @@ class OwnerContractTests(unittest.TestCase):
             self.assertEqual(direct.call_args.args[1][1:3], ["--model", "sonnet"])
             self.assertEqual(direct.call_args.args[1][-2], "--settings")
 
+    def test_wrapper_sandbox_claimed_owner_uses_recorded_worktree(self):
+        self.path.touch()
+        worktree = Path(self.temp.name) / "worktree"
+        worktree.mkdir()
+        settings = Path(self.temp.name) / "settings.json"
+        settings.write_text("{}")
+        config = Path(self.temp.name) / "sandbox.json"
+        config.write_text(json.dumps({"writable_exceptions": {
+            "owner": [str(self.path.parent)]}}))
+        wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "bin/cocodb-claude-wrapper"), run_name="test")
+        claim = {"status": "claimed", "credential": "secret", "task_ref": TASK,
+                 "owner_epoch": 1, "worktree": str(worktree)}
+        with mock.patch.dict("os.environ", {"COCODB_JOURNAL": str(self.path),
+                                             "HAPI_SESSION_ID": "session-1",
+                                             "COCODB_SESSION_SANDBOX_CONFIG": str(config)}), \
+             mock.patch("pathlib.Path.cwd", return_value=worktree), \
+             mock.patch("sys.argv", ["wrapper", "--settings", str(settings)]), \
+             mock.patch("bridge.owner.claim", return_value=claim), \
+             mock.patch("os.execv", side_effect=RuntimeError("captured")) as executed:
+            with self.assertRaisesRegex(RuntimeError, "captured"):
+                wrapper["main"]()
+            args = executed.call_args.args[1]
+            self.assertEqual(args[args.index("--role") + 1], "owner")
+            self.assertEqual(args[args.index("--worktree") + 1], str(worktree))
+            self.assertTrue(args[args.index("--home") + 1].startswith(str(worktree / ".cocodb-session")))
+            claim["worktree"] = None
+            with self.assertRaisesRegex(ValueError, "Owner slot"):
+                wrapper["main"]()
+
     def test_resolver_schema_and_target_are_checked(self):
         seen = []
         def fake_resolver(command, **kwargs):

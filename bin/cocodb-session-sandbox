@@ -23,9 +23,12 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     try:
         argv = build_argv(args.config, args.role, args.worktree, args.home, args.tmp, command)
-    except SandboxError as exc:
-        parser.error(str(exc))
-    os.execv(argv[0], argv)
+        os.execv(argv[0], argv)
+    except (SandboxError, OSError) as exc:
+        print("usage: cocodb-session-sandbox --config CONFIG --role ROLE --worktree WORKTREE --home HOME --tmp TMP -- COMMAND",
+              file=sys.stderr)
+        print(f"cocodb-session-sandbox: error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

@@ -217,8 +217,8 @@ def start(path, data, client=None, resolver=resolve):
                 (task_ref, epoch, None, None, operation_id, "held" if held else "provisioning", time.time(),
                  old["current_hapi_session_id"] if old else None))
             conn.execute("""INSERT INTO owner_instances
-                (task_ref,owner_epoch,operation_id,started_at,migration_id) VALUES (?,?,?,?,?)""",
-                (task_ref, epoch, operation_id, time.time(), migration_id))
+                (task_ref,owner_epoch,operation_id,started_at,migration_id,worktree) VALUES (?,?,?,?,?,?)""",
+                (task_ref, epoch, operation_id, time.time(), migration_id, directory))
             attempt = conn.execute("SELECT COALESCE(MAX(attempt_no),0)+1 FROM operations WHERE slot_id=?",
                                    ("owner:" + task_ref,)).fetchone()[0]
             conn.execute("""INSERT INTO operations
@@ -614,7 +614,8 @@ def claim(path, data):
             (hashlib.sha256(secret.encode()).hexdigest(), time.time(),
              row["task_ref"], row["owner_epoch"]))
         return {"status": "claimed", "task_ref": row["task_ref"],
-                "owner_epoch": row["owner_epoch"], "credential": secret}
+                "owner_epoch": row["owner_epoch"], "credential": secret,
+                "worktree": row["worktree"]}
 
 
 def require_owner(path, task_ref, action, credential=None, session=None, native=None,

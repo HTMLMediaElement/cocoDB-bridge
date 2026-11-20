@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS owner_instances (
     superseded_by_epoch INTEGER, role TEXT NOT NULL DEFAULT 'owner',
     credential_hash TEXT, credential_issued_at REAL, process_marker TEXT,
     migration_id TEXT, environment_probe_passed INTEGER NOT NULL DEFAULT 0,
+    worktree TEXT,
     PRIMARY KEY(task_ref,owner_epoch)
 );
 CREATE TABLE IF NOT EXISTS owner_assignments (
@@ -173,7 +174,8 @@ def connect(path, write=False, writable=False):
                            "resolver_evidence_json": "TEXT", "permission_mode_effective": "TEXT",
                            "spawn_request_key": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
-            "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0"},
+            "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0",
+                                "worktree": "TEXT"},
             "owner_events": {"seq": "INTEGER"},
             "worker_outbox": {"payload_json": "TEXT"},
             "work_items": {"project": "TEXT", "task_directory": "TEXT"},
