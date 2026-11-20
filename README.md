@@ -20,8 +20,13 @@ SA 任务执行器通过 `COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner` 选择这�
 - `bin/cocodb-bridge-sa operations --task <父 Issue>`：查看 Worker 与 Owner operation；`owner inspect` 查看当前槽位、输入回执和事件。
 - `bin/cocodb-bridge-sa review prepare|dispatch|await|apply|finish`：跨族 PR 审阅、确认合并后回收工作树。仍需审阅或修复的工作树保留。
 - `bin/cocodb-deploy plan|apply|status|rollback`：受控发布的单一入口。发布、备份、兼容检查、切换与恢复由该工具编排。
+- `bin/cocodb-drift-check`：对当前 release 的文件清单与 SA 构建清单做周期核对；发现差异后写入 SA 全局 hold，并向配置的 Issue 报警。返回码 0 表示一致、2 表示发现漂移、1 表示检查或报警失败。
 - `python3 -m unittest discover -s tests -v`：bridge 本地测试。
 
 隔离调用 `bin/cocodb-bridge-sa` 时，可显式设置 `HAPI_PUBLIC_URL`、`COCODB_JOURNAL`、`COCODB_JOURNAL_REGISTRY`、`COCODB_HMAC_KEY_FILE`、`COCODB_GH`、`COCODB_RESULTS_REPO`、`COCODB_PROJECT_ORG`、`COCODB_PROJECT_NUMBER`、`COCODB_CONTRACT_REF` 和 `COCODB_PROJECT_PAUSED_OPTION`；`COCODB_HAPI_TOKEN_FILE` 指向含 `cliApiToken` 的 HAPI 设置 JSON。覆盖 `COCODB_JOURNAL` 为隔离路径时，必须同时将 `COCODB_JOURNAL_REGISTRY` 设为独立的绝对路径；未设置登记变量时，生产默认路径保持不变。令牌从文件读取，不在命令行传值。
 
 会话的只读挂载旨在防误操作，不能作为同宿主 UID 的强安全边界。用量状态只监控和报告，不对任务限流。发布到远端的 Markdown 成果还须确认本地 AGENTSDB/qmd 可读取，远端推送成功本身不能证明本地检索已同步。
+
+部署准入读取 bridge 仓库的 `sa-pin.json`（`repo`、`commit`、`tree`），要求 manifest 的 SA commit/tree 与 pin 一致。bridge commit 必须位于本地 `origin/main` 历史中，并通过 `$COCODB_GH` 查到关联的已合并 PR 和至少一名非作者的 APPROVED 审阅。`--bridge-remote`、`--bridge-branch`、`--min-approvals` 可覆盖默认值，也可设置 `COCODB_BRIDGE_REMOTE`、`COCODB_BRIDGE_BRANCH`、`COCODB_MIN_APPROVALS`。测试夹具可设置 `COCODB_TEST_FIXTURE=1` 后显式传 `--allow-unmerged-for-test`；receipt 会记录旁路标记。
+
+周期调用 drift checker 时配置 `COCODB_CURRENT`、`COCODB_SA_HOLD_FILE`、`COCODB_DRIFT_ALERT_REPO`、`COCODB_DRIFT_ALERT_ISSUE` 与 `COCODB_GH`。当前 SA hold 消费点在 `src/executor/dsh.ts:282`；全局漂移 hold 使用其 fail-closed 格式中的 `held_threads: ["*"]`，并保留原有 hold 条目。

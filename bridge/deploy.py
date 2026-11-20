@@ -32,6 +32,98 @@ def _git(source: Path, *args: str) -> str:
     return _run("git", "-C", str(source), *args)
 
 
+def _gh_json(endpoint: str, runner=None) -> list[dict]:
+    command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), "api", endpoint,
+               "--paginate", "--slurp"]
+    result = (runner or subprocess.run)(command, capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise DeployError(f"GitHub query failed: {endpoint}")
+    try:
+        pages = json.loads(result.stdout)
+        if not isinstance(pages, list):
+            raise ValueError()
+        rows = [row for page in pages for row in (page if isinstance(page, list) else [page])]
+        if not all(isinstance(row, dict) for row in rows):
+            raise ValueError()
+        return rows
+    except ValueError as exc:
+        raise DeployError(f"invalid GitHub response: {endpoint}") from exc
+
+
+def _remote_repo(source: Path, remote: str) -> str:
+    url = _git(source, "remote", "get-url", remote)
+    match = re.search(r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", url)
+    if not match:
+        raise DeployError(f"bridge remote is not a GitHub repository: {remote}")
+    return match.group(1)
+
+
+def _reviewed_bridge(source: Path, commit: str, *, remote: str, branch: str,
+                     min_approvals: int, runner=None, allow_unmerged: bool = False) -> dict:
+    if min_approvals < 1:
+        raise DeployError("minimum approvals must be at least 1")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote) or not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
+        raise DeployError("invalid bridge remote or branch")
+    ref = f"refs/remotes/{remote}/{branch}"
+    try:
+        head = _git(source, "rev-parse", "--verify", ref)
+    except subprocess.CalledProcessError as exc:
+        raise DeployError(f"bridge default branch ref missing: {ref}") from exc
+    ancestor = subprocess.run(["git", "-C", str(source), "merge-base", "--is-ancestor", commit, head],
+                              capture_output=True, check=False)
+    if ancestor.returncode not in (0, 1):
+        raise DeployError("bridge ancestry check failed")
+    if ancestor.returncode and not allow_unmerged:
+        raise DeployError(f"bridge commit is not an ancestor of {remote}/{branch}")
+    repo = _remote_repo(source, remote)
+    if allow_unmerged:
+        return {"repo": repo, "pr": None, "approvals": 0,
+                "default_head": head, "allow_unmerged_for_test": True}
+    pulls = _gh_json(f"repos/{repo}/commits/{commit}/pulls", runner)
+    if not pulls:
+        raise DeployError("bridge commit has no associated PR")
+    merged = [pr for pr in pulls if pr.get("merged_at") and type(pr.get("number")) is int and pr["number"] > 0]
+    if not merged:
+        raise DeployError("bridge commit has no merged PR")
+    for pr in merged:
+        reviews = _gh_json(f"repos/{repo}/pulls/{pr['number']}/reviews", runner)
+        user = pr.get("user")
+        author = user.get("login") if isinstance(user, dict) else None
+        author = author.lower() if isinstance(author, str) else ""
+        if not author:
+            continue
+        reviewers = set()
+        for review in reviews:
+            user = review.get("user")
+            login = user.get("login") if isinstance(user, dict) else None
+            if review.get("state") == "APPROVED" and isinstance(login, str):
+                reviewers.add(login.lower())
+        reviewers.discard("")
+        reviewers.discard(author)
+        if len(reviewers) >= min_approvals:
+            return {"repo": repo, "pr": pr["number"], "approvals": len(reviewers),
+                    "default_head": head, "allow_unmerged_for_test": allow_unmerged}
+    raise DeployError(f"bridge merged PR has fewer than {min_approvals} non-author APPROVED reviews")
+
+
+def _validate_sa_pin(bridge: Path, sa: Path, manifest_sa: dict) -> dict:
+    pin_path = bridge / "sa-pin.json"
+    if not pin_path.is_file() or subprocess.run(["git", "-C", str(bridge), "ls-files", "--error-unmatch", "sa-pin.json"],
+                                                capture_output=True, check=False).returncode:
+        raise DeployError("tracked bridge sa-pin.json is required")
+    try:
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+        if set(pin) != {"repo", "commit", "tree"} or not all(isinstance(value, str) for value in pin.values()):
+            raise ValueError()
+    except (ValueError, TypeError) as exc:
+        raise DeployError("invalid bridge sa-pin.json") from exc
+    if manifest_sa["commit"] != pin["commit"] or manifest_sa["tree"] != pin["tree"]:
+        raise DeployError("SA manifest commit/tree differs from bridge sa-pin.json")
+    if _remote_repo(sa, "origin") != pin["repo"]:
+        raise DeployError("SA source repository differs from bridge sa-pin.json")
+    return pin
+
+
 def _sha(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -62,6 +154,34 @@ def tree_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
+def release_inventory(root: Path, *, frozen: bool = False) -> dict[str, str]:
+    """Stable per-path evidence; release.json is excluded to avoid self-reference."""
+    mode = stat.S_IMODE(root.stat().st_mode)
+    entries = {".": f"D:{(mode & ~0o222) if frozen else mode:o}"}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if name == "release.json":
+            continue
+        if path.is_symlink():
+            target = os.readlink(path)
+            if ".g0" in Path(target).parts or not path.exists() or not path.resolve().is_relative_to(root.resolve()):
+                raise DeployError(f"unsafe release link: {name}")
+            entries[name] = "L:" + target
+        elif path.is_file():
+            mode = stat.S_IMODE(path.stat().st_mode)
+            entries[name] = f"F:{_sha(path)}:{(mode & ~0o222) if frozen else mode:o}"
+        elif path.is_dir():
+            mode = stat.S_IMODE(path.stat().st_mode)
+            entries[name] = f"D:{(mode & ~0o222) if frozen else mode:o}"
+        else:
+            raise DeployError(f"unsupported release path: {name}")
+    return entries
+
+
+def inventory_digest(entries: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _validate_source(info: dict) -> Path:
     source = Path(info["source"]).resolve(strict=True)
     if not source.is_dir() or not (source / ".git").exists():
@@ -75,29 +195,38 @@ def _validate_source(info: dict) -> Path:
     return source
 
 
-def _tracked_copy(source: Path, target: Path) -> None:
+def _tracked_copy(source: Path, target: Path, commit: str) -> None:
     target.mkdir(parents=True)
-    names = subprocess.run(["git", "-C", str(source), "ls-files", "-z"],
-                           check=True, capture_output=True).stdout.split(b"\0")
-    for raw in names:
+    entries = subprocess.run(["git", "-C", str(source), "ls-tree", "-r", "-z", commit],
+                             check=True, capture_output=True).stdout.split(b"\0")
+    for raw in entries:
         if not raw:
             continue
-        relative = Path(os.fsdecode(raw))
+        try:
+            header, name = raw.split(b"\t", 1)
+            mode, kind, blob = header.split(b" ")
+        except ValueError as exc:
+            raise DeployError("invalid Git tree entry") from exc
+        relative = Path(os.fsdecode(name))
         if relative.is_absolute() or ".." in relative.parts or ".g0" in relative.parts:
             raise DeployError("unsafe tracked path")
-        origin = source / relative
         destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if origin.is_symlink():
-            link = os.readlink(origin)
-            resolved = origin.resolve()
-            if ".g0" in Path(link).parts or not resolved.is_relative_to(source):
+        if kind != b"blob" or mode not in (b"100644", b"100755", b"120000"):
+            raise DeployError(f"unsupported tracked path: {relative}")
+        payload = subprocess.run(["git", "-C", str(source), "cat-file", "blob", blob.decode("ascii")],
+                                 check=True, capture_output=True).stdout
+        if mode == b"120000":
+            link = os.fsdecode(payload)
+            if ".g0" in Path(link).parts or not (destination.parent / link).resolve().is_relative_to(target.resolve()):
                 raise DeployError(f"unsafe source link: {relative}")
             destination.symlink_to(link)
-        elif origin.is_file():
-            shutil.copy2(origin, destination)
         else:
-            raise DeployError(f"unsupported tracked path: {relative}")
+            destination.write_bytes(payload)
+            destination.chmod(0o755 if mode == b"100755" else 0o644)
+    for path in target.rglob("*"):
+        if path.is_symlink() and not path.exists():
+            raise DeployError(f"broken source link: {path.relative_to(target)}")
 
 
 def _copy_tree(source: Path, target: Path) -> None:
@@ -321,7 +450,9 @@ class Deployer:
     def __init__(self, manifest: dict, *, release_root: Path, current: Path,
                  journal_path: Path, sa_state: Path, backup_root: Path, service,
                  migration_check=None, sa_build_manifest_command=None,
-                 sa_install_command=None, sa_build_command=None):
+                 sa_install_command=None, sa_build_command=None, bridge_remote="origin",
+                 bridge_branch="main", min_approvals=1, gh_runner=None,
+                 allow_unmerged_for_test=False):
         self.manifest = manifest
         self.release_root = release_root.absolute()
         self.current = current.absolute()
@@ -334,6 +465,13 @@ class Deployer:
         self.sa_build_manifest_command = sa_build_manifest_command or ["python3", "bin/cocodb-sa-build-manifest"]
         self.sa_install_command = sa_install_command or ["pnpm", "install", "--frozen-lockfile"]
         self.sa_build_command = sa_build_command or ["pnpm", "build"]
+        self.bridge_remote = bridge_remote
+        self.bridge_branch = bridge_branch
+        self.min_approvals = min_approvals
+        self.gh_runner = gh_runner
+        self.allow_unmerged_for_test = allow_unmerged_for_test
+        if allow_unmerged_for_test and os.environ.get("COCODB_TEST_FIXTURE") != "1":
+            raise DeployError("--allow-unmerged-for-test requires COCODB_TEST_FIXTURE=1")
         self.release_id = manifest["release_id"]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", self.release_id):
             raise DeployError("invalid release id")
@@ -385,6 +523,11 @@ class Deployer:
             raise DeployError(f"current release mismatch: {old!r} != {expected!r}")
         bridge = _validate_source(self.manifest["bridge"])
         sa = _validate_source(self.manifest["sa"])
+        review = _reviewed_bridge(bridge, self.manifest["bridge"]["commit"],
+                                  remote=self.bridge_remote, branch=self.bridge_branch,
+                                  min_approvals=self.min_approvals, runner=self.gh_runner,
+                                  allow_unmerged=self.allow_unmerged_for_test)
+        pin = _validate_sa_pin(bridge, sa, self.manifest["sa"])
         if (self.sa_build_manifest_command == ["python3", "bin/cocodb-sa-build-manifest"] and
                 not (bridge / "bin/cocodb-sa-build-manifest").is_file()):
             raise DeployError("SA build manifest script missing: bin/cocodb-sa-build-manifest")
@@ -435,6 +578,8 @@ class Deployer:
         return {"old_release": old, "new_release": self.release_id,
                 "bridge_commit": self.manifest["bridge"]["commit"],
                 "sa_commit": self.manifest["sa"]["commit"],
+                "bridge_review": review,
+                "sa_pin": pin,
                 "config_version": self.manifest["config"]["version"],
                 "schema": versions, "backup": str(self.backup),
                 "manifest_sha256": hashlib.sha256(json.dumps(self.manifest, sort_keys=True).encode()).hexdigest(),
@@ -458,8 +603,8 @@ class Deployer:
             shutil.rmtree(staging)
         staging.mkdir(parents=True)
         try:
-            _tracked_copy(bridge, staging / "bridge")
-            _tracked_copy(sa, staging / "sa")
+            _tracked_copy(bridge, staging / "bridge", self.manifest["bridge"]["commit"])
+            _tracked_copy(sa, staging / "sa", self.manifest["sa"]["commit"])
             package_link = staging / "bridge/upstream/dsh-superagent-prototype"
             package_link.parent.mkdir(parents=True, exist_ok=True)
             if package_link.exists() or package_link.is_symlink():
@@ -474,7 +619,7 @@ class Deployer:
                     raise DeployError(f"SA release preparation failed: {command[0]}") from exc
             sa_build_manifest_sha256 = _verify_sa_build_manifest(staging / "bridge")
             _copy_tree(Path(self.manifest["config"]["source"]), staging / "config")
-            template = bridge / self.manifest["sa_template"]["path"]
+            template = staging / "bridge" / self.manifest["sa_template"]["path"]
             _copy_tree(template / "dsh-home", staging / "sa-prod" / "dsh-home")
             shutil.copy2(template / "AGENTS.md", staging / "sa-prod" / "AGENTS.md")
             modules = staging / "sa-prod" / "dsh-home" / "profiles" / "superagent" / "node_modules"
@@ -497,6 +642,9 @@ class Deployer:
                 "env_names": self.manifest["runtime"]["env_names"],
                 "nonsecret_env_sha256": self.manifest["runtime"]["nonsecret_env_sha256"],
             }
+            inventory = release_inventory(staging, frozen=True)
+            metadata["release_inventory"] = inventory
+            metadata["release_tree_sha256"] = inventory_digest(inventory)
             (staging / "release.json").write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
             if _verify_sa_build_manifest(staging / "bridge") != sa_build_manifest_sha256:
                 raise DeployError("SA build manifest changed before release seal")
@@ -517,6 +665,14 @@ class Deployer:
             os.umask(previous_umask)
 
     def _apply(self, expected: str | None) -> dict:
+        if self.receipt_path.is_file():
+            bridge = _validate_source(self.manifest["bridge"])
+            sa = _validate_source(self.manifest["sa"])
+            _reviewed_bridge(bridge, self.manifest["bridge"]["commit"],
+                             remote=self.bridge_remote, branch=self.bridge_branch,
+                             min_approvals=self.min_approvals, runner=self.gh_runner,
+                             allow_unmerged=self.allow_unmerged_for_test)
+            _validate_sa_pin(bridge, sa, self.manifest["sa"])
         if not self.backup.exists():
             self.preflight(expected)  # Reject bad inputs before creating any path.
         self.release_root.mkdir(parents=True, exist_ok=True)
@@ -727,6 +883,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--migration-checker", default=os.environ.get("COCODB_MIGRATION_CHECKER"))
     parser.add_argument("--sa-build-manifest-command", default=os.environ.get("COCODB_SA_BUILD_MANIFEST_COMMAND", "python3 bin/cocodb-sa-build-manifest"))
     parser.add_argument("--service", action="append", default=[])
+    parser.add_argument("--bridge-remote", default=os.environ.get("COCODB_BRIDGE_REMOTE", "origin"))
+    parser.add_argument("--bridge-branch", default=os.environ.get("COCODB_BRIDGE_BRANCH", "main"))
+    parser.add_argument("--min-approvals", type=int, default=os.environ.get("COCODB_MIN_APPROVALS", "1"))
+    parser.add_argument("--allow-unmerged-for-test", action="store_true")
     parser.add_argument("--deployment-id")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -745,7 +905,10 @@ def main(argv: list[str] | None = None) -> int:
                             journal_path=args.journal, sa_state=args.sa_state,
                             backup_root=args.backup_root, service=service,
                             migration_check=CommandMigrationCheck(args.migration_checker) if args.migration_checker else None,
-                            sa_build_manifest_command=shlex.split(args.sa_build_manifest_command))
+                            sa_build_manifest_command=shlex.split(args.sa_build_manifest_command),
+                            bridge_remote=args.bridge_remote, bridge_branch=args.bridge_branch,
+                            min_approvals=args.min_approvals,
+                            allow_unmerged_for_test=args.allow_unmerged_for_test)
         if args.action == "status":
             if not service or not args.service:
                 raise DeployError("status requires --service-control and --service")

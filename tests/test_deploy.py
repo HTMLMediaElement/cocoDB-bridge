@@ -16,8 +16,11 @@ from bridge import deploy, journal
 
 
 def git(path, *args):
-    return subprocess.run(["git", "-C", str(path), *args], check=True,
-                          capture_output=True, text=True).stdout.strip()
+    result = subprocess.run(["git", "-C", str(path), *args], check=True,
+                            capture_output=True, text=True).stdout.strip()
+    if "commit" in args and (path / "sa-pin.json").exists():
+        subprocess.run(["git", "-C", str(path), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    return result
 
 
 class FakeService:
@@ -164,6 +167,27 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
             if repo == self.bridge:
                 git(repo, "add", "-f", "sa-templates/AGENTS.md", "sa-templates/dsh-home/AGENTS.md")
             git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        git(self.bridge, "remote", "add", "origin", "https://github.com/example/bridge.git")
+        git(self.sa, "remote", "add", "origin", "https://github.com/example/sa.git")
+        (self.bridge / "sa-pin.json").write_text(json.dumps({
+            "repo": "example/sa", "commit": git(self.sa, "rev-parse", "HEAD"),
+            "tree": git(self.sa, "rev-parse", "HEAD^{tree}")}))
+        git(self.bridge, "add", "sa-pin.json")
+        git(self.bridge, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "pin SA")
+        self.gh_script = self.root / "fake-gh"
+        self.gh_script.write_text('''#!/usr/bin/env python3
+import json
+import sys
+endpoint = sys.argv[2]
+if endpoint.endswith('/pulls'):
+    print(json.dumps([[{'number': 7, 'merged_at': '2026-11-20T00:00:00Z', 'user': {'login': 'author'}}]]))
+else:
+    print(json.dumps([[{'state': 'APPROVED', 'user': {'login': 'reviewer'}}]]))
+''')
+        self.gh_script.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"COCODB_GH": str(self.gh_script)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.config = self.root / "config-v1"
         self.config.mkdir()
         (self.config / "config.json").write_text('{"version":1}\n')
@@ -200,12 +224,62 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
         self.fake_install = [sys.executable, "-c", "pass"]
         self.fake_build = [sys.executable, "-c", "from pathlib import Path; Path('lib').mkdir(exist_ok=True); Path('lib/index.js').write_text('export {};\\n')"]
 
-    def deployer(self):
+    def deployer(self, **kwargs):
         return deploy.Deployer(self.manifest, release_root=self.release_root,
                                current=self.current, journal_path=self.journal,
                                sa_state=self.sa_state, backup_root=self.backup_root,
                                service=self.service, sa_install_command=self.fake_install,
-                               sa_build_command=self.fake_build)
+                               sa_build_command=self.fake_build, **kwargs)
+
+    def test_reviewed_bridge_admission_rejections(self):
+        self.assertEqual(self.deployer().plan("old")["bridge_review"]["pr"], 7)
+        original = git(self.bridge, "rev-parse", "refs/remotes/origin/main")
+        git(self.bridge, "update-ref", "refs/remotes/origin/main", "HEAD^")
+        with self.assertRaisesRegex(deploy.DeployError, "not an ancestor"):
+            self.deployer().plan("old")
+        git(self.bridge, "update-ref", "refs/remotes/origin/main", original)
+        cases = (
+            ([], "no associated PR"),
+            ([{"number": 7, "merged_at": None, "user": {"login": "author"}}], "no merged PR"),
+        )
+        for pulls, reason in cases:
+            with self.subTest(reason=reason), mock.patch.object(deploy, "_gh_json", return_value=pulls):
+                with self.assertRaisesRegex(deploy.DeployError, reason):
+                    self.deployer().plan("old")
+        merged = [{"number": 7, "merged_at": "now", "user": {"login": "author"}}]
+        for reviews, reason in (([], "fewer than 1"),
+                                ([{"state": "APPROVED", "user": {"login": "author"}}], "fewer than 1")):
+            with self.subTest(reviews=reviews):
+                with mock.patch.object(deploy, "_gh_json", side_effect=[merged, reviews]):
+                    with self.assertRaisesRegex(deploy.DeployError, reason):
+                        self.deployer().apply("old")
+                self.assertEqual(self.service.calls, [])
+
+    def test_sa_pin_mismatch_rejected(self):
+        (self.sa / "src/index.ts").write_text("export const next = 1;\n")
+        git(self.sa, "add", "src/index.ts")
+        git(self.sa, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "new SA")
+        self.manifest["sa"]["commit"] = git(self.sa, "rev-parse", "HEAD")
+        self.manifest["sa"]["tree"] = git(self.sa, "rev-parse", "HEAD^{tree}")
+        with self.assertRaisesRegex(deploy.DeployError, "differs from bridge sa-pin"):
+            self.deployer().plan("old")
+
+    def test_release_copy_uses_pinned_git_bytes(self):
+        original = (self.bridge / "bin/bridge").read_bytes()
+        (self.bridge / "bin/bridge").write_text("unreviewed worktree edit\n")
+        destination = self.root / "snapshot"
+        deploy._tracked_copy(self.bridge, destination, self.manifest["bridge"]["commit"])
+        self.assertEqual((destination / "bin/bridge").read_bytes(), original)
+
+    def test_test_only_unmerged_override_is_gated_and_recorded(self):
+        git(self.bridge, "update-ref", "refs/remotes/origin/main", "HEAD^")
+        with self.assertRaisesRegex(deploy.DeployError, "requires COCODB_TEST_FIXTURE"):
+            self.deployer(allow_unmerged_for_test=True)
+        with mock.patch.dict(os.environ, {"COCODB_TEST_FIXTURE": "1"}):
+            plan = self.deployer(allow_unmerged_for_test=True).plan("old")
+            self.assertTrue(plan["bridge_review"]["allow_unmerged_for_test"])
+            receipt = self.deployer(allow_unmerged_for_test=True).apply("old")
+            self.assertTrue(receipt["bridge_review"]["allow_unmerged_for_test"])
 
     def test_plan_requires_every_reviewed_sa_template_file(self):
         self.assertEqual(self.deployer().plan("old")["new_release"], "new")
