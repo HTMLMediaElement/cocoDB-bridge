@@ -87,19 +87,23 @@ def _reviewed_bridge(source: Path, commit: str, *, remote: str, branch: str,
     merged = [pr for pr in pulls if pr.get("merged_at") and type(pr.get("number")) is int and pr["number"] > 0]
     if not merged:
         raise DeployError("bridge commit has no merged PR")
-    admitted = None
+    admitted = []
+    rejections = set()
     for pr in merged:
-        reviews = _gh_json(f"repos/{repo}/pulls/{pr['number']}/reviews", runner)
         pr_head = pr.get("head")
         pr_head_sha = pr_head.get("sha") if isinstance(pr_head, dict) else None
         if not isinstance(pr_head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pr_head_sha):
-            raise DeployError("bridge merged PR has no valid pre-merge head SHA")
+            rejections.add("bridge merged PR has no valid pre-merge head SHA")
+            continue
         user = pr.get("user")
         author = user.get("login") if isinstance(user, dict) else None
         author = author.lower() if isinstance(author, str) else ""
         if not author:
+            rejections.add("bridge merged PR has no author login")
             continue
+        reviews = _gh_json(f"repos/{repo}/pulls/{pr['number']}/reviews", runner)
         latest = {}
+        missing_timestamp = False
         for index, review in enumerate(reviews):
             user = review.get("user")
             login = user.get("login") if isinstance(user, dict) else None
@@ -111,19 +115,36 @@ def _reviewed_bridge(source: Path, commit: str, *, remote: str, branch: str,
                 continue
             submitted = review.get("submitted_at")
             if not isinstance(submitted, str) or not submitted:
-                raise DeployError("bridge review has no submitted_at timestamp")
+                missing_timestamp = True
+                continue
             order = (submitted, index)
             if login not in latest or order > latest[login][0]:
                 latest[login] = (order, state, review.get("commit_id"))
+        if missing_timestamp:
+            rejections.add("bridge review has no submitted_at timestamp")
+            continue
         if any(state == "CHANGES_REQUESTED" for _, state, _ in latest.values()):
-            raise DeployError("bridge merged PR has current CHANGES_REQUESTED review")
+            rejections.add("bridge merged PR has current CHANGES_REQUESTED review")
+            continue
         reviewers = {login for login, (_, state, review_commit) in latest.items()
                      if state == "APPROVED" and review_commit == pr_head_sha}
-        if len(reviewers) >= min_approvals and admitted is None:
-            admitted = {"repo": repo, "pr": pr["number"], "approvals": len(reviewers),
-                        "default_head": head, "allow_unmerged_for_test": allow_unmerged}
-    if admitted is not None:
-        return admitted
+        if len(reviewers) >= min_approvals:
+            admitted.append({"repo": repo, "pr": pr["number"], "approvals": len(reviewers),
+                             "default_head": head, "allow_unmerged_for_test": allow_unmerged})
+        elif any(state == "APPROVED" and
+                 (not isinstance(review_commit, str) or
+                  not re.fullmatch(r"[0-9a-fA-F]{40}", review_commit))
+                 for _, state, review_commit in latest.values()):
+            rejections.add("bridge APPROVED review has no valid commit_id")
+    if admitted:
+        return min(admitted, key=lambda result: result["pr"])
+    for reason in ("bridge merged PR has no valid pre-merge head SHA",
+                   "bridge merged PR has no author login",
+                   "bridge review has no submitted_at timestamp",
+                   "bridge APPROVED review has no valid commit_id",
+                   "bridge merged PR has current CHANGES_REQUESTED review"):
+        if reason in rejections:
+            raise DeployError(reason)
     raise DeployError(f"bridge merged PR has fewer than {min_approvals} non-author APPROVED reviews")
 
 

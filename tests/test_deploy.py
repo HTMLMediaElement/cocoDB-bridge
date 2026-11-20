@@ -286,8 +286,7 @@ else:
         another = {**merged[0], "number": 8}
         with mock.patch.object(deploy, "_gh_json", side_effect=[merged + [another], [approved],
                                                                [review("second", "CHANGES_REQUESTED", "2026-01-03T00:00:00Z")]]):
-            with self.assertRaisesRegex(deploy.DeployError, "CHANGES_REQUESTED"):
-                self.deployer().plan("old")
+            self.assertEqual(self.deployer().plan("old")["bridge_review"]["pr"], 7)
         # A squash/rebase commit on main differs from the PR's pre-merge head.
         pre_merge_head = "f" * 40
         squashed = [{**merged[0], "head": {"sha": pre_merge_head}}]
@@ -297,6 +296,59 @@ else:
         with mock.patch.object(deploy, "_gh_json", side_effect=[squashed, [approved]]):
             with self.assertRaisesRegex(deploy.DeployError, "fewer than 1"):
                 self.deployer().plan("old")
+
+    def test_review_decisions_and_multiple_prs_are_order_independent(self):
+        head = self.manifest["bridge"]["commit"]
+        stale = "0" * 40
+
+        def pr(number, author="author"):
+            return {"number": number, "merged_at": "now", "user": {"login": author},
+                    "head": {"sha": head}}
+
+        def review(state, when=None, commit=head, login="reviewer"):
+            return {"state": state, "submitted_at": when, "commit_id": commit,
+                    "user": {"login": login}}
+
+        approved = review("APPROVED", "2026-01-03T00:00:00Z")
+        old_cr = review("CHANGES_REQUESTED", "2026-01-02T00:00:00Z", stale)
+        late_old_cr = review("CHANGES_REQUESTED", "2026-01-04T00:00:00Z", stale)
+        late_old_approval = review("APPROVED", "2026-01-05T00:00:00Z", stale)
+        current_cr = review("CHANGES_REQUESTED", "2026-01-04T00:00:00Z")
+        cases = (
+            # The latest decisive position supersedes the old-head objection.
+            ("old CR then head approval", [pr(7)], {7: [approved, old_cr]}, 7, None),
+            ("old CR then head approval reversed", [pr(7)], {7: [old_cr, approved]}, 7, None),
+            ("latest CR on old head", [pr(7)], {7: [approved, late_old_cr]}, None, "CHANGES_REQUESTED"),
+            ("latest approval on old head", [pr(7)],
+             {7: [approved, old_cr, late_old_approval]}, None, "fewer than 1"),
+            ("CR PR then clean PR", [pr(7), pr(8)], {7: [current_cr], 8: [approved]}, 8, None),
+            ("clean PR then CR PR", [pr(8), pr(7)], {7: [current_cr], 8: [approved]}, 8, None),
+            ("two clean PRs forward", [pr(7), pr(8)], {7: [approved], 8: [approved]}, 7, None),
+            ("two clean PRs reversed", [pr(8), pr(7)], {7: [approved], 8: [approved]}, 7, None),
+            ("malformed review on other PR", [pr(7), pr(8)],
+             {7: [review("CHANGES_REQUESTED")], 8: [approved]}, 8, None),
+            ("missing time on comment ignored", [pr(7)],
+             {7: [approved, review("COMMENTED")]}, 7, None),
+            ("missing time on author ignored", [pr(7)],
+             {7: [approved, review("CHANGES_REQUESTED", login="author")]}, 7, None),
+            ("missing time on relevant decision", [pr(7)],
+             {7: [approved, review("CHANGES_REQUESTED")]}, None, "submitted_at"),
+            ("missing author", [pr(7, "")], {}, None, "author login"),
+            ("missing approval commit", [pr(7)],
+             {7: [review("APPROVED", "2026-01-03T00:00:00Z", None)]}, None, "commit_id"),
+        )
+        for label, pulls, reviews_by_pr, expected_pr, reason in cases:
+            def gh_json(endpoint, runner=None):
+                if endpoint.endswith("/pulls"):
+                    return pulls
+                return reviews_by_pr[int(endpoint.split("/")[-2])]
+
+            with self.subTest(label=label), mock.patch.object(deploy, "_gh_json", side_effect=gh_json):
+                if reason:
+                    with self.assertRaisesRegex(deploy.DeployError, reason):
+                        self.deployer().plan("old")
+                else:
+                    self.assertEqual(self.deployer().plan("old")["bridge_review"]["pr"], expected_pr)
 
     def test_gh_json_paginates_prs_and_reviews(self):
         calls = []
