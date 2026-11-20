@@ -16,6 +16,23 @@
   "writable_exceptions": {
     "owner": ["/srv/cocodb/journal"]
   },
+  "home_mode": {
+    "owner": "real",
+    "codex_worker": "real",
+    "dsh_worker": "real",
+    "sa_native": "isolated"
+  },
+  "writable_paths": {
+    "owner": [
+      "~/.claude",
+      "~/.claude.json",
+      "~/.cache",
+      "~/.config/claude*",
+      "/home/<user>/ObsNotes"
+    ],
+    "codex_worker": ["~/.codex", "~/.cache"],
+    "dsh_worker": ["/home/<user>/.dsh", "~/.cache"]
+  },
   "allowed_worktree_roots": [
     "/srv/cocodb/worktrees"
   ],
@@ -24,7 +41,16 @@
     "dsh_worker": "/usr/local/bin/dsh"
   },
   "pass_env": [
+    "HOME",
+    "USER",
+    "PATH",
     "LANG",
-    "TERM"
+    "TERM",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID"
   ]
 }

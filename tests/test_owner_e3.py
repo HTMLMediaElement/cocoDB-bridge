@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import runpy
@@ -239,7 +240,7 @@ class OwnerContractTests(unittest.TestCase):
         settings.write_text("{}")
         config = Path(self.temp.name) / "sandbox.json"
         config.write_text(json.dumps({"writable_exceptions": {
-            "owner": [str(self.path.parent)]}}))
+            "owner": [str(self.path.parent)]}, "home_mode": {"owner": "isolated"}}))
         wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                      "bin/cocodb-claude-wrapper"), run_name="test")
         claim = {"status": "claimed", "credential": "secret", "task_ref": TASK,
@@ -257,6 +258,12 @@ class OwnerContractTests(unittest.TestCase):
             self.assertEqual(args[args.index("--role") + 1], "owner")
             self.assertEqual(args[args.index("--worktree") + 1], str(worktree))
             self.assertTrue(args[args.index("--home") + 1].startswith(str(worktree / ".cocodb-session")))
+            config.write_text(json.dumps({"writable_exceptions": {
+                "owner": [str(self.path.parent)]}, "home_mode": {"owner": "real"}}))
+            with self.assertRaisesRegex(RuntimeError, "captured"):
+                wrapper["main"]()
+            args = executed.call_args.args[1]
+            self.assertEqual(args[args.index("--home") + 1], os.environ["HOME"])
             claim["worktree"] = None
             with self.assertRaisesRegex(ValueError, "Owner slot"):
                 wrapper["main"]()

@@ -4,14 +4,19 @@ This is a guard against accidental writes by processes that stay in the
 namespace. It is not a security boundary against the same host UID.
 """
 
-import json
+import glob
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 
 
 ROLES = frozenset({"owner", "codex_worker", "dsh_worker", "sa_native"})
+REAL_HOME_ROLES = frozenset({"owner", "codex_worker", "dsh_worker"})
+DEFAULT_PASS_ENV = frozenset({"USER", "LANG", "TERM", "ANTHROPIC_API_KEY",
+                              "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
+                              "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"})
 BLOCKED_ENV_PREFIXES = ("CLAUDE_HOST_TOOLS", "CLAUDE_HOST_RUN")
 BLOCKED_ENV_NAMES = frozenset({"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS",
                                "XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST"})
@@ -24,7 +29,10 @@ class SandboxError(ValueError):
 def _path(value, label, *, directory=None):
     if not isinstance(value, str) or not value.startswith("/"):
         raise SandboxError(f"{label} must be an absolute path")
-    path = Path(value).resolve(strict=True)
+    try:
+        path = Path(value).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SandboxError(f"{label} does not exist") from exc
     if directory is True and not path.is_dir():
         raise SandboxError(f"{label} must be a directory")
     if directory is False and not path.is_file():
@@ -60,6 +68,50 @@ def _mount_mask(argv, path):
         argv.extend(("--ro-bind", "/dev/null", str(path)))
 
 
+def _home_mode(config, role):
+    modes = config.get("home_mode", {})
+    if not isinstance(modes, dict) or any(key not in ROLES or value not in ("real", "isolated")
+                                          for key, value in modes.items()):
+        raise SandboxError("home_mode must be a role map of real or isolated")
+    return modes.get(role, "real" if role in REAL_HOME_ROLES else "isolated")
+
+
+def _writable_paths(config, role, real_home, forbidden):
+    roles = config.get("writable_paths", {})
+    if not isinstance(roles, dict) or any(key not in ROLES or not isinstance(value, list)
+                                           for key, value in roles.items()):
+        raise SandboxError("writable_paths must be a role map of path lists")
+    candidates = []
+    for value in roles.get(role, []):
+        if not isinstance(value, str) or not (value.startswith("/") or value.startswith("~/")):
+            raise SandboxError("writable_paths must contain absolute or ~/ paths")
+        expanded = str(real_home / value[2:]) if value.startswith("~/") else value
+        matches = sorted(glob.glob(expanded)) if glob.has_magic(expanded) else [expanded]
+        for match in matches:
+            raw = Path(os.path.abspath(match))
+            try:
+                resolved = raw.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise SandboxError("writable path cannot be resolved") from exc
+            if any(_overlap(candidate, item) for candidate in (raw, resolved) for item in forbidden):
+                raise SandboxError("writable path overlaps a protected or isolated path")
+            if not raw.exists() and not raw.is_symlink():
+                if real_home != resolved and real_home not in resolved.parents:
+                    raise SandboxError("missing writable path must be under HOME")
+            elif not (raw.is_file() or raw.is_dir()):
+                raise SandboxError("writable path must be a file or directory")
+            candidates.append(raw)
+    # Validate the whole list before creating anything on the host.
+    for raw in candidates:
+        if not raw.exists():
+            if raw.suffix:
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                raw.touch()
+            else:
+                raw.mkdir(parents=True, exist_ok=True)
+    return [path.resolve(strict=True) for path in candidates]
+
+
 def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
                which=shutil.which):
     """Return bwrap argv; validate all host paths before starting a process."""
@@ -88,8 +140,6 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             raise SandboxError(f"writable_exceptions.{key} must be a path list")
     writable_exceptions = [_path(value, "writable_exceptions", directory=True)
                            for value in exceptions.get(role, [])]
-    # Host forwarding can also be reachable through the ambient PATH. Mask its
-    # resolved executable even when the config lists only the stable wrapper.
     host_run = which("claude-host-run")
     if host_run:
         host_tools.append(_path(host_run, "claude-host-run", directory=False))
@@ -108,30 +158,36 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             raise SandboxError("writable exception overlaps a session writable path")
         if any(_overlap(path, item) and path != item for item in hidden):
             raise SandboxError("writable exception must match an isolated path exactly")
+    source_env = os.environ if environ is None else environ
+    real_home = _path(source_env.get("HOME", os.environ.get("HOME", "")), "HOME", directory=True)
+    mode = _home_mode(config, role)
     for value in (home, tmp):
         candidate = Path(str(value))
         if candidate.is_relative_to(Path(str(worktree))):
             resolved = candidate.resolve(strict=False)
             if resolved != worktree_path and worktree_path not in resolved.parents:
                 raise SandboxError("session directory escapes worktree")
-    home_path = _writable_directory(str(home), "home", protected + hidden + host_tools + writable_exceptions)
-    tmp_path = _writable_directory(str(tmp), "tmp", protected + hidden + host_tools + writable_exceptions + [home_path])
-    writable = (worktree_path, home_path, tmp_path)
+    if mode == "isolated":
+        home_path = _writable_directory(str(home), "home", protected + hidden + host_tools + writable_exceptions)
+    else:
+        home_path = real_home
+    tmp_path = _writable_directory(str(tmp), "tmp", protected + hidden + host_tools + writable_exceptions +
+                                   ([home_path] if mode == "isolated" else []))
+    writable = (worktree_path, tmp_path) if mode == "real" else (worktree_path, home_path, tmp_path)
     for i, path in enumerate(writable):
         for other in (*protected, *hidden, *host_tools, *writable[i + 1:]):
             if path == worktree_path and other in (home_path, tmp_path) and path in other.parents:
                 continue
             if _overlap(path, other):
                 raise SandboxError("writable path overlaps a protected or isolated path")
-    source_env = os.environ if environ is None else environ
+    extra_writable = _writable_paths(config, role, real_home, protected + hidden + host_tools)
     pass_env = config.get("pass_env", [])
     if not isinstance(pass_env, list) or any(not isinstance(key, str) for key in pass_env):
         raise SandboxError("pass_env must be a list of names")
     for key in pass_env:
         upper = key.upper()
         if (key.startswith(BLOCKED_ENV_PREFIXES) or "HOST_TOOLS" in upper or
-                "HOST_RUN" in upper or key in BLOCKED_ENV_NAMES or
-                key in ("HOME", "TMPDIR", "PATH")):
+                "HOST_RUN" in upper or key in BLOCKED_ENV_NAMES or key == "TMPDIR"):
             raise SandboxError("pass_env includes a reserved name")
     argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-user",
             "--unshare-pid", "--unshare-ipc", "--unshare-uts",
@@ -141,15 +197,12 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         argv.extend(("--ro-bind", str(path), str(path)))
     for path in sorted(set(hidden + host_tools), key=lambda p: (len(p.parts), str(p))):
         _mount_mask(argv, path)
-    worktree_path, home_path, tmp_path = writable
-    for path in writable:
-        argv.extend(("--bind", str(path), str(path)))
-    for path in writable_exceptions:
+    for path in (*writable, *writable_exceptions, *extra_writable):
         argv.extend(("--bind", str(path), str(path)))
     argv.extend(("--setenv", "HOME", str(home_path), "--setenv", "TMPDIR", str(tmp_path),
-                 "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"))
-    for key in pass_env:
-        if key in source_env:
+                 "--setenv", "PATH", source_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")))
+    for key in sorted(DEFAULT_PASS_ENV | set(pass_env) - {"HOME", "PATH"}):
+        if key in source_env and key not in ("HOME", "PATH"):
             argv.extend(("--setenv", key, source_env[key]))
     if role == "owner":
         for key in ("COCODB_JOURNAL", "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_TASK_REF",
@@ -185,6 +238,7 @@ def worker_argv(config_path, role, cwd, command):
     session_key = os.environ.get("HAPI_SESSION_ID") or str(os.getpid())
     token = hashlib.sha256((role + "\0" + session_key).encode()).hexdigest()[:24]
     session_root = worktree / ".cocodb-session" / token
+    home = os.environ.get("HOME", "") if _home_mode(config, role) == "real" else str(session_root / "home")
     return ["--config", str(config_path), "--role", role, "--worktree", str(worktree),
-            "--home", str(session_root / "home"), "--tmp", str(session_root / "tmp"),
+            "--home", home, "--tmp", str(session_root / "tmp"),
             "--", str(executable), *command]
