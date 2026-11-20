@@ -45,6 +45,9 @@ class SaProdTests(unittest.TestCase):
         bootstrap, execute = self.launch()
         prod = self.context['PROD']
         self.assertEqual(json.loads((prod / 'sa-hold.json').read_text()), {'held_threads': []})
+        for name in ('AGENTS.md', 'dsh-home/AGENTS.md'):
+            self.assertEqual((prod / name).read_text(encoding='utf-8'),
+                             (self.root / 'sa-templates' / name).read_text(encoding='utf-8'))
         self.assertFalse((prod / 'dsh-home/.credentials.yaml').exists())
         self.assertFalse((prod / 'dsh-home/profiles/superagent/cordis.patch.yml').exists())
         bundle = prod / 'dsh-home/profiles/superagent/node_modules/dsh-superagent'
@@ -84,7 +87,7 @@ class SaProdTests(unittest.TestCase):
         self.assertEqual(execute.args[2]['COCODB_HAPI_DISPATCH'], '1')
 
     def test_cursor_definitions_fail_closed(self):
-        (self.root / 'sa-templates/cordis.patch.yml').write_text('providers: {cursor: {}}')
+        (self.root / 'sa-templates/dsh-home/cordis.patch.yml').write_text('providers: {cursor: {}}')
         with self.assertRaisesRegex(ValueError, 'Cursor'):
             self.launch()
 

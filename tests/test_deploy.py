@@ -105,7 +105,7 @@ class DeployTests(unittest.TestCase):
         self.backup_root = self.root / "backups"
         self.journal = self.root / "state/journal.sqlite"
         self.journal.parent.mkdir()
-        with journal.connect(self.journal, write=True) as conn:
+        with contextlib.closing(journal.connect(self.journal, write=True)) as conn, conn:
             conn.execute("INSERT INTO owner_epochs VALUES (?,?,?)", ("task", "item", 2))
         self.sa_state = self.root / "sa-prod/sa-state"
         self.sa_state.mkdir(parents=True)
@@ -146,12 +146,13 @@ target.write_text(json.dumps(manifest) + "\\n")
 if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
     (package / "src/index.ts").write_text("changed after manifest\\n")
 ''')
-        template = self.bridge / "deploy/sa-template"
-        (template / "profiles/superagent").mkdir(parents=True)
+        template = self.bridge / "sa-templates"
+        (template / "dsh-home/profiles/superagent").mkdir(parents=True)
         (template / "AGENTS.md").write_text("Router 准入；简单回复。\n")
-        (template / "cordis.patch.yml").write_text("provider: reviewed\n")
-        (template / "profiles/superagent/package.json").write_text('{"name":"reviewed"}\n')
-        (template / "profiles/superagent/cordis.yml").write_text("name: reviewed\n")
+        (template / "dsh-home/AGENTS.md").write_text("Router 准入；简单回复。\n")
+        (template / "dsh-home/cordis.patch.yml").write_text("provider: reviewed\n")
+        (template / "dsh-home/profiles/superagent/package.json").write_text('{"name":"reviewed"}\n')
+        (template / "dsh-home/profiles/superagent/cordis.yml").write_text("name: reviewed\n")
         (self.sa / "package.json").write_text('{"name":"sa","version":"1.0.0"}\n')
         (self.sa / "tsdown.config.ts").write_text("export default {};\n")
         (self.sa / "cordis.patch.yml").write_text("[]\n")
@@ -160,6 +161,8 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
         for repo in (self.bridge, self.sa):
             git(repo, "init", "-q")
             git(repo, "add", ".")
+            if repo == self.bridge:
+                git(repo, "add", "-f", "sa-templates/AGENTS.md", "sa-templates/dsh-home/AGENTS.md")
             git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
         self.config = self.root / "config-v1"
         self.config.mkdir()
@@ -187,7 +190,7 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
             "sa": {"source": str(self.sa), "commit": git(self.sa, "rev-parse", "HEAD"),
                    "tree": git(self.sa, "rev-parse", "HEAD^{tree}")},
             "config": {"source": str(self.config), "version": "v1", "sha256": deploy.tree_digest(self.config)},
-            "sa_template": {"path": "deploy/sa-template", "sha256": deploy.tree_digest(template)},
+            "sa_template": {"path": "sa-templates", "sha256": deploy.tree_digest(template)},
             "sa_modules": {"source": str(self.modules), "sha256": deploy.tree_digest(self.modules)},
             "schema": {"journal": {"from": journal.SCHEMA_VERSION, "to": journal.SCHEMA_VERSION,
                                    "allowed": [[journal.SCHEMA_VERSION, journal.SCHEMA_VERSION]]},
@@ -203,6 +206,37 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
                                sa_state=self.sa_state, backup_root=self.backup_root,
                                service=self.service, sa_install_command=self.fake_install,
                                sa_build_command=self.fake_build)
+
+    def test_plan_requires_every_reviewed_sa_template_file(self):
+        self.assertEqual(self.deployer().plan("old")["new_release"], "new")
+        template = self.bridge / "sa-templates"
+        required = (
+            "AGENTS.md", "dsh-home/AGENTS.md", "dsh-home/cordis.patch.yml",
+            "dsh-home/profiles/superagent/package.json",
+            "dsh-home/profiles/superagent/cordis.yml",
+        )
+
+        def refresh_manifest():
+            self.manifest["bridge"]["commit"] = git(self.bridge, "rev-parse", "HEAD")
+            self.manifest["bridge"]["tree"] = git(self.bridge, "rev-parse", "HEAD^{tree}")
+            self.manifest["sa_template"]["sha256"] = deploy.tree_digest(template)
+
+        for name in required:
+            with self.subTest(missing=name):
+                path = template / name
+                contents = path.read_bytes()
+                git(self.bridge, "rm", f"sa-templates/{name}")
+                git(self.bridge, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "remove template file")
+                refresh_manifest()
+                with self.assertRaisesRegex(deploy.DeployError, "incomplete reviewed SA template"):
+                    self.deployer().plan("old")
+                path.write_bytes(contents)
+                git(self.bridge, "add", "-f", f"sa-templates/{name}")
+                git(self.bridge, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "restore template file")
+                refresh_manifest()
+                self.assertEqual(self.deployer().plan("old")["new_release"], "new")
 
     def test_success_switches_to_immutable_release(self):
         receipt = self.deployer().apply("old")

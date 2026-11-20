@@ -10,17 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PROD = ROOT / "sa-prod"
-RULES = """# cocoDB 生产 SuperAgent Router
-
-只接 HTMLMediaElement/cocoDB 中 oodavy41 的有效请求；身份 cocoDB-bot。
-- Router 用 Flash 档做新请求准入、关联已有任务，并直接回答简单问题；需要调查或实施的提问交 HAPI Owner。
-- 已知父 Issue 的跟进由 bridge 直接投给该 Owner，不由 Router 重读或转述。
-- 对面向机器人的有效用户请求若选择 ignore，回复一次；重复通知、bot 自己的评论、状态投影、无关用户、重复读取不回帖。
-- Owner 在普通 AGENTSDB home 用 Claude opus 档，按需组织 HAPI codex worker；DSH 只保留 Flash。
-- GitHub 任务进度和结果由 Owner 走 bridge 受控出口，Router 不代 Owner 发言。
-- 不读取、不输出凭据。
-- 人在这条 Issue 里说的 PR/评论/草稿，只指这条 Issue 自己的话题及明确绑定的引用。
-"""
+RULES = (ROOT / "sa-templates/AGENTS.md").read_text(encoding="utf-8")
 
 # Use the pinned local runtime, not a worker shim inherited from a DSH session.
 NODE = os.environ.get("COCODB_SA_NODE", "/home/cclt/.nvm/versions/node/v22.22.0/bin/node")
@@ -47,14 +37,18 @@ def prepare():
     templates = ROOT / "sa-templates"
     for directory in (profile, state):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for target in (PROD / "AGENTS.md", home / "AGENTS.md"):
-        if not target.exists() or target.read_text(encoding="utf-8") != RULES:
-            target.write_text(RULES, encoding="utf-8")
+    for source, target in ((templates / "AGENTS.md", PROD / "AGENTS.md"),
+                           (templates / "dsh-home/AGENTS.md", home / "AGENTS.md")):
+        if not source.is_file():
+            raise ValueError(f"受版本管理的生产规则模板缺失：{source.relative_to(templates)}")
+        rules = source.read_text(encoding="utf-8")
+        if not target.exists() or target.read_text(encoding="utf-8") != rules:
+            target.write_text(rules, encoding="utf-8")
     hold = PROD / "sa-hold.json"
     if not hold.exists():
         hold.write_text('{"held_threads": []}\n', encoding="utf-8")
     provider_file = home / "cordis.patch.yml"
-    template = templates / "cordis.patch.yml"
+    template = templates / "dsh-home/cordis.patch.yml"
     if not template.is_file():
         raise ValueError("受版本管理的生产 provider 模板缺失")
     provider_text = template.read_text(encoding="utf-8")
@@ -93,7 +87,7 @@ def prepare():
     if {p.name for p in lib.glob("*.js")} != set(manifest["files"]):
         raise ValueError("SA tsdown 构建产物集合与版本清单不匹配")
     for name in ("package.json", "cordis.yml"):
-        source = templates / "profile" / name
+        source = templates / "dsh-home/profiles/superagent" / name
         if not source.is_file():
             raise ValueError(f"受版本管理的生产 profile 模板缺失：{name}")
         content = source.read_text(encoding="utf-8").replace("__SA_PACKAGE__", str(package))

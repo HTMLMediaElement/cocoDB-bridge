@@ -3,7 +3,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -191,7 +193,17 @@ class VaultTaskTests(unittest.TestCase):
         context = mock.MagicMock()
         context.__aenter__ = mock.AsyncMock(return_value=(mock.Mock(), mock.Mock()))
         context.__aexit__ = mock.AsyncMock(return_value=False)
-        with mock.patch("mcp.ClientSession", return_value=session), \
+        mcp = types.ModuleType("mcp")
+        mcp.ClientSession = None
+        mcp.StdioServerParameters = lambda **kwargs: types.SimpleNamespace(**kwargs)
+        client = types.ModuleType("mcp.client")
+        stdio_module = types.ModuleType("mcp.client.stdio")
+        stdio_module.stdio_client = None
+        mcp.client = client
+        client.stdio = stdio_module
+        with mock.patch.dict(sys.modules, {"mcp": mcp, "mcp.client": client,
+                                           "mcp.client.stdio": stdio_module}), \
+             mock.patch("mcp.ClientSession", return_value=session), \
              mock.patch("mcp.client.stdio.stdio_client", return_value=context) as stdio:
             text = guard.read(vault_task.note_path("VM_dev", "task-demo-i27"))
         self.assertIsInstance(text, str)

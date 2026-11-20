@@ -401,7 +401,10 @@ class Deployer:
         ):
             if not path.is_dir() or tree_digest(path) != expected_hash:
                 raise DeployError(f"{kind} digest mismatch")
-        if not all((template / name).is_file() for name in ("AGENTS.md", "cordis.patch.yml", "profiles/superagent/package.json", "profiles/superagent/cordis.yml")):
+        if not all((template / name).is_file() for name in (
+                "AGENTS.md", "dsh-home/AGENTS.md", "dsh-home/cordis.patch.yml",
+                "dsh-home/profiles/superagent/package.json",
+                "dsh-home/profiles/superagent/cordis.yml")):
             raise DeployError("incomplete reviewed SA template")
         if ".g0" in str(template) or ".g0" in str(modules):
             raise DeployError(".g0 bootstrap forbidden")
@@ -411,7 +414,7 @@ class Deployer:
         effective = (template / "AGENTS.md").read_text(encoding="utf-8")
         if any(phrase in effective for phrase in ("Owner 按父 Issue 切子 Issue", "调度者只调度", "sol61 审")):
             raise DeployError("obsolete SA rules in production template")
-        if "cursor" in (template / "cordis.patch.yml").read_text(encoding="utf-8").lower():
+        if "cursor" in (template / "dsh-home/cordis.patch.yml").read_text(encoding="utf-8").lower():
             raise DeployError("Cursor provider in production template")
         runtime = self.manifest["runtime"]
         for name in ("hapi", "runner", "node", "dsh", "wrapper", "unit"):
@@ -472,7 +475,7 @@ class Deployer:
             sa_build_manifest_sha256 = _verify_sa_build_manifest(staging / "bridge")
             _copy_tree(Path(self.manifest["config"]["source"]), staging / "config")
             template = bridge / self.manifest["sa_template"]["path"]
-            _copy_tree(template, staging / "sa-prod" / "dsh-home")
+            _copy_tree(template / "dsh-home", staging / "sa-prod" / "dsh-home")
             shutil.copy2(template / "AGENTS.md", staging / "sa-prod" / "AGENTS.md")
             modules = staging / "sa-prod" / "dsh-home" / "profiles" / "superagent" / "node_modules"
             if modules.exists() or modules.is_symlink():

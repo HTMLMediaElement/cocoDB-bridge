@@ -143,9 +143,8 @@ class OwnerBridgeTests(unittest.TestCase):
         self.assertIn('执行者指令过长', result.stderr)
 
     def test_prompt_text_budgets_do_not_grow(self):
-        import re
         root = Path(__file__).resolve().parents[1]
-        rules = re.search(r'RULES = """(.*?)"""', (root / 'bin/cocodb-sa-prod').read_text(), re.S).group(1)
+        rules = (root / 'sa-templates/AGENTS.md').read_text(encoding='utf-8')
         self.assertLessEqual(len(rules.encode()), 1100)  # standing Router/Owner rules
         self.assertLessEqual(len((root / 'deploy/worker-notice.md').read_text(encoding='utf-8')), 200)
 
