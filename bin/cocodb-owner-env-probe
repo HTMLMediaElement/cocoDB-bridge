@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Check the local capabilities needed by a production HAPI Owner."""
+
+import os
+from pathlib import Path
+import sys
+
+
+RULES = Path(os.environ.get("COCODB_AGENTS_RULES", "/home/cclt/ObsNotes/cc_notes/AGENTS/AGENTS.md"))
+BRIDGE = Path(__file__).resolve().with_name("cocodb-bridge-sa")
+REQUIRED = ("COCODB_OWNER_CREDENTIAL", "COCODB_JOURNAL", "COCODB_JOURNAL_REGISTRY", "HAPI_SESSION_ID")
+
+
+def main():
+    errors = [name + " is empty" for name in REQUIRED if not os.environ.get(name)]
+    if os.environ.get("COCODB_JOURNAL"):
+        journal = Path(os.environ["COCODB_JOURNAL"])
+        if not journal.is_file() or not os.access(journal, os.R_OK):
+            errors.append("COCODB_JOURNAL is not a readable file")
+        if not os.access(journal.parent, os.W_OK):
+            errors.append("COCODB_JOURNAL parent is not writable")
+    if not RULES.is_file() or not os.access(RULES, os.R_OK):
+        errors.append("AGENTS rules are not a readable file")
+    if not BRIDGE.is_file() or not os.access(BRIDGE, os.X_OK):
+        errors.append("cocodb-bridge-sa is not executable")
+    if errors:
+        print("owner environment probe failed: " + "; ".join(errors), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

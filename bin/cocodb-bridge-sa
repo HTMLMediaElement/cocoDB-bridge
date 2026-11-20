@@ -75,7 +75,7 @@ if [[ "${1:-}" == dispatch || ( "${1:-}" == review && "${2:-}" == dispatch ) ]];
             printf '执行者指令过长：%s 字，上限 %s 字。请只写目标、范围、验收标准和必要链接，执行环境说明会自动附加。\n' "$size" "$limit" >&2
             exit 2
         fi
-        dir="$ROOT/state/prompts"; install -d -m 700 "$dir"
+        dir="${COCODB_PROMPTS_DIR:-$(dirname "${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}")/prompts}"; install -d -m 700 "$dir"
         find "$dir" -type f -mtime +1 -delete 2>/dev/null || true
         merged=$(mktemp "$dir/remit-XXXXXX.md")
         { cat "$remit"; printf '\n\n%s\n' "$(cat "$ROOT/deploy/worker-notice.md")"; } > "$merged"

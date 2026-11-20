@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PROD = ROOT / "sa-prod"
+PROD = Path(os.environ.get("COCODB_SA_PROD_DIR", str(ROOT / "sa-prod")))
 RULES = (ROOT / "sa-templates/AGENTS.md").read_text(encoding="utf-8")
 
 # Use the pinned local runtime, not a worker shim inherited from a DSH session.
@@ -179,6 +179,7 @@ try {
   if (hapiOwner) store.set('router-contract-migration', 1);
 } finally { store.close(); }
 """
+    model_resolver = os.environ.get("COCODB_MODEL_RESOLVER")
     env = dict(os.environ)
     for key in list(env):
         if key.startswith(("DSH_", "COCODB_", "HAPI_")) or key in ("GH_TOKEN", "GITHUB_TOKEN", "CLI_API_TOKEN", "NODE_OPTIONS"):
@@ -193,6 +194,8 @@ try {
                COCODB_HUMAN="oodavy41", PYTHONDONTWRITEBYTECODE="1",
                PATH=str(ROOT / "bin") + ":" + str(Path(NODE).parent) + ":" + env.get("PATH", ""),
                NO_PROXY="127.0.0.1,localhost,192.168.20.187", no_proxy="127.0.0.1,localhost,192.168.20.187")
+    if model_resolver is not None:
+        env["COCODB_MODEL_RESOLVER"] = model_resolver
     subprocess.run([NODE, "--experimental-transform-types", "--input-type=module", "-e", bootstrap],
                    cwd=ROOT, env=env, input=json.dumps({"state": str(state), "settings": settings,
                    "rules": RULES, "hapiOwner": env["COCODB_SA_TASK_EXECUTOR"] == "bridge_hapi_owner",

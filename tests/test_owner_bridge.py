@@ -57,6 +57,7 @@ class OwnerBridgeTests(unittest.TestCase):
         (probe / 'backend_choice.py').write_text('def effective(root):\n    return "official"\n')
         (probe / 'runtime.py').write_text('ROOT = "."\n')
         return wrapper, {'PATH': os.environ['PATH'], 'HOME': str(self.root),
+                         'COCODB_JOURNAL': str(self.root / 'journal.sqlite'),
                          'COCODB_CLAUDE_BACKEND_DIR': str(probe)}
 
     def test_sa_wrapper_routes_all_work_to_production(self):
