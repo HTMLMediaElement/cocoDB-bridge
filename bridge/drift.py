@@ -7,10 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 
-from bridge.deploy import DeployError, _atomic_json, _sha, _verify_sa_build_manifest, inventory_digest, release_inventory
+from bridge import issue_tree
+from bridge.deploy import (RELEASE_INVENTORY_FROZEN, DeployError, _atomic_json, _sha,
+                           _verify_sa_build_manifest, inventory_digest, release_inventory)
 
 
 def differences(release: Path) -> list[str]:
@@ -22,7 +23,7 @@ def differences(release: Path) -> list[str]:
             raise ValueError()
         if inventory_digest(expected) != metadata["release_tree_sha256"]:
             return ["release.json"]
-        actual = release_inventory(release)
+        actual = release_inventory(release, frozen=RELEASE_INVENTORY_FROZEN)
         changed = sorted(name for name in expected.keys() | actual.keys() if expected.get(name) != actual.get(name))
         build_manifest = release / "bridge/sa-templates/build-manifest.json"
         if not build_manifest.is_file() or _sha(build_manifest) != metadata["sa_build_manifest_sha256"]:
@@ -86,12 +87,11 @@ def check(current: Path, hold_file: Path, alert_repo: str, alert_issue: int, *, 
         if alert_needed:
             body = "cocoDB release drift detected; SA global dispatch hold is active.\n\nChanged paths:\n" + "\n".join(
                 f"- {json.dumps(name, ensure_ascii=True)}" for name in changed)
-            command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), "api",
-                       f"repos/{alert_repo}/issues/{alert_issue}/comments", "--method", "POST", "--input", "-"]
-            result = (gh_runner or subprocess.run)(command, input=json.dumps({"body": body}),
-                                                    capture_output=True, text=True, check=False)
-            if result.returncode:
-                raise DeployError("drift hold written but GitHub alert failed")
+            try:
+                issue_tree.api(f"repos/{alert_repo}/issues/{alert_issue}/comments", "POST",
+                               {"body": body}, runner=gh_runner)
+            except RuntimeError as exc:
+                raise DeployError("drift hold written but GitHub alert failed") from exc
             _mark_alert_sent(hold_file)
     return {"status": "drift", "release": release.name, "differences": changed,
             "hold_written": hold_written, "alert_sent": alert_needed}

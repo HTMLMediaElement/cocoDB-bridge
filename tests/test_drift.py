@@ -1,10 +1,13 @@
 """The active release is checked without touching production services."""
 import json
+import io
 import os
 import subprocess
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
-from bridge import drift
+from bridge import deploy, drift
 from tests import test_deploy as deploy_tests
 
 
@@ -25,10 +28,30 @@ class DriftTests(unittest.TestCase):
 
     def test_clean_release_has_no_side_effect(self):
         before = self.sa_hold.read_bytes()
+        self.assertEqual(drift.differences(self.current.resolve()), [])
         result = self.check()
         self.assertEqual(result["status"], "clean")
         self.assertEqual(self.sa_hold.read_bytes(), before)
         self.assertEqual(self.calls, [])
+
+    def test_just_deployed_release_has_no_permission_only_drift(self):
+        release = self.current.resolve()
+        target = release / "config/config.json"
+        target.chmod(target.stat().st_mode | 0o200)
+        self.assertEqual(drift.differences(release), [])
+        self.assertEqual(self.check()["status"], "clean")
+        self.assertEqual(self.calls, [])
+
+    def test_cli_exit_codes_match_readme(self):
+        args = ["--current", str(self.current), "--hold-file", str(self.sa_hold),
+                "--alert-repo", "example/alerts", "--alert-issue", "42"]
+        for result, expected in (({"status": "clean"}, 0), ({"status": "drift"}, 2)):
+            with self.subTest(status=result["status"]), mock.patch.object(drift, "check", return_value=result):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(drift.main(args), expected)
+        with mock.patch.object(drift, "check", side_effect=deploy.DeployError("alert failed")):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(drift.main(args), 1)
 
     def test_drift_holds_globally_and_alerts_with_changed_paths(self):
         target = self.current / "config/config.json"

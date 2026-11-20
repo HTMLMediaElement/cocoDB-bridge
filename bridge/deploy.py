@@ -16,11 +16,14 @@ import subprocess
 import sys
 import tempfile
 
-from bridge import journal
+from bridge import issue_tree, journal
 
 
 class DeployError(RuntimeError):
     pass
+
+
+RELEASE_INVENTORY_FROZEN = True
 
 
 def _run(*args: str) -> str:
@@ -33,19 +36,18 @@ def _git(source: Path, *args: str) -> str:
 
 
 def _gh_json(endpoint: str, runner=None) -> list[dict]:
-    command = [os.environ.get("COCODB_GH", "gh-cocodb-agent"), "api", endpoint,
-               "--paginate", "--slurp"]
-    result = (runner or subprocess.run)(command, capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise DeployError(f"GitHub query failed: {endpoint}")
     try:
-        pages = json.loads(result.stdout)
-        if not isinstance(pages, list):
+        response = issue_tree.api(endpoint, paginate=True, runner=runner,
+                                  failure=f"GitHub query failed: {endpoint}",
+                                  invalid=f"invalid GitHub response: {endpoint}")
+        if not isinstance(response, list):
             raise ValueError()
-        rows = [row for page in pages for row in (page if isinstance(page, list) else [page])]
+        rows = issue_tree.pages(response)
         if not all(isinstance(row, dict) for row in rows):
             raise ValueError()
         return rows
+    except RuntimeError as exc:
+        raise DeployError(str(exc)) from exc
     except ValueError as exc:
         raise DeployError(f"invalid GitHub response: {endpoint}") from exc
 
@@ -85,24 +87,43 @@ def _reviewed_bridge(source: Path, commit: str, *, remote: str, branch: str,
     merged = [pr for pr in pulls if pr.get("merged_at") and type(pr.get("number")) is int and pr["number"] > 0]
     if not merged:
         raise DeployError("bridge commit has no merged PR")
+    admitted = None
     for pr in merged:
         reviews = _gh_json(f"repos/{repo}/pulls/{pr['number']}/reviews", runner)
+        pr_head = pr.get("head")
+        pr_head_sha = pr_head.get("sha") if isinstance(pr_head, dict) else None
+        if not isinstance(pr_head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pr_head_sha):
+            raise DeployError("bridge merged PR has no valid pre-merge head SHA")
         user = pr.get("user")
         author = user.get("login") if isinstance(user, dict) else None
         author = author.lower() if isinstance(author, str) else ""
         if not author:
             continue
-        reviewers = set()
-        for review in reviews:
+        latest = {}
+        for index, review in enumerate(reviews):
             user = review.get("user")
             login = user.get("login") if isinstance(user, dict) else None
-            if review.get("state") == "APPROVED" and isinstance(login, str):
-                reviewers.add(login.lower())
-        reviewers.discard("")
-        reviewers.discard(author)
-        if len(reviewers) >= min_approvals:
-            return {"repo": repo, "pr": pr["number"], "approvals": len(reviewers),
-                    "default_head": head, "allow_unmerged_for_test": allow_unmerged}
+            state = review.get("state")
+            if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") or not isinstance(login, str):
+                continue
+            login = login.lower()
+            if not login or login == author:
+                continue
+            submitted = review.get("submitted_at")
+            if not isinstance(submitted, str) or not submitted:
+                raise DeployError("bridge review has no submitted_at timestamp")
+            order = (submitted, index)
+            if login not in latest or order > latest[login][0]:
+                latest[login] = (order, state, review.get("commit_id"))
+        if any(state == "CHANGES_REQUESTED" for _, state, _ in latest.values()):
+            raise DeployError("bridge merged PR has current CHANGES_REQUESTED review")
+        reviewers = {login for login, (_, state, review_commit) in latest.items()
+                     if state == "APPROVED" and review_commit == pr_head_sha}
+        if len(reviewers) >= min_approvals and admitted is None:
+            admitted = {"repo": repo, "pr": pr["number"], "approvals": len(reviewers),
+                        "default_head": head, "allow_unmerged_for_test": allow_unmerged}
+    if admitted is not None:
+        return admitted
     raise DeployError(f"bridge merged PR has fewer than {min_approvals} non-author APPROVED reviews")
 
 
@@ -642,7 +663,7 @@ class Deployer:
                 "env_names": self.manifest["runtime"]["env_names"],
                 "nonsecret_env_sha256": self.manifest["runtime"]["nonsecret_env_sha256"],
             }
-            inventory = release_inventory(staging, frozen=True)
+            inventory = release_inventory(staging, frozen=RELEASE_INVENTORY_FROZEN)
             metadata["release_inventory"] = inventory
             metadata["release_tree_sha256"] = inventory_digest(inventory)
             (staging / "release.json").write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")

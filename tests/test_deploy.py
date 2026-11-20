@@ -178,11 +178,13 @@ if os.environ.get("COCODB_TEST_MUTATE_SOURCE"):
         self.gh_script.write_text('''#!/usr/bin/env python3
 import json
 import sys
+''' + f"head_sha = {git(self.bridge, 'rev-parse', 'HEAD')!r}\n" + '''
 endpoint = sys.argv[2]
 if endpoint.endswith('/pulls'):
-    print(json.dumps([[{'number': 7, 'merged_at': '2026-11-20T00:00:00Z', 'user': {'login': 'author'}}]]))
+    print(json.dumps([[{'number': 7, 'merged_at': '2026-11-20T00:00:00Z', 'user': {'login': 'author'}, 'head': {'sha': head_sha}}]]))
 else:
-    print(json.dumps([[{'state': 'APPROVED', 'user': {'login': 'reviewer'}}]]))
+    print(json.dumps([[{'state': 'APPROVED', 'user': {'login': 'reviewer'}, 'commit_id': head_sha,
+                       'submitted_at': '2026-11-19T00:00:00Z'}]]))
 ''')
         self.gh_script.chmod(0o755)
         patcher = mock.patch.dict(os.environ, {"COCODB_GH": str(self.gh_script)})
@@ -246,7 +248,8 @@ else:
             with self.subTest(reason=reason), mock.patch.object(deploy, "_gh_json", return_value=pulls):
                 with self.assertRaisesRegex(deploy.DeployError, reason):
                     self.deployer().plan("old")
-        merged = [{"number": 7, "merged_at": "now", "user": {"login": "author"}}]
+        merged = [{"number": 7, "merged_at": "now", "user": {"login": "author"},
+                   "head": {"sha": self.manifest["bridge"]["commit"]}}]
         for reviews, reason in (([], "fewer than 1"),
                                 ([{"state": "APPROVED", "user": {"login": "author"}}], "fewer than 1")):
             with self.subTest(reviews=reviews):
@@ -254,6 +257,68 @@ else:
                     with self.assertRaisesRegex(deploy.DeployError, reason):
                         self.deployer().apply("old")
                 self.assertEqual(self.service.calls, [])
+
+    def test_review_latest_state_and_head_commit(self):
+        head = self.manifest["bridge"]["commit"]
+        merged = [{"number": 7, "merged_at": "now", "user": {"login": "author"}, "head": {"sha": head}}]
+
+        def review(login, state, when, commit=head):
+            return {"state": state, "user": {"login": login}, "submitted_at": when, "commit_id": commit}
+
+        approved = review("reviewer", "APPROVED", "2026-01-01T00:00:00Z")
+        cases = (
+            ([approved, review("reviewer", "CHANGES_REQUESTED", "2026-01-02T00:00:00Z")], "CHANGES_REQUESTED"),
+            ([approved, review("reviewer", "DISMISSED", "2026-01-02T00:00:00Z")], "fewer than 1"),
+            ([review("reviewer", "APPROVED", "2026-01-01T00:00:00Z", "0" * 40)], "fewer than 1"),
+            ([approved, review("second", "CHANGES_REQUESTED", "2026-01-02T00:00:00Z")], "CHANGES_REQUESTED"),
+        )
+        for reviews, reason in cases:
+            with self.subTest(reason=reason, reviews=reviews):
+                with mock.patch.object(deploy, "_gh_json", side_effect=[merged, reviews]):
+                    with self.assertRaisesRegex(deploy.DeployError, reason):
+                        self.deployer().plan("old")
+        # COMMENTED is ignored, and submitted_at rather than API order selects the latest effective state.
+        reviews = [review("reviewer", "DISMISSED", "2026-01-01T00:00:00Z"),
+                   review("reviewer", "APPROVED", "2026-01-02T00:00:00Z"),
+                   review("reviewer", "COMMENTED", "2026-01-03T00:00:00Z")]
+        with mock.patch.object(deploy, "_gh_json", side_effect=[merged, reviews]):
+            self.assertEqual(self.deployer().plan("old")["bridge_review"]["approvals"], 1)
+        another = {**merged[0], "number": 8}
+        with mock.patch.object(deploy, "_gh_json", side_effect=[merged + [another], [approved],
+                                                               [review("second", "CHANGES_REQUESTED", "2026-01-03T00:00:00Z")]]):
+            with self.assertRaisesRegex(deploy.DeployError, "CHANGES_REQUESTED"):
+                self.deployer().plan("old")
+        # A squash/rebase commit on main differs from the PR's pre-merge head.
+        pre_merge_head = "f" * 40
+        squashed = [{**merged[0], "head": {"sha": pre_merge_head}}]
+        with mock.patch.object(deploy, "_gh_json", side_effect=[squashed, [review(
+                "reviewer", "APPROVED", "2026-01-02T00:00:00Z", pre_merge_head)]]):
+            self.assertEqual(self.deployer().plan("old")["bridge_review"]["approvals"], 1)
+        with mock.patch.object(deploy, "_gh_json", side_effect=[squashed, [approved]]):
+            with self.assertRaisesRegex(deploy.DeployError, "fewer than 1"):
+                self.deployer().plan("old")
+
+    def test_gh_json_paginates_prs_and_reviews(self):
+        calls = []
+        head = self.manifest["bridge"]["commit"]
+
+        def runner(command, **kwargs):
+            calls.append(command)
+            if command[2].endswith("/pulls"):
+                rows = [[{"number": 7, "merged_at": "now", "user": {"login": "author"},
+                          "head": {"sha": head}}]]
+            else:
+                rows = [[{"state": "COMMENTED", "user": {"login": f"observer-{n}"}}
+                         for n in range(30)],
+                        [{"state": "APPROVED", "user": {"login": "reviewer"},
+                          "submitted_at": "2026-01-02T00:00:00Z", "commit_id": head}]]
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows), stderr="")
+
+        self.assertEqual(self.deployer(gh_runner=runner).plan("old")["bridge_review"]["approvals"], 1)
+        self.assertEqual(len(calls), 2)
+        for command in calls:
+            self.assertEqual(command[0], os.environ["COCODB_GH"])
+            self.assertEqual(command[-2:], ["--paginate", "--slurp"])
 
     def test_sa_pin_mismatch_rejected(self):
         (self.sa / "src/index.ts").write_text("export const next = 1;\n")
