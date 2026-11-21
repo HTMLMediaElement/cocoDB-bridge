@@ -6,7 +6,7 @@ import sys
 
 from bridge import daemon_client, journal, journal_guard
 
-READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch"}
+READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch", "read_file", "search_web"}
 
 def normalize_payload(payload):
     result = dict(payload)

@@ -464,25 +464,24 @@ def record_agy_signal(path, source, utilization_pct=None, reset_at=None, limited
                       int(bool(limited)), timestamp(recorded_at), note))
 
 
-def _agy_signal_objects(value):
-    if isinstance(value, str):
+def _is_user_message(message):
+    if not isinstance(message, dict):
+        return False
+    if message.get('role') in ('user', 'human') or message.get('type') in ('user', 'human'):
+        return True
+    content = message.get('content')
+    if isinstance(content, str):
         try:
-            value = json.loads(value)
+            content = json.loads(content)
         except ValueError:
-            return
-    if isinstance(value, dict):
-        if value.get('role') in ('user', 'human') or value.get('type') in ('user', 'human'):
-            return
-        yield value
-        for child in value.values():
-            yield from _agy_signal_objects(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _agy_signal_objects(child)
+            return False
+    return isinstance(content, dict) and (
+        content.get('role') in ('user', 'human') or content.get('type') in ('user', 'human')
+    )
 
 
 def _agy_signals(path, source, value, observed):
-    for obj in _agy_signal_objects(value):
+    for obj in _objects(value):
         nested = obj.get('five_hour')
         signal = nested if isinstance(nested, dict) else obj
         pct = signal.get('utilization_pct', signal.get('utilizationPct', signal.get('utilization')))
@@ -509,7 +508,8 @@ def record_agy_messages(path, session_id, task_ref, messages, model='gemini-neon
     for message in messages:
         identity = message.get('uuid', message.get('id'))
         observed = timestamp(message.get('createdAt', message.get('timestamp')))
-        _agy_signals(path, 'hapi:' + session_id, message, observed)
+        if not _is_user_message(message):
+            _agy_signals(path, 'hapi:' + session_id, message, observed)
         for obj in _objects(message.get('content', message)):
             usage = obj.get('agy_usage', obj.get('usage'))
             if not identity or not isinstance(usage, dict) or obj.get('type') == 'result':
@@ -560,7 +560,7 @@ def sync_agy_usage(path, client, now=None):
             updated = session.get('updatedAt')
             if session.get('active') is False and updated is not None and timestamp(updated) < now - AgyConfig.from_env().window_seconds:
                 continue
-            _agy_signals(path, 'hapi:' + sid, session, now)
+            _agy_signals(path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now)
             try:
                 found = False
                 for messages in _message_pages(client, sid, now - AgyConfig.from_env().window_seconds):

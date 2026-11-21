@@ -291,13 +291,15 @@ def connect(path, write=False, writable=False):
         ):
             if "pool" not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
                 names = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+                conn.execute(f"DROP TABLE IF EXISTS {table}_v13")
                 conn.execute(f"ALTER TABLE {table} RENAME TO {table}_v13")
                 conn.execute(f"CREATE TABLE {table} ({columns}, pool TEXT NOT NULL DEFAULT 'claude', PRIMARY KEY(pool,task_ref))")
                 fields = ','.join(names)
                 conn.execute(f"INSERT INTO {table} ({fields}) SELECT {fields} FROM {table}_v13")
-                conn.execute(f"DROP TABLE {table}_v13")
+                conn.execute(f"DROP TABLE IF EXISTS {table}_v13")
         ledger_pk = [row[1] for row in conn.execute("PRAGMA table_info(agy_usage_ledger)") if row[5]]
         if ledger_pk == ["msg_uuid"]:
+            conn.execute("DROP TABLE IF EXISTS agy_usage_ledger_v13")
             conn.execute("ALTER TABLE agy_usage_ledger RENAME TO agy_usage_ledger_v13")
             conn.execute("""CREATE TABLE agy_usage_ledger (
                 session_id TEXT NOT NULL, msg_uuid TEXT NOT NULL, task_ref TEXT, model TEXT NOT NULL,
@@ -305,8 +307,9 @@ def connect(path, write=False, writable=False):
                 cache_read_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, observed_at REAL NOT NULL,
                 PRIMARY KEY(session_id,msg_uuid))""")
             conn.execute("INSERT INTO agy_usage_ledger SELECT * FROM agy_usage_ledger_v13")
-            conn.execute("DROP TABLE agy_usage_ledger_v13")
+            conn.execute("DROP TABLE IF EXISTS agy_usage_ledger_v13")
         conn.execute("CREATE INDEX IF NOT EXISTS agy_usage_window ON agy_usage_ledger(observed_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS agy_signal_window ON agy_quota_signals(recorded_at)")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         # Existing event rowids preserve insertion order during the additive migration.
         conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")
