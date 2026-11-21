@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 
 from bridge import issue_tree
 from bridge.deploy import (RELEASE_INVENTORY_FROZEN, DeployError, _atomic_json, _sha,
@@ -71,11 +72,74 @@ def _mark_alert_sent(path: Path) -> None:
         _atomic_json(path, state)
 
 
-def check(current: Path, hold_file: Path, alert_repo: str, alert_issue: int, *, gh_runner=None) -> dict:
+def check_containers(config, *, docker_runner=None, ping_fn=None) -> list[str]:
+    """Return drift names for {containers: {name: {image_digest}}, runner_socket}.
+
+    A list of {name, image_digest} entries is accepted as well. Image IDs from
+    offline builds and repository manifest digests are both supported.
+    """
+    from bridge import daemon_client
+    runner = docker_runner or subprocess.run
+    ping = ping_fn or daemon_client.send
+    if not isinstance(config, dict):
+        raise DeployError("invalid container configuration")
+    entries = config.get("containers", {})
+    if isinstance(entries, dict):
+        if not all(isinstance(value, dict) for value in entries.values()):
+            raise DeployError("invalid container configuration")
+        entries = [dict(value, name=name) for name, value in entries.items()]
+    if not isinstance(entries, list) or not entries:
+        raise DeployError("container configuration requires containers")
+    changed = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise DeployError("invalid container configuration")
+        name = entry.get("name")
+        digest = entry.get("image_digest", "")
+        if not isinstance(name, str) or name not in {"cocodb-core", "cocodb-fs-helper"} or name in seen or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise DeployError("invalid container name or pinned image_digest")
+        seen.add(name)
+        try:
+            result = runner(["docker", "inspect", name], capture_output=True, text=True, check=False, timeout=10)
+            if result.returncode:
+                changed.append(f"container:{name}:unavailable")
+                continue
+            info = json.loads(result.stdout)[0]
+            state = info.get("State", {})
+            if state.get("Running") is not True:
+                changed.append(f"container:{name}:not_running")
+            if "Health" in state and state["Health"].get("Status") != "healthy":
+                changed.append(f"container:{name}:unhealthy")
+            image = info.get("Image", "")
+            matches = image == digest
+            if not matches and re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+                result = runner(["docker", "image", "inspect", image], capture_output=True, text=True, check=False, timeout=10)
+                if result.returncode == 0:
+                    image_info = json.loads(result.stdout)[0]
+                    matches = any(value.rsplit("@", 1)[-1] == digest for value in image_info.get("RepoDigests", []) or [])
+            if not matches:
+                changed.append(f"container:{name}:image_digest")
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError):
+            changed.append(f"container:{name}:inspect_failed")
+    try:
+        response = ping(str(config["runner_socket"]), "health.ping", {}, timeout=5)
+        health = daemon_client.result(response)
+        if not isinstance(health, dict) or health.get("ok") is not True or health.get("fs_helper") != "ok":
+            changed.append("container:runner:health")
+    except (OSError, ValueError, KeyError, TypeError):
+        changed.append("container:runner:unavailable")
+    return sorted(set(changed))
+
+
+def check(current: Path, hold_file: Path, alert_repo: str, alert_issue: int, *, gh_runner=None, container_config=None,
+          docker_runner=None, ping_fn=None) -> dict:
     if not current.is_symlink():
         raise DeployError("current release is not a symlink")
     release = current.resolve(strict=True)
     changed = differences(release)
+    if container_config is not None:
+        changed = sorted(set(changed + check_containers(container_config, docker_runner=docker_runner, ping_fn=ping_fn)))
     if not changed:
         return {"status": "clean", "release": release.name, "differences": []}
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", alert_repo) or alert_issue < 1:
@@ -103,11 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hold-file", type=Path, default=os.environ.get("COCODB_SA_HOLD_FILE"))
     parser.add_argument("--alert-repo", default=os.environ.get("COCODB_DRIFT_ALERT_REPO"))
     parser.add_argument("--alert-issue", type=int, default=os.environ.get("COCODB_DRIFT_ALERT_ISSUE"))
+    parser.add_argument("--container-config", type=Path)
     args = parser.parse_args(argv)
     try:
         if not args.current or not args.hold_file or not args.alert_repo or not args.alert_issue:
             raise DeployError("current/hold-file/alert-repo/alert-issue are required")
-        result = check(args.current, args.hold_file, args.alert_repo, args.alert_issue)
+        options = {}
+        if args.container_config:
+            options["container_config"] = json.loads(args.container_config.read_text(encoding="utf-8"))
+        result = check(args.current, args.hold_file, args.alert_repo, args.alert_issue, **options)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0 if result["status"] == "clean" else 2
     except (DeployError, OSError, ValueError) as exc:

@@ -1,0 +1,6 @@
+FROM python:3.13.14-slim-trixie
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /opt/cocodb
+COPY bridge/__init__.py bridge/fs_helper.py /opt/cocodb/bridge/
+COPY bin/cocodb-fs-helper /opt/cocodb/bin/cocodb-fs-helper
+ENTRYPOINT ["/usr/local/bin/python3", "/opt/cocodb/bin/cocodb-fs-helper"]
