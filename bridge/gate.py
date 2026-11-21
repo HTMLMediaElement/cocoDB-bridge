@@ -16,18 +16,20 @@ def normalize_payload(payload):
         result["session_id"] = payload.get("conversationId", "")
         tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         result["tool_name"] = tool_call.get("name") or payload.get("toolName", payload.get("tool_name", ""))
-        if "args" in tool_call and "tool_input" not in result:
-            result["tool_input"] = tool_call["args"]
+        args = tool_call.get("args")
+        if isinstance(args, dict) and payload.get("tool_input") is None:
+            normalized_input = dict(args)
+            if "CommandLine" in args and "command" not in normalized_input:
+                normalized_input["command"] = args["CommandLine"]
+            result["tool_input"] = normalized_input
     return result
 
 
 def adapt_result(payload, result):
-    if "hookEventName" not in payload:
+    if result is None or "hookEventName" not in payload:
         return result
     event = payload.get("hookEventName")
-    if result is None or result == {}:
-        return {"decision": "allow"} if event == "PreToolUse" else {}
-    if "terminationBehavior" in result or result.get("decision") in ("allow", "deny"):
+    if "terminationBehavior" in result or result.get("decision") == "deny":
         return result
     detail = result.get("hookSpecificOutput", {})
     reason = result.get("reason") or detail.get("permissionDecisionReason") or "Owner invocation blocked"
