@@ -461,6 +461,8 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             if key in source_env:
                 argv.extend(("--setenv", key, source_env[key]))
     if role == "agy_owner":
+        if "GEMINI_FORCE_FILE_STORAGE" in source_env:
+            argv.extend(("--setenv", "GEMINI_FORCE_FILE_STORAGE", source_env["GEMINI_FORCE_FILE_STORAGE"]))
         git_path = worktree_path / ".git"
         if git_path.exists():
             argv.extend(("--ro-bind", str(git_path), str(git_path)))
