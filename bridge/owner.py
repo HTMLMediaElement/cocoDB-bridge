@@ -370,7 +370,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
             conn.execute(f"UPDATE owner_instances SET process_marker=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                          (f"{pid}:{started}", task_ref, epoch))
         if data["runtime"] == "agy":
-            for _ in range(150):
+            for _ in range(250):
                 meta = info.get("session", {}).get("metadata", {})
                 if meta.get("agyProtocol") == "acp" and meta.get("agySessionId"):
                     break
@@ -1262,6 +1262,9 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
             continue
         local = message.get("localId")
         with journal.connect(path) as conn:
+            slot = _slot(conn, task_ref, actor["slot_role"])
+            if slot and slot["owner_epoch"] == actor["owner_epoch"] and slot["current_operation_id"] and local == "cocodb-owner-bootstrap-" + slot["current_operation_id"]:
+                return "cocodb-owner-bootstrap:" + slot["current_operation_id"]
             row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
                 (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
             outbox = conn.execute("SELECT * FROM worker_outbox WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=? AND target_hapi_session_id=?",

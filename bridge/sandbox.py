@@ -464,6 +464,9 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         git_path = worktree_path / ".git"
         if git_path.exists():
             argv.extend(("--ro-bind", str(git_path), str(git_path)))
+        agents_dir = worktree_path / ".agents"
+        if (agents_dir / "hooks.json").exists() and not agents_dir.is_symlink():
+            argv.extend(("--ro-bind", str(agents_dir), str(agents_dir)))
     argv.extend(("--chdir", str(worktree_path), "--", *command))
     return argv
 
