@@ -12,17 +12,145 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
-from bridge import bridge_daemon as daemon, daemon_client as client, gate, journal, owner_hook, sandbox
+from bridge import bridge_daemon as daemon, daemon_client as client, gate, journal, owner, owner_hook, sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
 TASK = "org/repo#1"
 
 
-class BridgeDaemonTests(unittest.TestCase):
+class WorkerCredentialContract:
+    def worker_operation(self, operation_id="w-op", session="worker", state="running"):
+        with journal.transaction(self.path) as conn:
+            conn.execute("""INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,
+                request_fingerprint,machine_id,state,hapi_session_id,created_at,updated_at,attempt_no,owner_epoch)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (operation_id, operation_id, TASK, "item", "fp", "m", state, session, 1, 1, 1, 1))
+
+    def worker_claim_params(self, session="worker"):
+        return {"hapi_session_id": session, "runner_marker": "host:worker-marker", "cwd": str(self.work),
+                "allowed_worktree_roots": [str(self.work)]}
+
+    def test_worker_claim_once_probe_and_owner_isolation(self):
+        self.worker_operation()
+        params = self.worker_claim_params()
+        for bad, expected in (({**params, "cwd": str(self.outside)}, "worktree_mismatch"),
+                              ({**params, "runner_marker": ""}, "invalid_request"),
+                              ({**params, "hapi_session_id": ""}, "invalid_request")):
+            self.assertEqual(self.request("wrapper.claim_worker", bad, plane="runner")["error_code"], expected)
+        claimed = self.runner("wrapper.claim_worker", params)
+        self.assertEqual({key: claimed[key] for key in claimed if key != "credential"},
+                         {"status": "claimed", "operation_id": "w-op", "task_ref": TASK,
+                          "work_item_id": "item", "owner_epoch": 1})
+        self.assertEqual(len(bytes.fromhex(claimed["credential"])), 32)
+        with closing(journal.connect(self.path)) as conn:
+            row = conn.execute("SELECT * FROM operations WHERE operation_id='w-op'").fetchone()
+            self.assertEqual(row["worker_credential_hash"], hashlib.sha256(claimed["credential"].encode()).hexdigest())
+            self.assertEqual(row["worker_process_marker"], params["runner_marker"])
+            self.assertGreater(row["worker_credential_issued_at"], 0)
+            self.assertNotIn(claimed["credential"], str(dict(row)))
+        self.assertEqual(self.request("wrapper.claim_worker", params, plane="runner")["error_code"],
+                         "credential_already_claimed")
+        auth = {"operation_id": "w-op", "hapi_session_id": "worker", "credential": claimed["credential"]}
+        probe = client.result(self.request("worker.probe", auth=auth))
+        self.assertTrue(probe["ok"])
+        self.assertEqual(probe["kind"], "worker")
+        self.assertNotIn(claimed["credential"], json.dumps(probe))
+        # Even valid Owner metadata cannot turn the Worker secret into an Owner credential.
+        for action in daemon.OWNER_ACTIONS:
+            for session in ("worker", "owner-session"):
+                with self.subTest(action=action, session=session):
+                    response = self.request(action, auth={**self.auth, "hapi_session_id": session,
+                                                          "credential": claimed["credential"]})
+                    self.assertIn(response["error_code"], ("stale_owner", "owner_credential_invalid"))
+        for changes in ({"credential": "wrong"}, {"hapi_session_id": "other"},
+                        {"credential": self.auth["credential"]}):
+            self.assertEqual(self.request("worker.probe", auth={**auth, **changes})["error_code"],
+                             "worker_credential_invalid")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET state='finished' WHERE operation_id='w-op'")
+        self.assertEqual(self.request("worker.probe", auth=auth)["error_code"], "stale_worker")
+
+    def test_worker_claim_concurrent_and_marker_pinning(self):
+        self.worker_operation()
+        params = self.worker_claim_params()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET worker_process_marker='host:worker-marker'")
+        self.assertEqual(self.request("wrapper.claim_worker", {**params, "runner_marker": "wrong"},
+                                     plane="runner")["error_code"], "hapi_runner_marker_mismatch")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(lambda _: self.request("wrapper.claim_worker", params, plane="runner"), range(4)))
+        self.assertEqual(sum(response["status"] == "ok" for response in responses), 1)
+        self.assertEqual(sum(response.get("error_code") == "credential_already_claimed" for response in responses), 3)
+
+    def test_worker_claim_active_and_inactive_states(self):
+        for state in ("spawning", "delivering", "running"):
+            self.worker_operation(state, state, state)
+            self.assertEqual(self.runner("wrapper.claim_worker", self.worker_claim_params(state))["status"], "claimed")
+        for state in ("intent", "spawn_unknown", "spawn_failed", "finished", "cancelled"):
+            self.worker_operation(state, state, state)
+            self.assertEqual(self.request("wrapper.claim_worker", self.worker_claim_params(state), plane="runner")["error_code"],
+                             "stale_worker")
+
+    def test_worker_claim_unmanaged_session_is_direct(self):
+        self.assertEqual(self.runner("wrapper.claim_worker", self.worker_claim_params("ordinary")),
+                         {"status": "direct"})
+
+    def test_worker_claim_owner_session_is_direct(self):
+        self.worker_operation("owner-op", "owner-session")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET work_item_id='owner' WHERE operation_id='owner-op'")
+        self.assertEqual(self.runner("wrapper.claim_worker", self.worker_claim_params("owner-session")),
+                         {"status": "direct"})
+        with self.assertRaisesRegex(ValueError, "stale_worker"):
+            owner.require_worker(self.path, "owner-op", credential="wrong", session="owner-session")
+
+    def test_worker_claim_local_call_requires_session_and_credential(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "hapi_session_env_mismatch"):
+                owner.claim_worker(self.path, {"hapi_session_id": "worker"})
+            with self.assertRaisesRegex(ValueError, "worker_credential_required"):
+                owner.require_worker(self.path, "running")
+
+    def test_worker_failed_launch_retires_claim_and_allows_new_launch(self):
+        for state in ("spawn_failed", "cancelled"):
+            with self.subTest(state=state):
+                self.worker_operation(state, state, "spawning")
+                params = self.worker_claim_params(state)
+                first = self.runner("wrapper.claim_worker", params)
+                journal.update_operation(self.path, state, state, last_error="launch did not exec")
+                row = journal.operation(self.path, state)
+                for key in ("worker_credential_hash", "worker_credential_issued_at", "worker_process_marker"):
+                    self.assertIsNone(row[key])
+                self.assertEqual(self.request("wrapper.claim_worker", params, plane="runner")["error_code"],
+                                 "stale_worker")
+                with self.assertRaisesRegex(ValueError, "stale_worker"):
+                    owner.require_worker(self.path, state, credential=first["credential"], session=state)
+                # Retry through the existing lifecycle API, retaining the failed attempt as terminal.
+                retry_id = state + "-retry"
+                retried, created = journal.start_operation(self.path, {
+                    "operation_id": retry_id, "slot_id": state, "task_ref": TASK, "work_item_id": "item",
+                    "request_fingerprint": "fp", "machine_id": "m", "local_id": retry_id},
+                    parent_operation_id=state,
+                    caller={"kind": "owner", **self.auth, "native_session_id": "native"})
+                self.assertTrue(created)
+                self.assertEqual(retried["attempt_no"], 2)
+                journal.update_operation(self.path, retry_id, "spawning", hapi_session_id=retry_id)
+                retry_params = {**self.worker_claim_params(state + "-retry"), "runner_marker": "new-marker"}
+                second = self.runner("wrapper.claim_worker", retry_params)
+                self.assertNotEqual(first["credential"], second["credential"])
+                with self.assertRaisesRegex(ValueError, "worker_credential_invalid"):
+                    owner.require_worker(self.path, retry_id, credential=first["credential"], session=retry_id)
+                owner.require_worker(self.path, retry_id, credential=second["credential"], session=retry_id)
+                self.assertEqual(self.request("wrapper.claim_worker", retry_params, plane="runner")["error_code"],
+                                 "credential_already_claimed")
+
+
+class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -53,6 +181,7 @@ class BridgeDaemonTests(unittest.TestCase):
             "home_mode": {role: "isolated" for role in ("owner", "codex_worker", "dsh_worker")},
             "worker_commands": {"codex_worker": "/bin/echo", "dsh_worker": "/bin/echo"}}))
         self.server_env = {**os.environ, "COCODB_JOURNAL": str(self.path),
+                           "COCODB_SESSION_SANDBOX_CONFIG": str(self.config),
                            "COCODB_JOURNAL_REGISTRY": str(self.root / "registry.json"),
                            "COCODB_OWNER_PROBE_COMMAND": '["/bin/true"]'}
         for key in tuple(self.server_env):
@@ -106,6 +235,8 @@ class BridgeDaemonTests(unittest.TestCase):
         path.chmod(0o755)
         return str(path)
 
+
+
     def test_socket_modes_health_and_shutdown(self):
         for path in (self.owner_sock, self.runner_sock):
             self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o660)
@@ -133,7 +264,7 @@ class BridgeDaemonTests(unittest.TestCase):
     def test_plane_separation(self):
         for action in daemon.RUNNER_ACTIONS | {"unknown"}:
             self.assertEqual(self.request(action)["error_code"], "unknown_action")
-        for action in daemon.OWNER_ACTIONS | {"unknown"}:
+        for action in daemon.OWNER_ACTIONS | daemon.WORKER_ACTIONS | {"unknown"}:
             self.assertEqual(self.request(action, plane="runner")["error_code"], "unknown_action")
 
     def test_bad_and_stale_auth_on_every_owner_action(self):
@@ -184,6 +315,9 @@ class BridgeDaemonTests(unittest.TestCase):
             conn.execute("UPDATE operations SET state='running',hapi_session_id='h-worker'")
         self.assertTrue(self.runner("wrapper.is_managed_worker", {**params, "session_id": "h-worker"})["managed"])
         self.assertFalse(self.runner("wrapper.is_managed_worker", {**params, "session_id": "owner-session"})["managed"])
+
+
+
 
     def test_hook_bind_prompt_capture_ready_and_hold(self):
         with journal.transaction(self.path) as conn:
@@ -405,17 +539,26 @@ class BridgeDaemonTests(unittest.TestCase):
             self.assertIn(client.UNAVAILABLE, output.stderr)
 
     def test_worker_shims_and_gate_without_journal(self):
-        journal.bind(self.path, "worker", TASK, "item", "managed")
         env = {key: value for key, value in self.env.items() if not key.startswith("COCODB_OWNER_")}
         env["HAPI_SESSION_ID"] = "worker"
         for name in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+            session = name + "-session"
+            self.worker_operation(name, session)
             shim = runpy.run_path(str(ROOT / "bin" / name), run_name="test")
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("pathlib.Path.cwd", return_value=self.work), \
+            with mock.patch.dict(os.environ, {**env, "HAPI_SESSION_ID": session}, clear=True), \
+                    mock.patch("pathlib.Path.cwd", return_value=self.work), \
+                    mock.patch("bridge.owner._runner_marker", return_value="host:worker-marker"), \
                     mock.patch.object(sandbox.sqlite3, "connect", side_effect=AssertionError("host SQLite")), \
                     mock.patch("sys.argv", [name, "argument"]), mock.patch("os.execv", side_effect=SystemExit) as execute:
                 with self.assertRaises(SystemExit):
                     shim["main"]()
                 self.assertTrue(execute.call_args.args[0].endswith("cocodb-session-sandbox"))
+                self.assertEqual(os.environ["COCODB_WORKER_OPERATION_ID"], name)
+                self.assertEqual(os.environ["COCODB_WORKER_TASK_REF"], TASK)
+                self.assertEqual(os.environ["COCODB_BRIDGE_DAEMON_MODE"], "1")
+                auth = {"operation_id": name, "hapi_session_id": session,
+                        "credential": os.environ["COCODB_WORKER_CREDENTIAL"]}
+                self.assertTrue(client.result(self.request("worker.probe", auth=auth))["ok"])
         self.stop_daemon()
         upstream = self.executable("worker", "import json,sys; print(json.dumps(sys.argv[1:]))\n")
         for name, key in (("cocodb-codex-sandboxed", "COCODB_UPSTREAM_CODEX"),
@@ -434,6 +577,10 @@ class BridgeDaemonTests(unittest.TestCase):
             self.assertEqual(pre_deny["hookSpecificOutput"]["permissionDecision"], "deny")
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("os.getcwd", return_value=str(self.work)):
             self.assertEqual(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "ordinary"})["decision"], "block")
+        with mock.patch.dict(os.environ, {**env, "COCODB_WORKER_CREDENTIAL": "worker-secret"}, clear=True), \
+                mock.patch("os.getcwd", return_value=str(self.outside)):
+            self.assertEqual(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "ordinary"})["reason"],
+                             client.UNAVAILABLE)
         # Runner socket directory is always auto-hidden in bwrap even if omitted from sandbox config.
         h_dir = self.outside / "h"
         t_dir = self.outside / "t"
@@ -458,6 +605,207 @@ class BridgeDaemonTests(unittest.TestCase):
         with mock.patch.object(daemon.owner_broker, "_execute", return_value=result):
             response = daemon.handle_request(raw, "owner", path=self.path, client_factory=lambda: fake)
         self.assertEqual(response["result"]["assistant_text"], "verbatim /home/cclt text [REDACTED] [REDACTED]")
+
+
+class WorkerCredentialUnitTests(WorkerCredentialContract, unittest.TestCase):
+    """Exercise the same credential contract without requiring socket bind privileges."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "journal.sqlite"
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self.auth = {"task_ref": TASK, "owner_epoch": 1, "hapi_session_id": "owner-session",
+                     "credential": "owner-secret-for-test"}
+        with journal.transaction(self.path) as conn:
+            conn.execute("INSERT INTO owner_slots VALUES (?,?,?,?,?,?,?,?)",
+                         (TASK, 1, "owner-session", "native", "owner-op", "ready", 1, None))
+            conn.execute("INSERT INTO owner_instances(task_ref,owner_epoch,hapi_session_id,operation_id,"
+                         "started_at,credential_hash) VALUES (?,?,?,?,?,?)",
+                         (TASK, 1, "owner-session", "owner-op", 1,
+                          hashlib.sha256(self.auth["credential"].encode()).hexdigest()))
+        env_patch = mock.patch.dict(os.environ, {}, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def request(self, action, params=None, *, plane="owner", auth=None):
+        data = {"schema_version": client.SCHEMA, "action": action, "params": params or {}}
+        if plane == "owner":
+            data["auth"] = self.auth if auth is None else auth
+        return daemon.handle_request(json.dumps(data).encode(), plane, path=self.path)
+
+    def runner(self, action, params=None):
+        return client.result(self.request(action, params, plane="runner"))
+
+    def test_worker_marker_rejection_is_observable(self):
+        self.worker_operation()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET worker_process_marker='host:worker-marker'")
+        with self.assertLogs("bridge.owner", level="WARNING") as logged:
+            response = self.request("wrapper.claim_worker", {**self.worker_claim_params(), "runner_marker": "wrong"},
+                                    plane="runner")
+        self.assertEqual(response["error_code"], "hapi_runner_marker_mismatch")
+        self.assertIn("hapi_runner_marker_mismatch operation_id=w-op", logged.output[0])
+        self.assertNotIn("host:worker-marker", logged.output[0])
+
+    def test_worker_claim_spawning_window_waits_for_dispatch_session(self):
+        self.worker_operation(session=None, state="spawning")
+        config = self.root / "sandbox.json"
+        config.write_text(json.dumps({"allowed_worktree_roots": [str(self.work)]}))
+        first_direct = threading.Event()
+        statuses = []
+
+        def send(_socket, action, params):
+            response = self.request(action, params, plane="runner")
+            if action == "wrapper.claim_worker":
+                statuses.append(client.result(response)["status"])
+                if statuses[-1] == "direct":
+                    first_direct.set()
+            return response
+
+        def finish_spawn():
+            if not first_direct.wait(timeout=2):
+                raise AssertionError("wrapper did not reach the spawning window")
+            time.sleep(0.03)
+            journal.update_operation(self.path, "w-op", hapi_session_id="worker")
+
+        env = {"COCODB_RUNNER_BROKER_SOCKET": "/runner.sock", "HAPI_SESSION_ID": "worker",
+               "COCODB_WORKER_CLAIM_RETRY_MS": "1000"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(client, "send", side_effect=send), \
+                mock.patch.object(owner, "_runner_marker", return_value="host:worker-marker"):
+            self.assertTrue(sandbox.managed_worker_session(config, self.work))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(finish_spawn)
+                sandbox.claim_worker_environment(config, self.work)
+                future.result(timeout=2)
+            owner.require_worker(self.path, "w-op", credential=os.environ["COCODB_WORKER_CREDENTIAL"],
+                                 session="worker")
+        self.assertEqual(statuses[0], "direct")
+        self.assertEqual(statuses[-1], "claimed")
+        self.assertEqual(statuses.count("claimed"), 1)
+        self.assertEqual(self.request("wrapper.claim_worker", self.worker_claim_params(), plane="runner")["error_code"],
+                         "credential_already_claimed")
+
+    def test_worker_claim_spawning_window_expires_fail_closed(self):
+        self.worker_operation(session=None, state="spawning")
+        config = self.root / "sandbox.json"
+        config.write_text(json.dumps({"allowed_worktree_roots": [str(self.work)]}))
+        for retry_ms in ("0", "25"):
+            with self.subTest(retry_ms=retry_ms), \
+                    mock.patch.dict(os.environ, {"COCODB_RUNNER_BROKER_SOCKET": "/runner.sock",
+                                                "HAPI_SESSION_ID": "worker",
+                                                "COCODB_WORKER_CLAIM_RETRY_MS": retry_ms}, clear=True), \
+                    mock.patch.object(client, "send", side_effect=lambda _s, a, p: self.request(a, p, plane="runner")), \
+                    mock.patch.object(owner, "_runner_marker", return_value="host:worker-marker"):
+                self.assertTrue(sandbox.managed_worker_session(config, self.work))
+                with self.assertRaisesRegex(sandbox.SandboxError, "managed worker credential required"):
+                    sandbox.claim_worker_environment(config, self.work)
+                self.assertNotIn("COCODB_WORKER_CREDENTIAL", os.environ)
+                self.assertIsNone(journal.operation(self.path, "w-op")["worker_credential_hash"])
+
+    def test_worker_claim_requires_all_response_fields(self):
+        config = self.root / "sandbox.json"
+        config.write_text(json.dumps({"allowed_worktree_roots": [str(self.work)]}))
+        claimed = {"status": "claimed", "credential": "secret", "operation_id": "w-op", "task_ref": TASK,
+                   "work_item_id": "item", "owner_epoch": 1}
+        for key in ("credential", "operation_id", "task_ref", "work_item_id", "owner_epoch"):
+            for invalid in (None, ""):
+                with self.subTest(key=key, invalid=invalid), \
+                        mock.patch.dict(os.environ, {"COCODB_RUNNER_BROKER_SOCKET": "/runner.sock",
+                                                    "HAPI_SESSION_ID": "worker"}, clear=True), \
+                        mock.patch.object(client, "send", return_value={
+                            "status": "ok", "result": {**claimed, key: invalid}}), \
+                        mock.patch.object(owner, "_runner_marker", return_value="host:worker-marker"):
+                    with self.assertRaisesRegex(sandbox.SandboxError, "missing or invalid " + key):
+                        sandbox.claim_worker_environment(config, self.work)
+                    self.assertNotIn("COCODB_WORKER_CREDENTIAL", os.environ)
+            missing = {field: value for field, value in claimed.items() if field != key}
+            with self.subTest(key=key, missing=True), \
+                    mock.patch.dict(os.environ, {"COCODB_RUNNER_BROKER_SOCKET": "/runner.sock",
+                                                "HAPI_SESSION_ID": "worker"}, clear=True), \
+                    mock.patch.object(client, "send", return_value={"status": "ok", "result": missing}), \
+                    mock.patch.object(owner, "_runner_marker", return_value="host:worker-marker"):
+                with self.assertRaisesRegex(sandbox.SandboxError, "missing or invalid " + key):
+                    sandbox.claim_worker_environment(config, self.work)
+
+    def test_claim_prefers_daemon_worktree_roots(self):
+        self.worker_operation()
+        config = self.root / "sandbox.json"
+        config.write_text(json.dumps({"allowed_worktree_roots": [str(self.work)]}))
+        params = self.worker_claim_params()
+        with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(config)}):
+            self.assertEqual(self.request("wrapper.claim_worker", {
+                **params, "cwd": str(self.outside), "allowed_worktree_roots": [str(self.outside)]},
+                plane="runner")["error_code"], "worktree_mismatch")
+            del params["allowed_worktree_roots"]
+            self.assertEqual(self.runner("wrapper.claim_worker", params)["status"], "claimed")
+
+    def test_additive_v9_worker_migration_preserves_rows(self):
+        self.worker_operation()
+        with journal.transaction(self.path) as conn:
+            for column in ("worker_credential_hash", "worker_credential_issued_at", "worker_process_marker"):
+                conn.execute("ALTER TABLE operations DROP COLUMN " + column)
+            conn.execute("PRAGMA user_version=9")
+        for _ in range(2):
+            with closing(journal.connect(self.path, write=True)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+                row = conn.execute("SELECT * FROM operations WHERE operation_id='w-op'").fetchone()
+                self.assertEqual(row["hapi_session_id"], "worker")
+                self.assertIsNone(row["worker_credential_hash"])
+        self.assertEqual(self.runner("wrapper.claim_worker", self.worker_claim_params())["status"], "claimed")
+
+    def test_gate_identifies_worker_credential_outside_worktrees(self):
+        with mock.patch.dict(os.environ, {"COCODB_RUNNER_BROKER_SOCKET": "/unavailable/runner.sock",
+                                          "COCODB_WORKER_CREDENTIAL": "worker-secret"}), \
+                mock.patch.object(client, "send", side_effect=client.DaemonUnavailableError(client.UNAVAILABLE)):
+            decision = gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "worker",
+                                    "cwd": str(self.outside)})
+        self.assertEqual(decision["reason"], client.UNAVAILABLE)
+
+    def test_worker_shims_claim_and_preserve_unmanaged_environment(self):
+        config = self.root / "sandbox.json"
+        config.write_text(json.dumps({"allowed_worktree_roots": [str(self.work)],
+                                     "worker_commands": {"codex_worker": "/bin/echo", "dsh_worker": "/bin/echo"}}))
+        for name in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+            self.worker_operation(name, name)
+            shim = runpy.run_path(str(ROOT / "bin" / name), run_name="test")
+            env = {"COCODB_RUNNER_BROKER_SOCKET": "/runner.sock", "HAPI_SESSION_ID": name,
+                   "COCODB_OWNER_BROKER_SOCKET": "/owner.sock", "CUSTOM_SENTINEL": "unchanged",
+                   "COCODB_SESSION_SANDBOX_CONFIG": str(config)}
+            def send(_socket, action, params):
+                return self.request(action, params, plane="runner")
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(client, "send", side_effect=send) as transport, \
+                    mock.patch.object(owner, "_runner_marker", return_value="host:worker-marker"), \
+                    mock.patch("pathlib.Path.cwd", return_value=self.work), \
+                    mock.patch.object(sys, "argv", [name, "literal argument"]), \
+                    mock.patch("os.execv", side_effect=SystemExit) as execute:
+                with self.assertRaises(SystemExit):
+                    shim["main"]()
+                self.assertTrue(execute.call_args.args[0].endswith("cocodb-session-sandbox"))
+                self.assertEqual(os.environ["COCODB_WORKER_OPERATION_ID"], name)
+                self.assertEqual(os.environ["COCODB_WORKER_TASK_REF"], TASK)
+                self.assertEqual(os.environ["CUSTOM_SENTINEL"], "unchanged")
+                owner.require_worker(self.path, name, credential=os.environ["COCODB_WORKER_CREDENTIAL"], session=name)
+                self.assertEqual([call.args[1] for call in transport.call_args_list],
+                                 ["wrapper.is_managed_worker", "wrapper.claim_worker"])
+            env["HAPI_SESSION_ID"] = "ordinary"
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(client, "send", side_effect=send) as transport, \
+                    mock.patch("pathlib.Path.cwd", return_value=self.outside), \
+                    mock.patch.object(sys, "argv", [name, "literal argument"]), \
+                    mock.patch("os.execv", side_effect=SystemExit) as execute:
+                before = dict(os.environ)
+                with self.assertRaises(SystemExit):
+                    shim["main"]()
+                self.assertEqual(dict(os.environ), before)
+                self.assertEqual(execute.call_args.args[1][1:], ["literal argument"])
+                self.assertEqual([call.args[1] for call in transport.call_args_list], ["wrapper.is_managed_worker"])
 
 
 if __name__ == "__main__":

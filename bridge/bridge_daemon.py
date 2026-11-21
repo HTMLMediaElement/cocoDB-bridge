@@ -32,7 +32,8 @@ OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool
                  "owner.probe", "worker.dispatch", "worker.inspect", "worker.reconcile",
                  "worker.redeliver", *TASK_COMMANDS}
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
-                  "gate.decide", "health.ping"}
+                  "wrapper.claim_worker", "gate.decide", "health.ping"}
+WORKER_ACTIONS = {"worker.probe"}
 ROOT = Path(__file__).resolve().parents[1]
 Error = owner_broker.BrokerError
 
@@ -281,6 +282,29 @@ def _runner(path, action, params):
                 "SELECT 1 FROM operations WHERE state='spawning' AND work_item_id!='owner' LIMIT 1"
             ).fetchone() is not None
         return {"managed": managed}
+    if action == "wrapper.claim_worker":
+        owner_broker._object(params, {"hapi_session_id", "runner_marker", "cwd", "allowed_worktree_roots"},
+                             {"hapi_session_id", "runner_marker", "cwd"})
+        if not all(owner_broker._string(params[key]) for key in ("hapi_session_id", "runner_marker", "cwd")) \
+                or not Path(params["cwd"]).is_absolute():
+            raise Error("invalid_request")
+        roots = params.get("allowed_worktree_roots", [])
+        if not isinstance(roots, list) or any(
+                not owner_broker._string(root) or not Path(root).is_absolute() for root in roots):
+            raise Error("invalid_request")
+        # As with is_managed_worker, these roots come from the host wrapper's config.
+        # Prefer the daemon's own configured roots when available.
+        from bridge.sandbox import inside_worktree_roots
+        config = os.environ.get("COCODB_SESSION_SANDBOX_CONFIG")
+        if not config and not roots:
+            raise Error("invalid_request")
+        worktree = Path(params["cwd"]).resolve()
+        inside = inside_worktree_roots(config, worktree) if config else any(
+            worktree == Path(root).resolve() or Path(root).resolve() in worktree.parents for root in roots)
+        if not inside:
+            raise Error("worktree_mismatch")
+        return owner.claim_worker(path, {"hapi_session_id": params["hapi_session_id"]},
+                                  runner_marker=params["runner_marker"])
     if action == "gate.decide":
         owner_broker._object(params, {"payload"}, {"payload"})
         if not isinstance(params["payload"], dict):
@@ -322,7 +346,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
             raise Error("unknown_action")
         if len(raw) > (MAX_TASK_BYTES if action.startswith("task.") else MAX_REQUEST_BYTES):
             raise Error("request_too_large")
-        if action not in (OWNER_ACTIONS if plane == "owner" else RUNNER_ACTIONS):
+        if action not in (OWNER_ACTIONS | WORKER_ACTIONS if plane == "owner" else RUNNER_ACTIONS):
             raise Error("unknown_action")
         params = data["params"]
         if not isinstance(params, dict):
@@ -330,7 +354,19 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
         path = path or journal.journal_path()
         if plane == "runner":
             value = _runner(path, action, params)
+        elif action == "worker.probe":
+            owner_broker._object(params, set())
+            auth = owner_broker._object(data.get("auth"),
+                {"operation_id", "hapi_session_id", "credential"},
+                {"operation_id", "hapi_session_id", "credential"})
+            if not all(owner_broker._string(auth[key]) for key in auth):
+                raise Error("invalid_auth")
+            credential = auth["credential"]
+            actor = owner.require_worker(path, auth["operation_id"], credential=credential,
+                                         session=auth["hapi_session_id"])
+            value = {"ok": True, **actor}
         else:
+            # Every Owner action retains Owner authentication, including worker.* dispatch APIs.
             auth = owner_broker._object(data.get("auth"),
                 {"task_ref", "owner_epoch", "hapi_session_id", "credential"},
                 {"task_ref", "owner_epoch", "hapi_session_id", "credential"})
@@ -384,6 +420,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "stale_owner", "owner_credential_invalid", "owner_credential_required", "owner_not_ready",
                 "owner_native_unbound", "owner_held", "hapi_runner_ancestry_missing", "hapi_runner_marker_mismatch",
                 "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",
+                "stale_worker", "worker_credential_invalid", "worker_credential_required",
                 "hapi_dispatch_disabled", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",

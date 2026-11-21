@@ -42,6 +42,17 @@
     "codex_worker": "/usr/local/bin/codex",
     "dsh_worker": "/usr/local/bin/dsh"
   },
+  "_comment_owner_identity": "Owner identity is passed by sandbox.py directly, not driven by role_pass_env configuration.",
+  "role_pass_env": {
+    "codex_worker": [
+      "COCODB_WORKER_CREDENTIAL", "COCODB_WORKER_OPERATION_ID", "COCODB_WORKER_TASK_REF",
+      "HAPI_SESSION_ID", "COCODB_OWNER_BROKER_SOCKET", "COCODB_BRIDGE_DAEMON_MODE"
+    ],
+    "dsh_worker": [
+      "COCODB_WORKER_CREDENTIAL", "COCODB_WORKER_OPERATION_ID", "COCODB_WORKER_TASK_REF",
+      "HAPI_SESSION_ID", "COCODB_OWNER_BROKER_SOCKET", "COCODB_BRIDGE_DAEMON_MODE"
+    ]
+  },
   "pass_env": [
     "HOME",
     "USER",
