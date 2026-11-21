@@ -14,6 +14,24 @@ from bridge.sandbox import _home_mode, inside_worktree_roots
 
 
 def _exec_claude(upstream, argv, claimed=None):
+    if claimed and claimed.get("status") == "claimed":
+        notice = Path(__file__).resolve().parents[1] / "deploy/owner-notice.md"
+        # Missing notice degrades cleanly: Owner rules still exist in sa-templates/AGENTS.md.
+        if notice.is_file():
+            argv = list(argv)
+            prompt = notice.read_text(encoding="utf-8")
+            end = argv.index("--") if "--" in argv else len(argv)
+            for i in range(end - 1, -1, -1):
+                if argv[i].startswith("--append-system-prompt="):
+                    argv[i] += "\n\n" + prompt
+                    break
+                if argv[i] == "--append-system-prompt":
+                    if i + 1 >= end:
+                        raise ValueError("dangling --append-system-prompt")
+                    argv[i + 1] += "\n\n" + prompt
+                    break
+            else:
+                argv[end:end] = ["--append-system-prompt", prompt]
     daemon_mode = bool(os.environ.get("COCODB_RUNNER_BROKER_SOCKET"))
     if daemon_mode:
         os.environ["COCODB_BRIDGE_DAEMON_MODE"] = "1"

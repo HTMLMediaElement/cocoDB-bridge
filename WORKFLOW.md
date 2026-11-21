@@ -27,7 +27,16 @@ SA 使用 `bin/cocodb-bridge-sa owner <动作> --json-file <请求文件>`，动
 
 Atlassian 只读读取用 `atlassian-read` 派发 `tool_user` / `flash`，再由 `atlassian-report` 校验摘要并经 bridge 回帖；本链路不含 Atlassian 在线写路径，任何 Atlassian 在线写操作必须另行由用户逐条审阅并显式确认后执行；运维需在生产 `~/.config/cocodb-bridge/session-sandbox.json` 的 `writable_paths.dsh_worker` 同步增加 `~/.mcporter`、`~/.npm`（仓库只改示例配置）。
 
-Owner 按需建立子工作项并派出受管 Worker，编码用 HAPI Codex sol 档。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
+Opus Owner 只做理解需求与验收条件、任务拆解、派发与回收 Worker、审阅 diff/结论、对外发签名回执与决策。禁止 Owner 自己编写或修改业务/测试代码、自己跑长耗时测试、自己做大范围源码或日志读取，必须按下表下放。每回合保持简短结构化结论，不贴大段代码或完整测试日志。
+
+| 工作 | 固定下放路由（按 resolver 解析） |
+| --- | --- |
+| 编码、修 bug | HAPI codex `sol`：`cocodb-bridge-sa dispatch --role code --tier sol`（必填 `--task/--work-item/--dir/--prompt-file/--contract-revision`） |
+| 工具调用、机械操作、宿主操作 | codex `luna`：`--role worker --tier luna` |
+| 资料收集、只读核查、简单代码 | `flash`：`--role tool_user --tier flash` |
+| 实质改动独立复审 | 跨族 `flash`：`--role crossreview_small --tier flash` |
+
+Owner 建立子工作项并派出受管 Worker。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
 
 Owner 经 bridge 受控出口发布讨论、阶段简报和最终成果。正式知识与成果应从本地 AGENTSDB/qmd 源可读取。`publish-md --push` 成功后 bridge 会尝试 AGENTSDB 同步并返回 `sync` 状态；发布者还须核对本地正文或 qmd 可访问。`sync` 失败不改变发布命令的成功状态，因此远端 GitHub 链接不能替代本地读取验收。
 
