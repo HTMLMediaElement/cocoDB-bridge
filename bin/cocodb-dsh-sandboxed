@@ -5,7 +5,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bridge.sandbox import SandboxError, managed_worker_session, worker_argv, worker_upstream
+from bridge.sandbox import (SandboxError, claim_worker_environment, managed_worker_session,
+                            worker_argv, worker_upstream)
 
 
 def main():
@@ -13,6 +14,7 @@ def main():
         config = os.environ.get("COCODB_SESSION_SANDBOX_CONFIG")
         if managed_worker_session(config, Path.cwd()):
             args = worker_argv(config, "dsh_worker", Path.cwd(), sys.argv[1:])
+            claim_worker_environment(config, Path.cwd())
             launcher = str(Path(__file__).with_name("cocodb-session-sandbox"))
             os.execv(launcher, [launcher, *args])
         upstream = worker_upstream(config, "dsh_worker")

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bridge.sandbox import (SandboxError, build_argv, managed_worker_session,
+from bridge.sandbox import (SandboxError, build_argv, claim_worker_environment, managed_worker_session,
                             worker_argv)
 
 
@@ -224,16 +224,44 @@ class SandboxTests(unittest.TestCase):
                     else:
                         self.assertNotIn(key, argv)
 
-    def test_owner_broker_socket_is_owner_only(self):
+    def test_owner_broker_socket_is_available_to_workers(self):
         env = {"COCODB_OWNER_BROKER_SOCKET": "/tmp/owner-broker/broker.sock"}
         for role in ("owner", "codex_worker", "dsh_worker", "sa_native"):
             argv = self.build(role=role, environ=env)
             triples = list(zip(argv, argv[1:], argv[2:]))
             entry = ("--setenv", "COCODB_OWNER_BROKER_SOCKET", env["COCODB_OWNER_BROKER_SOCKET"])
-            if role == "owner":
+            if role in ("owner", "codex_worker", "dsh_worker"):
                 self.assertIn(entry, triples)
             else:
                 self.assertNotIn(entry, triples)
+
+    def test_legacy_pass_env_never_leaks_owner_identity(self):
+        owner_env = {name: "owner-secret-" + name for name in (
+            "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_EPOCH", "COCODB_OWNER_TASK_REF",
+            "COCODB_OWNER_GUARD_RUNTIME", "COCODB_OWNER_PROBE_COMMAND")}
+        worker_env = {name: "worker-value-" + name for name in (
+            "COCODB_WORKER_CREDENTIAL", "COCODB_WORKER_OPERATION_ID", "COCODB_WORKER_TASK_REF",
+            "HAPI_SESSION_ID", "COCODB_OWNER_BROKER_SOCKET", "COCODB_BRIDGE_DAEMON_MODE")}
+        config = json.loads(self.config.read_text())
+        config["pass_env"] = list(owner_env)
+        # Role-specific additions cannot override the hard filter either.
+        config["role_pass_env"] = {role: list(owner_env) for role in
+                                   ("codex_worker", "dsh_worker", "sa_native")}
+        self.config.write_text(json.dumps(config))
+        env = {**owner_env, **worker_env}
+        for role in ("owner", "codex_worker", "dsh_worker", "sa_native"):
+            argv = self.build(role=role, environ=env)
+            triples = list(zip(argv, argv[1:], argv[2:]))
+            for key, value in owner_env.items():
+                with self.subTest(role=role, key=key):
+                    if role == "owner":
+                        self.assertIn(("--setenv", key, value), triples)
+                    else:
+                        self.assertNotIn(key, argv)
+                        self.assertNotIn(value, argv)
+            if role in ("codex_worker", "dsh_worker"):
+                for key, value in worker_env.items():
+                    self.assertIn(("--setenv", key, value), triples)
 
     def test_owner_only_passes_journal_registry_and_probe_command(self):
         env = {"COCODB_JOURNAL_REGISTRY": "/tmp/registry.json",
@@ -454,6 +482,38 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn(("--setenv", "PATH", env["PATH"]),
                               list(zip(argv, argv[1:], argv[2:])))
                 self.assertEqual(argv[-2:], [str(Path(self.temp.name) / "upstream"), "--version"])
+                # This is the explicit legacy journal-only path, without daemon credentials.
+                self.assertNotIn("COCODB_WORKER_CREDENTIAL", argv)
+                self.assertNotIn("COCODB_BRIDGE_DAEMON_MODE", argv)
+
+    def test_legacy_managed_worker_claim_preserves_environment(self):
+        journal = self.worker_journal(operations=[("worker", "item", "running")])
+        self.worker_config({"codex_worker": "/bin/true", "dsh_worker": "/bin/true"})
+        with mock.patch.dict(os.environ, {"COCODB_JOURNAL": str(journal), "HAPI_SESSION_ID": "worker"}, clear=True):
+            self.assertTrue(managed_worker_session(self.config, self.worktree))
+            before = dict(os.environ)
+            claim_worker_environment(self.config, self.worktree)
+            self.assertEqual(dict(os.environ), before)
+
+    def test_worker_daemon_without_runner_socket_fails_closed(self):
+        env, marker = self._shim_case()
+        journal = self.worker_journal(operations=[("worker", "item", "running")])
+        for indicators in ({"COCODB_BRIDGE_DAEMON_MODE": "1"}, {"COCODB_OWNER_BROKER_SOCKET": "/owner.sock"}):
+            for use_journal in (True, False):
+                case_env = {**env, **indicators, "HAPI_SESSION_ID": "worker"}
+                case_env.pop("COCODB_RUNNER_BROKER_SOCKET", None)
+                case_env.pop("COCODB_JOURNAL", None)
+                if use_journal:
+                    case_env["COCODB_JOURNAL"] = str(journal)
+                with self.subTest(indicators=indicators, journal=use_journal), \
+                        mock.patch.dict(os.environ, case_env, clear=True):
+                    with self.assertRaisesRegex(SandboxError, "COCODB_RUNNER_BROKER_SOCKET required"):
+                        claim_worker_environment(self.config, self.worktree)
+                    for shim in ("cocodb-codex-sandboxed", "cocodb-dsh-sandboxed"):
+                        result = self._run_shim(shim, self.worktree, case_env, "--version")
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("COCODB_RUNNER_BROKER_SOCKET required", result.stderr)
+                        self.assertFalse(marker.exists())
 
     def test_worker_shims_spawning_operation_passes_expected_role(self):
         env, _ = self._shim_case()

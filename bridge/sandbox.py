@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import time
 
 
 ROLES = frozenset({"owner", "codex_worker", "dsh_worker", "sa_native"})
@@ -19,6 +20,10 @@ REAL_HOME_ROLES = frozenset({"owner", "codex_worker", "dsh_worker"})
 DEFAULT_PASS_ENV = frozenset({"USER", "LANG", "TERM", "ANTHROPIC_API_KEY",
                               "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
                               "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"})
+WORKER_ROLES = frozenset({"codex_worker", "dsh_worker"})
+WORKER_PASS_ENV = frozenset({"COCODB_WORKER_CREDENTIAL", "COCODB_WORKER_OPERATION_ID",
+                             "COCODB_WORKER_TASK_REF", "HAPI_SESSION_ID",
+                             "COCODB_OWNER_BROKER_SOCKET", "COCODB_BRIDGE_DAEMON_MODE"})
 BLOCKED_ENV_PREFIXES = ("CLAUDE_HOST_TOOLS", "CLAUDE_HOST_RUN")
 BLOCKED_ENV_NAMES = frozenset({"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS",
                                "XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST"})
@@ -68,24 +73,33 @@ def inside_worktree_roots(config_path, cwd):
                for root in _paths(config, "allowed_worktree_roots"))
 
 
+def _worker_runner_socket(environ):
+    runner_socket = environ.get("COCODB_RUNNER_BROKER_SOCKET")
+    if not runner_socket and (environ.get("COCODB_BRIDGE_DAEMON_MODE") == "1" or
+                              environ.get("COCODB_OWNER_BROKER_SOCKET")):
+        raise SandboxError("COCODB_RUNNER_BROKER_SOCKET required in daemon mode")
+    return runner_socket
+
+
 def managed_worker_session(config_path, cwd, *, environ=None, ppid_cmdline=None):
     """Identify a managed HAPI worker without changing the journal."""
     env = os.environ if environ is None else environ
+    runner_socket = _worker_runner_socket(env)
     if not config_path:
         return False
     config = _worker_config(config_path)
     journal = env.get("COCODB_JOURNAL")
-    if not env.get("COCODB_RUNNER_BROKER_SOCKET") and (not journal or not Path(journal).exists()):
+    if not runner_socket and (not journal or not Path(journal).exists()):
         return False
     session_id = _worker_session_id(env, ppid_cmdline)
     roots = _paths(config, "allowed_worktree_roots")
     worktree = Path(cwd).resolve()
     inside = any(worktree == root or root in worktree.parents for root in roots)
-    if env.get("COCODB_RUNNER_BROKER_SOCKET"):
+    if runner_socket:
         from bridge import daemon_client
         try:
             return daemon_client.result(daemon_client.send(
-                env["COCODB_RUNNER_BROKER_SOCKET"], "wrapper.is_managed_worker",
+                runner_socket, "wrapper.is_managed_worker",
                 {"session_id": session_id, "cwd": str(worktree),
                  "allowed_worktree_roots": [str(root) for root in roots]}))["managed"]
         except daemon_client.DaemonUnavailableError as exc:
@@ -109,6 +123,56 @@ def managed_worker_session(config_path, cwd, *, environ=None, ppid_cmdline=None)
         if inside or session_id:
             raise SandboxError("worker journal unavailable or invalid") from exc
         return False
+
+
+def claim_worker_environment(config_path, cwd):
+    """Claim through the host-only runner before entering a managed worker sandbox."""
+    from bridge import daemon_client, owner
+    runner_socket = _worker_runner_socket(os.environ)
+    if not runner_socket:
+        if os.environ.get("COCODB_JOURNAL"):
+            # Legacy non-daemon workers use journal-based gates, without daemon credentials.
+            return
+        raise SandboxError("managed worker credential required")
+    session = _worker_session_id(os.environ)
+    marker = owner._runner_marker(session) if session else None
+    if not marker:
+        raise SandboxError("hapi_runner_ancestry_missing")
+    config = _worker_config(config_path)
+    try:
+        try:
+            retry_ms = int(os.environ.get("COCODB_WORKER_CLAIM_RETRY_MS", "1500"))
+        except ValueError as exc:
+            raise SandboxError("COCODB_WORKER_CLAIM_RETRY_MS must be an integer") from exc
+        if not 0 <= retry_ms <= 1500:
+            raise SandboxError("COCODB_WORKER_CLAIM_RETRY_MS must be between 0 and 1500")
+        params = {"hapi_session_id": session, "runner_marker": marker, "cwd": str(Path(cwd).resolve()),
+                  "allowed_worktree_roots": [str(root) for root in _paths(config, "allowed_worktree_roots")]}
+        deadline = time.monotonic() + retry_ms / 1000
+        while True:
+            claimed = daemon_client.result(daemon_client.send(runner_socket, "wrapper.claim_worker", params))
+            if not isinstance(claimed, dict) or claimed.get("status") != "direct":
+                break
+            # /spawn can start this wrapper before dispatch persists hapi_session_id.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.025, remaining))
+        if not isinstance(claimed, dict) or claimed.get("status") != "claimed":
+            raise SandboxError("managed worker credential required")
+        for key in ("credential", "operation_id", "task_ref", "work_item_id"):
+            if not isinstance(claimed.get(key), str) or not claimed[key].strip():
+                raise SandboxError(f"worker claim missing or invalid {key}")
+        if type(claimed.get("owner_epoch")) is not int or claimed["owner_epoch"] < 0:
+            raise SandboxError("worker claim missing or invalid owner_epoch")
+    except (OSError, ValueError) as exc:
+        raise SandboxError(str(exc)) from exc
+    # Install after worker_argv validation and before os.execv starts the sandbox.
+    os.environ.update(COCODB_WORKER_CREDENTIAL=claimed["credential"],
+                      COCODB_WORKER_OPERATION_ID=claimed["operation_id"],
+                      COCODB_WORKER_TASK_REF=claimed["task_ref"], HAPI_SESSION_ID=session,
+                      COCODB_BRIDGE_DAEMON_MODE="1")
+    os.environ.pop("COCODB_JOURNAL", None)
 
 
 def worker_upstream(config_path, role, *, environ=None, which=shutil.which):
@@ -299,6 +363,12 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     pass_env = config.get("pass_env", [])
     if not isinstance(pass_env, list) or any(not isinstance(key, str) for key in pass_env):
         raise SandboxError("pass_env must be a list of names")
+    role_env = config.get("role_pass_env", {})
+    if not isinstance(role_env, dict) or any(
+            key not in ROLES or not isinstance(names, list) or any(not isinstance(name, str) for name in names)
+            for key, names in role_env.items()):
+        raise SandboxError("role_pass_env must be a role map of name lists")
+    pass_env = pass_env + role_env.get(role, [])
     for key in pass_env:
         upper = key.upper()
         if (key.startswith(BLOCKED_ENV_PREFIXES) or "HOST_TOOLS" in upper or
@@ -317,7 +387,16 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         argv.extend(("--bind", str(path), str(path)))
     argv.extend(("--setenv", "HOME", str(home_path), "--setenv", "TMPDIR", str(tmp_path),
                  "--setenv", "PATH", source_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")))
-    for key in sorted(DEFAULT_PASS_ENV | set(pass_env) - {"HOME", "PATH"}):
+    passed = DEFAULT_PASS_ENV | set(pass_env)
+    if role in WORKER_ROLES:
+        passed |= WORKER_PASS_ENV
+    for key in sorted(passed - {"HOME", "PATH"}):
+        # Enforce role isolation even with legacy global pass_env configurations.
+        if role != "owner" and key.startswith("COCODB_OWNER_") and not (
+                role in WORKER_ROLES and key == "COCODB_OWNER_BROKER_SOCKET"):
+            continue
+        if role not in WORKER_ROLES and key.startswith("COCODB_WORKER_"):
+            continue
         if role == "owner" and key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
             continue
         if key in source_env and key not in ("HOME", "PATH"):
@@ -325,7 +404,7 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     if role == "owner":
         for key in ("COCODB_JOURNAL", "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_TASK_REF",
                     "COCODB_OWNER_EPOCH", "HAPI_SESSION_ID", "COCODB_JOURNAL_REGISTRY",
-                    "COCODB_OWNER_PROBE_COMMAND", "COCODB_OWNER_BROKER_SOCKET",
+                    "COCODB_OWNER_PROBE_COMMAND", "COCODB_OWNER_GUARD_RUNTIME", "COCODB_OWNER_BROKER_SOCKET",
                     "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME", "COCODB_BRIDGE_DAEMON_MODE"):
             if key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
                 continue

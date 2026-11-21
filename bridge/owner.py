@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -707,6 +708,62 @@ def claim(path, data, runner_marker=None):
         return {"status": "claimed", "task_ref": row["task_ref"],
                 "owner_epoch": row["owner_epoch"], "credential": secret,
                 "worktree": row["worktree"]}
+
+
+WORKER_ACTIVE_STATES = frozenset({"delivering", "running", "spawning"})
+
+
+def claim_worker(path, data, runner_marker=None):
+    """Issue one worker secret through the host runner; persist only its hash."""
+    # Only the runner plane may supply runner_marker; local callers must prove ancestry.
+    session = field(data, "hapi_session_id")
+    if runner_marker is None and os.environ.get("HAPI_SESSION_ID") != session:
+        raise ValueError("hapi_session_env_mismatch")
+    marker = _runner_marker(session) if runner_marker is None else runner_marker
+    if not isinstance(marker, str) or not marker.strip():
+        raise ValueError("hapi_runner_ancestry_missing")
+    with journal.transaction(path) as conn:
+        rows = conn.execute("SELECT * FROM operations WHERE hapi_session_id=? AND work_item_id!='owner'",
+                            (session,)).fetchall()
+        if not rows:
+            # /spawn may still be publishing this session; managed wrappers retry this result.
+            return {"status": "direct"}
+        active = [row for row in rows if row["state"] in WORKER_ACTIVE_STATES]
+        if len(active) != 1:
+            raise ValueError("stale_worker")
+        row = active[0]
+        if row["worker_process_marker"] and row["worker_process_marker"] != marker:
+            logging.getLogger(__name__).warning(
+                "worker claim rejected: hapi_runner_marker_mismatch operation_id=%s",
+                row["operation_id"])
+            raise ValueError("hapi_runner_marker_mismatch")
+        if row["worker_credential_hash"]:
+            raise ValueError("credential_already_claimed")
+        secret = os.urandom(32).hex()
+        # The host-only runner attests the wrapper ancestry on first issuance.
+        conn.execute("""UPDATE operations SET worker_credential_hash=?,
+            worker_credential_issued_at=?,worker_process_marker=? WHERE operation_id=?""",
+            (hashlib.sha256(secret.encode()).hexdigest(), time.time(), marker, row["operation_id"]))
+        return {"status": "claimed", "operation_id": row["operation_id"],
+                "task_ref": row["task_ref"], "work_item_id": row["work_item_id"],
+                "owner_epoch": row["owner_epoch"], "credential": secret}
+
+
+def require_worker(path, operation_id, credential=None, session=None):
+    credential = credential or os.environ.get("COCODB_WORKER_CREDENTIAL")
+    session = session or os.environ.get("HAPI_SESSION_ID")
+    if not credential or not session:
+        raise ValueError("worker_credential_required")
+    with journal.connect(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+        if not row or row["work_item_id"] == "owner" or row["state"] not in WORKER_ACTIVE_STATES:
+            raise ValueError("stale_worker")
+        if row["hapi_session_id"] != session or not row["worker_credential_hash"] or not hmac.compare_digest(
+                row["worker_credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):
+            raise ValueError("worker_credential_invalid")
+        return {"kind": "worker", "operation_id": row["operation_id"], "task_ref": row["task_ref"],
+                "work_item_id": row["work_item_id"], "owner_epoch": row["owner_epoch"],
+                "hapi_session_id": session}
 
 
 def require_owner(path, task_ref, action, credential=None, session=None, native=None,

@@ -172,7 +172,8 @@ def connect(path, write=False, writable=False):
                            "resolved_model": "TEXT", "requested_tier": "TEXT",
                            "actual_model": "TEXT", "model_evidence": "TEXT", "effort": "TEXT",
                            "resolver_evidence_json": "TEXT", "permission_mode_effective": "TEXT",
-                           "spawn_request_key": "TEXT"},
+                           "spawn_request_key": "TEXT", "worker_credential_hash": "TEXT",
+                           "worker_credential_issued_at": "REAL", "worker_process_marker": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
             "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0",
                                 "worktree": "TEXT"},
@@ -497,6 +498,10 @@ def update_operation(path, operation_id, state=None, **fields):
         raise ValueError("invalid operation field")
     if state is not None:
         fields["state"] = state
+    if state in ("spawn_failed", "cancelled"):
+        # A failed launch must retire its consumed secret and runner identity atomically.
+        fields.update(worker_credential_hash=None, worker_credential_issued_at=None,
+                      worker_process_marker=None)
     fields["updated_at"] = time.time()
     columns = ",".join(f"{name}=?" for name in fields)
     with transaction(path) as conn:
