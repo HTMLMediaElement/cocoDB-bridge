@@ -8,12 +8,27 @@ import sys
 
 RULES = Path(os.environ.get("COCODB_AGENTS_RULES", "/home/cclt/ObsNotes/cc_notes/AGENTS/AGENTS.md"))
 BRIDGE = Path(__file__).resolve().with_name("cocodb-bridge-sa")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bridge import daemon_client
+
 REQUIRED = ("COCODB_OWNER_CREDENTIAL", "COCODB_JOURNAL", "COCODB_JOURNAL_REGISTRY", "HAPI_SESSION_ID")
 
 
 def main():
-    errors = [name + " is empty" for name in REQUIRED if not os.environ.get(name)]
-    if os.environ.get("COCODB_JOURNAL"):
+    daemon_mode = os.environ.get("COCODB_OWNER_BROKER_SOCKET") and (
+        not os.environ.get("COCODB_JOURNAL") or os.environ.get("COCODB_BRIDGE_DAEMON_MODE") == "1")
+    required = ("COCODB_OWNER_CREDENTIAL", "HAPI_SESSION_ID") if daemon_mode else REQUIRED
+    errors = [name + " is empty" for name in required if not os.environ.get(name)]
+    if daemon_mode:
+        try:
+            reply = daemon_client.result(daemon_client.send(
+                os.environ["COCODB_OWNER_BROKER_SOCKET"], "owner.probe", {},
+                auth=daemon_client.owner_auth_from_env(), timeout=10))
+            if not reply.get("ok"):
+                errors.append("owner daemon probe failed")
+        except (ValueError, OSError, KeyError):
+            errors.append(daemon_client.UNAVAILABLE)
+    elif os.environ.get("COCODB_JOURNAL"):
         journal = Path(os.environ["COCODB_JOURNAL"])
         if not journal.is_file() or not os.access(journal, os.R_OK):
             errors.append("COCODB_JOURNAL is not a readable file")

@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from bridge import journal, journal_guard
+from bridge import daemon_client, journal, journal_guard
 
 READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch"}
 
@@ -23,6 +23,19 @@ def block(event, reason):
 
 def decide(payload):
     event = payload.get("hook_event_name", "")
+    if os.environ.get("COCODB_RUNNER_BROKER_SOCKET"):
+        try:
+            return daemon_client.result(daemon_client.send(
+                os.environ["COCODB_RUNNER_BROKER_SOCKET"], "gate.decide", {"payload": payload},
+                timeout=10))
+        except daemon_client.DaemonUnavailableError:
+            from bridge.sandbox import inside_worktree_roots
+            if os.environ.get("COCODB_OWNER_CREDENTIAL") or inside_worktree_roots(
+                    os.environ.get("COCODB_SESSION_SANDBOX_CONFIG"), os.getcwd()):
+                return block(event, daemon_client.UNAVAILABLE)
+            return None
+        except ValueError:
+            return block(event, "cocodb-core bridge daemon rejected gate request")
     session_id = payload.get("session_id", "")
     if not session_id:
         print("hold gate: missing Claude session_id; allowing unknown session", file=sys.stderr)

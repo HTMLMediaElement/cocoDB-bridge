@@ -671,12 +671,12 @@ def _runner_marker(session):
     return None
 
 
-def claim(path, data):
+def claim(path, data, runner_marker=None):
     """Wrapper-only one-time credential claim; never logs or persists the secret."""
     session = field(data, "hapi_session_id")
-    if os.environ.get("HAPI_SESSION_ID") != session:
+    if runner_marker is None and os.environ.get("HAPI_SESSION_ID") != session:
         raise ValueError("hapi_session_env_mismatch")
-    marker = _runner_marker(session)
+    marker = _runner_marker(session) if runner_marker is None else runner_marker
     if not marker:
         raise ValueError("hapi_runner_ancestry_missing")
     with journal.transaction(path) as conn:
