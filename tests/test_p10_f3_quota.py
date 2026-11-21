@@ -651,9 +651,23 @@ class QuotaTests(unittest.TestCase):
     def test_agy_user_quota_task_is_not_a_limit_signal_and_lock_reads_stay_open(self):
         actor = self.actor(neon=True)
         self.agy_ordinary()
-        self.client.sessions['looper']['messages'] = [{'id': 'task', 'role': 'user',
-             'content': {'text': 'Implement quota and rate limit protection; test 429 TooManyRequests'}}]
+        self.client.sessions['looper']['messages'] = [
+            {'id': 'task', 'role': 'user',
+             'content': {'text': 'Implement quota and rate limit protection; test 429 TooManyRequests'}},
+            {'id': 'reason', 'content': {'role': 'agent', 'content': {
+                'type': 'codex', 'data': {'type': 'reasoning',
+                    'message': 'The live quota output shows 429 lines in MultiviewView.vue and resets in prose'}}}},
+            {'id': 'reply', 'content': {'role': 'agent', 'content': {
+                'type': 'codex', 'data': {'type': 'message',
+                    'message': 'Quota budget is 20M weighted tokens; check line 429.'}}}},
+        ]
         self.assertFalse(quota.sync_agy_usage(self.path, self.client)['limited'])
+        # Real error envelope inside an assistant event still triggers limited=True.
+        self.client.sessions['looper']['messages'].append(
+            {'id': 'err1', 'createdAt': time.time() * 1000, 'content': {'role': 'agent', 'content': {
+                'type': 'event', 'data': {'type': 'error', 'message': 'Model quota exhausted; resets in 2h 16m'}}}}
+        )
+        self.assertTrue(quota.sync_agy_usage(self.path, self.client)['limited'])
         with mock.patch('bridge.journal.connect', side_effect=sqlite3.OperationalError('locked')):
             self.assertIsNone(self.tool(actor, 'read_file', Path='small.py'))
             self.assertIsNone(self.tool(actor, 'mcp__qmd__search'))

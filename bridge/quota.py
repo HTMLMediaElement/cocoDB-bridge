@@ -480,6 +480,14 @@ def _is_user_message(message):
     )
 
 
+_AGY_PROSE_TYPES = frozenset({'reasoning', 'tool-call', 'tool-call-result', 'message', 'thinking', 'text', 'round-summary'})
+_AGY_LIMIT_TEXT_RE = re.compile(
+    r'quota\s*(?:exhausted|exceeded|limit|reached)|rate[ _-]?limit|resets?\s+in\s+\d'
+    r'|(?:\bhttp\s*|status[:=\s]+|\berror[:=\s]+|^)\s*429\b|TooManyRequests|RESOURCE_EXHAUSTED|usage\s+limit',
+    re.I,
+)
+
+
 def _agy_signals(path, source, value, observed):
     for obj in _objects(value):
         nested = obj.get('five_hour')
@@ -492,8 +500,9 @@ def _agy_signals(path, source, value, observed):
         reset = signal.get('reset_at', signal.get('resetsAt', signal.get('resetAt')))
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         text = text if isinstance(text, str) else ''
-        match = re.search(r'quota|rate[ _-]?limit|resets? in|\b429\b|TooManyRequests|usage limit', text, re.I)
-        if match or obj.get('status') == 429 or obj.get('code') in (429, '429', 'TooManyRequests'):
+        scan_text = obj.get('type') not in _AGY_PROSE_TYPES or bool(obj.get('is_error')) or 'error' in obj
+        match = _AGY_LIMIT_TEXT_RE.search(text) if (scan_text and text) else None
+        if match or obj.get('status') == 429 or obj.get('code') in (429, '429', 'TooManyRequests', 'RESOURCE_EXHAUSTED'):
             limited = True
             duration = re.search(r'resets? in\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)', text, re.I)
             if reset is None and duration:
