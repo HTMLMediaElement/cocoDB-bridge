@@ -119,7 +119,8 @@ class LabelSpecTests(unittest.TestCase):
         desired = {32: ["proj:VM_dev", "type:review"], 33: ["proj:soft"]}
         stale = labels.stale_defaults(existing, ["question"])
         text = labels.brief(desired, existing, issues, stale)
-        self.assertIn("| #32 A\\|B | `question` | `proj:VM_dev` `type:review` |", text)
+        self.assertIn("| #32 A\\|B | `question` | `question` `proj:vm_dev` `type:review` |", text)
+        self.assertIn("| #33 C | — | ~~`proj:soft`~~(skipped) |", text)
         self.assertIn("新建标签：`type:review`", text)
         self.assertIn("期望 `proj:VM_dev`，已有 `proj:vm_dev`（reused）", text)
         self.assertIn("期望 `proj:soft`，已有 `proj-soft`（skipped）", text)

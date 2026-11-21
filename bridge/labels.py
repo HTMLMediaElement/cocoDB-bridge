@@ -181,12 +181,28 @@ def brief(desired, existing, issues=None, stale=None):
     issues = issues or {}
     current = {number: item.get("labels", []) for number, item in issues.items()}
     planned = plan(desired, existing, current)
-    shown = lambda names: " ".join(f"`{name}`" for name in names) or "—"
+    skipped_by_issue = {}
+    for item in planned["conflicts"]:
+        if item["action"] == "skipped":
+            skipped_by_issue.setdefault(item["issue"], []).append(item["wanted"])
+
+    def shown(names):
+        return " ".join(f"`{name}`" for name in names) or "—"
+
     lines = ["| Issue | 现有标签 | 目标标签 |", "|---|---|---|"]
     for number in sorted(desired):
         title = str(issues.get(number, {}).get("title", "")).replace("|", "\\|")
+        effective = list(current.get(number, []))
+        for name in planned["adds"].get(number, []):
+            if name not in effective:
+                effective.append(name)
+        target_text = shown(effective)
+        skipped = skipped_by_issue.get(number, [])
+        if skipped:
+            omitted = " ".join(f"~~`{name}`~~(skipped)" for name in skipped)
+            target_text = omitted if target_text == "—" else f"{target_text} {omitted}"
         lines.append(f"| #{number} {title}".rstrip() +
-                     f" | {shown(current.get(number, []))} | {shown(desired[number])} |")
+                     f" | {shown(current.get(number, []))} | {target_text} |")
     lines += ["", "新建标签：" + ("、".join(f"`{name}`" for name in planned["creates"]) or "无")]
     if planned["conflicts"]:
         lines += ["", "同义冲突（reused 沿用已有拼写；skipped 同名异义，不新建、不附加）："]

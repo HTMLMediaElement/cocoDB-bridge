@@ -290,6 +290,19 @@ class BridgeDaemonTests(unittest.TestCase):
                                 env=env, capture_output=True, text=True)
         self.assertEqual(output.returncode, 1)
         self.assertIn("labels_apply_host_only", output.stderr)
+        # In-repo apply --dry-run is accepted through the daemon plane.
+        self.stop_daemon()
+        self.server_env["COCODB_GH"] = self.executable("fake-gh", (
+            "import json, sys\n"
+            "if '--method' in sys.argv: sys.exit(9)\n"
+            "if 'labels' in sys.argv[2]: print('[[]]')\n"
+            "else: print(json.dumps([[{'number': 1, 'title': 't', 'labels': []}]]))\n"))
+        self.start_daemon()
+        output = subprocess.run([sa, "labels", "apply", "--repo", "org/repo",
+                                 "--mapping-file", str(mapping), "--dry-run"],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(output.returncode, 0, output.stderr)
+        self.assertEqual(json.loads(output.stdout)["status"], "dry-run")
         # inherit reaches the authenticated CLI, which only labels this task's work items.
         output = subprocess.run([sa, "labels", "inherit", "--repo", "org/repo", "--parent", "1",
                                  "--child", "5"], env=env, capture_output=True, text=True)
