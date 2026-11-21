@@ -115,8 +115,8 @@ def prepare_codex_home(session_tmp, host_home, worktree, mcp_names):
     provider = config.get("model_provider")
     providers = config.get("model_providers", {})
     if isinstance(provider, str) and re.fullmatch(r"[A-Za-z0-9_-]+", provider):
-        settings = providers.get(provider, {}) if isinstance(providers, dict) else {}
-        if isinstance(settings, dict):
+        settings = providers.get(provider) if isinstance(providers, dict) else None
+        if isinstance(settings, dict) and settings:
             lines.append(f"\n[model_providers.{_toml_string(provider)}]")
             for key in ("name", "base_url", "wire_api", "requires_openai_auth"):
                 value = settings.get(key)

@@ -595,6 +595,15 @@ trust_level = "trusted"
             ).fetchone()
             self.assertEqual((row[0], row[1]), (None, None))
 
+    def test_builtin_model_provider_omits_empty_model_providers_table(self):
+        (self.home / ".codex/config.toml").write_text('model = "gpt-6.1-sol"\nmodel_provider = "openai"\n')
+        session_tmp = self.root / "builtin-provider-tmp"
+        session_tmp.mkdir()
+        codex_home = wc.prepare_codex_home(session_tmp, self.home, self.wt, {})
+        rendered = (codex_home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('model_provider = "openai"', rendered)
+        self.assertNotIn("[model_providers.", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
