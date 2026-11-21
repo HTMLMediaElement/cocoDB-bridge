@@ -435,6 +435,11 @@ class AdapterTests(unittest.TestCase):
             alert=True)
         self.assertEqual(other["state"], "spawn_failed")
         self.state["mode"] = "success"
+        self.assertIn("dispatch_backoff_active", self.cli("retry", other["operation_id"],
+            "--agent", "claude", "--model", "m1", "--permission-mode", "bypassPermissions",
+            "--dir", self.path, "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code", ok=False))
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("UPDATE circuit_breakers SET backoff_until=0 WHERE scope='worker_dispatch' AND task_ref='T2'")
         retry = self.cli("retry", other["operation_id"], "--agent", "claude", "--model", "m1",
             "--permission-mode", "bypassPermissions", "--dir", self.path,
             "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")
@@ -567,6 +572,12 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("auth failed before spawn", op["last_error"])
         self.assertEqual(self.state["spawns"], [])
         self.state["mode"] = "success"
+        self.assertIn("dispatch_backoff_active", self.cli("retry", op["operation_id"],
+            "--agent", "claude", "--model", "m1", "--permission-mode", "bypassPermissions",
+            "--dir", self.path, "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code", ok=False))
+        self.assertEqual(self.state["spawns"], [])
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("UPDATE circuit_breakers SET backoff_until=0 WHERE scope='worker_dispatch' AND task_ref='T'")
         retry = self.cli("retry", op["operation_id"], "--agent", "claude", "--model", "m1",
             "--permission-mode", "bypassPermissions", "--dir", self.path,
             "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")

@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from bridge import autoreg, cli, hapi, journal, owner
+from bridge import autoreg, breaker, cli, hapi, journal, owner
 
 SCHEMA = "owner-broker/v1"
 MAX_REQUEST_BYTES = 65536
@@ -134,7 +134,22 @@ def _claude_backend():
         return "unknown"
 
 
+def dispatch_guard(path, task_ref, params):
+    work_item = params.get("work_item")
+    if "retry_operation_id" in params:
+        previous = _owned_operation(path, params["retry_operation_id"], task_ref)
+        if previous["state"] in journal.LIVE_STATES:
+            raise BrokerError("retry_requires_terminal_operation")
+        work_item = previous.get("work_item_id")
+    if isinstance(work_item, str):
+        try:
+            breaker.dispatch_guard(path, task_ref, work_item)
+        except ValueError as exc:
+            raise BrokerError(str(exc)) from None
+
+
 def _dispatch(path, auth, params, caller, client):
+    dispatch_guard(path, auth["task_ref"], params)
     if "retry_operation_id" in params:
         previous = _owned_operation(path, params["retry_operation_id"], auth["task_ref"])
         if previous["state"] in journal.LIVE_STATES:
@@ -267,6 +282,10 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
         if not isinstance(data["params"], dict):
             raise BrokerError("invalid_request")
         path = path or journal.journal_path()
+        if action == "dispatch":
+            owner.require_owner(path, auth["task_ref"], "hook", credential=credential,
+                                session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
+            dispatch_guard(path, auth["task_ref"], data["params"])
         caller = owner.require_owner(path, auth["task_ref"], action,
                                      credential=credential, session=auth["hapi_session_id"],
                                      expected_epoch=auth["owner_epoch"])
@@ -282,13 +301,14 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
         # Never expose arbitrary exception text from HAPI or caller input.
         safe_codes = {"invalid_request", "invalid_json", "invalid_schema_version",
                       "unknown_action", "invalid_auth", "request_too_large",
-                      "hapi_dispatch_disabled", "cursor_backend_disabled", "prompt_too_large",
+                      "hapi_dispatch_disabled", "dispatch_circuit_open", "dispatch_backoff_active", "cursor_backend_disabled", "prompt_too_large",
                       "invalid_prompt", "invalid_prompt_limit", "operation_task_mismatch",
                       "retry_requires_terminal_operation", "retry_work_item_mismatch",
                       "resolver_runtime_incompatible", "hapi_token_unavailable",
                       "invalid_machine", "machine_unavailable", "invalid_work_item"}
         code = str(exc) if isinstance(exc, BrokerError) and str(exc) in safe_codes else \
                str(exc) if isinstance(exc, ValueError) and str(exc) in {
+                   "dispatch_circuit_open", "dispatch_backoff_active",
                    "stale_owner", "owner_credential_invalid", "owner_credential_required",
                    "owner_not_ready", "owner_native_unbound", "owner_held", "secondary_owner_forbidden"} else "operation_failed"
         response = {"status": "failed", "error_code": code, "exit_code": 1}

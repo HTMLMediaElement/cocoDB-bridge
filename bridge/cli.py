@@ -9,6 +9,7 @@ import sys
 import time
 
 from bridge import autoreg
+from bridge import breaker
 from bridge import journal
 from bridge import journal_guard
 from bridge import hapi
@@ -579,6 +580,8 @@ def main(argv=None):
             if args.command in ("dispatch", "retry"):
                 previous = None if args.command == "dispatch" else previous
                 target_task = args.task if previous is None else previous["task_ref"]
+                target_work_item = args.work_item if previous is None else previous["work_item_id"]
+                breaker.dispatch_guard(path, target_task, target_work_item)
                 caller = (owner.require_owner(path, target_task, "dispatch")
                           if os.environ.get("COCODB_OWNER_CREDENTIAL") else None)
                 agent, model, permission_mode = args.agent, args.model, args.permission_mode

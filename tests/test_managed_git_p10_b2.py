@@ -467,6 +467,7 @@ class P10B2Tests(unittest.TestCase):
         for _ in range(2):
             with closing(journal.connect(self.path, write=True)) as conn:
                 self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
+                self.assertIsNotNone(conn.execute("SELECT name FROM sqlite_master WHERE name='circuit_breakers_task'").fetchone())
                 for table, values in quota_rows.items():
                     self.assertEqual(tuple(conn.execute(f"SELECT * FROM {table}").fetchone()), values)
                 row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (lease["lease_id"],)).fetchone()

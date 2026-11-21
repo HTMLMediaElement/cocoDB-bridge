@@ -78,6 +78,9 @@ def _hook(path, payload, auth=None):
             env["HAPI_ACCESS_TOKEN"] = owner_broker._token()
     child = subprocess.run([sys.executable, "-c", code], input=json.dumps(payload),
                            text=True, capture_output=True, cwd=ROOT, env=env, timeout=10)
+    for line in child.stderr.splitlines():
+        if line.startswith("cocodb-bridge: circuit_breaker_tripped "):
+            print(line, file=sys.stderr)
     if child.returncode:
         raise Error("operation_failed")
     return json.loads(child.stdout)
@@ -867,6 +870,8 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 verb = "task.publish_md" if requested.push or implicit_push else "task.publish_md.local"
             if verb == "redeliver":
                 verb = "reconcile"
+            if action == "worker.dispatch":
+                owner_broker.dispatch_guard(path, auth["task_ref"], _worker_params(action, params, auth))
             actor = owner.require_owner(path, auth["task_ref"], verb, credential=credential,
                                         session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
             if action.startswith("hook."):
@@ -942,7 +947,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",
                 "stale_worker", "worker_credential_invalid", "worker_credential_required",
                 "session_conflict", "ambiguous_spawning_worker",
-                "hapi_dispatch_disabled", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
+                "hapi_dispatch_disabled", "dispatch_circuit_open", "dispatch_backoff_active", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",
                 "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden"}
