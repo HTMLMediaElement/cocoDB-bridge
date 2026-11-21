@@ -1,0 +1,3 @@
+#!/bin/sh
+echo 'Worker 容器不含本地编译链，请走宿主受管构建（如 ./docker/build.sh 或调度器构建入口）' >&2
+exit 97

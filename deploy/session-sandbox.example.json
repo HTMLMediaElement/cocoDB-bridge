@@ -85,6 +85,16 @@
       "HAPI_SESSION_ID", "COCODB_OWNER_BROKER_SOCKET", "COCODB_BRIDGE_DAEMON_MODE"
     ]
   },
+  "worker_runtime": {
+    "codex_worker": "bwrap"
+  },
+  "worker_container": {
+    "image": "cocodb-worker-codex:latest",
+    "agentsdb_root": "/home/cclt/ObsNotes/cc_notes/AGENTS",
+    "mcp_allowlist": ["qmd", "agentsdb_code"],
+    "qmd_python": "/usr/bin/python3",
+    "code_launcher": "/home/cclt/soft/secureMcp/scripts/run-code-server.sh"
+  },
   "pass_env": [
     "HOME",
     "USER",

@@ -1,0 +1,28 @@
+# Context is assembled offline by bin/cocodb-build-worker-codex.
+ARG BASE_IMAGE=docker.m.daocloud.io/library/node:22.22.0-bookworm-slim
+FROM ${BASE_IMAGE}
+ENV PATH=/opt/cocodb-worker/stubs:/opt/cocodb-worker/bin:/usr/local/bin:/usr/bin:/bin \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# rootfs contains only a validated runtime tool closure, never a compiler chain.
+COPY rootfs/ /
+COPY codex codex-entry mcp-stdio-bridge /opt/cocodb-worker/bin/
+COPY stubs/ /opt/cocodb-worker/stubs/
+RUN /sbin/ldconfig && chmod 0755 /opt/cocodb-worker/bin/* /opt/cocodb-worker/stubs/* \
+    && node --version && /opt/cocodb-worker/bin/codex --version \
+    && git --version && rg --version \
+    && python3 -c 'import json, ssl, sqlite3, ctypes, zlib, unittest; print("python-runtime-ok")' \
+    && python3 -m pytest --version \
+    && test "$(find /opt/cocodb-worker/stubs -type f | wc -l)" -eq 18 \
+    && for tool in gcc g++ cc c++ clang clang++ ld lld make ninja meson cmake \
+       x86_64-linux-gnu-gcc x86_64-linux-gnu-g++ x86_64-linux-gnu-ld \
+       x86_64-linux-gnu-as x86_64-linux-gnu-ar x86_64-linux-gnu-objcopy; do \
+         "$tool" >/dev/null 2>&1; test "$?" -eq 97 || exit 1; \
+       done \
+    && for dir in /usr/bin /usr/local/bin /bin /usr/sbin /sbin; do \
+         for tool in gcc g++ cc c++ clang clang++ ld lld make ninja meson cmake \
+           x86_64-linux-gnu-gcc x86_64-linux-gnu-g++ x86_64-linux-gnu-ld \
+           x86_64-linux-gnu-as x86_64-linux-gnu-ar x86_64-linux-gnu-objcopy; do \
+           test ! -e "$dir/$tool" || exit 1; \
+         done; \
+       done
+ENTRYPOINT ["/opt/cocodb-worker/bin/codex-entry"]

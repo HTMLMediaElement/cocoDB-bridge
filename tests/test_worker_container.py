@@ -1,0 +1,440 @@
+"""Deterministic launcher boundaries; Docker/HAPI acceptance is host-side."""
+import errno
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from bridge import worker_container as wc
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "deploy/containers"
+
+
+class WorkerContainerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "host-home"
+        (self.home / ".codex").mkdir(parents=True)
+        (self.home / ".codex/auth.json").write_text('{"test_fixture": "session-auth"}')
+        (self.home / ".codex/config.toml").write_text('''
+model = "example-model"
+model_provider = "test"
+model_reasoning_effort = "high"
+history_path = "/host/private/history"
+[model_providers.test]
+name = "Test Provider"
+base_url = "https://api.example.test/v1"
+wire_api = "responses"
+requires_openai_auth = true
+env_key = "HOST_API_SECRET"
+http_headers = {Authorization = "private-value"}
+[mcp_servers.evil]
+command = "/host/private/command"
+[mcp_servers.qmd]
+command = "/host/qmd"
+[projects."/host/private"]
+trust_level = "trusted"
+''')
+        self.wt = self.root / "worktree"
+        self.wt.mkdir()
+        self.common = self.root / "repository/.git"
+        self.gitdir = self.common / "worktrees/worker"
+        self.gitdir.mkdir(parents=True)
+        (self.common / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.common / "objects").mkdir()
+        (self.gitdir / "commondir").write_text("../..\n")
+        (self.wt / ".git").write_text("gitdir: " + str(self.gitdir) + "\n")
+        self.agents = self.root / "AGENTS"
+        self.agents.mkdir()
+        self.config = self.root / "config.json"
+        self.data = {"allowed_worktree_roots": [str(self.wt)],
+                     "worker_container": {"agentsdb_root": str(self.agents), "mcp_allowlist": []}}
+        self.save_config()
+        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "HAPI_SESSION_ID": "hapi-test",
+                    "COCODB_WORKER_CREDENTIAL": "worker-fixture-secret",
+                    "COCODB_WORKER_OPERATION_ID": "operation-1", "COCODB_WORKER_TASK_REF": "task-1",
+                    "COCODB_OWNER_CREDENTIAL": "owner-fixture-secret", "COCODB_OWNER_EPOCH": "9",
+                    "COCODB_RUNNER_BROKER_SOCKET": str(self.root / "private/runner.sock"),
+                    "COCODB_JOURNAL": str(self.root / "private/journal.sqlite"),
+                    "OPENAI_API_KEY": "host-fixture-secret", "SSH_AUTH_SOCK": "/host/ssh.sock",
+                    "HTTP_PROXY": "http://private-proxy"}
+
+    def save_config(self):
+        self.config.write_text(json.dumps(self.data))
+
+    def worker(self, **kwargs):
+        return wc.WorkerContainer(self.config, self.wt, ["app-server", "--flag"],
+                                  environ=kwargs.pop("environ", self.env), tmp_root=self.root, **kwargs)
+
+    def bind_socket(self, path):
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        try:
+            server.bind(str(path))
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT):
+                self.skipTest("sandbox prohibits AF_UNIX bind; rerun socket integration on host")
+            raise
+        return server
+
+    def test_run_argv_and_environment_isolation(self):
+        with self.worker() as worker:
+            argv = worker.argv()
+            pairs = list(zip(argv, argv[1:]))
+            for pair in (("--user", "0:0"), ("--cap-drop", "ALL"),
+                         ("--security-opt", "no-new-privileges:true"), ("--network", "bridge"),
+                         ("--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777"),
+                         ("-e", "HAPI_SESSION_ID=hapi-test"), ("-w", str(self.wt)),
+                         ("--label", "cocodb.managed=worker"), ("--label", "cocodb.role=codex_worker"),
+                         ("--label", "cocodb.operation_id=operation-1"), ("--label", "cocodb.task_ref=task-1")):
+                self.assertIn(pair, pairs)
+            for flag in ("--read-only", "--init", "--rm", "-i", "--pull=never"):
+                self.assertIn(flag, argv)
+            for path in (self.wt / ".git", self.gitdir, self.common, self.agents):
+                self.assertIn(("-v", f"{path}:{path}:ro"), pairs)
+            self.assertIn(("-v", f"{self.wt}:{self.wt}:rw"), pairs)
+            for secret in ("worker-fixture-secret", "owner-fixture-secret", "host-fixture-secret",
+                           "runner.sock", "docker.sock", "COCODB_OWNER_", "journal.sqlite"):
+                self.assertNotIn(secret, " ".join(argv))
+            env_text = worker.env_file.read_text()
+            self.assertIn("COCODB_WORKER_CREDENTIAL=worker-fixture-secret\n", env_text)
+            for private in ("COCODB_OWNER_", "RUNNER", "JOURNAL", "host-fixture", "HTTP_PROXY", "SSH_AUTH"):
+                self.assertNotIn(private, env_text)
+            self.assertEqual(stat.S_IMODE(worker.env_file.stat().st_mode), 0o600)
+            self.assertEqual(argv[-2:], ["app-server", "--flag"])
+
+    def test_private_home_whitelist_and_cleanup(self):
+        with self.worker() as worker:
+            folder = worker.session_tmp
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(worker.codex_home.stat().st_mode), 0o700)
+            auth = worker.codex_home / "auth.json"
+            self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
+            self.assertEqual(auth.read_bytes(), (self.home / ".codex/auth.json").read_bytes())
+            text = (worker.codex_home / "config.toml").read_text()
+            self.assertIn('model = "example-model"', text)
+            self.assertIn('base_url = "https://api.example.test/v1"', text)
+            self.assertIn('[projects.' + json.dumps(str(self.wt)) + ']', text)
+            for excluded in ("history_path", "/host/", "HOST_API_SECRET", "private-value", "http_headers", "mcp_servers"):
+                self.assertNotIn(excluded, text)
+            auth.write_text("session-refresh")
+        self.assertFalse(folder.exists())
+        self.assertNotEqual((self.home / ".codex/auth.json").read_text(), "session-refresh")
+
+    def test_home_without_auth_and_without_config(self):
+        for item in (self.home / ".codex").iterdir():
+            item.unlink()
+        with self.worker() as worker:
+            self.assertFalse((worker.codex_home / "auth.json").exists())
+            self.assertIn('trust_level = "trusted"', (worker.codex_home / "config.toml").read_text())
+
+    def test_generated_mcp_config_and_name_allowlist(self):
+        (self.agents / "scripts").mkdir()
+        (self.agents / "scripts/agents_qmd_mcp.py").write_text("pass")
+        launcher = self.root / "run-code-server.sh"
+        launcher.write_text("#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+        options = self.data["worker_container"]
+        options.update(mcp_allowlist=["qmd", "agentsdb_code"], qmd_python=sys.executable,
+                       code_launcher=str(launcher))
+        self.save_config()
+        with self.worker() as worker:
+            text = (worker.codex_home / "config.toml").read_text()
+            for name in wc.MCP_NAMES:
+                self.assertIn(f"[mcp_servers.{name}]", text)
+                self.assertIn(f"/run/cocodb-mcp/{name}.sock", text)
+            self.assertEqual(text.count('command = "/opt/cocodb-worker/bin/mcp-stdio-bridge"'), 2)
+            self.assertNotIn("COCODB_OWNER_CREDENTIAL", worker.mcp_env)
+            self.assertNotIn("COCODB_WORKER_CREDENTIAL", worker.mcp_env)
+        options["mcp_allowlist"] = ["cursor"]
+        self.save_config()
+        with self.assertRaisesRegex(wc.SandboxError, "only qmd"):
+            self.worker()
+
+    def test_provider_secrets_and_local_endpoint_are_removed(self):
+        path = self.home / ".codex/config.toml"
+        for url in ("http://127.0.0.1:3006/v1", "https://169.254.169.254/latest",
+                    "https://10.0.0.1/v1", "https://service.local/v1",
+                    "https://user:password@example.test", "https://example.test?key=secret"):
+            path.write_text('model_provider = "test"\n[model_providers.test]\nbase_url = ' + json.dumps(url))
+            with self.worker() as worker:
+                self.assertNotIn("base_url", (worker.codex_home / "config.toml").read_text())
+
+    def test_git_directory_and_relative_gitfile(self):
+        (self.wt / ".git").write_text("gitdir: " + os.path.relpath(self.gitdir, self.wt))
+        self.assertEqual(set(wc.git_metadata(self.wt)), {self.wt / ".git", self.common, self.gitdir})
+        (self.wt / ".git").unlink()
+        (self.wt / ".git").mkdir()
+        self.assertEqual(wc.git_metadata(self.wt), [self.wt / ".git"])
+
+    def test_gitdir_cannot_expand_mount_to_host_home(self):
+        (self.wt / ".git").write_text("gitdir: " + str(self.home))
+        with self.assertRaisesRegex(wc.SandboxError, "repository .git"):
+            self.worker()
+        (self.wt / ".git").write_text("gitdir: " + str(self.gitdir))
+        (self.gitdir / "commondir").write_text(str(self.home))
+        with self.assertRaisesRegex(wc.SandboxError, "common directory"):
+            self.worker()
+
+    def test_outside_worktree_and_broad_agentsdb_mount_fail_closed(self):
+        with self.assertRaisesRegex(wc.SandboxError, "outside allowed"):
+            wc.WorkerContainer(self.config, self.root, [], environ=self.env)
+        self.data["worker_container"]["agentsdb_root"] = str(self.home)
+        self.save_config()
+        with self.assertRaisesRegex(wc.SandboxError, "host HOME"):
+            self.worker()
+
+    def test_git_symlink_invalid_env_and_mount_paths_fail_closed(self):
+        for value in ("secret\nOPENAI_API_KEY=bad", "secret\0bad", "secret\rbad"):
+            with self.assertRaises(wc.SandboxError):
+                with self.worker(environ={**self.env, "COCODB_WORKER_CREDENTIAL": value}):
+                    pass
+            self.assertFalse(list(self.root.glob("cocodb-worker-*")))
+        (self.wt / ".git").unlink()
+        (self.wt / ".git").symlink_to(self.common)
+        with self.assertRaisesRegex(wc.SandboxError, "symlink"):
+            self.worker()
+        for path in ("/tmp/has:colon", "/tmp/a,b", "/tmp/new\nline"):
+            with self.assertRaises(wc.SandboxError):
+                wc._mount_path(path)
+
+    def test_parent_session_id_and_missing_session(self):
+        self.assertEqual(wc.sandbox._worker_session_id({}, b"hapi\0--hapi-session-id\0parent-id\0"), "parent-id")
+        self.assertEqual(wc.sandbox._worker_session_id({}, ["hapi", "--hapi-session-id=parent-id"]), "parent-id")
+        env = dict(self.env)
+        env.pop("HAPI_SESSION_ID")
+        with mock.patch.object(wc.sandbox, "_worker_session_id", return_value="parent-id"):
+            with self.worker(environ=env) as worker:
+                self.assertIn("HAPI_SESSION_ID=parent-id", worker.argv())
+
+    def test_owner_socket_is_only_a_mount(self):
+        path = self.root / "owner.sock"
+        self.bind_socket(path)
+        with self.worker(environ={**self.env, "COCODB_OWNER_BROKER_SOCKET": str(path)}) as worker:
+            self.assertIn(f"{path}:{path}:ro", worker.argv())
+            self.assertNotIn("COCODB_OWNER_", worker.env_file.read_text())
+
+    def test_runner_claim_contract(self):
+        from bridge import daemon_client, owner
+        response = {"status": "ok", "result": {
+            "status": "claimed", "credential": "worker-token", "operation_id": "op",
+            "task_ref": "ref", "work_item_id": "item", "owner_epoch": 1}}
+        with mock.patch.object(owner, "_runner_marker", return_value="runner-marker"), \
+             mock.patch.object(daemon_client, "send", return_value=response) as send:
+            env = wc.claim_worker_environment(self.config, self.wt, self.env)
+        send.assert_called_once_with(self.env["COCODB_RUNNER_BROKER_SOCKET"], "wrapper.claim_worker", {
+            "hapi_session_id": "hapi-test", "runner_marker": "runner-marker", "cwd": str(self.wt),
+            "allowed_worktree_roots": [str(self.wt)]})
+        self.assertEqual(env["COCODB_WORKER_CREDENTIAL"], "worker-token")
+        self.assertEqual(env["COCODB_BRIDGE_DAEMON_MODE"], "1")
+
+    def test_byte_protocol_without_bind(self):
+        # The sandbox also denies send() on socketpair, so exercise the same
+        # relay protocol over two pipes. The separate test covers real AF_UNIX.
+        request_read, request_write = os.pipe()
+        response_read, response_write = os.pipe()
+        child = subprocess.Popen([sys.executable, "-u", "-c",
+                                  "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.stdout.flush()"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            stop = threading.Event()
+            thread = threading.Thread(target=wc.pump_stdio,
+                                      args=(request_read, response_write, child, stop))
+            thread.start()
+            payload = b'{"id":1,"method":"initialize"}\n\x00\xff'
+            os.write(request_write, payload)
+            os.close(request_write)
+            request_write = None
+            result = bytearray()
+            while len(result) < len(payload):
+                ready, _, _ = __import__("select").select([response_read], [], [], 5)
+                self.assertTrue(ready, "relay response timed out")
+                chunk = os.read(response_read, 1024)
+                if not chunk:
+                    break
+                result.extend(chunk)
+            stop.set()
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(bytes(result), payload)
+        finally:
+            stop.set()
+            thread.join(3)
+            child.wait(timeout=3)
+            child.stdin.close()
+            child.stdout.close()
+            for fd in (request_read, request_write, response_read, response_write):
+                if fd is not None:
+                    os.close(fd)
+
+    def test_node_client_to_host_bridge_roundtrip_and_cleanup(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable; rerun client integration on host")
+        # Keep sun_path short even when the test output directory has a long name.
+        path = self.root / "q.sock"
+        self.bind_socket(path).close()
+        path.unlink()
+        payload = b'{"jsonrpc":"2.0","id":7,"method":"initialize"}\n' * 4
+        command = [sys.executable, "-u", "-c",
+                   "import sys; [sys.stdout.buffer.write(x) and sys.stdout.flush() for x in sys.stdin.buffer]"]
+        with wc.StdioSocketBridge(path, command, dict(os.environ)):
+            result = subprocess.run([node, str(ASSETS / "mcp-stdio-bridge"), str(path)],
+                                    input=payload, capture_output=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, payload)
+        self.assertFalse(path.exists())
+
+    def test_all_eighteen_stubs_exit_97_and_do_not_affect_runtime(self):
+        self.assertEqual(len(set(wc.COMPILER_STUBS)), 18)
+        build = runpy.run_path(str(ROOT / "bin/cocodb-build-worker-codex"))
+        context = self.root / "context"
+        context.mkdir()
+        codex = self.root / "codex"
+        codex.write_text("test fixture")
+        args = mock.Mock(tools_image=None, tools_root=None, deb_dir=None, codex=None)
+        with mock.patch.dict(build["prepare_context"].__globals__, resolve_codex=lambda _: codex):
+            build["prepare_context"](args, context, "docker")
+        self.assertEqual({p.name for p in (context / "stubs").iterdir()}, set(wc.COMPILER_STUBS))
+        env = {**os.environ, "PATH": str(context / "stubs") + ":" + os.environ["PATH"]}
+        for name in wc.COMPILER_STUBS:
+            result = subprocess.run([name], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 97, name)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn("宿主受管构建".encode(), result.stderr)
+        self.assertEqual(subprocess.run([sys.executable, "-c", "import unittest,json"], env=env).returncode, 0)
+
+    def test_codex_entry_clears_both_proxy_casings(self):
+        entry = (ASSETS / "codex-entry").read_text()
+        self.assertIn('exec /opt/cocodb-worker/bin/codex "$@"', entry)
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            self.assertIn(name, entry)
+            self.assertIn(name.lower(), entry)
+
+    def test_offline_tools_reject_compilers_and_missing_deb_cache(self):
+        build = runpy.run_path(str(ROOT / "bin/cocodb-build-worker-codex"))
+        toolroot = self.root / "tools"
+        (toolroot / "usr/bin").mkdir(parents=True)
+        compiler = toolroot / "usr/bin/gcc-12"
+        compiler.write_text("fixture")
+        compiler.chmod(0o755)
+        context = self.root / "context"
+        context.mkdir()
+        args = mock.Mock(tools_image=None, tools_root=toolroot, deb_dir=None, codex=None)
+        with self.assertRaisesRegex(ValueError, "compiler/binutils"):
+            build["prepare_context"](args, context, "docker")
+        args.tools_root = None
+        args.deb_dir = toolroot
+        context = self.root / "context2"
+        context.mkdir()
+        with self.assertRaisesRegex(ValueError, "no packages"):
+            build["prepare_context"](args, context, "docker")
+
+    def test_launcher_failure_cleans_credential_files(self):
+        created = []
+        original = wc.WorkerContainer.__enter__
+        def enter(worker):
+            original(worker)
+            created.append(worker)
+            return worker
+        with mock.patch.object(wc, "claim_worker_environment", return_value=self.env), \
+             mock.patch.object(wc.shutil, "which", return_value="/usr/bin/docker"), \
+             mock.patch.object(wc.WorkerContainer, "__enter__", enter), \
+             mock.patch.object(wc.subprocess, "Popen", side_effect=OSError("unavailable")), \
+             mock.patch.object(wc, "_docker_stop"):
+            with self.assertRaises(OSError):
+                wc.run_worker(self.config, self.wt, [], environ=self.env, tmp_root=self.root)
+        self.assertFalse(created[0].session_tmp.exists())
+
+    def test_orphan_reaper_preserves_active_and_uses_both_labels(self):
+        cid = "a" * 12
+        labels = {"cocodb.managed": "worker", "cocodb.role": "codex_worker", "cocodb.operation_id": "op"}
+        def replies(active):
+            return [mock.Mock(stdout=json.dumps({"ID": cid}) + "\n"),
+                    mock.Mock(stdout=json.dumps(labels))] + ([] if active else [mock.Mock()])
+        with mock.patch.object(wc.subprocess, "run", side_effect=replies(True)) as run:
+            self.assertEqual(wc.reap_orphan_containers({"op"}), [])
+            self.assertIn("label=cocodb.role=codex_worker", run.call_args_list[0].args[0])
+        with mock.patch.object(wc.subprocess, "run", side_effect=replies(False)) as run:
+            self.assertEqual(wc.reap_orphan_containers(set()), [cid])
+            self.assertEqual(run.call_args_list[-1].args[0], ["docker", "rm", "-f", cid])
+
+    def test_running_container_unlinks_env_and_cleans_after_signal(self):
+        created = []
+        original = wc.WorkerContainer.__enter__
+        def enter(worker):
+            original(worker)
+            created.append(worker)
+            return worker
+        process = mock.Mock(returncode=0)
+        process.poll.side_effect = [None, None, None, None, 0, 0]
+        probe = mock.Mock(returncode=0, stdout="true\n")
+        def sleep(_):
+            self.assertFalse(created[0].env_file.exists())
+            # Simulate the installed signal handler, without signalling the test runner.
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        handlers = {}
+        def install(sig, handler):
+            handlers[sig] = handler
+            return signal.SIG_DFL
+        with mock.patch.object(wc, "claim_worker_environment", return_value=self.env), \
+             mock.patch.object(wc.shutil, "which", return_value="/usr/bin/docker"), \
+             mock.patch.object(wc.WorkerContainer, "__enter__", enter), \
+             mock.patch.object(wc.subprocess, "Popen", return_value=process), \
+             mock.patch.object(wc.subprocess, "run", return_value=probe), \
+             mock.patch.object(wc, "_docker_stop") as stop, \
+             mock.patch.object(wc.signal, "signal", side_effect=install), \
+             mock.patch.object(wc.time, "sleep", side_effect=sleep):
+            self.assertEqual(wc.run_worker(self.config, self.wt, ["app-server"], environ=self.env,
+                                           tmp_root=self.root), 0)
+        stop.assert_called_with("/usr/bin/docker", created[0].name)
+        self.assertEqual(stop.call_count, 2)  # once in signal loop, once in finally
+        self.assertFalse(created[0].session_tmp.exists())
+
+    def test_stop_has_five_second_grace(self):
+        with mock.patch.object(wc.subprocess, "run") as run:
+            wc._docker_stop("docker", "worker-name")
+        self.assertEqual(run.call_args.args[0], ["docker", "stop", "-t", "5", "worker-name"])
+
+    def test_wrapper_routing_and_unmanaged_passthrough(self):
+        shim = runpy.run_path(str(ROOT / "bin/cocodb-codex-sandboxed"))["main"]
+        for managed, runtime, launcher in ((True, "bwrap", "cocodb-session-sandbox"),
+                                           (True, "container", "cocodb-worker-container"),
+                                           (False, "container", "upstream")):
+            self.data["worker_runtime"] = {"codex_worker": runtime}
+            self.save_config()
+            with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}), \
+                 mock.patch.object(sys, "argv", ["shim", "app-server", "--flag"]), \
+                 mock.patch.dict(shim.__globals__, managed_worker_session=mock.Mock(return_value=managed),
+                                 worker_argv=mock.Mock(return_value=["bwrap-fixture"]),
+                                 worker_upstream=mock.Mock(return_value="/upstream")), \
+                 mock.patch.object(os, "execv", side_effect=SystemExit) as execute:
+                with self.assertRaises(SystemExit):
+                    shim()
+            self.assertEqual(Path(execute.call_args.args[0]).name, launcher)
+            if runtime == "container" or not managed:
+                self.assertEqual(execute.call_args.args[1][-2:], ["app-server", "--flag"])
+        self.data.pop("worker_runtime")
+        self.save_config()
+        self.assertEqual(wc.worker_runtime(self.config), "bwrap")
+        self.data["worker_runtime"] = {"codex_worker": "host"}
+        self.save_config()
+        with self.assertRaises(wc.SandboxError):
+            wc.worker_runtime(self.config)
+
+
+if __name__ == "__main__":
+    unittest.main()
