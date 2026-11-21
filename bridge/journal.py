@@ -649,6 +649,11 @@ def update_operation(path, operation_id, state=None, **fields):
     fields["updated_at"] = time.time()
     columns = ",".join(f"{name}=?" for name in fields)
     with transaction(path) as conn:
+        if fields.get("hapi_session_id") is not None:
+            existing = conn.execute("SELECT hapi_session_id FROM operations WHERE operation_id=?",
+                                    (operation_id,)).fetchone()
+            if existing and existing[0] is not None and existing[0] != fields["hapi_session_id"]:
+                raise ValueError("session_conflict")
         conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=?",
                      (*fields.values(), operation_id))
 

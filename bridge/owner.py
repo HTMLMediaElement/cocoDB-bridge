@@ -821,7 +821,7 @@ def claim(path, data, runner_marker=None):
 WORKER_ACTIVE_STATES = frozenset({"delivering", "running", "spawning"})
 
 
-def claim_worker(path, data, runner_marker=None):
+def claim_worker(path, data, runner_marker=None, cwd=None):
     """Issue one worker secret through the host runner; persist only its hash."""
     # Only the runner plane may supply runner_marker; local callers must prove ancestry.
     session = field(data, "hapi_session_id")
@@ -833,6 +833,23 @@ def claim_worker(path, data, runner_marker=None):
     with journal.transaction(path) as conn:
         rows = conn.execute("SELECT * FROM operations WHERE hapi_session_id=? AND work_item_id!='owner'",
                             (session,)).fetchall()
+        fallback = False
+        if not rows and cwd:
+            # HAPI codex spawns app-server before sending the session webhook, so /spawn has
+            # not yet published hapi_session_id. Match only a fresh, uniquely bound spawning
+            # worker whose active lease matches the canonicalized worktree and task/work_item.
+            canonical_cwd = str(Path(cwd).resolve())
+            rows = conn.execute("""SELECT o.* FROM operations o
+                JOIN worktree_leases l ON l.lease_id=o.lease_id
+                WHERE o.state='spawning' AND o.work_item_id!='owner'
+                AND o.hapi_session_id IS NULL AND o.worker_credential_hash IS NULL
+                AND o.updated_at>=?
+                AND l.status IN ('intent','active','releasing','unknown')
+                AND l.task_ref=o.task_ref AND l.work_item_id=o.work_item_id
+                AND l.worktree_path=?""", (time.time() - 60.0, canonical_cwd)).fetchall()
+            if len(rows) > 1:
+                raise ValueError("ambiguous_spawning_worker")
+            fallback = bool(rows)
         if not rows:
             # /spawn may still be publishing this session; managed wrappers retry this result.
             return {"status": "direct"}
@@ -840,18 +857,30 @@ def claim_worker(path, data, runner_marker=None):
         if len(active) != 1:
             raise ValueError("stale_worker")
         row = active[0]
+        if conn.execute("SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?",
+                        (session, row["operation_id"])).fetchone():
+            raise ValueError("session_conflict")
         if row["worker_process_marker"] and row["worker_process_marker"] != marker:
             logging.getLogger(__name__).warning(
                 "worker claim rejected: hapi_runner_marker_mismatch operation_id=%s",
                 row["operation_id"])
             raise ValueError("hapi_runner_marker_mismatch")
+        if fallback and conn.execute("""SELECT 1 FROM operations WHERE worker_process_marker=?
+            AND operation_id!=? AND state IN ('spawning','delivering','running')""",
+            (marker, row["operation_id"])).fetchone():
+            raise ValueError("hapi_runner_marker_mismatch")
         if row["worker_credential_hash"]:
             raise ValueError("credential_already_claimed")
         secret = os.urandom(32).hex()
         # The host-only runner attests the wrapper ancestry on first issuance.
-        conn.execute("""UPDATE operations SET worker_credential_hash=?,
-            worker_credential_issued_at=?,worker_process_marker=? WHERE operation_id=?""",
-            (hashlib.sha256(secret.encode()).hexdigest(), time.time(), marker, row["operation_id"]))
+        updated = conn.execute("""UPDATE operations SET hapi_session_id=COALESCE(hapi_session_id, ?),
+            worker_credential_hash=?,worker_credential_issued_at=?,worker_process_marker=?
+            WHERE operation_id=? AND worker_credential_hash IS NULL
+            AND (hapi_session_id IS NULL OR hapi_session_id=?)""",
+            (session, hashlib.sha256(secret.encode()).hexdigest(), time.time(), marker,
+             row["operation_id"], session)).rowcount
+        if updated != 1:
+            raise ValueError("credential_already_claimed")
         return {"status": "claimed", "operation_id": row["operation_id"],
                 "task_ref": row["task_ref"], "work_item_id": row["work_item_id"],
                 "owner_epoch": row["owner_epoch"], "credential": secret}

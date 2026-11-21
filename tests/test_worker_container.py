@@ -524,6 +524,77 @@ trust_level = "trusted"
         finally:
             shutil.rmtree(hapi_dir, ignore_errors=True)
 
+    def test_pre_webhook_claim_worker_binds_spawning_operation_by_lease(self):
+        from bridge import bridge_daemon, journal
+        db = self.root / "journal.sqlite"
+        now = time.time()
+        sibling_wt = self.wt.parent / "sibling-wt"
+        sibling_wt.mkdir()
+        self.data["allowed_worktree_roots"] = [str(self.wt.parent)]
+        self.save_config()
+        with journal.transaction(db) as conn:
+            conn.execute("""INSERT INTO worktree_leases
+                (lease_id,repo_id,repo,worktree_path,branch,base_oid,task_ref,work_item_id,
+                 operation_id,actor_kind,owner_epoch,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("lease-1", "repo", "/repo", str(self.wt.resolve()), "agent/test", "abc",
+                 "o/r#1", "issue:1", "op-spawn-1", "owner", 1, "active", now, now))
+            conn.execute("""INSERT INTO operations
+                (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,
+                 machine_id,hapi_session_id,lease_id,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("op-spawn-1", "slot-1", "o/r#1", "issue:1", 1, "spawning", "fp-1",
+                 "m1", None, "lease-1", now, now))
+            # Released lease & stale spawning op on sibling_wt must never match.
+            conn.execute("""INSERT INTO worktree_leases
+                (lease_id,repo_id,repo,worktree_path,branch,base_oid,task_ref,work_item_id,
+                 operation_id,actor_kind,owner_epoch,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("lease-released", "repo", "/repo", str(sibling_wt.resolve()), "agent/old", "abc",
+                 "o/r#2", "issue:2", "op-old", "owner", 1, "released", now, now))
+            conn.execute("""INSERT INTO operations
+                (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,
+                 machine_id,hapi_session_id,lease_id,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("op-old", "slot-2", "o/r#2", "issue:2", 1, "spawning", "fp-2",
+                 "m1", None, "lease-released", now - 120, now - 120))
+        req = {
+            "schema_version": bridge_daemon.SCHEMA,
+            "action": "wrapper.claim_worker",
+            "params": {
+                "hapi_session_id": "sess-prewebhook-1",
+                "runner_marker": "999:Sun Nov 22 04:00:00 2026",
+                "cwd": str(self.wt),
+                "allowed_worktree_roots": [str(self.wt.parent)],
+            },
+        }
+        with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}):
+            # Released/stale lease on sibling_wt returns direct (never hijacked).
+            req_sib = dict(req, params=dict(req["params"], hapi_session_id="sess-sib", cwd=str(sibling_wt)))
+            resp_sib = bridge_daemon.handle_request(json.dumps(req_sib).encode(), "runner", path=str(db))
+            self.assertEqual(resp_sib["status"], "ok")
+            self.assertEqual(resp_sib["result"]["status"], "direct")
+            # Happy path: fresh active lease binds hapi_session_id and issues one-shot cred.
+            resp = bridge_daemon.handle_request(json.dumps(req).encode(), "runner", path=str(db))
+            self.assertEqual(resp["status"], "ok")
+            self.assertEqual(resp["result"]["status"], "claimed")
+            self.assertEqual(resp["result"]["operation_id"], "op-spawn-1")
+            # Second claim on same session must fail closed (one-shot credential).
+            resp2 = bridge_daemon.handle_request(json.dumps(req).encode(), "runner", path=str(db))
+            self.assertEqual(resp2["status"], "failed")
+            self.assertEqual(resp2["error_code"], "credential_already_claimed")
+        # Attempting to overwrite the pre-webhook session binding with a different session raises
+        # session_conflict; clearing the conflicted spawn retires both credential and session binding.
+        with self.assertRaisesRegex(ValueError, "session_conflict"):
+            journal.update_operation(str(db), "op-spawn-1", hapi_session_id="different-session")
+        journal.update_operation(str(db), "op-spawn-1", "spawn_failed",
+                                 hapi_session_id=None, last_error="session_conflict")
+        with journal.connect(db) as conn:
+            row = conn.execute(
+                "SELECT hapi_session_id, worker_credential_hash FROM operations WHERE operation_id='op-spawn-1'"
+            ).fetchone()
+            self.assertEqual((row[0], row[1]), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()
