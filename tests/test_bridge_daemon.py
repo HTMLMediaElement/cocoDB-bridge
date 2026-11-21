@@ -328,10 +328,11 @@ class BridgeDaemonTests(unittest.TestCase):
             self.assertNotIn("COCODB_JOURNAL", os.environ)
             self.assertIn("--role", execute.call_args.args[1])
             self.assertIn("owner", execute.call_args.args[1])
-            merged = json.loads(Path(execute.call_args.args[1][-1]).read_text())
-            self.assertIn("SessionStart", merged["hooks"])
-            # Reuse the concrete claim to verify the bwrap environment contract.
             args = execute.call_args.args[1]
+            merged = json.loads(Path(args[args.index("--settings") + 1]).read_text())
+            self.assertIn("SessionStart", merged["hooks"])
+            self.assertIn("--append-system-prompt", args)
+            # Reuse the concrete claim to verify the bwrap environment contract.
             command_index = args.index("--")
             bwrap = sandbox.build_argv(self.config, "owner", self.work, args[args.index("--home") + 1],
                 args[args.index("--tmp") + 1], args[command_index + 1:], environ=dict(os.environ),

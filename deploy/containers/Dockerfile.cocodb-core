@@ -45,6 +45,7 @@ WORKDIR /opt/cocodb
 COPY bridge/ /opt/cocodb/bridge/
 COPY bin/ /opt/cocodb/bin/
 COPY deploy/worker-notice.md /opt/cocodb/deploy/worker-notice.md
+COPY deploy/owner-notice.md /opt/cocodb/deploy/owner-notice.md
 COPY sa-templates/ /opt/cocodb/sa-templates/
 COPY upstream/ /opt/cocodb/upstream/
 COPY deploy/containers/cocodb-core-entrypoint.sh /usr/local/bin/cocodb-core-entrypoint

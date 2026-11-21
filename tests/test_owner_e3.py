@@ -265,6 +265,9 @@ class OwnerContractTests(unittest.TestCase):
             self.assertEqual(os.environ["CLAUDE_GUARD_RUNTIME"], "owner-guard-runtime.json")
             args = executed.call_args.args[1]
             self.assertEqual(args[args.index("--role") + 1], "owner")
+            notice = (Path(__file__).resolve().parents[1] /
+                      "deploy/owner-notice.md").read_text(encoding="utf-8")
+            self.assertEqual(args[args.index("--append-system-prompt") + 1], notice)
             self.assertEqual(args[args.index("--worktree") + 1], str(worktree))
             self.assertTrue(args[args.index("--home") + 1].startswith(str(worktree / ".cocodb-session")))
             config.write_text(json.dumps({"writable_exceptions": {
@@ -276,6 +279,56 @@ class OwnerContractTests(unittest.TestCase):
             claim["worktree"] = None
             with self.assertRaisesRegex(ValueError, "Owner slot"):
                 wrapper["main"]()
+
+    def test_wrapper_claimed_owner_appends_notice_preserving_existing_prompt(self):
+        root = Path(__file__).resolve().parents[1]
+        wrapper = runpy.run_path(str(root / "bin/cocodb-claude-wrapper"), run_name="test")
+        notice = (root / "deploy/owner-notice.md").read_text(encoding="utf-8")
+        settings = Path(self.temp.name) / "settings.json"
+        settings.write_text("{}")
+        claim = {"status": "claimed", "credential": "test-secret", "task_ref": TASK,
+                 "owner_epoch": 1}
+        for daemon in (False, True):
+            for extra in ([], ["--append-system-prompt", "existing prompt"],
+                          ["--append-system-prompt=existing prompt"],
+                          ["--", "--append-system-prompt", "literal user text"]):
+                with self.subTest(daemon=daemon, extra=extra):
+                    env = {"COCODB_JOURNAL": str(self.path), "HAPI_SESSION_ID": "session-1",
+                           "COCODB_UPSTREAM_CLAUDE": "/fake/claude"}
+                    if daemon:
+                        env["COCODB_RUNNER_BROKER_SOCKET"] = "/fake/runner.sock"
+                    with mock.patch.dict("os.environ", env, clear=True), \
+                         mock.patch("sys.argv", ["wrapper", "--settings", str(settings), *extra]), \
+                         mock.patch("bridge.owner.is_managed_session", return_value=True), \
+                         mock.patch("bridge.owner.claim", return_value=claim), \
+                         mock.patch("bridge.owner._runner_marker", return_value="123:1"), \
+                         mock.patch("bridge.daemon_client.send"), \
+                         mock.patch("bridge.daemon_client.result", side_effect=[{"managed": True}, claim]), \
+                         mock.patch("os.execv", side_effect=RuntimeError("captured")) as executed:
+                        with self.assertRaisesRegex(RuntimeError, "captured"):
+                            wrapper["main"]()
+                    args = executed.call_args.args[1]
+                    if extra and extra[0].startswith("--append-system-prompt="):
+                        self.assertEqual(args[3:], ["--append-system-prompt=existing prompt\n\n" + notice])
+                    else:
+                        self.assertEqual(args[3:5], ["--append-system-prompt",
+                            ("existing prompt\n\n" if extra and extra[0] != "--" else "") + notice])
+                    if extra and extra[0] == "--":
+                        self.assertEqual(args[5:], extra)
+
+    def test_wrapper_notice_requires_claim_and_existing_file(self):
+        root = Path(__file__).resolve().parents[1]
+        wrapper = runpy.run_path(str(root / "bin/cocodb-claude-wrapper"), run_name="test")
+        argv = ["--append-system-prompt", "existing prompt"]
+        for claim, exists in ((None, True), ({}, True), ({"status": "pending"}, True),
+                              ({"status": "claimed"}, False)):
+            with self.subTest(claim=claim, exists=exists), \
+                 mock.patch.dict("os.environ", {}, clear=True), \
+                 mock.patch("pathlib.Path.is_file", return_value=exists), \
+                 mock.patch("os.execv", side_effect=RuntimeError("captured")) as executed:
+                with self.assertRaisesRegex(RuntimeError, "captured"):
+                    wrapper["_exec_claude"]("/fake/claude", argv, claim)
+                executed.assert_called_once_with("/fake/claude", ["/fake/claude", *argv])
 
     def test_resolver_schema_and_target_are_checked(self):
         seen = []
@@ -374,16 +427,36 @@ class OwnerContractTests(unittest.TestCase):
                 if guard_runtime is not None:
                     env["CLAUDE_GUARD_RUNTIME"] = guard_runtime
                 with mock.patch.dict("os.environ", env, clear=True), \
-                     mock.patch("sys.argv", ["wrapper", "--model", "sonnet"]), \
+                     mock.patch("sys.argv", ["wrapper", "--model", "sonnet",
+                                             "--append-system-prompt", "direct prompt"]), \
                      mock.patch("bridge.owner.is_managed_session", return_value=False), \
                      mock.patch("bridge.owner.claim") as claim, \
                      mock.patch("os.execv", side_effect=RuntimeError("direct")) as executed:
                     with self.assertRaisesRegex(RuntimeError, "direct"):
                         wrapper["main"]()
                     executed.assert_called_once_with(upstream, [upstream, "--model", "sonnet",
+                                                                "--append-system-prompt", "direct prompt",
                                                                 "--settings", direct_settings])
                     claim.assert_not_called()
                     self.assertEqual(os.environ.get("CLAUDE_GUARD_RUNTIME"), guard_runtime)
+
+    def test_wrapper_daemon_unmanaged_session_preserves_argv(self):
+        wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "bin/cocodb-claude-wrapper"), run_name="test")
+        for extra in ([], ["--append-system-prompt", "direct prompt"]):
+            argv = ["--model", "sonnet", *extra]
+            with self.subTest(extra=extra), \
+                 mock.patch.dict("os.environ", {"COCODB_RUNNER_BROKER_SOCKET": "/fake/runner.sock",
+                                                "COCODB_UPSTREAM_CLAUDE": "/fake/claude"}, clear=True), \
+                 mock.patch("sys.argv", ["wrapper", *argv]), \
+                 mock.patch("bridge.daemon_client.send"), \
+                 mock.patch("bridge.daemon_client.result", return_value={"managed": False}), \
+                 mock.patch("bridge.owner.claim") as claim, \
+                 mock.patch("os.execv", side_effect=RuntimeError("direct")) as executed:
+                with self.assertRaisesRegex(RuntimeError, "direct"):
+                    wrapper["main"]()
+                executed.assert_called_once_with("/fake/claude", ["/fake/claude", *argv])
+                claim.assert_not_called()
 
     def test_wrapper_sandbox_rejects_missing_or_unclaimed_owner_slot(self):
         wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] /

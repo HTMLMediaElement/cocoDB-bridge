@@ -33,8 +33,8 @@ def task(data):
 
 
 def resolve(role, tier, runner=subprocess.run):
-    target = {"owner": "opus_claude", "code": "sol", "tool_user": "flash_amd",
-              "crossreview_small": "flash_amd"}.get(role)
+    target = {"owner": "opus_claude", "code": "sol", "worker": "luna",
+              "tool_user": "flash_amd", "crossreview_small": "flash_amd"}.get(role)
     if not target:
         raise ValueError("unsupported role")
     resolver_path = os.environ.get("COCODB_MODEL_RESOLVER") or RESOLVER

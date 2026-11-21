@@ -14,6 +14,44 @@ from unittest import mock
 SOURCE = Path(__file__).resolve().parents[1]
 
 
+class OwnerNoticeTests(unittest.TestCase):
+    def test_owner_notice_bounds_and_delegation_contract(self):
+        from bridge import deploy, owner
+        notice = (SOURCE / "deploy/owner-notice.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(notice.encode("utf-8")), 1200)
+        for text in ("理解需求与验收条件", "派发与回收 Worker", "签名回执与决策",
+                     "禁止 Owner 自己编写或修改业务代码、测试代码",
+                     "禁止自己跑长耗时测试", "禁止自己做大范围源码或日志读取",
+                     "cocodb-bridge-sa dispatch --role code --tier sol",
+                     "--role worker --tier luna", "--role tool_user --tier flash",
+                     "--role crossreview_small --tier flash",
+                     "简短、结构化结论", "不贴大段代码或完整测试日志"):
+            with self.subTest(text=text):
+                self.assertIn(text, notice)
+        # Every delegation role documented in owner-notice.md must be accepted by owner.resolve.
+        for role, tier in (("code", "sol"), ("worker", "luna"),
+                           ("tool_user", "flash"), ("crossreview_small", "flash")):
+            with self.subTest(role=role, tier=tier):
+                fake = mock.Mock(returncode=0, stdout=json.dumps({
+                    "schema_version": "model-resolution/v1", "requested_tier": tier,
+                    "execution_target": "resolved-" + tier}))
+                resolved = owner.resolve(role, tier, runner=lambda *a, **kw: fake)
+                self.assertEqual(resolved["requested_tier"], tier)
+        self.assertIn("deploy/owner-notice.md", deploy.release_inventory(SOURCE))
+
+    def test_owner_notice_is_packaged_and_router_rules_agree(self):
+        dockerfile = (SOURCE / "deploy/containers/Dockerfile.cocodb-core").read_text()
+        self.assertIn("COPY deploy/owner-notice.md /opt/cocodb/deploy/owner-notice.md", dockerfile)
+        rules = (SOURCE / "sa-templates/AGENTS.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(rules.encode("utf-8")), 1100)
+        self.assertEqual(rules, (SOURCE / "sa-templates/dsh-home/AGENTS.md").read_text(encoding="utf-8"))
+        for text in ("禁止自写业务/测试代码、跑长测试、大范围读源码/日志",
+                     "codex sol（code）", "luna（worker）", "flash（tool_user）",
+                     "crossreview_small（跨族 flash）", "每回合短输出"):
+            with self.subTest(text=text):
+                self.assertIn(text, rules)
+
+
 class OwnerEnvProbeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
