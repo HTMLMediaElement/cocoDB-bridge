@@ -15,6 +15,7 @@ from bridge import hapi
 from bridge import handoff
 from bridge import message
 from bridge import issue_tree
+from bridge import labels
 from bridge import poll
 from bridge import review
 from bridge import owner
@@ -148,6 +149,11 @@ def parser():
     comment.add_argument("--repo", required=True)
     comment.add_argument("--issue", type=int, required=True)
     comment.add_argument("--seq", type=int, required=True)
+    def label_dimensions(command):
+        command.add_argument("--workspace", help="workspace path; a segment is the proj label")
+        command.add_argument("--branch", help="branch name; its product token is the branch label")
+        command.add_argument("--type", dest="kind", choices=labels.TYPES, help="type label")
+
     work_item = commands.add_parser("work-item")
     work_commands = work_item.add_subparsers(dest="work_command", required=True)
     create = work_commands.add_parser("create")
@@ -155,7 +161,27 @@ def parser():
         create.add_argument("--" + name, required=True)
     create.add_argument("--parent", type=int, required=True)
     create.add_argument("--project", help="vault project judged by the Owner")
+    label_dimensions(create)
     work_commands.add_parser("list").add_argument("--task", required=True)
+    label_command = commands.add_parser("labels", help="Issue label spec: plan, apply, inherit")
+    label_actions = label_command.add_subparsers(dest="labels_action", required=True)
+    label_plan = label_actions.add_parser("plan", help="read-only plan and brief table")
+    label_plan.add_argument("--repo", required=True)
+    label_source = label_plan.add_mutually_exclusive_group()
+    label_source.add_argument("--issue", type=int)
+    label_source.add_argument("--mapping-file", help='JSON {"<issue>": ["proj:…", …]}')
+    label_plan.add_argument("--state", default="open", choices=("open", "closed", "all"))
+    label_dimensions(label_plan)
+    label_apply = label_actions.add_parser("apply", help="create and attach planned labels")
+    label_apply.add_argument("--repo", required=True)
+    label_apply.add_argument("--mapping-file", required=True)
+    label_apply.add_argument("--dry-run", action="store_true")
+    label_inherit = label_actions.add_parser("inherit", help="repair one child's inherited labels")
+    label_inherit.add_argument("--repo", required=True)
+    label_inherit.add_argument("--parent", type=int, required=True)
+    label_inherit.add_argument("--child", type=int, required=True)
+    label_dimensions(label_inherit)
+    label_inherit.add_argument("--dry-run", action="store_true")
     project = commands.add_parser("project-execution")
     for name in ("org", "repo", "active-turn"):
         project.add_argument("--" + name, required=True)
@@ -259,6 +285,46 @@ def work_item_references(path, args, result):
             "owner": autoreg.owner_work_item(path, args.repo, args.parent,
                 result["issue_number"], args.title, total)}
 
+def labels_command(args):
+    """Label spec actions. ``plan`` only reads GitHub. With an Owner credential, ``inherit``
+    is limited to the Owner's own work items and a real ``apply`` is refused: the batch
+    write across Issues follows the signed brief and runs on the host."""
+    repo = args.repo
+    issue_tree.task_ref(repo, 1)  # repository name check
+    managed = bool(os.environ.get("COCODB_OWNER_CREDENTIAL"))
+    if args.labels_action == "inherit":
+        own = labels.compose(args.workspace, args.branch, args.kind)
+        if managed:
+            path, task = journal.journal_path(), issue_tree.task_ref(repo, args.parent)
+            owner.require_owner(path, task, "labels inherit")
+            if args.child not in {row["issue_number"] for row in issue_tree.work_item_list(path, task)}:
+                raise ValueError("task_mismatch")
+        return labels.inherit_to(repo, args.parent, args.child, own, dry_run=args.dry_run)
+    if args.labels_action == "apply" and managed and not args.dry_run:
+        raise ValueError("labels_apply_host_only")
+    if args.mapping_file:
+        desired = labels.load_mapping(Path(args.mapping_file).read_text(encoding="utf-8"))
+        issues = labels.issue_list(repo, "all")
+        unknown = sorted(set(desired) - set(issues))
+        if unknown:
+            # Pull requests share Issue numbers; the mapping never labels them.
+            raise ValueError("label mapping names no such Issue: " + ", ".join(map(str, unknown)))
+    else:
+        own = labels.compose(args.workspace, args.branch, args.kind)
+        issues = labels.issue_list(repo, args.state, args.issue)
+        desired = {number: list(own) for number in issues}
+    existing = labels.repository_labels(repo)
+    current = {number: item["labels"] for number, item in issues.items()}
+    if args.labels_action == "apply":
+        return labels.apply(repo, desired, existing, current, dry_run=args.dry_run)
+    # Stock labels count as unused only when every Issue, closed ones included, was read.
+    complete = bool(args.mapping_file) or (args.issue is None and args.state == "all")
+    stale = (labels.stale_defaults(existing, [name for names in current.values() for name in names])
+             if complete else None)
+    return {"status": "planned", "existing": existing, "desired": desired,
+            **labels.plan(desired, existing, current), "stale_defaults": stale,
+            "brief": labels.brief(desired, existing, issues, stale)}
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -301,6 +367,10 @@ def main(argv=None):
             return 0
         if args.command == "verify-execution":
             print(json.dumps(issue_tree.verify_execution(args.text)))
+            return 0
+        if args.command == "labels":
+            # Labels live on GitHub; only an Owner's inherit consults the journal.
+            print(json.dumps(labels_command(args), ensure_ascii=False))
             return 0
         path = journal.journal_path()
         if args.command == "init-journal":
@@ -408,7 +478,8 @@ def main(argv=None):
                                          "work-item create")
                 result = issue_tree.create_work_item(path, args.repo, args.parent, args.key,
                     args.title, Path(args.body_file).read_text(encoding="utf-8"), args.role,
-                    project=args.project)
+                    project=args.project,
+                    own_labels=labels.compose(args.workspace, args.branch, args.kind))
                 if result["status"] == "created":
                     result["hapi_reference"] = work_item_references(path, args, result)
             print(json.dumps(result, ensure_ascii=False))

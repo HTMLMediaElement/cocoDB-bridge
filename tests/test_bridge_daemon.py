@@ -226,7 +226,9 @@ class BridgeDaemonTests(unittest.TestCase):
                     "key": "x", "title": "x", "role": "code", "body": "x"}),
                   ("task.work_item", {"command": "list", "task": "org/repo#2"}),
                   ("task.publish_md", {"task": "org/repo#2", "work_item": "item", "markdown": "x", "message": "x"}),
-                  ("task.review", {"command": "prepare", "repo": "org/repo", "pr": 2, "machine": "m"})]
+                  ("task.review", {"command": "prepare", "repo": "org/repo", "pr": 2, "machine": "m"}),
+                  ("task.labels", {"command": "plan", "repo": "other/repo"}),
+                  ("task.labels", {"command": "inherit", "repo": "org/repo", "parent": 2, "child": 3})]
         for action, params in frames:
             with self.subTest(action=action):
                 self.assertEqual(self.request(action, params)["error_code"], "task_mismatch")
@@ -267,6 +269,32 @@ class BridgeDaemonTests(unittest.TestCase):
         self.assertFalse(any("--method" in call for call in made))
         with closing(journal.connect(self.path)) as conn:
             self.assertIsNone(conn.execute("SELECT 1 FROM messages_out").fetchone())
+
+    def test_label_dimensions_and_labels_route_through_daemon(self):
+        create = daemon._parse(daemon._task_request("task.work_item", {
+            "command": "create", "repo": "org/repo", "parent": 1, "key": "k", "title": "t",
+            "role": "owner", "body": "x", "workspace": "/w/VM_dev", "branch": "vas3",
+            "type": "sa-dev"})["argv"])
+        self.assertEqual((create.workspace, create.branch, create.kind), ("/w/VM_dev", "vas3", "sa-dev"))
+        request = daemon._task_request("task.labels", {"command": "apply", "repo": "org/repo",
+                                                       "mapping": {"1": ["type:review"]}, "dry_run": True})
+        self.assertEqual(request["argv"], ["labels", "apply", "--repo", "org/repo",
+                                           "--mapping-file", "uploaded", "--dry-run"])
+        self.assertEqual(json.loads(request["files"]["--mapping-file"]), {"1": ["type:review"]})
+        mapping = self.root / "mapping.json"
+        mapping.write_text('{"1": ["type:review"]}', encoding="utf-8")
+        env = {**self.env, "COCODB_BRIDGE_DAEMON_MODE": "1"}
+        sa = str(ROOT / "bin/cocodb-bridge-sa")
+        # The host-side CLI refuses an Owner's real apply before any GitHub call.
+        output = subprocess.run([sa, "labels", "apply", "--repo", "org/repo", "--mapping-file", str(mapping)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(output.returncode, 1)
+        self.assertIn("labels_apply_host_only", output.stderr)
+        # inherit reaches the authenticated CLI, which only labels this task's work items.
+        output = subprocess.run([sa, "labels", "inherit", "--repo", "org/repo", "--parent", "1",
+                                 "--child", "5"], env=env, capture_output=True, text=True)
+        self.assertEqual(output.returncode, 1)
+        self.assertIn("task_mismatch", output.stderr)
 
     def test_frame_limits_and_invalid_frames(self):
         with socket.socket(socket.AF_UNIX) as conn:

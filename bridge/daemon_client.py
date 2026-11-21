@@ -65,12 +65,13 @@ def _arguments(argv):
     command = argv[0]
     workers = {"dispatch", "retry", "inspect", "reconcile", "redeliver"}
     tasks = {"task-message": "message", "publish-md": "publish_md",
-             "work-item": "work_item", "review": "review"}
+             "work-item": "work_item", "labels": "labels", "review": "review"}
     if command not in workers and command not in tasks:
         raise DaemonError("unknown_action")
     files = {}
     forwarded = []
-    file_flags = {"--prompt-file", "--body-file", "--report-file", "--file", "--review-file"}
+    file_flags = {"--prompt-file", "--body-file", "--report-file", "--file", "--review-file",
+                  "--mapping-file"}
     index = 0
     while index < len(argv):
         arg = argv[index]

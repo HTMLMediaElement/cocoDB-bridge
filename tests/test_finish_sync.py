@@ -42,8 +42,10 @@ class FinishSyncTests(unittest.TestCase):
              mock.patch("bridge.cli.work_item_references", return_value={"owner": "registered"}) as refs:
             result = self.cli("work-item", "create", "--repo", "a/b", "--parent", "7",
                               "--key", "plan", "--title", "Plan", "--body-file", str(body),
-                              "--role", "owner", "--project", "VM_dev")
-        self.assertEqual(create.call_args.kwargs, {"project": "VM_dev"})
+                              "--role", "owner", "--project", "VM_dev",
+                              "--branch", "agent/vas3-x", "--type", "sa-dev")
+        self.assertEqual(create.call_args.kwargs,
+                         {"project": "VM_dev", "own_labels": ["branch:vas3", "type:sa-dev"]})
         self.assertEqual(create.call_args.args[-2:], ("brief", "owner"))
         refs.assert_called_once()
         self.assertEqual(result["hapi_reference"], {"owner": "registered"})
