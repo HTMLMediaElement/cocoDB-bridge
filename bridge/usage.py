@@ -1,7 +1,6 @@
 """Independent quota pools and optional guard observations for signed receipts."""
 import json
 import os
-import time
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -38,31 +37,55 @@ def _guard_line(path, task_ref):
 def line(path, task_ref):
     """Build the usage suffix before the existing receipt signing step."""
     guard = _guard_line(path, task_ref)
+    snapshot = neon = None
     try:
         from bridge import quota
-        snapshot = quota.evaluate_quota(path, update_modes=False)
-        cutoff = time.time() - snapshot["window_seconds"]
-        with journal.connect(path) as conn:
-            neon_tokens = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM agy_usage_ledger WHERE observed_at>?", (cutoff,)).fetchone()[0]
-            neon_owners = conn.execute("""SELECT COUNT(*) FROM owner_instances i
-                WHERE i.runtime='agy' AND EXISTS (
-                SELECT 1 FROM owner_slots s WHERE s.current_hapi_session_id=i.hapi_session_id
-                AND s.status IN ('ready','held','provisioning','unknown') UNION ALL
-                SELECT 1 FROM secondary_owner_slots s WHERE s.current_hapi_session_id=i.hapi_session_id
-                AND s.status IN ('ready','held','provisioning','unknown'))""").fetchone()[0]
+        try:
+            snapshot = quota.evaluate_quota(path, update_modes=False)
+        except (OSError, ValueError, TypeError, KeyError, journal.sqlite3.Error):
+            snapshot = None
+        try:
+            neon = quota.evaluate_agy_quota(path, update_modes=False)
+        except (OSError, ValueError, TypeError, KeyError, journal.sqlite3.Error):
+            neon = None
+        has_claude = bool(snapshot and (snapshot["weighted_tokens"] or snapshot["utilization_pct"]
+                                        or snapshot["active_opus_owners"] or snapshot["quota_queued"]))
+        has_neon = bool(neon and (neon["weighted_tokens"] or neon["utilization_pct"]
+                                  or neon["active_neon_owners"] or neon["quota_queued"]))
         # Empty journals keep the pre-quota optional suffix behavior.
-        if not (snapshot["weighted_tokens"] or snapshot["utilization_pct"] or snapshot["active_opus_owners"] or
-                snapshot["quota_queued"] or neon_tokens or neon_owners):
+        if not (has_claude or has_neon):
             return guard
-        scope = {"all_claude_sessions": "全Claude会话含普通HAPI会话",
-                 "five_hour_signal_fallback": "five_hour限流信号兜底",
-                 "mixed_signal_and_tokens": "全Claude tokens与five_hour信号合并"}[snapshot["estimation_mode"]]
-        mode = (" · dispatch_only=" + str(len(snapshot["dispatch_only"])) if snapshot["dispatch_only"] else "")
-        mode += (" · quota_queued=" + str(snapshot["quota_queued"]) if snapshot["quota_queued"] else "")
-        if snapshot["missing_sessions"]:
-            scope += "；缺失会话=" + str(snapshot["missing_sessions"])
-        dual = (f"Claude 5h: {snapshot['utilization_pct']:g}% · Opus {snapshot['active_opus_owners']}/{snapshot['max_concurrent_opus_owners']}{mode}"
-                f" · {snapshot['estimation_mode']}（{scope}） | agy(Neon) 5h全局: {neon_tokens} tokens · Owners {neon_owners}")
+        parts = []
+        if snapshot is not None:
+            try:
+                scope = {"all_claude_sessions": "全Claude会话含普通HAPI会话",
+                         "five_hour_signal_fallback": "five_hour限流信号兜底",
+                         "mixed_signal_and_tokens": "全Claude tokens与five_hour信号合并"}[snapshot["estimation_mode"]]
+                mode = (" · dispatch_only=" + str(len(snapshot["dispatch_only"])) if snapshot["dispatch_only"] else "")
+                mode += (" · quota_queued=" + str(snapshot["quota_queued"]) if snapshot["quota_queued"] else "")
+                if snapshot["missing_sessions"]:
+                    scope += "；缺失会话=" + str(snapshot["missing_sessions"])
+                parts.append(
+                    f"Claude 5h全局: {snapshot['utilization_pct']:g}% · 主循环保留 {snapshot['main_reserve_pct']:g}% "
+                    f"· Opus {snapshot['active_opus_owners']}/{snapshot['max_concurrent_opus_owners']}{mode}"
+                    f" · {snapshot['estimation_mode']}（{scope}）"
+                )
+            except (TypeError, KeyError, ValueError):
+                pass
+        if neon is not None:
+            try:
+                parts.append(
+                    f"agy(Neon) 5h全局: {neon['utilization_pct']:g}%"
+                    f" · {neon['weighted_tokens']:g} weighted tokens · looper保留 {neon['looper_reserve_pct']:g}%"
+                    f" · Neon Owners {neon['active_neon_owners']}/{neon['max_concurrent_neon_owners']}"
+                    f" · dispatch_only={len(neon['dispatch_only'])} · quota_queued={neon['quota_queued']}"
+                    f" · {neon['estimation_mode']} · 缺失会话={neon['missing_sessions']}"
+                )
+            except (TypeError, KeyError, ValueError):
+                pass
+        if not parts:
+            return guard
+        dual = " | ".join(parts)
         return (guard + " " if guard else "") + dual
     except (OSError, ValueError, TypeError, KeyError, journal.sqlite3.Error):
         return guard

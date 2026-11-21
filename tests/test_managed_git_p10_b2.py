@@ -426,7 +426,7 @@ class P10B2Tests(unittest.TestCase):
             conn.execute("PRAGMA user_version=11")
         for _ in range(2):
             with closing(journal.connect(self.path, write=True)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 13)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
                 row = dict(conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (lease["lease_id"],)).fetchone())
                 self.assertEqual(row["status"], "released")
                 self.assertIsNone(row["slot_name"])
@@ -445,8 +445,8 @@ class P10B2Tests(unittest.TestCase):
         quota_rows = {
             "claude_usage_ledger": ("session", "message", TASK, "managed_owner", "model", 1, 2, 3, 4, 5, 6),
             "claude_quota_signals": ("source", 10, 20, 0, 30, "note"),
-            "owner_quota_queue": (TASK, "{}", "reason", 1, None),
-            "owner_quota_modes": (TASK, 1),
+            "owner_quota_queue": (TASK, "{}", "reason", 1, None, "claude"),
+            "owner_quota_modes": (TASK, 1, "claude"),
             "owner_tool_turns": ("session", "turn", 1, 2, 3, 4),
             "claude_quota_sampling": (1, 0, 1, None),
             "claude_session_activity": ("session", 1, 1),
@@ -466,7 +466,7 @@ class P10B2Tests(unittest.TestCase):
             conn.execute("PRAGMA user_version=12")
         for _ in range(2):
             with closing(journal.connect(self.path, write=True)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 13)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
                 for table, values in quota_rows.items():
                     self.assertEqual(tuple(conn.execute(f"SELECT * FROM {table}").fetchone()), values)
                 row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (lease["lease_id"],)).fetchone()

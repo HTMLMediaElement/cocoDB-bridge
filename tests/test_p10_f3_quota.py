@@ -39,7 +39,7 @@ class QuotaTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.path = self.root / 'journal.sqlite'
         self.env = {key: value for key, value in os.environ.items() if not key.startswith(('COCODB_', 'HAPI_'))}
-        self.env.update(COCODB_JOURNAL=str(self.path), COCODB_CLAUDE_5H_TOKEN_BUDGET='1000',
+        self.env.update(COCODB_JOURNAL=str(self.path), COCODB_CLAUDE_5H_TOKEN_BUDGET='1000', COCODB_AGY_5H_TOKEN_BUDGET='1000',
                         COCODB_OWNER_PROBE_COMMAND='["/bin/true"]',
                         COCODB_JOURNAL_REGISTRY=str(self.root / 'registry.json'))
         self.patch = mock.patch.dict(os.environ, self.env, clear=True)
@@ -142,14 +142,12 @@ class QuotaTests(unittest.TestCase):
                 self.assertIsNone(self.tool(actor, 'Bash', command=command))
         self.assertIsNone(self.tool(actor, 'Read', file_path='/work/DESIGN.md'))
 
-    def test_only_claude_primary_owners_have_quota_hooks(self):
+    def test_neon_hooks_use_their_own_pool(self):
         actor = self.actor(neon=True)
         quota.record_signal(self.path, 'operator', 99, limited=True)
-        for tool in ('Edit', 'Write', 'Read'):
-            for _ in range(5):
-                self.assertIsNone(self.tool(actor, tool))
-        actor['slot_role'] = 'secondary_owner'
-        self.assertIsNone(self.tool(actor, 'Edit'))
+        self.assertFalse(self.denied(self.tool(actor, 'write_file')))
+        quota.record_agy_signal(self.path, 'operator', 70)
+        self.assertTrue(self.denied(self.tool(actor, 'write_file')))
 
     def test_hook_integrates_soft_warning_and_hard_block(self):
         actor = self.actor(ready=True)
@@ -265,10 +263,10 @@ class QuotaTests(unittest.TestCase):
                                   sender=lambda _repo, _issue, body: sent.append(body) or '12')
             self.assertEqual(result['status'], 'sent')
             self.assertTrue(message.verify(sent[0])['valid'])
-            status = [line for line in sent[0].splitlines() if line.startswith('Claude 5h:')]
+            status = [line for line in sent[0].splitlines() if line.startswith('Claude 5h全局:')]
             self.assertEqual(len(status), 1)
             self.assertIn('75%', status[0])
-            self.assertIn('agy(Neon) 5h全局: 123 tokens', status[0])
+            self.assertIn('agy(Neon) 5h全局: 12.3%', status[0])
             self.assertIn('全Claude会话含普通HAPI会话', status[0])
         self.assertEqual(quota.evaluate_quota(self.path)['utilization_pct'], 75)
 
@@ -363,6 +361,7 @@ class QuotaTests(unittest.TestCase):
             result = message.send(self.path, 'other/repo', 2, 'owner', 'brief', '回执', sender=unconfirmed)
             self.assertEqual(result['status'], 'unknown')
             quota.record_signal(self.path, 'operator', 90)
+            quota.record_agy_signal(self.path, 'operator', 92)
             with mock.patch('bridge.message.reconcile_comment', return_value={'status': 'unknown'}):
                 retried = message.send(self.path, 'other/repo', 2, 'owner', 'brief', '回执',
                     sender=lambda _repo, _issue, body: sent.append(body) or '12')
@@ -485,6 +484,272 @@ class QuotaTests(unittest.TestCase):
             conn.execute("UPDATE owner_quota_queue SET draining_at=? WHERE task_ref='org/repo#2'", (time.time(),))
         drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
         self.assertEqual(drained['promoted'], [])
+
+    def agy_ordinary(self, count=None, sid='looper'):
+        msg = tokens('agy-usage', count) if count is not None else None
+        if msg:
+            msg['content']['content']['data']['message']['model'] = 'gemini-4-neon-high'
+        self.client.sessions[sid] = {'flavor': 'agy', 'model': 'gemini-4-neon-high',
+                                     'messages': [msg] if msg else [], 'active': True}
+        return self.client.sessions[sid]
+
+    def test_agy_config_defaults_and_validation(self):
+        with mock.patch.dict(os.environ, {'COCODB_AGY_5H_TOKEN_BUDGET': '20000000'}):
+            config = quota.AgyConfig.from_env()
+        self.assertEqual((config.window_seconds, config.token_budget, config.looper_reserve_pct,
+                          config.max_concurrent_neon_owners, config.per_owner_budget_pct,
+                          config.dispatch_only_threshold_pct, config.queue_threshold_pct),
+                         (18000, 20000000, 35, 2, 30, 70, 85))
+        for key, value in [('WINDOW_SECONDS', '0'), ('5H_TOKEN_BUDGET', 'nan'),
+                           ('LOOPER_RESERVE_PCT', '-1'), ('PER_OWNER_BUDGET_PCT', '101'),
+                           ('MAX_CONCURRENT_NEON_OWNERS', '0'), ('QUEUE_THRESHOLD_PCT', 'inf')]:
+            with self.subTest(key=key), mock.patch.dict(os.environ, {'COCODB_AGY_' + key: value}):
+                with self.assertRaises(ValueError):
+                    quota.AgyConfig.from_env()
+
+    def test_agy_looper_thresholds_full_sampling_and_idempotence(self):
+        actor = self.actor(neon=True)
+        self.agy_ordinary(700)
+        self.ordinary(990)
+        for _ in range(2):
+            snap = quota.sync_agy_usage(self.path, self.client)
+        self.assertEqual(snap['utilization_pct'], 70)
+        self.assertEqual(snap['looper_reserve_pct'], 35)
+        self.assertEqual(snap['weighted_tokens'], 700)
+        self.assertEqual(snap['dispatch_only'], [actor['task_ref']])
+        self.assertEqual(snap['active_neon_owners'], 1)
+        self.agy_ordinary(150, 'ordinary-agy')
+        result = self.start(2, neon=True)
+        self.assertEqual((result['status'], result['reason']), ('quota_queued', 'pool_threshold'))
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT pool FROM owner_quota_queue").fetchone()[0], 'agy')
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agy_usage_ledger').fetchone()[0], 2)
+
+    def test_agy_reserve_per_owner_and_weighted_window(self):
+        actor = self.actor(neon=True)
+        now = time.time()
+        journal.record_agy_usage(self.path, actor['hapi_session_id'], 'cap', actor['task_ref'],
+                                 'gemini-neon', 200, 10, 8, 100, observed_at=now+120)
+        snap = quota.evaluate_agy_quota(self.path)
+        self.assertEqual(snap['weighted_tokens'], 300)
+        self.assertEqual(snap['per_owner_pct'][actor['task_ref']], 30)
+        self.assertIn(actor['task_ref'], snap['dispatch_only'])
+        journal.record_agy_usage(self.path, 'previous', 'reserve', 'old#1', 'gemini-neon', 350)
+        self.assertEqual(self.start(2, neon=True)['reason'], 'looper_reserve')
+        later = quota.evaluate_agy_quota(self.path, now=now+18121)
+        self.assertEqual(later['weighted_tokens'], 0)
+        self.assertEqual(later['dispatch_only'], [])
+
+    def test_agy_concurrency_counts_primary_and_secondary_and_drains(self):
+        self.start(neon=True)
+        dual = start_input(task_ref='org/repo#2', ticket_id='t-2', assignment_id='a-2',
+                           input_id='i-2', source_event_id='e-2', owner_mode='dual_opus_neon')
+        result = owner.start(self.path, dual, self.client, self.resolver)
+        self.assertEqual(result['secondary_owner']['status'], 'created')
+        third = self.start(3, neon=True)
+        self.assertEqual((third['status'], third['reason']), ('quota_queued', 'concurrency_cap'))
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET status='stopped' WHERE task_ref='org/repo#1'")
+        drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual(drained['promoted'][0]['status'], 'created')
+        self.assertEqual(drained['quota']['agy']['active_neon_owners'], 2)
+
+    def test_agy_secondary_queue_and_pool_independent_drain(self):
+        quota.record_agy_signal(self.path, 'operator', 90)
+        data = start_input(owner_mode='dual_opus_neon')
+        result = owner.start(self.path, data, self.client, self.resolver)
+        self.assertEqual(result['status'], 'created')
+        self.assertEqual(result['secondary_owner']['status'], 'quota_queued')
+        quota.record_signal(self.path, 'operator', 90)
+        self.assertEqual(self.start(2)['status'], 'quota_queued')
+        quota.record_signal(self.path, 'operator', 0)
+        drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertIn('org/repo#2', [r['task_ref'] for r in drained['promoted'] if r['status'] == 'created'])
+        quota.record_agy_signal(self.path, 'operator', 0)
+        drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual(drained['quota']['agy']['quota_queued'], 0)
+        self.assertEqual(quota.evaluate_agy_quota(self.path)['active_neon_owners'], 1)
+
+    def test_agy_dispatch_only_native_tools_and_information(self):
+        actor = self.actor(neon=True)
+        self.assertIn('systemMessage', self.tool(actor, 'write_file', Path='code.py'))
+        quota.record_agy_signal(self.path, 'operator', 70)
+        for tool, args in [('write_file', {'Path': 'x.py'}), ('edit_file', {}),
+                           ('run_command', {'CommandLine': 'pytest tests'})]:
+            self.assertTrue(self.denied(self.tool(actor, tool, **args)))
+        for command in ('qmd search quota', 'cocodb-bridge-sa worker dispatch --role code',
+                        'cocodb-bridge-sa task-message', 'cocodb-bridge-sa worktree inspect', 'git diff'):
+            self.assertIsNone(self.tool(actor, 'run_command', CommandLine=command))
+        self.assertIsNone(self.tool(actor, 'read_file', Path='small.py'))
+        self.assertIsNone(self.tool(actor, 'search_web'))
+        with mock.patch('bridge.journal.transaction', side_effect=AssertionError('read only')):
+            self.assertIsNone(self.tool(actor, 'mcp__qmd__search'))
+            self.assertIsNone(self.tool(actor, 'read_file', Path='REVIEW.md'))
+        for _ in range(3):
+            result = self.tool(actor, 'read_file', Path='small.py')
+        self.assertTrue(self.denied(result))
+
+    def test_agy_secondary_hook_modes_and_pool_isolation(self):
+        data = start_input(owner_mode='dual_opus_neon')
+        result = owner.start(self.path, data, self.client, self.resolver)
+        actor = {'task_ref': data['task_ref'], 'hapi_session_id': result['secondary_owner']['hapi_session_id'],
+                 'slot_role': 'secondary_owner'}
+        quota.record_agy_signal(self.path, 'operator', 75)
+        self.assertTrue(self.denied(self.tool(actor, 'write_file')))
+        snap = quota.evaluate_agy_quota(self.path)
+        quota.evaluate_quota(self.path)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT dispatch_only FROM owner_quota_modes WHERE pool='agy'").fetchone()[0], 1)
+        self.assertTrue(owner.inspect(self.path, {'task_ref': data['task_ref'], 'slot_role': 'secondary_owner'})['dispatch_only'])
+        self.assertEqual(snap['active_neon_owners'], 1)
+
+    def test_agy_sampling_failure_and_pagination_signal_order(self):
+        actor = self.actor(neon=True)
+        self.agy_ordinary()
+        now = time.time()
+        page1 = {'messages': [{'id': 'new', 'createdAt': now*1000,
+                              'content': {'text': '429 TooManyRequests resets in 2 hours'}}],
+                 'page': {'hasMore': True, 'nextBeforeAt': 1000, 'nextBeforeSeq': 1}}
+        page2 = {'messages': [{'id': 'old', 'createdAt': (now-10)*1000,
+                              'content': {'five_hour': {'utilization_pct': 20, 'limited': False}}}],
+                 'page': {'hasMore': False}}
+        get = self.client.get
+        def paginated(endpoint):
+            if '/looper/messages' in endpoint:
+                return page2 if '?' in endpoint else page1
+            return get(endpoint)
+        with mock.patch.object(self.client, 'get', side_effect=paginated):
+            snap = quota.sync_agy_usage(self.path, self.client)
+        self.assertTrue(snap['limited'])
+        with journal.connect(self.path) as conn:
+            self.assertAlmostEqual(conn.execute("SELECT reset_at FROM agy_quota_signals WHERE source='hapi:looper'").fetchone()[0], now+7200)
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM agy_quota_signals')
+        snap = quota.sync_agy_usage(self.path, self.client)
+        self.assertFalse(snap['coverage_complete'])
+        self.assertIn(actor['task_ref'], snap['dispatch_only'])
+        with mock.patch.object(self.client, 'get', side_effect=ValueError('unavailable')):
+            self.assertEqual(quota.sync_agy_usage(self.path, self.client)['sampling_error'], 'ValueError')
+
+    def test_agy_signal_forms_and_session_scoped_uuid(self):
+        now = time.time()
+        for index, text in enumerate(('quota exhausted', 'rate limit', 'resets in 15 minutes',
+                                      '429', 'TooManyRequests', 'usage limit')):
+            quota.record_agy_messages(self.path, str(index), None,
+                                     [{'id': 'error', 'createdAt': now*1000, 'content': {'text': text}}])
+        self.assertTrue(quota.evaluate_agy_quota(self.path)['limited'])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agy_quota_signals').fetchone()[0], 6)
+        for sid in ('looper', 'ordinary'):
+            self.agy_ordinary(100, sid)
+        snap = quota.sync_agy_usage(self.path, self.client)
+        self.assertEqual(snap['weighted_tokens'], 200)
+        quota.sync_agy_usage(self.path, self.client)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agy_usage_ledger').fetchone()[0], 2)
+
+    def test_agy_user_quota_task_is_not_a_limit_signal_and_lock_reads_stay_open(self):
+        actor = self.actor(neon=True)
+        self.agy_ordinary()
+        self.client.sessions['looper']['messages'] = [{'id': 'task', 'role': 'user',
+             'content': {'text': 'Implement quota and rate limit protection; test 429 TooManyRequests'}}]
+        self.assertFalse(quota.sync_agy_usage(self.path, self.client)['limited'])
+        with mock.patch('bridge.journal.connect', side_effect=sqlite3.OperationalError('locked')):
+            self.assertIsNone(self.tool(actor, 'read_file', Path='small.py'))
+            self.assertIsNone(self.tool(actor, 'mcp__qmd__search'))
+
+    def test_agy_secondary_queued_stop_does_not_hide_or_stop_primary(self):
+        quota.record_agy_signal(self.path, 'operator', 90)
+        data = start_input(owner_mode='dual_opus_neon')
+        result = owner.start(self.path, data, self.client, self.resolver)
+        task_ref = data['task_ref']
+        self.assertEqual(owner.inspect(self.path, {'task_ref': task_ref})['owner']['current_hapi_session_id'], result['hapi_session_id'])
+        stopped = owner.stop(self.path, dict(data, scope='owner', reason='shutdown', slot_role='secondary_owner'))
+        self.assertEqual(stopped['status'], 'stopped')
+        self.assertEqual(quota.evaluate_quota(self.path)['active_opus_owners'], 1)
+        self.assertEqual(quota.evaluate_agy_quota(self.path)['quota_queued'], 0)
+
+    def test_agy_hook_warns_then_blocks_native_write_without_mode_writes(self):
+        actor = self.actor(neon=True, ready=True)
+        payload = {'hookEventName': 'PreToolUse', 'conversationId': 'native',
+                   'toolCall': {'name': 'write_file', 'args': {'Path': 'code.py'}}}
+        with mock.patch.dict(os.environ, {'COCODB_OWNER_TASK_REF': actor['task_ref'],
+                  'HAPI_SESSION_ID': actor['hapi_session_id'], 'COCODB_OWNER_CREDENTIAL': 'credential'}), \
+             mock.patch('bridge.owner_hook.gate.decide', return_value=None):
+            self.assertIn('systemMessage', owner_hook.decide(payload))
+            quota.record_agy_signal(self.path, 'operator', 70)
+            with mock.patch('bridge.quota.evaluate_agy_quota', wraps=quota.evaluate_agy_quota) as evaluate:
+                self.assertEqual(owner_hook.decide(payload)['decision'], 'deny')
+                self.assertFalse(evaluate.call_args.kwargs['update_modes'])
+
+    def test_agy_simultaneous_admission_never_exceeds_two_slots(self):
+        barrier = threading.Barrier(3)
+        sync = quota.sync_agy_usage
+        def synchronized(*args, **kwargs):
+            result = sync(*args, **kwargs)
+            barrier.wait(timeout=10)
+            return result
+        with mock.patch('bridge.quota.sync_agy_usage', side_effect=synchronized):
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                results = list(executor.map(lambda n: self.start(n, neon=True), (1, 2, 3)))
+        self.assertEqual(sorted(result['status'] for result in results), ['created', 'created', 'quota_queued'])
+        self.assertEqual(quota.evaluate_agy_quota(self.path)['active_neon_owners'], 2)
+
+    def test_agy_pagination_metadata_failure_degrades_conservatively(self):
+        actor = self.actor(neon=True)
+        self.agy_ordinary()
+        get = self.client.get
+        for reply in ({'messages': [{}] * 200}, {'messages': [], 'page': 'bad'},
+                      {'messages': [], 'page': {'hasMore': True}}):
+            with self.subTest(reply=reply), mock.patch.object(self.client, 'get', side_effect=lambda endpoint:
+                    reply if '/looper/messages' in endpoint else get(endpoint)):
+                snap = quota.sync_agy_usage(self.path, self.client)
+            self.assertFalse(snap['coverage_complete'])
+            self.assertIn(actor['task_ref'], snap['dispatch_only'])
+
+    def test_agy_structured_signals_and_compound_reset_duration(self):
+        now = time.time()
+        quota.record_agy_messages(self.path, 'structured', None, [{'id': 'limit', 'createdAt': now*1000,
+            'content': {'rate_limit_info': {'status': 'rejected', 'utilization': .92, 'resetsAt': now+100}}}])
+        self.assertTrue(quota.evaluate_agy_quota(self.path)['limited'])
+        quota.record_agy_messages(self.path, 'text', None, [{'id': 'limit', 'createdAt': now*1000,
+            'content': {'text': 'Quota exhausted; resets in 1h 30m'}}])
+        with journal.connect(self.path) as conn:
+            row = conn.execute("SELECT * FROM agy_quota_signals WHERE source='hapi:structured'").fetchone()
+            self.assertEqual(row['utilization_pct'], 92)
+            self.assertAlmostEqual(conn.execute("SELECT reset_at FROM agy_quota_signals WHERE source='hapi:text'").fetchone()[0], now+5400)
+
+    def test_same_dual_task_can_queue_both_pools(self):
+        quota.record_signal(self.path, 'operator', 95)
+        quota.record_agy_signal(self.path, 'operator', 95)
+        data = start_input(owner_mode='dual_opus_neon')
+        self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'quota_queued')
+        secondary = dict(data, slot_role='secondary_owner', role='secondary_owner', tier='neon', runtime='agy',
+                         assignment_id=data['assignment_id']+':secondary', input_id=data['input_id']+':secondary',
+                         source_event_id=data['source_event_id']+':secondary')
+        self.assertEqual(owner.start(self.path, secondary, self.client, self.resolver)['status'], 'quota_queued')
+        with journal.connect(self.path) as conn:
+            self.assertEqual({row[0] for row in conn.execute('SELECT pool FROM owner_quota_queue')}, {'claude', 'agy'})
+        quota.record_signal(self.path, 'operator', 0)
+        quota.record_agy_signal(self.path, 'operator', 0)
+        drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual(drained['quota']['quota_queued'], 0)
+        self.assertEqual(drained['quota']['agy']['quota_queued'], 0)
+        self.assertEqual(drained['quota']['agy']['active_neon_owners'], 1)
+
+    def test_agy_cli_dual_pool_manual_and_read_only(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(['owner', 'quota', '--pool', 'agy', '--utilization-pct', '80',
+                                       '--limited', '--reset-at', str(time.time()+500)]), 0)
+        self.assertTrue(json.loads(output.getvalue())['limited'])
+        output = io.StringIO()
+        with redirect_stdout(output), mock.patch('bridge.journal.transaction', side_effect=AssertionError('read only')):
+            self.assertEqual(cli.main(['owner', 'quota']), 0)
+        snap = json.loads(output.getvalue())
+        self.assertEqual(snap['utilization_pct'], 0)
+        self.assertEqual(snap['agy']['utilization_pct'], 100)
+        self.assertIn('looper保留 35%', usage.line(self.path, 'org/repo#1'))
 
 
 if __name__ == '__main__':

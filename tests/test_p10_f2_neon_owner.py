@@ -537,7 +537,7 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
     def test_agy_pretooluse_toolcall_normalization_and_fail_closed_adapt(self):
         norm = gate.normalize_payload({"hookEventName": "PreToolUse", "conversationId": "c1",
                                        "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "ls"}}})
-        self.assertEqual(norm["tool_name"], "run_command")
+        self.assertEqual(norm["tool_name"], "Bash")
         self.assertEqual(norm["tool_input"]["command"], "ls")
         # No opinion stays None (never fail-open allow); agent/unknown "allow" is never promoted.
         self.assertIsNone(gate.adapt_result({"hookEventName": "PreToolUse"}, None))
