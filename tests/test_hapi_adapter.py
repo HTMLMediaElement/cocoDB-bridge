@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import unittest
 
 from bridge.cli import main
+from bridge import hapi
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,6 +98,74 @@ class FakeHapi(BaseHTTPRequestHandler):
                 session["metadata"]["claudeSessionId"] = state["native"]
             return self.answer(200, {"session": session})
         self.answer(200, {"sessions": [{"id": "hapi-1"}]})
+
+
+class InspectDshTests(unittest.TestCase):
+    def inspect(self, events, thinking=False):
+        def frame(seq, data):
+            return {"seq": seq, "content": {"role": "agent", "content": {
+                "type": "event", "data": {"type": "codex", "data": data}}}}
+        messages = [frame(seq, data) for seq, data in enumerate(events)]
+        client = mock.Mock()
+        client.get.side_effect = [{"session": {"thinking": thinking}},
+                                  {"messages": list(reversed(messages))}]
+        client.safe.side_effect = lambda text: text.replace(SECRET, "[REDACTED]")
+        with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "dsh-1"}):
+            return hapi.inspect("unused", "op-1", client)
+
+    def test_nested_dsh_reply_and_ready(self):
+        result = self.inspect([{"type": "message", "message": "摘要 " + SECRET}, {"type": "ready"}])
+        self.assertEqual(result, {"operation_id": "op-1", "assistant_text": "摘要 [REDACTED]",
+                                  "completed": True})
+
+    def test_nested_dsh_text_blocks_and_malformed_payload(self):
+        result = self.inspect([{"type": "message", "message": [None, {"type": "text", "text": "第一段"},
+                               {"type": "tool", "text": "隐藏"}, {"type": "text", "text": "第二段"}]},
+                               {"type": "message", "message": {}}, {"type": "ready"}])
+        self.assertEqual(result["assistant_text"], "第一段\n第二段")
+        self.assertTrue(result["completed"])
+
+    def test_dsh_requires_ready_and_explicit_idle(self):
+        for thinking in (True, None, False):
+            for tail in ([], [{"type": "ready"}], [{"type": "ready"}, {"type": "user"}],
+                         [{"type": "ready"}, {"type": "message", "message": "新回复"}]):
+                with self.subTest(thinking=thinking, tail=tail):
+                    result = self.inspect([{"type": "message", "message": "摘要"}, *tail], thinking)
+                    self.assertEqual(result["completed"], thinking is False and tail == [{"type": "ready"}])
+
+    def test_existing_assistant_result_and_string_content(self):
+        client = mock.Mock()
+        client.safe.side_effect = lambda text: text
+        client.get.side_effect = [{"session": {"thinking": False}}, {"messages": [
+            {"seq": 1, "content": json.dumps({"role": "agent", "content": {"type": "output", "data": {
+                "type": "assistant", "message": {"content": [{"type": "text", "text": "原回复"}]}}}})},
+            {"seq": 2, "content": {"content": {"type": "output", "data": {"type": "result"}}}},
+        ]}]
+        with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "claude-1"}):
+            self.assertEqual(hapi.inspect("unused", "op-1", client),
+                             {"operation_id": "op-1", "assistant_text": "原回复", "completed": True})
+
+    def test_legacy_output_event_output_does_not_override_reply_or_completion(self):
+        for completed in (False, True):
+            for inner in ({"type": "assistant", "message": {"content": [{"type": "text", "text": "内层回复"}]}},
+                          {"type": "message", "message": "内层回复"}, {"type": "ready"}):
+                with self.subTest(completed=completed, inner=inner):
+                    nested = {"type": "output", "data": {"type": "event", "data": {
+                        "type": "output", "data": inner}}}
+                    self.assertEqual(hapi.unwrap_dsh(nested), nested["data"])
+                    events = [{"type": "output", "data": {"type": "assistant", "message": {
+                        "content": [{"type": "text", "text": "原回复"}]}}}]
+                    if completed:
+                        events.append({"type": "event", "data": {"type": "result"}})
+                    events.append(nested)
+                    client = mock.Mock()
+                    client.safe.side_effect = lambda text: text
+                    client.get.side_effect = [{"session": {"thinking": False}}, {"messages": [
+                        {"seq": seq, "content": {"role": "agent", "content": data}}
+                        for seq, data in enumerate(events)]}]
+                    with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "legacy-1"}):
+                        self.assertEqual(hapi.inspect("unused", "op-1", client), {
+                            "operation_id": "op-1", "assistant_text": "原回复", "completed": completed})
 
 
 class MemoryConnection:

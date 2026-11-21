@@ -520,6 +520,15 @@ def wait(path, operation_id, client, deadline, interval=10):
         if time.time() >= deadline:
             return {"status": "timeout", "last_error": last_error}
         time.sleep(max(1.0, float(interval)))
+def unwrap_dsh(data):
+    """Keep the legacy single output/event layer, then unwrap explicit codex."""
+    if isinstance(data, dict) and data.get("type") in ("output", "event"):
+        data = data.get("data", {})
+    if isinstance(data, dict) and data.get("type") == "codex":
+        data = data.get("data", {})
+    return data
+
+
 def inspect(path, operation_id, client):
     op = journal.operation(path, operation_id)
     if not op["hapi_session_id"]:
@@ -537,17 +546,21 @@ def inspect(path, operation_id, client):
                 continue
         if isinstance(content, dict) and content.get("role") == "user": completed = False
         data = content.get("content", {}) if isinstance(content, dict) else {}
+        data = unwrap_dsh(data)
         if not isinstance(data, dict):
             continue
-        if data.get("type") in ("output", "event"):
-            data = data.get("data", {})
-        if not isinstance(data, dict):
-            continue
-        if data.get("type") in ("user", "assistant"):
+        if data.get("type") in ("user", "assistant", "message"):
             completed = False
         if data.get("type") == "assistant":
             text = "\n".join(v.get("text", "") for v in data.get("message", {}).get("content", []) if v.get("type") == "text")
             if text:
+                latest = client.safe(text)
+        if data.get("type") == "message":
+            text = data.get("message")
+            if isinstance(text, list):
+                text = "\n".join(v.get("text", "") for v in text
+                                 if isinstance(v, dict) and v.get("type") == "text")
+            if isinstance(text, str) and text:
                 latest = client.safe(text)
         if data.get("type") == "result" or data.get("type") == "ready":
             completed = True

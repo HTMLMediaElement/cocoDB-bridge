@@ -27,6 +27,26 @@ SA 任务执行器通过 `COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner` 选择这�
 
 会话的只读挂载旨在防误操作，不能作为同宿主 UID 的强安全边界。用量状态只监控和报告，不对任务限流。发布到远端的 Markdown 成果还须确认本地 AGENTSDB/qmd 可读取，远端推送成功本身不能证明本地检索已同步。
 
+## Atlassian 只读读取
+
+本链路对 Atlassian 严格纯只读，代码不含任何 Atlassian 在线写路径：`atlassian-read` 仅调用只读工具 `getJiraIssue` / `getConfluencePage`，`atlassian-report` 仅写 GitHub Issue 与 journal；daemon 模式下 `result` 记为 `skipped: daemon_mode`。任何 Atlassian 在线写操作（评论、改状态、创建/修改/删除、上传等）均不属于本链路，必须另行由用户逐条审阅并显式确认后执行。
+
+Owner 用 `tool_user` / `flash` 档派发读取者，固定 remit 加载 `$amd-atlassian`，精确读取 Jira 或 Confluence 对象；读取者的最终回复就是中文摘要，不直接在 GitHub 发言。支持 `amd`、`amdhub`（别名 `amd-hub`），每次最多两个编号。
+
+```bash
+bin/cocodb-bridge-sa atlassian-read --repo OWNER/REPO --issue 52 \
+  --site amd --key SWDEV-123 --contract-revision p9-e1
+bin/cocodb-bridge-sa atlassian-read --repo OWNER/REPO --issue 52 \
+  --site amdhub --object page --key 123456 --prepare-only --contract-revision p9-e1
+bin/cocodb-bridge-sa atlassian-report --operation-id OP --repo OWNER/REPO --issue 52 --wait
+```
+
+`--task` 默认取 `COCODB_OWNER_TASK_REF`，否则为 `OWNER/REPO#52`；合同修订可由 `COCODB_CONTRACT_REF` 提供。`--dir` 须为绝对路径，默认在当前目录的 `atlassian-read/<请求摘要>` 下创建；可选 `--machine`。`COCODB_ATLASSIAN_SKILL` 可覆盖技能的绝对目录。`--prepare-only` 只打印 remit 和派发参数 JSON，不创建工作目录、不派发；其中的临时 remit 文件用后删除（`COCODB_SA_READONLY=1` 时两个入口在进入 Python 前即被拒绝，`--prepare-only` 亦不例外）。
+
+`atlassian-report` 从既有 `inspect` 读取完成的摘要，首行须为 `## Atlassian 只读摘要（amd）` 或 `## Atlassian 只读摘要（amdhub）`，非空末行须严格等于 `未对 Atlassian 做任何在线写入。`，再经 `task-message` 发布到指定 Issue。有 Owner 凭据时由 bridge 确定 Owner 身份，否则使用 worker 身份与 operation ID；非 daemon 模式下发布后尽力登记 `result`，登记失败记录在输出 JSON，不改变已发布状态。daemon 模式下 `atlassian-report` 须以带 Owner 凭据的 Owner 会话运行（无凭据时 bridge 返回 `owner_role_mismatch`），摘要以 `task-message` 发布为准，跳过不支持的登记回调，输出 `"result": {"skipped": "daemon_mode"}`，operation 状态由 daemon 侧维护。`--wait` 默认最多等待 1200 秒，每 15 秒轮询，可用 `--timeout`、`--interval` 调整。该模块不直接访问 journal，两个入口在进入 broker/daemon 回调路由前先经前置 `COCODB_SA_READONLY` shell 闸门检查，其余沿用既有回调路由。
+
+生产 `~/.config/cocodb-bridge/session-sandbox.json` 需运维同步示例配置：在 `writable_paths.dsh_worker` 增加 `~/.mcporter`、`~/.npm`；本变更只更新仓库示例，不修改生产配置。`status` 刷新 token 及 npm 缓存需要这两个可写目录；若遇 EROFS/EACCES，读取者必须停止并报告，不换调用方式重试、不运行 `auth`/`logout`，避免 refresh token 轮换后无法保存。
+
 P9 工作树以宿主 Git 2.34.1 的实际行为为准；宿主 `/tmp` 位于根文件系统 ext4，构建锁由宿主 controller 持有。Worker 角色的 `writable_paths` 仅可加入本任务目标仓的公共 `.git`，不得包含 `cocodb-bridge` 或 SA 生产仓；这是防误操作层。E5e 的 Git 写边界已撤回，生产控制面由 E5c 的 PR-only 与漂移检测兜底。
 
 部署准入读取 bridge 仓库的 `sa-pin.json`（`repo`、`commit`、`tree`），要求 manifest 的 SA commit/tree 与 pin 一致。bridge commit 必须位于本地 `origin/main` 历史中，并通过 `$COCODB_GH` 查到关联的已合并 PR 和至少一名非作者的 APPROVED 审阅。`--bridge-remote`、`--bridge-branch`、`--min-approvals` 可覆盖默认值，也可设置 `COCODB_BRIDGE_REMOTE`、`COCODB_BRIDGE_BRANCH`、`COCODB_MIN_APPROVALS`。测试夹具可设置 `COCODB_TEST_FIXTURE=1` 后显式传 `--allow-unmerged-for-test`；receipt 会记录旁路标记。

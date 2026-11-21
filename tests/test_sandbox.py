@@ -120,6 +120,40 @@ class SandboxTests(unittest.TestCase):
             self.build(environ={"HOME": str(self.home)})
         self.assertFalse(absent.exists())
 
+    def test_example_dsh_atlassian_state_is_writable_only_for_dsh(self):
+        example = Path(__file__).resolve().parents[1] / "deploy/session-sandbox.example.json"
+        config = json.loads(example.read_text())
+        # Relocate the example's host paths into temporary copies, retaining its
+        # role maps and writable-path lists.
+        root = Path(self.temp.name)
+        def relocate(value):
+            if isinstance(value, str):
+                return value.replace("/home/<user>", str(self.home)).replace(
+                    "/srv/cocodb", str(root / "srv")).replace("/opt/host-tools", str(root / "tools")).replace(
+                    "/run/user/<uid>", str(root / "run"))
+            if isinstance(value, list):
+                return [relocate(item) for item in value]
+            if isinstance(value, dict):
+                return {key: relocate(item) for key, item in value.items()}
+            return value
+        config = relocate(config)
+        for path in config["protected_ro"] + config["hidden"] + config["allowed_worktree_roots"]:
+            Path(path).mkdir(parents=True, exist_ok=True)
+        for path in config["host_tools"]:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("host tool")
+        self.config.write_text(json.dumps(config))
+        for role in ("dsh_worker", "codex_worker"):
+            argv = self.build(role=role, environ={"HOME": str(self.home)})
+            triples = list(zip(argv, argv[1:], argv[2:]))
+            for name in (".mcporter", ".npm"):
+                path = str(self.home / name)
+                with self.subTest(role=role, name=name):
+                    if role == "dsh_worker":
+                        self.assertIn(("--bind", path, path), triples)
+                    else:
+                        self.assertNotIn(("--bind", path, path), triples)
+
     def test_real_bwrap_mounts_on_tmp_copies(self):
         vault = self.prod.parent / "ObsNotes"
         vault.mkdir()

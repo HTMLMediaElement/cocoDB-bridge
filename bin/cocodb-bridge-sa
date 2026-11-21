@@ -1,6 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+case "${1:-}" in
+    atlassian-read|atlassian-report)
+        if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
+            printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}' >&2
+            exit 2
+        fi
+        export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+        exec python3 -m bridge.atlassian "$@"
+        ;;
+esac
 if [[ -n ${COCODB_OWNER_BROKER_SOCKET:-} && -n ${COCODB_OWNER_CREDENTIAL:-} ]]; then
     if [[ ${COCODB_BRIDGE_DAEMON_MODE:-} == 1 ]]; then
         case "${1:-}" in
