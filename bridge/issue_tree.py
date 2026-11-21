@@ -66,7 +66,13 @@ def _find(repo, parent, row, key, runner):
             if _matches(issue, row, key):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
-def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None):
+def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None,
+                     own_labels=None):
+    """Create and attach a child Issue once.
+
+    ``own_labels`` None skips labels; a list (possibly empty) gives the new child its
+    parent's labels plus these, after the Issue exists, so labels never fail the create.
+    """
     body = markdown.guarded(body)
     task = task_ref(repo, parent)
     if role != "owner" or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
@@ -134,11 +140,26 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
         conn.execute("UPDATE work_items SET work_item_id=?,issue_number=?,issue_node_id=? "
                      "WHERE task_ref=? AND logical_key=?",
                      (f"issue:{number}", number, node_id, task, key))
+    inherited = (None if own_labels is None else
+                 _inherit_labels(path, task, repo, parent, number, own_labels, actor, runner))
     directory = ensure_task_directory(path, task, row.get("project"), title, body, runner=runner)
-    return {"status": "created", "task_ref": task, "logical_key": key,
-            "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
-            "task_directory": directory,
-            "project": _created_project(path, repo, parent, number, runner)}
+    result = {"status": "created", "task_ref": task, "logical_key": key,
+              "work_item_id": f"issue:{number}", "issue_number": number, "issue_node_id": node_id,
+              "task_directory": directory,
+              "project": _created_project(path, repo, parent, number, runner)}
+    if inherited is not None:
+        result["labels"] = inherited
+    return result
+def _inherit_labels(path, task, repo, parent, child, own, actor, runner):
+    """The child Issue already exists: a label failure is reported, never raised."""
+    from bridge import labels, owner
+    try:
+        if actor:
+            owner.require_owner(path, task, "work-item create", expected_epoch=actor["owner_epoch"])
+        return labels.inherit_to(repo, parent, child, own, runner=runner)
+    except Exception as exc:
+        return {"status": "failed",
+                "error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__}
 def _created_project(path, repo, parent, child, runner):
     return {"parent": configured_project(path, repo, parent, runner=runner),
             "child": configured_project(path, repo, child,

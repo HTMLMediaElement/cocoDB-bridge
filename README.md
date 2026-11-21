@@ -19,6 +19,7 @@ SA 任务执行器通过 `COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner` 选择这�
 - `bin/cocodb-bridge-sa owner start|deliver|stop|inspect --json-file <请求文件>`：SA 与 bridge 的 Owner JSON v1 接口。请求和回执字段见 [WORKFLOW.md](WORKFLOW.md)；不要把凭据放入请求文件。
 - `bin/cocodb-bridge-sa operations --task <父 Issue>`：查看 Worker 与 Owner operation；`owner inspect` 查看当前槽位、输入回执和事件。
 - `bin/cocodb-bridge-sa review prepare|dispatch|await|apply|finish`：跨族 PR 审阅、确认合并后回收工作树。仍需审阅或修复的工作树保留。
+- `bin/cocodb-bridge-sa labels plan|apply|inherit`：Issue 标签的只读计划、按映射批量附加和单个子 Issue 的继承修复，见下文「Issue 标签规范」。
 - `bin/cocodb-deploy plan|apply|status|rollback`：受控发布的单一入口。发布、备份、兼容检查、切换与恢复由该工具编排。
 - `bin/cocodb-drift-check`：对当前 release 的文件清单与 SA 构建清单做周期核对；发现差异后写入 SA 全局 hold，并向配置的 Issue 报警。返回码 0 表示一致、2 表示发现漂移、1 表示检查或报警失败。
 - `python3 -m unittest discover -s tests -v`：bridge 本地测试。
@@ -28,6 +29,38 @@ router/owner/worker 经 bridge 发评论（task-message、resign）时，引用�
 隔离调用 `bin/cocodb-bridge-sa` 时，可显式设置 `HAPI_PUBLIC_URL`、`COCODB_JOURNAL`、`COCODB_JOURNAL_REGISTRY`、`COCODB_HMAC_KEY_FILE`、`COCODB_GH`、`COCODB_RESULTS_REPO`、`COCODB_PROJECT_ORG`、`COCODB_PROJECT_NUMBER`、`COCODB_CONTRACT_REF` 和 `COCODB_PROJECT_PAUSED_OPTION`；`COCODB_HAPI_TOKEN_FILE` 指向含 `cliApiToken` 的 HAPI 设置 JSON。覆盖 `COCODB_JOURNAL` 为隔离路径时，必须同时将 `COCODB_JOURNAL_REGISTRY` 设为独立的绝对路径；未设置登记变量时，生产默认路径保持不变。令牌从文件读取，不在命令行传值。
 
 会话的只读挂载旨在防误操作，不能作为同宿主 UID 的强安全边界。用量状态只监控和报告，不对任务限流。发布到远端的 Markdown 成果还须确认本地 AGENTSDB/qmd 可读取，远端推送成功本身不能证明本地检索已同步。
+
+## Issue 标签规范
+
+标签分三个正交维度，每个维度一个前缀，前缀后的拼写保持原样（如 `proj:VM_dev`）。规则全部在 `bridge/labels.py`，由纯脚本执行，不经 agent 判断。
+
+| 维度 | 取值来源 | 示例 |
+| --- | --- | --- |
+| `proj:` | workspace 路径段：从末段向上取第一个能代表项目的段，跳过工单哈希、纯数字段和 `work`、`owner`、`worker`、`worktrees`、`*-worktrees` 等容器段，不取家目录和用户名 | `/home/cclt/dev/VM_dev/qemu-xen` → `proj:qemu-xen`；`~/soft/cocodb-worktrees/owner/<工单>` → `proj:soft` |
+| `branch:` | 分支名中的产品词元：`vas`、`vasN`、`ecarx`、`eap`。分支名里没有已知产品时不加该维度，避免产生一次性标签 | `amd-temp-vas-staging` → `branch:vas`；`cosdb-vas3-dom0-20261023` → `branch:vas3` |
+| `type:` | 固定集合：`sa-dev`、`review`、`regression` | `type:sa-dev` |
+
+新增产品词元、类型或别名，须修改 `bridge/labels.py` 并走 PR。
+
+**同义比对**：比较时统一大小写和分隔符，并查别名表（`vmdev`→`VM_dev`、`qemuxen`→`qemu-xen`）。与已有标签同义时沿用已有拼写（`reused`）；名称相同但含义不同时（如已有 `proj-x`，期望 `proj:x`）只报告，不新建也不附加（`skipped`）。比对对象是仓库标签列表；GitHub 会保留历史任务建过的标签，所以已关闭任务的标签也在比对范围内。
+
+**子 Issue 继承**：`work-item create` 建成子 Issue 后，先继承父 Issue 的全部标签，再加上子 Issue 自己的维度（`--workspace`、`--branch`、`--type`）；子 Issue 指定的维度会替换父 Issue 同一维度的值。标签在 Issue 建成后写入，失败只记在回执的 `labels` 字段，不影响建单。已建成的子 Issue 再次执行 `create` 不会补标签，需要时用 `labels inherit` 修复。`--project` 仍只表示 vault 项目，不生成标签。
+
+**整理现有 Issue**：
+
+```bash
+bin/cocodb-bridge-sa labels plan --repo OWNER/REPO --state all
+bin/cocodb-bridge-sa labels plan --repo OWNER/REPO --mapping-file mapping.json
+bin/cocodb-bridge-sa labels apply --repo OWNER/REPO --mapping-file mapping.json --dry-run
+bin/cocodb-bridge-sa labels apply --repo OWNER/REPO --mapping-file mapping.json
+bin/cocodb-bridge-sa labels inherit --repo OWNER/REPO --parent 53 --child 70 --type review
+```
+
+`mapping.json` 的格式为 `{"<Issue 号>": ["proj:…", "branch:…", "type:…"]}`，由负责人按真实归属逐条判断（如导入的 #32–#48）。映射里的每个标签都必须符合上述规则，编号必须是该仓库的 Issue；PR 编号会被拒绝。`plan` 只读，输出待新建标签、逐 Issue 增补、同义冲突、未被使用的 GitHub 默认标签，以及可直接放入签名简报的 Markdown 表（`brief` 字段）。`apply` 只新建计划内的标签并逐 Issue 附加，从不删除标签，中断后可重跑。删除默认标签（如 `good first issue`）前，须先在简报中列出待删清单并获确认，再另行执行。
+
+**Owner 与 daemon 模式**：`labels` 与 `work-item` 一样经 `owner.sock` 交给 daemon（`task.labels`）。daemon 只接受本任务所在仓库的 `plan` 和 `apply --dry-run`，以及父 Issue 为本任务的 `inherit`；`inherit` 的子 Issue 还必须是本任务登记过的工作项。带 Owner 凭据执行真实 `apply` 时返回 `labels_apply_host_only`：跨 Issue 的批量写入在签名简报确认后由宿主操作员执行。
+
+Project 视图直接按标签筛选，无需新增 Project 字段。
 
 ## Atlassian 只读读取
 

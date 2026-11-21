@@ -24,9 +24,13 @@ from bridge.daemon_client import SCHEMA
 
 MAX_REQUEST_BYTES = 65536
 MAX_TASK_BYTES = 262144
+TASK_COMMANDS = {"task.message": "task-message", "task.publish_md": "publish-md",
+                 "task.work_item": "work-item", "task.labels": "labels", "task.review": "review"}
+TASK_FILES = {"body": "--body-file", "report": "--report-file", "markdown": "--file",
+              "review": "--review-file", "mapping": "--mapping-file"}
 OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool_use",
                  "owner.probe", "worker.dispatch", "worker.inspect", "worker.reconcile",
-                 "worker.redeliver", "task.message", "task.publish_md", "task.work_item", "task.review"}
+                 "worker.redeliver", *TASK_COMMANDS}
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
                   "gate.decide", "health.ping"}
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,6 +123,14 @@ def _scope(path, action, args, auth):
                 raise Error("task_mismatch")
     elif action == "task.work_item":
         target = args.task if args.work_command == "list" else f"{args.repo}#{args.parent}"
+    elif action == "task.labels":
+        # inherit writes one child of the parent; the CLI checks the child is this
+        # task's work item. plan and dry runs read the task's repository; the CLI
+        # refuses a real apply under an Owner credential.
+        if args.labels_action == "inherit":
+            target = f"{args.repo}#{args.parent}"
+        elif args.repo == auth["task_ref"].rsplit("#", 1)[0]:
+            target = auth["task_ref"]
     elif action == "task.publish_md":
         target = args.task
         # Refuse an ID already registered to another task, even if task was forged.
@@ -159,11 +171,10 @@ def _scope(path, action, args, auth):
 def _task_request(action, params):
     if "argv" in params:
         return params
-    command = {"task.message": "task-message", "task.publish_md": "publish-md",
-               "task.work_item": "work-item", "task.review": "review"}[action]
+    command = TASK_COMMANDS[action]
     values = dict(params)
     argv = [command]
-    if command in ("work-item", "review"):
+    if command in ("work-item", "labels", "review"):
         subcommand = values.pop("command", values.pop("action", None))
         if not isinstance(subcommand, str):
             raise Error("invalid_request")
@@ -172,16 +183,15 @@ def _task_request(action, params):
     for name, value in values.items():
         if not isinstance(name, str):
             raise Error("invalid_request")
-        if name in ("body", "report", "markdown", "review"):
-            flag = {"body": "--body-file", "report": "--report-file",
-                    "markdown": "--file", "review": "--review-file"}[name]
+        if name in TASK_FILES:
+            flag = TASK_FILES[name]
             files[flag] = value if isinstance(value, str) else json.dumps(value)
             argv.extend((flag, "uploaded"))
-        elif name == "push":
+        elif name in ("push", "dry_run"):
             if type(value) is not bool:
                 raise Error("invalid_request")
             if value:
-                argv.append("--push")
+                argv.append("--" + name.replace("_", "-"))
         elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
             argv.extend(("--" + name.replace("_", "-"), str(value)))
         else:
@@ -192,14 +202,13 @@ def _task_request(action, params):
 def _task(path, action, params, auth):
     params = _task_request(action, params)
     args = _upload_args(params)
-    command = {"task.message": "task-message", "task.publish_md": "publish-md",
-               "task.work_item": "work-item", "task.review": "review"}[action]
+    command = TASK_COMMANDS[action]
     if args.command != command:
         raise Error("invalid_request")
     _scope(path, action, args, auth)
     with tempfile.TemporaryDirectory(prefix="cocodb-daemon-") as folder:
         argv = list(params["argv"])
-        file_flags = {"--body-file", "--report-file", "--file", "--review-file"}
+        file_flags = set(TASK_FILES.values())
         uploaded = set()
         for index, value in enumerate(argv):
             flag, equal, _filename = value.partition("=")

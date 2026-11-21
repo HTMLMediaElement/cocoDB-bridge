@@ -14,7 +14,7 @@ esac
 if [[ -n ${COCODB_OWNER_BROKER_SOCKET:-} && -n ${COCODB_OWNER_CREDENTIAL:-} ]]; then
     if [[ ${COCODB_BRIDGE_DAEMON_MODE:-} == 1 ]]; then
         case "${1:-}" in
-            dispatch|retry|inspect|reconcile|redeliver|task-message|publish-md|work-item|review)
+            dispatch|retry|inspect|reconcile|redeliver|task-message|publish-md|work-item|labels|review)
                 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
                 exec python3 -m bridge.daemon_client "$@"
                 ;;

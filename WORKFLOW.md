@@ -36,7 +36,7 @@ Opus Owner 只做理解需求与验收条件、任务拆解、派发与回收 Wo
 | 资料收集、只读核查、简单代码 | `flash`：`--role tool_user --tier flash` |
 | 实质改动独立复审 | 跨族 `flash`：`--role crossreview_small --tier flash` |
 
-Owner 建立子工作项并派出受管 Worker。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
+Owner 建立子工作项并派出受管 Worker。子工作项建成后自动继承父 Issue 的标签并加上自身维度，规则见 README「Issue 标签规范」；跨 Issue 批量打标签在签名简报确认后由宿主操作员执行。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
 
 Owner 经 bridge 受控出口发布讨论、阶段简报和最终成果。正式知识与成果应从本地 AGENTSDB/qmd 源可读取。`publish-md --push` 成功后 bridge 会尝试 AGENTSDB 同步并返回 `sync` 状态；发布者还须核对本地正文或 qmd 可访问。`sync` 失败不改变发布命令的成功状态，因此远端 GitHub 链接不能替代本地读取验收。
 
