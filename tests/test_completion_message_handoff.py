@@ -166,7 +166,9 @@ class NewContractTests(unittest.TestCase):
         calls = []
         def api(endpoint, method=None, payload=None, **_):
             calls.append((endpoint, method, payload))
-            return {"body": original} if method is None else {"id": 18}
+            if method is None:
+                return {"body": original, "issue_url": "https://api.github.com/repos/a/b/issues/7"}
+            return {"id": 18}
         with mock.patch("bridge.issue_tree.api", side_effect=api):
             result = self.cli("resign", "--repo", "a/b", "--comment-id", 18, "--file", source)
         self.assertEqual(result["status"], "updated")

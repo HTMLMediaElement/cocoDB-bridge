@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import time
 
-from bridge import issue_tree, journal, markdown, usage
+from bridge import issue_tree, journal, markdown, reply_scope, usage
 
 ROLES = ("router", "owner", "worker", "control")
 KINDS = ("discussion", "brief")
@@ -68,7 +68,7 @@ def verify(body):
     return {"valid": True, "role": role, "kind": kind,
             "op": op, "seq": int(seq)}
 
-def resign(repo, body, comment_id=None, issue=None, title=None, runner=None):
+def resign(repo, body, comment_id=None, issue=None, title=None, runner=None, scope_path=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("repo must be OWNER/NAME")
     if (comment_id is None) == (issue is None) or title and issue is None:
@@ -78,10 +78,14 @@ def resign(repo, body, comment_id=None, issue=None, title=None, runner=None):
         raise ValueError("invalid comment or issue ID")
     endpoint = (f"repos/{repo}/issues/comments/{number}" if comment_id is not None
                 else f"repos/{repo}/issues/{number}")
-    original = issue_tree.api(endpoint, runner=runner)["body"] or ""
+    original_comment = issue_tree.api(endpoint, runner=runner)
+    original = original_comment["body"] or ""
     verified = verify(original)
     if not verified["valid"]:
         raise ValueError("original body has no valid signature")
+    if comment_id is not None and scope_path is not None and verified["role"] in reply_scope.ROLES:
+        issue_number = int(original_comment["issue_url"].rsplit("/", 1)[1])
+        reply_scope.check(scope_path, repo, issue_number, body, runner=runner)
     marker = MARKER.fullmatch(original.rstrip())
     body = markdown.guarded(body, ignore=(MARKER_HEAD,))
     signed = sign(body, verified["role"], verified["kind"], verified["op"],
@@ -159,6 +163,9 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
         if managed:
             from bridge import owner
             actor = owner.require_owner(path, task_ref, "task-message")
+    if role in reply_scope.ROLES:
+        reply_scope.check(path, repo, int(issue), body, runner=runner)
+    if role == "owner":
         if kind == "brief" or first:
             status_line = usage.line(path, task_ref)
             if status_line:

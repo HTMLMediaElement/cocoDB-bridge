@@ -245,6 +245,29 @@ class BridgeDaemonTests(unittest.TestCase):
         self.assertEqual(output.returncode, 1)
         self.assertEqual(json.loads(output.stdout)["error_code"], "task_mismatch")
 
+    def test_task_message_reply_scope_violation_through_daemon(self):
+        calls = self.root / "gh-calls.jsonl"
+        self.stop_daemon()
+        self.server_env["COCODB_GH"] = self.executable("fake-gh", (
+            "import json, sys\n"
+            f"open({str(calls)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if '--method' in sys.argv: sys.exit(9)\n"
+            "if sys.argv[2].endswith('/comments'): print('[[]]')\n"
+            "else: print(json.dumps({'title': 'unrelated', 'body': 'no references'}))\n"))
+        self.start_daemon()
+        body = self.root / "reply.md"
+        body.write_text("Draft is in other/repo#9.\n", encoding="utf-8")
+        output = subprocess.run([str(ROOT / "bin/cocodb-bridge-sa"), "task-message", "--repo", "org/repo",
+            "--issue", "1", "--kind", "discussion", "--body-file", str(body)],
+            env={**self.env, "COCODB_BRIDGE_DAEMON_MODE": "1"}, capture_output=True, text=True)
+        self.assertEqual(output.returncode, 1, output.stderr)
+        self.assertEqual(json.loads(output.stdout)["error_code"], "reply_scope_violation:other/repo#9")
+        made = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(["api", "repos/other/repo/issues/9"], made)
+        self.assertFalse(any("--method" in call for call in made))
+        with closing(journal.connect(self.path)) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM messages_out").fetchone())
+
     def test_frame_limits_and_invalid_frames(self):
         with socket.socket(socket.AF_UNIX) as conn:
             conn.connect(self.runner_sock)
