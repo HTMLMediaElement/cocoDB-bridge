@@ -23,14 +23,14 @@ from bridge import owner
 def parser():
     root = argparse.ArgumentParser(prog="cocodb-bridge")
     commands = root.add_subparsers(dest="command", required=True)
-    for group, names in (("git", ("status", "commit", "update-ref")),
-                         ("worktree", ("acquire", "release", "list"))):
+    for group, names in (("git", ("status", "commit", "update-ref", "push")),
+                         ("worktree", ("acquire", "release", "list", "audit"))):
         actions = commands.add_parser(group).add_subparsers(dest="managed_action", required=True)
         for name in names:
             command = actions.add_parser(name)
             command.add_argument("--task", dest="task_ref")
             command.add_argument("--request-id")
-            if name not in ("acquire", "list"):
+            if name not in ("acquire", "list", "audit", "push"):
                 command.add_argument("--lease", "--lease-id", dest="lease_id", required=True)
             if name == "acquire":
                 command.add_argument("--repo", "--repo-id", dest="repo_id", required=True)
@@ -46,6 +46,15 @@ def parser():
                     command.add_argument("paths", nargs="*")
                 else:
                     command.add_argument("--new-oid", required=True)
+            elif name == "push":
+                command.add_argument("--lease", "--lease-id", dest="lease_id")
+                command.add_argument("--repo", "--repo-id", dest="repo_id")
+                command.add_argument("--branch")
+                command.add_argument("--expected-head")
+                command.add_argument("--expected-remote-oid", default="")
+                command.add_argument("--allow-non-fast-forward", action="store_true")
+            elif name == "audit":
+                command.add_argument("--repo", "--repo-id", dest="repo_id")
             elif name == "release":
                 command.add_argument("--allow-dirty", action="store_true")
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
@@ -363,7 +372,7 @@ def main(argv=None):
             from bridge import daemon_client
             action, params = managed_arguments(args)
             response = daemon_client.send(os.environ["COCODB_OWNER_BROKER_SOCKET"], action, params,
-                                          auth=daemon_client.managed_auth_from_env(), timeout=120)
+                                          auth=daemon_client.managed_auth_from_env(), timeout=300 if action == "git.push" else 120)
             print(json.dumps(response, ensure_ascii=False))
             return response.get("exit_code", 0 if response.get("status") == "ok" else 1)
         if args.command == "owner":

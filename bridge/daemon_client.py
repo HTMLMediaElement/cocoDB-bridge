@@ -68,7 +68,7 @@ def managed_auth_from_env(environ=None):
 
 
 def _arguments(argv):
-    """Upload host files as text; never ask the daemon to open a host filename."""
+    """Share managed Git/push/audit parsing and upload task files as text."""
     if not argv:
         raise DaemonError("invalid_client_arguments")
     command = argv[0]
@@ -111,7 +111,7 @@ def main(argv=None):
         action, params = _arguments(sys.argv[1:] if argv is None else argv)
         response = send(os.environ["COCODB_OWNER_BROKER_SOCKET"], action, params,
                         auth=managed_auth_from_env() if action.startswith(("git.", "worktree.")) else owner_auth_from_env(),
-                        timeout=120 if action.startswith(("task.", "git.", "worktree.")) else 60)
+                        timeout=300 if action == "git.push" else 120 if action.startswith(("task.", "git.", "worktree.")) else 60)
     except DaemonUnavailableError:
         response = {"status": "failed", "error_code": "broker_unavailable", "exit_code": 1}
     except (ValueError, OSError, KeyError, IndexError):

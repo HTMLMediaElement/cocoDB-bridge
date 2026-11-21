@@ -12,7 +12,7 @@ case "${1:-}" in
         ;;
 esac
 if [[ ${1:-} == git || ${1:-} == worktree ]]; then
-    if [[ ${COCODB_SA_READONLY:-0} == 1 ]]; then
+    if [[ ${COCODB_SA_READONLY:-0} == 1 && !( ${1:-} == worktree && ${2:-} == audit ) ]]; then
         printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
         exit 1
     fi

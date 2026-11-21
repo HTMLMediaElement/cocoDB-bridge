@@ -8,7 +8,34 @@
     "example": {
       "path": "/srv/cocodb/repos/example",
       "kind": "standard",
-      "allowed_branch_prefixes": ["agent/", "p10/"]
+      "allowed_branch_prefixes": [
+        "agent/",
+        "p10/"
+      ],
+      "max_slots": 6,
+      "remote_repo": "example/project"
+    },
+    "large-monorepo": {
+      "path": "/srv/cocodb/repos/large-monorepo",
+      "kind": "monorepo_pool",
+      "min_free_gb": 20,
+      "max_slots": 2,
+      "allowed_branch_prefixes": [
+        "agent/"
+      ],
+      "remote_repo": null
+    },
+    "android-frameworks-base": {
+      "path": "/srv/cocodb/android/frameworks/base",
+      "git_dir": "/srv/cocodb/android/.repo/projects/frameworks/base.git",
+      "kind": "android_subproject",
+      "max_slots": 2,
+      "allowed_branch_prefixes": [
+        "agent/"
+      ],
+      "remote_repo": null
     }
-  }
+  },
+  "min_free_gb": 20,
+  "max_bundle_bytes": 16777216
 }

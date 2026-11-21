@@ -5,11 +5,14 @@ threaded requests never install Owner credentials in the daemon environment.
 """
 
 import argparse
+import base64
 from contextlib import closing
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
+import shlex
 import signal
 import socket
 import socketserver
@@ -21,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 from bridge import cli, gate, hapi, journal, owner, owner_broker, review
 from bridge.daemon_client import SCHEMA
@@ -39,7 +43,7 @@ RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is
                   "wrapper.claim_worker", "gate.decide", "health.ping"}
 WORKER_ACTIONS = {"worker.probe"}
 GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref"}
-MANAGED_ACTIONS = GIT_ACTIONS | {"worktree.acquire", "worktree.release", "worktree.list"}
+MANAGED_ACTIONS = GIT_ACTIONS | {"worktree.acquire", "worktree.release", "worktree.list", "worktree.audit", "git.push"}
 OWNER_ACTIONS |= MANAGED_ACTIONS
 WORKER_ACTIONS |= GIT_ACTIONS
 _MANAGED_LOCK = threading.Lock()
@@ -366,18 +370,19 @@ def _runner(path, action, params):
 
 def _git_helper(action, params):
     """Use the existing private helper socket, never the host runner plane."""
-    from bridge.fs_helper import SCHEMA as HELPER_SCHEMA
+    from bridge.fs_helper import SCHEMA as HELPER_SCHEMA, MAX_BUNDLE_REPLY
     try:
         raw = json.dumps({"schema_version": HELPER_SCHEMA, "action": action, "params": params}).encode() + b"\n"
         if len(raw) > MAX_REQUEST_BYTES:
             raise Error("request_too_large")
+        reply_limit = MAX_BUNDLE_REPLY if action == "git.bundle_export" else MAX_REQUEST_BYTES
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(120)
             conn.connect(os.environ["COCODB_FS_HELPER_SOCKET"])
             conn.sendall(raw)
             with conn.makefile("rb") as stream:
-                reply = stream.readline(MAX_REQUEST_BYTES + 1)
-        if len(reply) > MAX_REQUEST_BYTES or not reply.endswith(b"\n"):
+                reply = stream.readline(reply_limit + 1)
+        if len(reply) > reply_limit or not reply.endswith(b"\n"):
             raise Error("helper_unavailable")
         response = json.loads(reply)
         if response.get("status") != "ok":
@@ -388,7 +393,9 @@ def _git_helper(action, params):
         raise Error("helper_unavailable") from None
 
 
-MANAGED_ERRORS = {"worker_scope_denied", "lease_mismatch", "lease_inactive", "branch_denied",
+MANAGED_ERRORS = {"pool_exhausted", "disk_space_low", "bundle_too_large", "bundle_invalid",
+    "push_remote_unconfigured", "push_failed", "push_unknown", "secondary_owner_forbidden",
+    "worker_scope_denied", "lease_mismatch", "lease_inactive", "branch_denied",
     "branch_busy", "branch_mismatch", "cas_conflict", "old_oid_required_or_invalid", "invalid_new_oid",
     "worktree_dirty", "worktree_exists", "worktree_root_missing", "identity_denied", "message_denied",
     "path_denied", "explicit_paths_required", "nothing_to_commit", "invalid_base_ref", "invalid_lease",
@@ -414,18 +421,24 @@ def _managed_auth(path, action, auth):
     if not all(owner_broker._string(auth[key]) for key in ("task_ref", "hapi_session_id", "credential")) \
             or type(auth["owner_epoch"]) is not int or auth["owner_epoch"] < 1:
         raise Error("invalid_auth")
-    return owner.require_owner(path, auth["task_ref"], action, credential=auth["credential"],
+    return owner.require_owner(path, auth["task_ref"], "inspect" if action == "worktree.audit" else action, credential=auth["credential"],
                                session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
 
 
 def managed_git(path, action, params, actor):
     """Authorize immutable lease bindings and journal intent before any mutation."""
-    from bridge.fs_helper import repositories, validate_branch, validate_message
-    allowed = ({"request_id", "lease_id", "repo_id", "worktree", "branch", "task_ref"} if action != "worktree.list" else set()) | {
+    from bridge.fs_helper import repositories, validate_branch, validate_push_ref, validate_message, repo_limits
+    if action == "git.push" and actor.get("slot_role") == "secondary_owner":
+        raise Error("secondary_owner_forbidden")
+    allowed = ({"request_id", "lease_id", "repo_id", "worktree", "branch", "task_ref"} if action != "worktree.list" else {"task_ref", "request_id"}) | {
         "git.status": set(), "git.commit": {"paths", "staged", "message", "old_oid"},
         "git.update_ref": {"old_oid", "new_oid"}, "worktree.acquire": {"base_ref", "base_oid", "work_item_id", "operation_id"},
-        "worktree.release": {"allow_dirty"}, "worktree.list": set()}[action]
+        "worktree.release": {"allow_dirty"}, "worktree.list": set(), "worktree.audit": set(),
+        "git.push": {"expected_head", "expected_remote_oid", "allow_non_fast_forward"}}[action]
     owner_broker._object(params, allowed)
+    if action == "git.push" and "branch" in params and "repo_id" in params:
+        config = repositories()
+        validate_push_ref(params["branch"], config["repos"].get(params["repo_id"], {}))
     if params.get("task_ref", actor["task_ref"]) != actor["task_ref"]:
         raise Error("task_mismatch")
     if actor["kind"] == "worker" and action not in GIT_ACTIONS:
@@ -435,6 +448,8 @@ def managed_git(path, action, params, actor):
             with closing(journal.connect(path)) as conn:
                 return [dict(row) for row in conn.execute("SELECT * FROM worktree_leases WHERE task_ref=?",
                                                          (actor["task_ref"],))]
+        if action == "worktree.audit":
+            return _worktree_audit(path, params.get("repo_id"))
         request_id = params.get("request_id", uuid.uuid4().hex)
         if not isinstance(request_id, str) or not re_request_id(request_id):
             raise Error("invalid_request")
@@ -456,8 +471,9 @@ def managed_git(path, action, params, actor):
                     raise Error("invalid_request")
                 config = repositories()
                 spec = config["repos"].get(params.get("repo_id"))
-                if not isinstance(spec, dict) or spec.get("kind", "standard") != "standard":
+                if not isinstance(spec, dict) or spec.get("kind", "standard") not in ("standard", "monorepo_pool", "android_subproject"):
                     raise Error("unsupported_repo")
+                max_slots, _, _ = repo_limits(config, spec)
                 lease_id = uuid.uuid4().hex
                 worktree = os.path.join(config["worktree_root"], params["repo_id"], lease_id)
                 branch = validate_branch(params.get("branch"), spec)
@@ -495,30 +511,54 @@ def managed_git(path, action, params, actor):
                         None, None, "failed", fingerprint, json.dumps({"error_code": "branch_denied"}), now, now))
                     conn.commit()
                     raise Error("branch_denied")
+                held = conn.execute("SELECT slot_name FROM worktree_leases WHERE repo_id=? "
+                    "AND status IN ('intent','active','releasing','unknown')", (params["repo_id"],)).fetchall()
+                slot_name = None
+                if max_slots is not None and len(held) >= max_slots:
+                    now = time.time()
+                    conn.execute("INSERT INTO git_operations (request_id,lease_id,action,task_ref,actor_kind,"
+                        "repo,worktree,branch,status,request_sha256,result_json,created_at,updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (request_id, lease_id, action, actor["task_ref"],
+                        actor["kind"], spec["path"], worktree, branch, "failed", fingerprint,
+                        json.dumps({"error_code": "pool_exhausted"}), now, now))
+                    conn.commit()
+                    raise Error("pool_exhausted")
+                if spec.get("kind") == "monorepo_pool":
+                    occupied = {row["slot_name"] for row in held}
+                    slot_name = next(f"slot-{i}" for i in range(1, max_slots + 1) if f"slot-{i}" not in occupied)
+                    worktree = os.path.join(config["worktree_root"], params["repo_id"], slot_name)
                 previous_lease_id = prev_lease_row["lease_id"] if prev_lease_row else None
                 now = time.time()
-                conn.execute("INSERT INTO worktree_leases (lease_id,repo_id,repo,worktree_path,branch,previous_lease_id,task_ref,"
+                conn.execute("INSERT INTO worktree_leases (lease_id,repo_id,repo,worktree_path,branch,previous_lease_id,slot_name,task_ref,"
                     "work_item_id,operation_id,actor_kind,owner_epoch,status,created_at,updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (lease_id, params["repo_id"], spec["path"], worktree,
-                    branch, previous_lease_id, actor["task_ref"], params["work_item_id"], operation_id, actor["kind"],
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (lease_id, params["repo_id"], spec["path"], worktree,
+                    branch, previous_lease_id, slot_name, actor["task_ref"], params["work_item_id"], operation_id, actor["kind"],
                     actor["owner_epoch"], "intent", now, now))
                 lease = dict(conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (lease_id,)).fetchone())
                 forwarded = {"repo_id": lease["repo_id"], "branch": branch, "lease_id": lease_id,
                              "base_ref": params.get("base_ref", params.get("base_oid", "main"))}
+                if slot_name:
+                    forwarded["slot_name"] = slot_name
             else:
-                row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (params.get("lease_id"),)).fetchone()
+                if action == "git.push" and not params.get("lease_id"):
+                    row = conn.execute("SELECT * FROM worktree_leases WHERE repo_id=? AND branch=? AND task_ref=? "
+                        "ORDER BY created_at DESC LIMIT 1", (params.get("repo_id"), params.get("branch"), actor["task_ref"])).fetchone()
+                else:
+                    row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (params.get("lease_id"),)).fetchone()
                 if not row or row["task_ref"] != actor["task_ref"]:
                     raise Error("task_mismatch")
                 lease = dict(row)
-                if lease["status"] != "active":
+                if lease["status"] != "active" and not (action == "git.push" and lease["status"] == "released"):
                     raise Error("lease_inactive")
                 if action != "git.status":
                     config = repositories()
                     spec = config["repos"].get(lease["repo_id"])
-                    if not isinstance(spec, dict) or spec.get("kind", "standard") != "standard" \
+                    if not isinstance(spec, dict) or spec.get("kind", "standard") not in ("standard", "monorepo_pool", "android_subproject") \
                             or spec["path"] != lease["repo"]:
                         raise Error("lease_mismatch")
-                    validate_branch(lease["branch"], spec)
+                    validate_push_ref(lease["branch"], spec)
+                    if action == "git.push" and "branch" in params:
+                        validate_push_ref(params["branch"], spec)
                 for key, column in (("repo_id", "repo_id"), ("worktree", "worktree_path"), ("branch", "branch")):
                     if key in params and params[key] != lease[column]:
                         raise Error("lease_mismatch")
@@ -540,8 +580,10 @@ def managed_git(path, action, params, actor):
                     if journal.root_held(conn, actor["task_ref"]):
                         raise Error("owner_held")
                 forwarded = {key: value for key, value in params.items() if key in
-                             {"paths", "staged", "message", "old_oid", "new_oid", "allow_dirty"}}
+                             {"paths", "staged", "message", "old_oid", "new_oid", "allow_dirty", "expected_head", "expected_remote_oid", "allow_non_fast_forward"}}
                 forwarded.update(repo_id=lease["repo_id"], worktree=lease["worktree_path"], branch=lease["branch"])
+                if action == "git.push":
+                    forwarded["base_oid"] = lease["base_oid"]
             if action == "git.commit":
                 validate_message(params.get("message"))
             now = time.time()
@@ -551,16 +593,18 @@ def managed_git(path, action, params, actor):
                 actor["kind"], actor.get("operation_id"), lease["repo"], lease["worktree_path"], lease["branch"],
                 params.get("old_oid"), params.get("new_oid"), "intent", fingerprint, now, now))
         try:
-            result = {**_git_helper(action, forwarded), "lease_id": lease["lease_id"], "request_id": request_id}
+            value = _push_bundle(forwarded, spec, config) if action == "git.push" else _git_helper(action, forwarded)
+            result = {**value, "lease_id": lease["lease_id"], "request_id": request_id}
             if action == "worktree.acquire":
                 result["previous_lease_id"] = lease.get("previous_lease_id")
         except Exception as exc:
             code = str(exc) if str(exc) in MANAGED_ERRORS else "managed_git_failed"
-            status = "unknown" if code in ("helper_unavailable", "git_failed", "managed_git_failed") else "failed"
+            status = "unknown" if code in ("helper_unavailable", "git_failed", "managed_git_failed", "push_unknown") else "failed"
             now = time.time()
             with journal.transaction(path) as conn:
                 conn.execute("UPDATE git_operations SET status=?,result_json=?,updated_at=? WHERE request_id=?",
-                    (status, json.dumps({"error_code": code}), now, request_id))
+                    (status, json.dumps({"error_code": code, **({"allow_non_fast_forward": params.get("allow_non_fast_forward", False)}
+                        if action == "git.push" else {})}), now, request_id))
                 if action == "worktree.acquire":
                     conn.execute("UPDATE worktree_leases SET status=?,updated_at=? WHERE lease_id=?",
                                  (status, now, lease["lease_id"]))
@@ -583,6 +627,133 @@ def managed_git(path, action, params, actor):
                 conn.execute("UPDATE worktree_leases SET old_oid=?,new_oid=?,updated_at=? WHERE lease_id=?",
                              (result["old_oid"], result["new_oid"], now, lease["lease_id"]))
         return result
+
+
+def _worktree_audit(path, repo_id=None):
+    from bridge.fs_helper import repositories
+    config = repositories()
+    if repo_id is not None and repo_id not in config["repos"]:
+        raise Error("invalid_repo")
+    selected = [repo_id] if repo_id is not None else sorted(config["repos"])
+    with closing(journal.connect(path)) as conn:
+        leases = [dict(row) for row in conn.execute("SELECT * FROM worktree_leases") if row["repo_id"] in selected]
+    actual = []
+    for registered in selected:
+        actual.extend(_git_helper("worktree.audit", {"repo_id": registered}))
+    occupied = [row for row in leases if row["status"] in ("intent", "active", "releasing", "unknown")]
+    actual_paths = {(row["repo_id"], row["worktree"]) for row in actual if row.get("exists_on_disk", True)}
+    root = Path(config["worktree_root"])
+    known_paths = {(row["repo_id"], row["worktree_path"]) for row in leases}
+    orphaned = [row for row in actual if root in Path(row["worktree"]).parents
+                and (row["repo_id"], row["worktree"]) not in known_paths]
+    # Core cannot inspect host paths; presence comes from helper observations.
+    return {"leases": leases, "actual_worktrees": actual, "orphaned_managed": orphaned,
+            "missing_on_disk": [row for row in occupied if (row["repo_id"], row["worktree_path"]) not in actual_paths],
+            "unknown_leases": [row for row in leases if row["status"] == "unknown"]}
+
+
+def _push_bundle(params, spec, config):
+    from bridge.fs_helper import repo_limits, validate_push_ref
+    branch = validate_push_ref(params["branch"], spec)
+    allow_non_fast_forward = params.get("allow_non_fast_forward", False)
+    if type(allow_non_fast_forward) is not bool:
+        raise Error("invalid_request")
+    remote_repo = spec.get("remote_repo")
+    remote = spec.get("remote_url")
+    github = False
+    if remote is None:
+        if not isinstance(remote_repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", remote_repo):
+            raise Error("push_remote_unconfigured")
+        remote = "https://github.com/" + remote_repo + ".git"
+        github = True
+    elif isinstance(remote, str) and remote.startswith("https://github.com/"):
+        if remote != "https://github.com/" + str(remote_repo) + ".git":
+            raise Error("push_remote_unconfigured")
+        github = True
+    elif isinstance(remote, str) and remote.startswith("https://"):
+        parsed = urlsplit(remote)
+        if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise Error("push_remote_unconfigured")
+    elif not isinstance(remote, str) or not (remote.startswith("/") or remote.startswith("file:///")):
+        raise Error("push_remote_unconfigured")
+    expected = params.get("expected_remote_oid", "")
+    if not isinstance(expected, str) or (expected and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected)):
+        raise Error("old_oid_required_or_invalid")
+    flags = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never",
+             "-c", "credential.helper=", "-c", "diff.external=", "-c", "core.attributesFile=/dev/null",
+             "-c", "core.pager=cat", "-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true"]
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "/bin/false",
+           "GIT_ALLOW_PROTOCOL": "file:https", "GIT_ATTR_NOSYSTEM": "1", "TMPDIR": tempfile.gettempdir()}
+    if github:
+        helper = os.environ.get("COCODB_GH", str(ROOT / "bin/gh-cocodb-agent"))
+        flags += ["-c", "credential.helper=!" + shlex.quote(helper) + " auth git-credential"]
+        # The helper receives only its dedicated credential inputs.
+        for key in ("GH_CONFIG_DIR", "COCODB_GH_TOKEN_FILE", "COCODB_GH_CONFIG", "GH_TOKEN", "GITHUB_TOKEN"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    def run(*args, push=False, optional=False):
+        try:
+            result = subprocess.run(["/usr/bin/git", *flags, *args], capture_output=True, env=env, timeout=120, shell=False)
+        except (OSError, subprocess.SubprocessError):
+            raise Error("push_unknown" if push else "bundle_invalid") from None
+        if result.returncode:
+            if optional:
+                return None
+            if push:
+                err = (result.stderr + result.stdout).lower()
+                raise Error("cas_conflict" if b"stale info" in err or b"fetch first" in err else "push_failed")
+            raise Error("bundle_invalid")
+        return result.stdout.decode("utf-8", errors="replace").strip()
+    with tempfile.TemporaryDirectory(prefix="cocodb-push-") as folder:
+        bare = str(Path(folder) / "repo.git")
+        bundle = Path(folder) / "branch.bundle"
+        run("init", "--bare", bare)
+        prerequisite = None
+        fetched = set()
+        for candidate in dict.fromkeys((params.get("base_oid"), expected)):
+            if not candidate:
+                continue
+            if not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate):
+                raise Error("old_oid_required_or_invalid")
+            if run("-C", bare, "fetch", "--no-tags", "--", remote, candidate, optional=True) is not None:
+                fetched.add(candidate)
+                if prerequisite is None:
+                    prerequisite = candidate
+        export_params = {key: params[key] for key in ("repo_id", "branch", "expected_head", "base_oid") if key in params}
+        if prerequisite:
+            export_params["prerequisite_oid"] = prerequisite
+        exported = _git_helper("git.bundle_export", export_params)
+        _, _, maximum = repo_limits(config, spec)
+        try:
+            if not isinstance(exported["head_oid"], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", exported["head_oid"]):
+                raise ValueError()
+            encoded = exported["bundle_base64"]
+            if not isinstance(encoded, str) or len(encoded) > ((maximum + 2) // 3) * 4:
+                raise ValueError()
+            payload = base64.b64decode(encoded, validate=True)
+            if (type(exported["size_bytes"]) is not int or len(payload) != exported["size_bytes"]
+                    or len(payload) > maximum or hashlib.sha256(payload).hexdigest() != exported["sha256"]):
+                raise ValueError()
+        except (KeyError, TypeError, ValueError):
+            raise Error("bundle_invalid") from None
+        bundle.write_bytes(payload)
+        refs = run("-C", bare, "bundle", "list-heads", str(bundle)).splitlines()
+        ref = "refs/heads/" + branch
+        if refs != [exported["head_oid"] + " " + ref]:
+            raise Error("bundle_invalid")
+        run("-C", bare, "fetch", "--no-tags", str(bundle), ref + ":" + ref)
+        head = run("-C", bare, "rev-parse", "--verify", ref + "^{commit}")
+        if head != exported["head_oid"] or (params.get("expected_head") is not None and head != params["expected_head"]):
+            raise Error("bundle_invalid")
+        if expected and not allow_non_fast_forward:
+            if expected not in fetched or run("-C", bare, "merge-base", "--is-ancestor", expected, head,
+                                               optional=True) is None:
+                raise Error("cas_conflict")
+        run("-C", bare, "push", "--porcelain", "--force-with-lease=" + ref + ":" + expected,
+            "--", remote, ref + ":" + ref, push=True)
+    return {"branch": branch, "head_oid": head, "size_bytes": len(payload), "pushed": True,
+            "allow_non_fast_forward": allow_non_fast_forward}
 
 
 def re_request_id(value):

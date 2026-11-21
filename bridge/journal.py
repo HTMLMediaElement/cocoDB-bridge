@@ -145,8 +145,8 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 CREATE TABLE IF NOT EXISTS worktree_leases (
     lease_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, repo TEXT NOT NULL,
-    worktree_path TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, base_oid TEXT,
-    previous_lease_id TEXT,
+    worktree_path TEXT NOT NULL, branch TEXT NOT NULL, base_oid TEXT,
+    previous_lease_id TEXT, slot_name TEXT,
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, operation_id TEXT,
     actor_kind TEXT NOT NULL, owner_epoch INTEGER NOT NULL, status TEXT NOT NULL,
     old_oid TEXT, new_oid TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
@@ -161,7 +161,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -192,7 +192,7 @@ def connect(path, write=False, writable=False):
                            "worker_credential_issued_at": "REAL", "worker_process_marker": "TEXT",
                            "caller_slot_role": "TEXT NOT NULL DEFAULT 'owner'",
                            "lease_id": "TEXT"},
-            "worktree_leases": {"previous_lease_id": "TEXT"},
+            "worktree_leases": {"previous_lease_id": "TEXT", "slot_name": "TEXT"},
             "messages_out": {"receipt_usage_line": "TEXT", "receipt_source_sha": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
             "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0",
@@ -212,6 +212,17 @@ def connect(path, write=False, writable=False):
             for name, kind in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        # Replace the legacy all-history path constraint without dropping rows.
+        table_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='worktree_leases'").fetchone()[0]
+        if "worktree_path TEXT NOT NULL UNIQUE" in table_sql:
+            conn.execute("ALTER TABLE worktree_leases RENAME TO worktree_leases_v11")
+            definition = SCHEMA.split("CREATE TABLE IF NOT EXISTS worktree_leases (")[1].split(";", 1)[0]
+            conn.execute("CREATE TABLE worktree_leases (" + definition)
+            columns = ",".join(row[1] for row in conn.execute("PRAGMA table_info(worktree_leases_v11)"))
+            conn.execute(f"INSERT INTO worktree_leases ({columns}) SELECT {columns} FROM worktree_leases_v11")
+            conn.execute("DROP TABLE worktree_leases_v11")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_worktree_path ON worktree_leases(worktree_path) "
+                     "WHERE status IN ('intent','active','releasing','unknown')")
         # Preserve the v9 primary slot shape and every existing row. Only the
         # instance key needs rebuilding to permit independent role epochs.
         instance_columns = {row[1] for row in conn.execute("PRAGMA table_info(owner_instances)")}
