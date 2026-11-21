@@ -941,6 +941,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "owner_native_unbound", "owner_held", "hapi_runner_ancestry_missing", "hapi_runner_marker_mismatch",
                 "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",
                 "stale_worker", "worker_credential_invalid", "worker_credential_required",
+                "session_conflict", "ambiguous_spawning_worker",
                 "hapi_dispatch_disabled", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",

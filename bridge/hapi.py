@@ -373,14 +373,16 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
         return journal.operation(path, operation_id)
     session_id = result["sessionId"]
     url = client.base + "/sessions/" + urllib.parse.quote(session_id, safe="")
-    journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
-    # Recheck after spawn using the immutable intent epoch, never a new owner's epoch.
+    # Recheck after spawn using the immutable intent epoch, never a new owner's epoch;
+    # refuse to overwrite a conflicting pre-webhook session binding.
     try:
+        journal.update_operation(path, operation_id, hapi_session_id=session_id, hapi_url=url)
         journal.check_operation_epoch(path, operation_id)
         journal.bind(path, session_id, task_ref, work_item_id, "managed", op["owner_epoch"])
     except ValueError as exc:
+        extra = {"hapi_session_id": None} if str(exc) == "session_conflict" else {}
         journal.update_operation(path, operation_id, "spawn_failed",
-                                 last_error=str(exc) + "; spawned session was not sent a prompt")
+                                 last_error=str(exc) + "; spawned session was not sent a prompt", **extra)
         raise
     warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
     _send(path, client, journal.operation(path, operation_id), prompt)
