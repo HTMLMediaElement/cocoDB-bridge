@@ -59,6 +59,15 @@ def _worker_session_id(environ, ppid_cmdline=None):
     return None
 
 
+def inside_worktree_roots(config_path, cwd):
+    if not config_path:
+        return False
+    config = _worker_config(config_path)
+    worktree = Path(cwd).resolve()
+    return any(worktree == root or root in worktree.parents
+               for root in _paths(config, "allowed_worktree_roots"))
+
+
 def managed_worker_session(config_path, cwd, *, environ=None, ppid_cmdline=None):
     """Identify a managed HAPI worker without changing the journal."""
     env = os.environ if environ is None else environ
@@ -66,12 +75,25 @@ def managed_worker_session(config_path, cwd, *, environ=None, ppid_cmdline=None)
         return False
     config = _worker_config(config_path)
     journal = env.get("COCODB_JOURNAL")
-    if not journal or not Path(journal).exists():
+    if not env.get("COCODB_RUNNER_BROKER_SOCKET") and (not journal or not Path(journal).exists()):
         return False
     session_id = _worker_session_id(env, ppid_cmdline)
     roots = _paths(config, "allowed_worktree_roots")
     worktree = Path(cwd).resolve()
     inside = any(worktree == root or root in worktree.parents for root in roots)
+    if env.get("COCODB_RUNNER_BROKER_SOCKET"):
+        from bridge import daemon_client
+        try:
+            return daemon_client.result(daemon_client.send(
+                env["COCODB_RUNNER_BROKER_SOCKET"], "wrapper.is_managed_worker",
+                {"session_id": session_id, "cwd": str(worktree),
+                 "allowed_worktree_roots": [str(root) for root in roots]}))["managed"]
+        except daemon_client.DaemonUnavailableError as exc:
+            if inside:
+                raise SandboxError(daemon_client.UNAVAILABLE) from exc
+            return False
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SandboxError("worker daemon response invalid") from exc
     try:
         with closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=5.0)) as conn:
             if session_id and (conn.execute(
@@ -218,6 +240,12 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         raise SandboxError("sandbox configuration must be an object")
     protected = _paths(config, "protected_ro")
     hidden = _paths(config, "hidden")
+    source_env = os.environ if environ is None else environ
+    runner_sock = source_env.get("COCODB_RUNNER_BROKER_SOCKET")
+    if runner_sock:
+        runner_dir = Path(os.path.abspath(runner_sock)).parent.resolve(strict=False)
+        if runner_dir.exists() and runner_dir not in hidden:
+            hidden.append(runner_dir)
     host_tools = _paths(config, "host_tools", allow_empty=True)
     exceptions = config.get("writable_exceptions", {})
     if not isinstance(exceptions, dict) or any(key not in ROLES for key in exceptions):
@@ -290,13 +318,17 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     argv.extend(("--setenv", "HOME", str(home_path), "--setenv", "TMPDIR", str(tmp_path),
                  "--setenv", "PATH", source_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")))
     for key in sorted(DEFAULT_PASS_ENV | set(pass_env) - {"HOME", "PATH"}):
+        if role == "owner" and key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
+            continue
         if key in source_env and key not in ("HOME", "PATH"):
             argv.extend(("--setenv", key, source_env[key]))
     if role == "owner":
         for key in ("COCODB_JOURNAL", "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_TASK_REF",
                     "COCODB_OWNER_EPOCH", "HAPI_SESSION_ID", "COCODB_JOURNAL_REGISTRY",
                     "COCODB_OWNER_PROBE_COMMAND", "COCODB_OWNER_BROKER_SOCKET",
-                    "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME"):
+                    "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME", "COCODB_BRIDGE_DAEMON_MODE"):
+            if key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
+                continue
             if key in source_env:
                 argv.extend(("--setenv", key, source_env[key]))
     argv.extend(("--chdir", str(worktree_path), "--", *command))

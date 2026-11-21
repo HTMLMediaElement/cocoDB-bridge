@@ -9,11 +9,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bridge import journal, owner
-from bridge.sandbox import _home_mode
+from bridge import daemon_client, journal, owner
+from bridge.sandbox import _home_mode, inside_worktree_roots
 
 
 def _exec_claude(upstream, argv, claimed=None):
+    daemon_mode = bool(os.environ.get("COCODB_RUNNER_BROKER_SOCKET"))
+    if daemon_mode:
+        os.environ["COCODB_BRIDGE_DAEMON_MODE"] = "1"
+        os.environ.pop("COCODB_JOURNAL", None)
     config = os.environ.get("COCODB_SESSION_SANDBOX_CONFIG")
     if config is None:
         os.execv(upstream, [upstream, *argv])
@@ -22,11 +26,15 @@ def _exec_claude(upstream, argv, claimed=None):
     worktree = claimed.get("worktree")
     if not worktree or Path(worktree).resolve(strict=True) != Path.cwd().resolve(strict=True):
         raise ValueError("HAPI session directory differs from Owner slot")
-    journal_dir = journal.journal_path().resolve(strict=True).parent
     config_data = json.loads(Path(config).read_text(encoding="utf-8"))
     exceptions = config_data.get("writable_exceptions", {}).get("owner", [])
-    if len(exceptions) != 1 or Path(exceptions[0]).resolve(strict=True) != journal_dir:
-        raise ValueError("Owner writable exception must be the journal directory")
+    if daemon_mode:
+        if exceptions != []:
+            raise ValueError("daemon mode requires writable_exceptions.owner to be empty")
+    else:
+        journal_dir = journal.journal_path().resolve(strict=True).parent
+        if len(exceptions) != 1 or Path(exceptions[0]).resolve(strict=True) != journal_dir:
+            raise ValueError("Owner writable exception must be the journal directory")
     token = hashlib.sha256((claimed["task_ref"] + "\0" +
                             str(claimed["owner_epoch"]) + "\0" +
                             os.environ["HAPI_SESSION_ID"]).encode()).hexdigest()[:24]
@@ -43,11 +51,25 @@ def main():
     argv = sys.argv[1:]
     session = os.environ.get("HAPI_SESSION_ID")
     direct_settings = str(Path(__file__).resolve().parents[1] / "bridge/settings/hold-hooks.json")
-    if not session or not os.environ.get("COCODB_JOURNAL"):
+    runner_socket = os.environ.get("COCODB_RUNNER_BROKER_SOCKET")
+    if runner_socket:
+        try:
+            managed = daemon_client.result(daemon_client.send(
+                runner_socket, "wrapper.is_managed_owner", {"hapi_session_id": session}))["managed"]
+        except daemon_client.DaemonUnavailableError:
+            if any(key.startswith("COCODB_OWNER_") for key in os.environ) or inside_worktree_roots(
+                    os.environ.get("COCODB_SESSION_SANDBOX_CONFIG"), Path.cwd()):
+                raise ValueError(daemon_client.UNAVAILABLE) from None
+            os.execv(upstream, [upstream, *argv])
+            return
+        if not managed:
+            os.execv(upstream, [upstream, *argv])
+            return
+    elif not session or not os.environ.get("COCODB_JOURNAL"):
         os.execv(upstream, [upstream, *argv, "--settings", direct_settings])
         return
-    path = journal.journal_path()
-    if not owner.is_managed_session(path, session):
+    path = None if runner_socket else journal.journal_path()
+    if not runner_socket and not owner.is_managed_session(path, session):
         os.execv(upstream, [upstream, *argv, "--settings", direct_settings])
         return
     settings_index = next((i for i, value in enumerate(argv) if value == "--settings"), None)
@@ -59,7 +81,14 @@ def main():
         raise ValueError("HAPI --settings unavailable or invalid") from exc
     if not isinstance(settings, dict):
         raise ValueError("HAPI --settings must contain an object")
-    claimed = owner.claim(path, {"hapi_session_id": session})
+    if runner_socket:
+        marker = owner._runner_marker(session)
+        if not marker:
+            raise ValueError("hapi_runner_ancestry_missing")
+        claimed = daemon_client.result(daemon_client.send(runner_socket, "wrapper.claim_owner",
+            {"hapi_session_id": session, "runner_marker": marker, "cwd": str(Path.cwd())}))
+    else:
+        claimed = owner.claim(path, {"hapi_session_id": session})
     if os.environ.get("COCODB_SESSION_SANDBOX_CONFIG") is not None and \
             (not claimed or claimed.get("status") != "claimed"):
         raise ValueError("managed Owner slot required for sandbox")
@@ -89,5 +118,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print("Owner wrapper refused: " + type(exc).__name__, file=sys.stderr)
+        print("Owner wrapper refused: " + str(exc), file=sys.stderr)
+        print("Check cocodb-core.service and runner socket health before retrying.", file=sys.stderr)
         raise SystemExit(1)

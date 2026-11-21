@@ -1,0 +1,473 @@
+"""Authenticated Owner and host runner AF_UNIX JSON v1 daemon.
+
+Existing hook/CLI entry points run in child processes with request-local envs;
+threaded requests never install Owner credentials in the daemon environment.
+"""
+
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+
+from bridge import cli, gate, hapi, journal, owner, owner_broker, review
+from bridge.daemon_client import SCHEMA
+
+MAX_REQUEST_BYTES = 65536
+MAX_TASK_BYTES = 262144
+OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool_use",
+                 "owner.probe", "worker.dispatch", "worker.inspect", "worker.reconcile",
+                 "worker.redeliver", "task.message", "task.publish_md", "task.work_item", "task.review"}
+RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
+                  "gate.decide", "health.ping"}
+ROOT = Path(__file__).resolve().parents[1]
+Error = owner_broker.BrokerError
+
+
+def _env(path, auth=None):
+    env = dict(os.environ)
+    for key in tuple(env):
+        if key.startswith("COCODB_OWNER_") or key in (
+                "COCODB_RUNNER_BROKER_SOCKET", "COCODB_BRIDGE_DAEMON_MODE", "HAPI_SESSION_ID"):
+            env.pop(key)
+    # The core's configured probe is trusted and must survive removal of Owner env.
+    if os.environ.get("COCODB_OWNER_PROBE_COMMAND"):
+        env["COCODB_OWNER_PROBE_COMMAND"] = os.environ["COCODB_OWNER_PROBE_COMMAND"]
+    env["COCODB_JOURNAL"] = str(path)
+    if auth:
+        env.update(COCODB_OWNER_TASK_REF=auth["task_ref"], COCODB_OWNER_EPOCH=str(auth["owner_epoch"]),
+                   HAPI_SESSION_ID=auth["hapi_session_id"], COCODB_OWNER_CREDENTIAL=auth["credential"])
+    return env
+
+
+def _hook(path, payload, auth=None):
+    module = "owner_hook" if auth else "gate"
+    code = ("import json,sys; from bridge import " + module +
+            "; print(json.dumps(" + module + ".decide(json.load(sys.stdin)),ensure_ascii=False))")
+    child = subprocess.run([sys.executable, "-c", code], input=json.dumps(payload),
+                           text=True, capture_output=True, cwd=ROOT, env=_env(path, auth), timeout=10)
+    if child.returncode:
+        raise Error("operation_failed")
+    return json.loads(child.stdout)
+
+
+def _parse(argv):
+    parser = cli.parser()
+    def invalid(*_args, **_kwargs):
+        raise Error("invalid_request")
+    def quiet(item):
+        item.error = invalid
+        item.exit = invalid
+        item._print_message = lambda *_args, **_kwargs: None
+        for action in item._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for child in action.choices.values():
+                    quiet(child)
+    quiet(parser)
+    return parser.parse_args(argv)
+
+
+def _upload_args(params):
+    owner_broker._object(params, {"argv", "files"}, {"argv", "files"})
+    if not isinstance(params["argv"], list) or not params["argv"] or not all(
+            isinstance(arg, str) for arg in params["argv"]) or not isinstance(params["files"], dict):
+        raise Error("invalid_request")
+    return _parse(params["argv"])
+
+
+def _worker_params(action, params, auth):
+    if "argv" not in params:
+        return params
+    args = _upload_args(params)
+    expected = {"worker.dispatch": ("dispatch", "retry"), "worker.inspect": ("inspect",),
+                "worker.reconcile": ("reconcile",), "worker.redeliver": ("redeliver",)}[action]
+    if args.command not in expected or args.hapi_url or args.access_token:
+        raise Error("invalid_request")
+    if args.command in ("dispatch", "retry"):
+        if args.command == "dispatch" and args.task != auth["task_ref"]:
+            raise Error("task_mismatch")
+        result = {name: getattr(args, name) for name in
+                  ("work_item", "machine", "dir", "contract_revision", "role", "tier", "agent",
+                   "model", "permission_mode", "session_name") if getattr(args, name, None) is not None}
+        result["prompt"] = params["files"]["--prompt-file"]
+        if args.command == "retry":
+            result["retry_operation_id"] = args.operation_id
+        return result
+    result = {"operation_id": args.operation_id}
+    if args.command == "redeliver":
+        result["redeliver_prompt"] = params["files"]["--prompt-file"]
+    return result
+
+
+def _scope(path, action, args, auth):
+    target = None
+    if action == "task.message":
+        target = f"{args.repo}#{args.issue}"
+        if args.role not in (None, "owner"):
+            raise Error("owner_role_mismatch")
+        if args.operation_id:
+            if journal.operation(path, args.operation_id)["task_ref"] != auth["task_ref"]:
+                raise Error("task_mismatch")
+    elif action == "task.work_item":
+        target = args.task if args.work_command == "list" else f"{args.repo}#{args.parent}"
+    elif action == "task.publish_md":
+        target = args.task
+        # Refuse an ID already registered to another task, even if task was forged.
+        with closing(journal.connect(path)) as conn:
+            others = conn.execute("SELECT task_ref FROM work_items WHERE work_item_id=?",
+                                  (args.work_item,)).fetchall()
+        if any(row[0] != auth["task_ref"] for row in others):
+            raise Error("task_mismatch")
+    elif action == "task.review":
+        if getattr(args, "access_token", None) or getattr(args, "hapi_url", None):
+            raise Error("invalid_request")
+        if args.review_action == "prepare":
+            existing = review.record(path, args.repo, args.pr)
+            if existing and existing.get("task_ref") != auth["task_ref"]:
+                raise Error("task_mismatch")
+            if args.author_operation_id:
+                target = journal.operation(path, args.author_operation_id)["task_ref"]
+                if target.split("#", 1)[0] != args.repo:
+                    raise Error("task_mismatch")
+            else:
+                target = f"{args.repo}#{args.pr}"
+        elif args.review_action == "status":
+            # The legacy status command lists all reviews in a repo. Refuse it
+            # unless all rows belong to this authenticated task.
+            with closing(journal.connect(path)) as conn:
+                targets = conn.execute("SELECT task_ref FROM reviews WHERE repo=?", (args.repo,)).fetchall()
+            if args.repo != auth["task_ref"].rsplit("#", 1)[0] or any(
+                    row[0] != auth["task_ref"] for row in targets):
+                raise Error("task_mismatch")
+            target = auth["task_ref"]
+        else:
+            record = review.record(path, args.repo, args.pr)
+            target = record.get("task_ref") if record else None
+    if target != auth["task_ref"]:
+        raise Error("task_mismatch")
+
+
+def _task_request(action, params):
+    if "argv" in params:
+        return params
+    command = {"task.message": "task-message", "task.publish_md": "publish-md",
+               "task.work_item": "work-item", "task.review": "review"}[action]
+    values = dict(params)
+    argv = [command]
+    if command in ("work-item", "review"):
+        subcommand = values.pop("command", values.pop("action", None))
+        if not isinstance(subcommand, str):
+            raise Error("invalid_request")
+        argv.append(subcommand)
+    files = {}
+    for name, value in values.items():
+        if not isinstance(name, str):
+            raise Error("invalid_request")
+        if name in ("body", "report", "markdown", "review"):
+            flag = {"body": "--body-file", "report": "--report-file",
+                    "markdown": "--file", "review": "--review-file"}[name]
+            files[flag] = value if isinstance(value, str) else json.dumps(value)
+            argv.extend((flag, "uploaded"))
+        elif name == "push":
+            if type(value) is not bool:
+                raise Error("invalid_request")
+            if value:
+                argv.append("--push")
+        elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            argv.extend(("--" + name.replace("_", "-"), str(value)))
+        else:
+            raise Error("invalid_request")
+    return {"argv": argv, "files": files}
+
+
+def _task(path, action, params, auth):
+    params = _task_request(action, params)
+    args = _upload_args(params)
+    command = {"task.message": "task-message", "task.publish_md": "publish-md",
+               "task.work_item": "work-item", "task.review": "review"}[action]
+    if args.command != command:
+        raise Error("invalid_request")
+    _scope(path, action, args, auth)
+    with tempfile.TemporaryDirectory(prefix="cocodb-daemon-") as folder:
+        argv = list(params["argv"])
+        file_flags = {"--body-file", "--report-file", "--file", "--review-file"}
+        uploaded = set()
+        for index, value in enumerate(argv):
+            flag, equal, _filename = value.partition("=")
+            if flag in file_flags:
+                text = params["files"].get(flag)
+                if not isinstance(text, str):
+                    raise Error("invalid_request")
+                target = Path(folder) / (flag.removeprefix("--") + ".md")
+                target.write_text(text, encoding="utf-8")
+                uploaded.add(flag)
+                if equal:
+                    argv[index] = flag + "=" + str(target)
+                else:
+                    argv[index + 1] = str(target)
+        if uploaded != params["files"].keys():
+            raise Error("invalid_request")
+        env = _env(path, auth)
+        token = None
+        try:
+            token = owner_broker._token()
+        except (OSError, ValueError, KeyError):
+            pass
+        if token:
+            env.update(HAPI_ACCESS_TOKEN=token, CLI_API_TOKEN=token)
+        env.setdefault("HAPI_PUBLIC_URL", os.environ.get("COCODB_BROKER_HAPI_URL") or "http://127.0.0.1:3006")
+        child = subprocess.run([sys.executable, str(ROOT / "bin/cocodb-bridge"), *argv],
+                               text=True, capture_output=True, env=env, cwd=ROOT, timeout=120)
+        try:
+            output = json.loads(child.stdout)
+        except ValueError:
+            output = None
+        return owner_broker._scrub({"stdout": child.stdout, "stderr": child.stderr,
+                "exit_code": child.returncode, "result": output}, (token,))
+
+
+def _runner(path, action, params):
+    if action == "wrapper.is_managed_owner":
+        owner_broker._object(params, {"hapi_session_id"}, {"hapi_session_id"})
+        return {"managed": owner.is_managed_session(path, params["hapi_session_id"])}
+    if action == "wrapper.claim_owner":
+        owner_broker._object(params, {"hapi_session_id", "runner_marker", "cwd"},
+                             {"hapi_session_id", "runner_marker"})
+        if not owner_broker._string(params["runner_marker"]):
+            raise Error("invalid_request")
+        # Check cwd before consuming the one-time credential.
+        if params.get("cwd"):
+            with closing(journal.connect(path)) as conn:
+                row = conn.execute("SELECT worktree FROM owner_instances WHERE hapi_session_id=?",
+                                   (params["hapi_session_id"],)).fetchone()
+            if not row or not row[0] or Path(row[0]).resolve() != Path(params["cwd"]).resolve():
+                raise Error("worktree_mismatch")
+        return owner.claim(path, {"hapi_session_id": params["hapi_session_id"]},
+                           runner_marker=params["runner_marker"])
+    if action == "wrapper.is_managed_worker":
+        owner_broker._object(params, {"session_id", "cwd", "allowed_worktree_roots"},
+                             {"session_id", "cwd", "allowed_worktree_roots"})
+        if not isinstance(params["allowed_worktree_roots"], list) or not isinstance(params["cwd"], str):
+            raise Error("invalid_request")
+        worktree = Path(params["cwd"]).resolve()
+        inside = any(worktree == Path(root).resolve() or Path(root).resolve() in worktree.parents
+                     for root in params["allowed_worktree_roots"])
+        with closing(journal.connect(path)) as conn:
+            session = params["session_id"]
+            managed = bool(session and (conn.execute(
+                "SELECT 1 FROM operations WHERE hapi_session_id=? AND work_item_id!='owner' LIMIT 1",
+                (session,)).fetchone() or conn.execute(
+                "SELECT 1 FROM bindings WHERE session_id=? AND work_item_id!='owner' AND mode='managed' LIMIT 1",
+                (session,)).fetchone()))
+            managed |= inside and conn.execute(
+                "SELECT 1 FROM operations WHERE state='spawning' AND work_item_id!='owner' LIMIT 1"
+            ).fetchone() is not None
+        return {"managed": managed}
+    if action == "gate.decide":
+        owner_broker._object(params, {"payload"}, {"payload"})
+        if not isinstance(params["payload"], dict):
+            raise Error("invalid_request")
+        return _hook(path, params["payload"])
+    owner_broker._object(params, set())
+    with closing(journal.connect(path)) as conn:
+        if conn.execute("PRAGMA quick_check").fetchall()[0][0] != "ok":
+            raise Error("journal_corrupt")
+        schema = conn.execute("PRAGMA user_version").fetchone()[0]
+    helper = "unconfigured"
+    if helper_path := os.environ.get("COCODB_FS_HELPER_SOCKET"):
+        try:
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                probe.connect(helper_path)
+            helper = "ok"
+        except OSError:
+            helper = "unavailable"
+    return {"ok": True, "journal_schema": schema, "fs_helper": helper}
+
+
+def handle_request(raw, plane, *, path=None, client_factory=None):
+    client = None
+    credential = None
+    try:
+        if len(raw) > MAX_TASK_BYTES:
+            raise Error("request_too_large")
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeError):
+            raise Error("invalid_json") from None
+        owner_broker._object(data, {"schema_version", "action", "params", "auth"},
+                             {"schema_version", "action", "params"})
+        if data["schema_version"] != SCHEMA:
+            raise Error("invalid_schema_version")
+        action = data["action"]
+        if not isinstance(action, str):
+            raise Error("unknown_action")
+        if len(raw) > (MAX_TASK_BYTES if action.startswith("task.") else MAX_REQUEST_BYTES):
+            raise Error("request_too_large")
+        if action not in (OWNER_ACTIONS if plane == "owner" else RUNNER_ACTIONS):
+            raise Error("unknown_action")
+        params = data["params"]
+        if not isinstance(params, dict):
+            raise Error("invalid_request")
+        path = path or journal.journal_path()
+        if plane == "runner":
+            value = _runner(path, action, params)
+        else:
+            auth = owner_broker._object(data.get("auth"),
+                {"task_ref", "owner_epoch", "hapi_session_id", "credential"},
+                {"task_ref", "owner_epoch", "hapi_session_id", "credential"})
+            if not all(owner_broker._string(auth[key]) for key in
+                       ("task_ref", "hapi_session_id", "credential")) or type(auth["owner_epoch"]) is not int \
+                    or auth["owner_epoch"] < 1:
+                raise Error("invalid_auth")
+            credential = auth["credential"]
+            verb = "hook" if action.startswith("hook.") or action == "owner.probe" else \
+                action.removeprefix("worker.")
+            if verb == "redeliver":
+                verb = "reconcile"
+            actor = owner.require_owner(path, auth["task_ref"], verb, credential=credential,
+                                        session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
+            if action.startswith("hook."):
+                owner_broker._object(params, {"payload", "native_session_id", "hapi_session_id"})
+                payload = dict(params.get("payload", {}))
+                event = {"hook.session_start": "SessionStart", "hook.user_prompt_submit": "UserPromptSubmit",
+                         "hook.pre_tool_use": "PreToolUse"}[action]
+                payload["hook_event_name"] = event
+                if "native_session_id" in params:
+                    payload["session_id"] = params["native_session_id"]
+                if params.get("hapi_session_id", auth["hapi_session_id"]) != auth["hapi_session_id"]:
+                    raise Error("task_mismatch")
+                value = _hook(path, payload, auth)
+                if action == "hook.session_start":
+                    with closing(journal.connect(path)) as conn:
+                        slot = owner._slot(conn, auth["task_ref"])
+                        if not slot or not payload.get("session_id") or slot["current_native_session_id"] !=                                 payload["session_id"] or slot["status"] not in ("ready", "held"):
+                            raise Error("operation_failed")
+            elif action == "owner.probe":
+                owner_broker._object(params, set())
+                with closing(journal.connect(path, writable=True)) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("UPDATE owner_slots SET updated_at=updated_at WHERE task_ref=?", (auth["task_ref"],))
+                    conn.rollback()
+                value = {"ok": True, "owner_epoch": actor["owner_epoch"]}
+            elif action.startswith("worker."):
+                params = _worker_params(action, params, auth)
+                client = client_factory() if client_factory else owner_broker._client()
+                value = owner_broker._execute(path, verb, auth, params, actor, client)
+            else:
+                value = _task(path, action, params, auth)
+        warning = hapi.alert(value) if action in ("worker.dispatch", "worker.reconcile", "worker.redeliver") else None
+        response = {"status": "alert" if warning else "ok", "result": value}
+        if warning:
+            response.update(warning=warning, exit_code=3)
+    except Exception as exc:
+        safe = {"invalid_request", "invalid_json", "invalid_schema_version", "unknown_action", "invalid_auth",
+                "request_too_large", "task_mismatch", "worktree_mismatch", "owner_role_mismatch", "peer_denied",
+                "stale_owner", "owner_credential_invalid", "owner_credential_required", "owner_not_ready",
+                "owner_native_unbound", "owner_held", "hapi_runner_ancestry_missing", "hapi_runner_marker_mismatch",
+                "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",
+                "hapi_dispatch_disabled", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
+                "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
+                "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",
+                "invalid_work_item"}
+        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe else "operation_failed"
+        response = {"status": "failed", "error_code": code, "exit_code": 1}
+    secrets = [credential, *(os.environ.get(name) for name in
+               ("HAPI_ACCESS_TOKEN", "CLI_API_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))]
+    # Preserve claim credentials only on the host-only runner plane.
+    response = owner_broker._scrub(response, secrets)
+    if client is not None:
+        response = json.loads(client.safe(json.dumps(response, ensure_ascii=False)))
+    return response
+
+
+class _Server(socketserver.ThreadingUnixStreamServer):
+    request_queue_size = 64
+    daemon_threads = False
+    block_on_close = True
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(30)
+        try:
+            if self.server.plane == "runner" and hasattr(socket, "SO_PEERCRED"):
+                _pid, uid, _gid = struct.unpack("3i", self.connection.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+                if uid not in (0, os.getuid()):
+                    raise Error("peer_denied")
+            raw = self.rfile.readline(MAX_TASK_BYTES + 1)
+            if len(raw) > MAX_TASK_BYTES:
+                response = {"status": "failed", "error_code": "request_too_large", "exit_code": 1}
+            elif not raw.endswith(b"\n"):
+                response = {"status": "failed", "error_code": "invalid_frame", "exit_code": 1}
+            else:
+                response = handle_request(raw, self.server.plane)
+            self.wfile.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+        except (OSError, ValueError):
+            return
+
+
+def serve(owner_socket, runner_socket, pid_file=None):
+    if Path(owner_socket).resolve() == Path(runner_socket).resolve():
+        raise Error("socket_paths_must_differ")
+    servers = []
+    paths = []
+    stopped = threading.Event()
+    previous = {sig: signal.signal(sig, lambda *_args: stopped.set()) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        for plane, filename in (("owner", owner_socket), ("runner", runner_socket)):
+            path = Path(filename)
+            created_parent = not path.parent.exists()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if created_parent:
+                os.chmod(path.parent, 0o750)
+            if path.exists() or path.is_socket():
+                if not stat.S_ISSOCK(path.lstat().st_mode):
+                    raise Error("socket_path_occupied")
+                try:
+                    with socket.socket(socket.AF_UNIX) as probe:
+                        probe.settimeout(0.2)
+                        probe.connect(str(path))
+                    raise Error("daemon_already_running")
+                except (ConnectionRefusedError, FileNotFoundError):
+                    path.unlink(missing_ok=True)
+            server = _Server(str(path), _Handler)
+            servers.append(server)
+            paths.append(path)
+            server.plane = plane
+            os.chmod(path, 0o660)
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        if pid_file:
+            Path(pid_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(pid_file).write_text(str(os.getpid()) + "\n", encoding="ascii")
+        stopped.wait()
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+        for path in paths:
+            path.unlink(missing_ok=True)
+        if pid_file:
+            Path(pid_file).unlink(missing_ok=True)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="cocodb-bridge-daemon")
+    parser.add_argument("--owner-socket", required=True)
+    parser.add_argument("--runner-socket", required=True)
+    parser.add_argument("--pid-file")
+    args = parser.parse_args(argv)
+    serve(args.owner_socket, args.runner_socket, args.pid_file)
+    return 0

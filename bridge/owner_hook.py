@@ -6,10 +6,26 @@ import os
 import sys
 import uuid
 
-from bridge import gate, journal, owner
+from bridge import daemon_client, gate, journal, owner
 
 
 def decide(payload):
+    if os.environ.get("COCODB_OWNER_BROKER_SOCKET") and (
+            not os.environ.get("COCODB_JOURNAL") or
+            os.environ.get("COCODB_BRIDGE_DAEMON_MODE") == "1"):
+        event = payload.get("hook_event_name", "")
+        actions = {"SessionStart": "session_start", "UserPromptSubmit": "user_prompt_submit",
+                   "PreToolUse": "pre_tool_use"}
+        if event not in actions:
+            return None
+        try:
+            return daemon_client.result(daemon_client.send(
+                os.environ["COCODB_OWNER_BROKER_SOCKET"], "hook." + actions[event],
+                {"payload": payload}, auth=daemon_client.owner_auth_from_env(), timeout=10))
+        except daemon_client.DaemonUnavailableError:
+            return gate.block(event, daemon_client.UNAVAILABLE)
+        except (ValueError, KeyError):
+            return gate.block(event, "受管 Owner 身份或 journal 不可用")
     path = journal.journal_path()
     task_ref = os.environ.get("COCODB_OWNER_TASK_REF")
     session = os.environ.get("HAPI_SESSION_ID")
