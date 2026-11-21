@@ -1,0 +1,13 @@
+{
+  "packageVersion": "0.1.0",
+  "sourceSha256": "cbf4b837d6b25590c56ac188e30ef211883724ac97e2dffd2a1058b8508f8cca",
+  "files": {
+    "client.js": "e6b5a8e348d1c4e7cb3fe1adaa850ddf16c6f65d1d8b39b0a44416bd5a794b45",
+    "feishu-DCW88vzH.js": "9c49d5cb08168d63bd3b68c7c3bc4e3b3bc04c2b1269bf809ce9b1d413cd188f",
+    "feishu-watch.js": "bf52ccf3d60d91e8aefc7f4b7a469f6b8c130e43e2b6a311b1a9fcdcd336299e",
+    "github-pull-BgXaXf6K.js": "7c9c7f8f602f6fc1a1a2081c59e2d94ae939d4a8879bd4c5aff97f5dc876df67",
+    "github-watch.js": "1d32dddb503178a85772d36153efc48b830ddfcbdef61f2569005224d6407d51",
+    "index.js": "1e638c22f292bdc1538032d7c14b3842bec9b593f8ff7dcc7beedd76c890b7bd",
+    "poll-Dng6X70t.js": "37e0c9bafe2277d2d0d3ca7fc5d5cfa2afaf44768d84ecfbe1b7a1d98732cedb"
+  }
+}
