@@ -17,6 +17,10 @@ def main():
             from bridge.worker_container import worker_runtime
             resolved = Path(__file__).resolve()
             if worker_runtime(config) == "container":
+                if argv in (["--version"], ["-V"], ["--help"], ["-h"]):
+                    upstream = worker_upstream(config, "codex_worker")
+                    os.execv(upstream, [upstream, *argv])
+                    return
                 launcher = str(resolved.with_name("cocodb-worker-container"))
                 os.execv(launcher, [launcher, "--config", config, "--worktree", str(Path.cwd()),
                                     "--", *argv])

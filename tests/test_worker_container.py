@@ -454,6 +454,16 @@ trust_level = "trusted"
             with self.assertRaises(SystemExit):
                 shim()
         self.assertEqual(execute.call_args.args, ("/upstream", ["/upstream", "--version"]))
+        # HAPI runs `codex --version` inside the managed worktree before webhook registration;
+        # container mode must pass read-only version probes through without claiming worker creds.
+        with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}), \
+             mock.patch.object(sys, "argv", ["codex", "--version"]), \
+             mock.patch.dict(shim.__globals__, managed_worker_session=mock.Mock(return_value=True),
+                             worker_upstream=mock.Mock(return_value="/upstream")), \
+             mock.patch.object(os, "execv", side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                shim()
+        self.assertEqual(execute.call_args.args, ("/upstream", ["/upstream", "--version"]))
         with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}), \
              mock.patch.object(sys, "argv", ["codex", "app-server"]), \
              mock.patch.dict(shim.__globals__, managed_worker_session=mock.Mock(return_value=True)), \
