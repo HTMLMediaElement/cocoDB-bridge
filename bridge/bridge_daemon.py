@@ -629,6 +629,9 @@ def managed_git(path, action, params, actor):
         return result
 
 
+AUDIT_DEADLINE_SECONDS = 90
+
+
 def _worktree_audit(path, repo_id=None):
     from bridge.fs_helper import repositories
     config = repositories()
@@ -638,7 +641,13 @@ def _worktree_audit(path, repo_id=None):
     with closing(journal.connect(path)) as conn:
         leases = [dict(row) for row in conn.execute("SELECT * FROM worktree_leases") if row["repo_id"] in selected]
     actual = []
+    truncated = False
+    deadline = time.monotonic() + AUDIT_DEADLINE_SECONDS
     for registered in selected:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            truncated = True
+            break
         actual.extend(_git_helper("worktree.audit", {"repo_id": registered}))
     occupied = [row for row in leases if row["status"] in ("intent", "active", "releasing", "unknown")]
     actual_paths = {(row["repo_id"], row["worktree"]) for row in actual if row.get("exists_on_disk", True)}
@@ -649,7 +658,8 @@ def _worktree_audit(path, repo_id=None):
     # Core cannot inspect host paths; presence comes from helper observations.
     return {"leases": leases, "actual_worktrees": actual, "orphaned_managed": orphaned,
             "missing_on_disk": [row for row in occupied if (row["repo_id"], row["worktree_path"]) not in actual_paths],
-            "unknown_leases": [row for row in leases if row["status"] == "unknown"]}
+            "unknown_leases": [row for row in leases if row["status"] == "unknown"],
+            "audit_truncated": truncated}
 
 
 def _push_bundle(params, spec, config):
@@ -720,6 +730,17 @@ def _push_bundle(params, spec, config):
                 fetched.add(candidate)
                 if prerequisite is None:
                     prerequisite = candidate
+        if prerequisite is None and params.get("base_oid"):
+            # Remotes without allowReachableSHA1InWant still expose protected base refs.
+            for base_ref in ("refs/heads/main", "refs/heads/master"):
+                if run("-C", bare, "fetch", "--no-tags", "--", remote, base_ref, optional=True) is not None:
+                    if run("-C", bare, "rev-parse", "--verify", params["base_oid"] + "^{commit}", optional=True) == params["base_oid"]:
+                        fetched.add(params["base_oid"])
+                        prerequisite = params["base_oid"]
+                        break
+        if spec.get("kind") == "monorepo_pool" and not prerequisite:
+            # Never export full monorepo ancestry to an empty/unprimed remote.
+            raise Error("bundle_too_large")
         export_params = {key: params[key] for key in ("repo_id", "branch", "expected_head", "base_oid") if key in params}
         if prerequisite:
             export_params["prerequisite_oid"] = prerequisite
@@ -753,7 +774,7 @@ def _push_bundle(params, spec, config):
         run("-C", bare, "push", "--porcelain", "--force-with-lease=" + ref + ":" + expected,
             "--", remote, ref + ":" + ref, push=True)
     return {"branch": branch, "head_oid": head, "size_bytes": len(payload), "pushed": True,
-            "allow_non_fast_forward": allow_non_fast_forward}
+            "allow_non_fast_forward": allow_non_fast_forward, "create_only": not bool(expected)}
 
 
 def re_request_id(value):

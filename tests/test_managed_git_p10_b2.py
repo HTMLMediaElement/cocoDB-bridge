@@ -241,6 +241,26 @@ class P10B2Tests(unittest.TestCase):
         self.configure(max_bundle_bytes=16777216)
         pushed = self.request("git.push", {"lease_id": lease["lease_id"]})
         self.assertEqual(pushed["status"], "ok", pushed)
+        self.assertTrue(pushed["result"]["create_only"])
+        self.assertEqual(self.git("rev-parse", "agent/task", cwd=remote), commit["result"]["new_oid"])
+
+    def test_monorepo_pool_refuses_empty_remote_full_ancestry_export(self):
+        remote = self.root / "empty-mono-remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+        self.configure(kind="monorepo_pool", max_slots=2, remote_url=str(remote), max_bundle_bytes=16777216)
+        lease = self.acquire()
+        work = Path(lease["worktree"])
+        (work / "file").write_text("tiny monorepo edit\n")
+        commit = self.request("git.commit", self.commit_params(lease))
+        self.assertEqual(commit["status"], "ok", commit)
+        with mock.patch.object(fs_helper.ManagedGit, "bundle_export", side_effect=AssertionError("must refuse before export")):
+            denied = self.request("git.push", {"lease_id": lease["lease_id"]})
+        self.assertEqual(denied["error_code"], "bundle_too_large", denied)
+        # Once main exists on remote, bounded push succeeds with a tiny bundle.
+        self.git("push", str(remote), "main:main")
+        pushed = self.request("git.push", {"lease_id": lease["lease_id"]})
+        self.assertEqual(pushed["status"], "ok", pushed)
+        self.assertLess(pushed["result"]["size_bytes"], 4096)
         self.assertEqual(self.git("rev-parse", "agent/task", cwd=remote), commit["result"]["new_oid"])
 
     def test_non_ancestor_push_requires_explicit_opt_in_and_audit(self):
