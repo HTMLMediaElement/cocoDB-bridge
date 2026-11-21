@@ -892,8 +892,8 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                         if not pending_acp and (not slot or not native or slot["current_native_session_id"] != native or slot["status"] not in ("ready", "held")):
                             raise Error("operation_failed")
             elif action == "owner.quota_status":
-                owner_broker._object(params, set())
-                value = owner.quota_status(path)
+                owner_broker._object(params, {"pool"})
+                value = owner.quota_status(path, pool=params.get("pool", "both"))
             elif action == "owner.probe":
                 owner_broker._object(params, set())
                 with closing(journal.connect(path, writable=True)) as conn:

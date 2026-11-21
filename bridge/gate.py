@@ -22,6 +22,16 @@ def normalize_payload(payload):
             if "CommandLine" in args and "command" not in normalized_input:
                 normalized_input["command"] = args["CommandLine"]
             result["tool_input"] = normalized_input
+    tool_names = {'run_command': 'Bash', 'read_file': 'Read', 'write_file': 'Write',
+                  'edit_file': 'Edit', 'search_web': 'WebSearch'}
+    result['tool_name'] = tool_names.get(result.get('tool_name'), result.get('tool_name', ''))
+    args = result.get('tool_input')
+    if isinstance(args, dict):
+        args = dict(args)
+        for source, target in (('CommandLine', 'command'), ('Path', 'file_path')):
+            if source in args and target not in args:
+                args[target] = args[source]
+        result['tool_input'] = args
     return result
 
 
@@ -32,6 +42,8 @@ def adapt_result(payload, result):
     if "terminationBehavior" in result or result.get("decision") == "deny":
         return result
     detail = result.get("hookSpecificOutput", {})
+    if detail.get('additionalContext') or result.get('systemMessage'):
+        return result
     reason = result.get("reason") or detail.get("permissionDecisionReason") or "Owner invocation blocked"
     if event == "PreToolUse":
         return {"decision": "deny", "reason": reason}

@@ -161,7 +161,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -279,6 +279,34 @@ def connect(path, write=False, writable=False):
         for statement in quota_schema.split(";"):
             if statement.strip():
                 conn.execute(statement)
+        for table, definition in (
+            ("agy_quota_signals", "source TEXT PRIMARY KEY, utilization_pct REAL, reset_at REAL, limited INTEGER NOT NULL DEFAULT 0, recorded_at REAL NOT NULL, note TEXT"),
+            ("agy_quota_sampling", "id INTEGER PRIMARY KEY CHECK(id=1), missing_sessions INTEGER NOT NULL, sampled_at REAL NOT NULL, error TEXT"),
+            ("agy_session_activity", "hapi_session_id TEXT PRIMARY KEY, active INTEGER NOT NULL, sampled_at REAL NOT NULL"),
+        ):
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {table} ({definition})")
+        for table, columns in (
+            ("owner_quota_queue", "task_ref TEXT NOT NULL, start_json TEXT NOT NULL, reason TEXT NOT NULL, queued_at REAL NOT NULL, draining_at REAL"),
+            ("owner_quota_modes", "task_ref TEXT NOT NULL, dispatch_only INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if "pool" not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                names = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_v13")
+                conn.execute(f"CREATE TABLE {table} ({columns}, pool TEXT NOT NULL DEFAULT 'claude', PRIMARY KEY(pool,task_ref))")
+                fields = ','.join(names)
+                conn.execute(f"INSERT INTO {table} ({fields}) SELECT {fields} FROM {table}_v13")
+                conn.execute(f"DROP TABLE {table}_v13")
+        ledger_pk = [row[1] for row in conn.execute("PRAGMA table_info(agy_usage_ledger)") if row[5]]
+        if ledger_pk == ["msg_uuid"]:
+            conn.execute("ALTER TABLE agy_usage_ledger RENAME TO agy_usage_ledger_v13")
+            conn.execute("""CREATE TABLE agy_usage_ledger (
+                session_id TEXT NOT NULL, msg_uuid TEXT NOT NULL, task_ref TEXT, model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, thinking_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, observed_at REAL NOT NULL,
+                PRIMARY KEY(session_id,msg_uuid))""")
+            conn.execute("INSERT INTO agy_usage_ledger SELECT * FROM agy_usage_ledger_v13")
+            conn.execute("DROP TABLE agy_usage_ledger_v13")
+        conn.execute("CREATE INDEX IF NOT EXISTS agy_usage_window ON agy_usage_ledger(observed_at)")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         # Existing event rowids preserve insertion order during the additive migration.
         conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")

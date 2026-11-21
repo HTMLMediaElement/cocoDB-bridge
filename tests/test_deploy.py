@@ -553,6 +553,41 @@ else:
         with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
 
+    def test_v12_v13_to_v14_preserves_quota_and_worktree_rows(self):
+        for version in (12, 13):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                database = Path(directory) / 'migration.sqlite'
+                with journal.connect(database, write=True) as conn:
+                    conn.execute("INSERT INTO worktree_leases (lease_id,repo_id,repo,worktree_path,branch,task_ref,work_item_id,actor_kind,owner_epoch,status,created_at,updated_at) VALUES ('lease','repo','/repo','/work','feature','org/repo#1','owner','owner',1,'active',1,1)")
+                    conn.execute("INSERT INTO claude_usage_ledger VALUES ('claude','message','org/repo#1','managed_owner','claude',1,2,3,4,16.3,1)")
+                    conn.execute("INSERT INTO claude_quota_signals VALUES ('operator',75,100,0,1,'five_hour')")
+                    conn.execute("INSERT INTO claude_quota_sampling VALUES (1,2,1,'missing')")
+                    conn.execute("INSERT INTO claude_session_activity VALUES ('claude',1,1)")
+                    conn.execute("DROP TABLE owner_quota_queue")
+                    conn.execute("CREATE TABLE owner_quota_queue (task_ref TEXT PRIMARY KEY, start_json TEXT NOT NULL, reason TEXT NOT NULL, queued_at REAL NOT NULL, draining_at REAL)")
+                    conn.execute("INSERT INTO owner_quota_queue VALUES ('org/repo#1','{}','pool_threshold',1,NULL)")
+                    conn.execute("DROP TABLE owner_quota_modes")
+                    conn.execute("CREATE TABLE owner_quota_modes (task_ref TEXT PRIMARY KEY, dispatch_only INTEGER NOT NULL DEFAULT 0)")
+                    conn.execute("INSERT INTO owner_quota_modes VALUES ('org/repo#1',1)")
+                    conn.execute("DROP TABLE agy_usage_ledger")
+                    conn.execute("CREATE TABLE agy_usage_ledger (session_id TEXT NOT NULL,msg_uuid TEXT PRIMARY KEY,task_ref TEXT,model TEXT NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,thinking_tokens INTEGER NOT NULL,cache_read_tokens INTEGER NOT NULL,total_tokens INTEGER NOT NULL,observed_at REAL NOT NULL)")
+                    conn.execute("INSERT INTO agy_usage_ledger VALUES ('agy','message','org/repo#1','gemini-neon',1,2,3,4,10,1)")
+                    for table in ('agy_quota_signals', 'agy_quota_sampling', 'agy_session_activity'):
+                        conn.execute(f'DROP TABLE {table}')
+                    tables = ('worktree_leases','agy_usage_ledger','claude_usage_ledger','claude_quota_signals',
+                              'claude_quota_sampling','claude_session_activity','owner_quota_queue','owner_quota_modes')
+                    before = {table: ([r[1] for r in conn.execute(f'PRAGMA table_info({table})')],
+                                      [tuple(r) for r in conn.execute(f'SELECT * FROM {table}')]) for table in tables}
+                    conn.execute(f'PRAGMA user_version={version}')
+                for _ in range(2):
+                    with journal.connect(database, write=True) as conn:
+                        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 14)
+                        for table, (columns, rows) in before.items():
+                            self.assertEqual([tuple(r) for r in conn.execute(f"SELECT {','.join(columns)} FROM {table}")], rows, table)
+                        self.assertEqual(conn.execute('SELECT pool FROM owner_quota_queue').fetchone()[0], 'claude')
+                        self.assertEqual(conn.execute('SELECT pool FROM owner_quota_modes').fetchone()[0], 'claude')
+                        self.assertEqual(conn.execute('PRAGMA quick_check').fetchone()[0], 'ok')
+
     def test_journal_downgrade_is_rejected(self):
         self.manifest["schema"]["journal"] = {"from": journal.SCHEMA_VERSION, "to": 8,
                                                "allowed": [[journal.SCHEMA_VERSION, 8]]}
