@@ -196,6 +196,11 @@ try {
                NO_PROXY="127.0.0.1,localhost,192.168.20.187", no_proxy="127.0.0.1,localhost,192.168.20.187")
     if model_resolver is not None:
         env["COCODB_MODEL_RESOLVER"] = model_resolver
+    for key in ("COCODB_FS_HELPER_SOCKET", "COCODB_JOURNAL", "COCODB_JOURNAL_REGISTRY",
+                "COCODB_HMAC_KEY_FILE", "COCODB_HAPI_TOKEN_FILE", "COCODB_BROKER_HAPI_URL",
+                "COCODB_OWNER_PROBE_COMMAND", "HAPI_PUBLIC_URL"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     subprocess.run([NODE, "--experimental-transform-types", "--input-type=module", "-e", bootstrap],
                    cwd=ROOT, env=env, input=json.dumps({"state": str(state), "settings": settings,
                    "rules": RULES, "hapiOwner": env["COCODB_SA_TASK_EXECUTOR"] == "bridge_hapi_owner",
