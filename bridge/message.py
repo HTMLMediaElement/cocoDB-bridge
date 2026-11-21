@@ -10,10 +10,10 @@ import time
 from bridge import issue_tree, journal, markdown, reply_scope, usage
 
 ROLES = ("router", "owner", "worker", "control")
-KINDS = ("discussion", "brief")
+KINDS = ("discussion", "brief", "final")
 MARKER_HEAD = "<!-- cocodb:v1 "
 MARKER = re.compile(r"\A(.*)\n\n<!-- cocodb:v1 role=(router|owner|worker|control) "
-                    r"kind=(discussion|brief) op=([^\s]+) seq=([1-9][0-9]*) "
+                    r"kind=(discussion|brief|final) op=([^\s]+) seq=([1-9][0-9]*) "
                     r"ts=([0-9]+) sig=([0-9a-f]{64}) -->\Z", re.DOTALL)
 COMMAND = re.compile(r"\A@(?i:cocoDB-bot) /agent (park|continue|accept|"
                      r"cancel-run ([^\s]+)|stop-ticket ([^\s]+))\Z")
@@ -156,8 +156,8 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
     if role == "owner":
         task_ref = f"{repo}#{issue}"
         with journal.connect(path, write=True) as conn:
-            managed = conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
-                                   (task_ref,)).fetchone() is not None
+            managed = conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=? UNION ALL SELECT 1 FROM secondary_owner_slots WHERE task_ref=?",
+                                   (task_ref, task_ref)).fetchone() is not None
             first = conn.execute("SELECT 1 FROM messages_out WHERE repo=? AND issue=? AND role='owner' AND comment_id IS NOT NULL",
                                  (repo, issue)).fetchone() is None
         if managed:
@@ -166,7 +166,12 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
     if role in reply_scope.ROLES:
         reply_scope.check(path, repo, int(issue), body, runner=runner)
     if role == "owner":
-        if kind == "brief" or first:
+        if actor and kind in ("brief", "final"):
+            with journal.connect(path) as conn:
+                upgrade = conn.execute("SELECT receipt_text FROM owner_modes WHERE task_ref=? AND upgraded=1", (task_ref,)).fetchone()
+            if upgrade and upgrade[0] and upgrade[0] not in body:
+                body = body.rstrip() + "\n\n" + upgrade[0]
+        if kind in ("brief", "final") or first:
             status_line = usage.line(path, task_ref)
             if status_line:
                 body = body.rstrip() + "\n\n" + status_line

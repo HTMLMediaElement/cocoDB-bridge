@@ -14,7 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--role", required=True,
-                        choices=("owner", "codex_worker", "dsh_worker", "sa_native"))
+                        choices=("owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"))
     parser.add_argument("--worktree", required=True)
     parser.add_argument("--home", required=True)
     parser.add_argument("--tmp", required=True)

@@ -44,6 +44,7 @@ RUN ldconfig && groupadd --gid 1000 cocodb && useradd --uid 1000 --gid 1000 --no
 WORKDIR /opt/cocodb
 COPY bridge/ /opt/cocodb/bridge/
 COPY bin/ /opt/cocodb/bin/
+# Includes cocodb-agy-wrapper; the runner puts an agy symlink ahead of upstream on PATH.
 COPY deploy/worker-notice.md /opt/cocodb/deploy/worker-notice.md
 COPY deploy/owner-notice.md /opt/cocodb/deploy/owner-notice.md
 COPY sa-templates/ /opt/cocodb/sa-templates/

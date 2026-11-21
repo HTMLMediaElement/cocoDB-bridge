@@ -753,7 +753,7 @@ class WorkerCredentialUnitTests(WorkerCredentialContract, unittest.TestCase):
             conn.execute("PRAGMA user_version=9")
         for _ in range(2):
             with closing(journal.connect(self.path, write=True)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
                 row = conn.execute("SELECT * FROM operations WHERE operation_id='w-op'").fetchone()
                 self.assertEqual(row["hapi_session_id"], "worker")
                 self.assertIsNone(row["worker_credential_hash"])

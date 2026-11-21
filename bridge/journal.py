@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 """
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -173,12 +173,15 @@ def connect(path, write=False, writable=False):
                            "actual_model": "TEXT", "model_evidence": "TEXT", "effort": "TEXT",
                            "resolver_evidence_json": "TEXT", "permission_mode_effective": "TEXT",
                            "spawn_request_key": "TEXT", "worker_credential_hash": "TEXT",
-                           "worker_credential_issued_at": "REAL", "worker_process_marker": "TEXT"},
+                           "worker_credential_issued_at": "REAL", "worker_process_marker": "TEXT",
+                           "caller_slot_role": "TEXT NOT NULL DEFAULT 'owner'"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
             "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0",
                                 "worktree": "TEXT"},
             "owner_events": {"seq": "INTEGER"},
-            "worker_outbox": {"payload_json": "TEXT"},
+            "worker_outbox": {"payload_json": "TEXT", "slot_role": "TEXT NOT NULL DEFAULT 'owner'"},
+            "owner_inputs": {"slot_role": "TEXT NOT NULL DEFAULT 'owner'"},
+            "owner_assignments": {"slot_role": "TEXT NOT NULL DEFAULT 'owner'"},
             "work_items": {"project": "TEXT", "task_directory": "TEXT"},
             # Added after the first cross-family review plans were recorded.
             "reviews": {"repository_root": "TEXT", "reviewed_head": "TEXT",
@@ -190,11 +193,36 @@ def connect(path, write=False, writable=False):
             for name, kind in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        # Preserve the v9 primary slot shape and every existing row. Only the
+        # instance key needs rebuilding to permit independent role epochs.
+        instance_columns = {row[1] for row in conn.execute("PRAGMA table_info(owner_instances)")}
+        if "slot_role" not in instance_columns:
+            conn.execute("ALTER TABLE owner_instances RENAME TO owner_instances_v9")
+            definition = SCHEMA.split("CREATE TABLE IF NOT EXISTS owner_instances (")[1].split(";", 1)[0]
+            definition = definition.replace("PRIMARY KEY(task_ref,owner_epoch)",
+                "slot_role TEXT NOT NULL DEFAULT 'owner' CHECK(slot_role IN ('owner','secondary_owner')), "
+                "runtime TEXT NOT NULL DEFAULT 'claude', PRIMARY KEY(task_ref,owner_epoch,slot_role)")
+            conn.execute("CREATE TABLE owner_instances (" + definition)
+            columns = ",".join(row[1] for row in conn.execute("PRAGMA table_info(owner_instances_v9)"))
+            conn.execute(f"INSERT INTO owner_instances ({columns}) SELECT {columns} FROM owner_instances_v9")
+            conn.execute("DROP TABLE owner_instances_v9")
+        secondary_definition = SCHEMA.split("CREATE TABLE IF NOT EXISTS owner_slots (")[1].split(";", 1)[0]
+        conn.execute("CREATE TABLE IF NOT EXISTS secondary_owner_slots (" + secondary_definition)
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS secondary_slot_task ON secondary_owner_slots(task_ref)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS owner_modes (
+            task_ref TEXT PRIMARY KEY, owner_mode TEXT NOT NULL,
+            upgraded INTEGER NOT NULL DEFAULT 0, upgrade_reason TEXT, receipt_text TEXT,
+            start_json TEXT NOT NULL, upgrade_state TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS agy_usage_ledger (
+            session_id TEXT NOT NULL, msg_uuid TEXT PRIMARY KEY, task_ref TEXT,
+            model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+            thinking_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL, observed_at REAL NOT NULL)""")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         # Existing event rowids preserve insertion order during the additive migration.
         conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS owner_events_seq ON owner_events(seq)")
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_migration ON owner_instances(task_ref,migration_id)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_migration ON owner_instances(task_ref,migration_id,slot_role)")
         conn.commit()
     else:
         mode = "rw" if writable else "ro"
@@ -241,25 +269,34 @@ def root_held(conn, task_ref):
                        (task_ref,)).fetchone()
     return bool(row and row[0])
 
+def slot_table(slot_role="owner"):
+    if slot_role not in ("owner", "secondary_owner"):
+        raise ValueError("invalid slot_role")
+    return "owner_slots" if slot_role == "owner" else "secondary_owner_slots"
+
+
 def require_caller(conn, caller, task_ref, action="dispatch"):
     """Check an already verified actor against the current root slot in this transaction."""
     if caller is None:
         raise ValueError("caller_required")
     if caller.get("kind") == "control":
-        if action == "dispatch" and conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
-                                                (task_ref,)).fetchone():
+        if action == "dispatch" and conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=? UNION ALL SELECT 1 FROM secondary_owner_slots WHERE task_ref=?",
+                                                (task_ref, task_ref)).fetchone():
             raise ValueError("control_cannot_dispatch_managed_worker")
         return None
     if caller.get("kind") != "owner" or caller.get("task_ref") != task_ref:
         raise ValueError("owner_identity_mismatch")
-    slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,)).fetchone()
+    role = caller.get("slot_role", "owner")
+    if role == "secondary_owner" and action not in ("dispatch", "inspect", "reconcile", "result", "report", "escalate", "task.publish_md.local"):
+        raise ValueError("secondary_owner_forbidden")
+    slot = conn.execute(f"SELECT * FROM {slot_table(role)} WHERE task_ref=?", (task_ref,)).fetchone()
     if not slot or slot["owner_epoch"] != caller.get("owner_epoch") or \
             slot["current_hapi_session_id"] != caller.get("hapi_session_id"):
         raise ValueError("stale_owner")
-    instance = conn.execute("SELECT credential_hash,role FROM owner_instances WHERE task_ref=? AND owner_epoch=?",
-                            (task_ref, slot["owner_epoch"])).fetchone()
+    instance = conn.execute("SELECT credential_hash,role FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?",
+                            (task_ref, slot["owner_epoch"], role)).fetchone()
     credential = caller.get("credential")
-    if not instance or instance["role"] != "owner" or not credential or not instance["credential_hash"] or \
+    if not instance or instance["role"] != role or not credential or not instance["credential_hash"] or \
             not hmac.compare_digest(instance["credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):
         raise ValueError("owner_credential_invalid")
     if caller.get("native_session_id") != slot["current_native_session_id"]:
@@ -279,7 +316,7 @@ def check_operation_epoch(path, operation_id):
             raise ValueError("unknown operation_id")
         require_epoch(conn, row["task_ref"], row["work_item_id"], row["owner_epoch"])
         if row["caller_owner_epoch"] is not None:
-            slot = conn.execute("SELECT owner_epoch,current_hapi_session_id,status FROM owner_slots WHERE task_ref=?",
+            slot = conn.execute(f"SELECT owner_epoch,current_hapi_session_id,status FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
                                 (row["task_ref"],)).fetchone()
             if not slot or slot["owner_epoch"] != row["caller_owner_epoch"] or \
                     slot["current_hapi_session_id"] != row["caller_hapi_session_id"]:
@@ -348,7 +385,7 @@ def binding_and_hold(conn, session_id):
         # current holds/controls of the work item do not apply to it.
         return binding, None
     hold = conn.execute("SELECT * FROM holds WHERE task_ref=? AND work_item_id=?",
-                        (binding["task_ref"], binding["work_item_id"])).fetchone()
+                        (binding["task_ref"], "owner" if binding["work_item_id"] == "secondary_owner" else binding["work_item_id"])).fetchone()
     return binding, hold
 def record_input(conn, binding, event, prompt, control_seq):
     with conn:
@@ -395,18 +432,19 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
             (state, outcome, digest, refs, now, now,
              f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
         if row["kind"] == "worker":
-            slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?",
+            slot = conn.execute(f"SELECT * FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
                                 (row["task_ref"],)).fetchone()
             current = bool(slot and row["caller_owner_epoch"] is not None and
-                           row["caller_owner_epoch"] == slot["owner_epoch"])
+                           row["caller_owner_epoch"] == slot["owner_epoch"] and
+                           row["caller_hapi_session_id"] == slot["current_hapi_session_id"])
             out_state = "pending" if current else "stale_evidence"
             conn.execute("""INSERT OR IGNORE INTO worker_outbox
-                (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json)
-                VALUES (?,?,?,?,?,?,?)""", (operation_id, row["task_ref"],
+                (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json,slot_role)
+                VALUES (?,?,?,?,?,?,?,?)""", (operation_id, row["task_ref"],
                 row["caller_owner_epoch"], slot["current_hapi_session_id"] if current else None,
                 "cocodb-worker-" + operation_id, out_state,
                 json.dumps({"operation_id": operation_id, "state": state,
-                            "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False)))
+                            "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False), row["caller_slot_role"]))
             conn.execute("""INSERT OR IGNORE INTO owner_events
                 (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at,seq)
                 VALUES (?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""", ("worker:" + operation_id, row["task_ref"],
@@ -452,8 +490,8 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
         # worker attempts require a current Owner; maintenance uses control actor.
         if caller is not None:
             require_caller(conn, caller, values["task_ref"])
-        elif conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
-                          (values["task_ref"],)).fetchone():
+        elif conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=? UNION ALL SELECT 1 FROM secondary_owner_slots WHERE task_ref=?",
+                          (values["task_ref"], values["task_ref"])).fetchone():
             raise ValueError("caller_required")
         row = conn.execute("SELECT * FROM operations WHERE slot_id=? AND state IN "
                            "('intent','spawning','spawn_unknown','delivering',"
@@ -489,6 +527,8 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
              values.get("resolved_model"), values.get("requested_tier"), values.get("effort"),
              values.get("resolver_evidence_json"), values.get("permission_mode_effective"),
              values.get("spawn_request_key")))
+        conn.execute("UPDATE operations SET caller_slot_role=? WHERE operation_id=?",
+                     (caller.get("slot_role", "owner") if caller else "owner", values["operation_id"]))
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
         return dict(row), True
@@ -507,3 +547,51 @@ def update_operation(path, operation_id, state=None, **fields):
     with transaction(path) as conn:
         conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=?",
                      (*fields.values(), operation_id))
+
+
+def record_agy_usage(path, session_id, msg_uuid, task_ref, model, input_tokens=0,
+                     output_tokens=0, thinking_tokens=0, cache_read_tokens=0,
+                     total_tokens=None, observed_at=None):
+    """Idempotent provider-isolated usage; never accepts Claude/OpenAI models."""
+    import re
+    if not isinstance(model, str) or not re.fullmatch(r"gemini-[A-Za-z0-9_.-]+", model):
+        raise ValueError("agy_model_forbidden")
+    values = [input_tokens, output_tokens, thinking_tokens, cache_read_tokens]
+    if total_tokens is None:
+        total_tokens = sum(values)
+    if any(type(value) is not int or value < 0 for value in [*values, total_tokens]):
+        raise ValueError("invalid_agy_usage")
+    if not session_id or not msg_uuid:
+        raise ValueError("invalid_agy_usage_identity")
+    if observed_at is not None and (not isinstance(observed_at, (int, float)) or isinstance(observed_at, bool)):
+        raise ValueError("invalid_agy_usage_timestamp")
+    if observed_at is not None and observed_at > 100_000_000_000:
+        observed_at /= 1000  # HAPI message timestamps are milliseconds.
+    with transaction(path) as conn:
+        conn.execute("INSERT OR IGNORE INTO agy_usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (session_id, msg_uuid, task_ref, model, *values, total_tokens,
+                      time.time() if observed_at is None else observed_at))
+
+
+def record_agy_messages(path, session_id, task_ref, messages):
+    """Harvest HAPI round-summary events without touching a Claude ledger."""
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                continue
+        for _ in range(5):
+            if not isinstance(content, dict):
+                break
+            if content.get("type") == "round-summary":
+                summary = content.get("summary", {})
+                usage = summary.get("agy_usage")
+                identity = message.get("uuid", message.get("id"))
+                if isinstance(usage, dict) and identity:
+                    record_agy_usage(path, session_id, identity, task_ref, summary.get("model"),
+                        **{key: usage.get(key, 0) for key in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens")},
+                        total_tokens=usage.get("total_tokens"), observed_at=message.get("createdAt"))
+                break
+            content = content.get("data", content.get("content"))

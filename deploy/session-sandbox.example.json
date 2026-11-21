@@ -16,13 +16,17 @@
     "/opt/host-tools/claude-host-run"
   ],
   "writable_exceptions": {
-    "owner": ["/srv/cocodb/journal"]
+    "owner": [
+      "/srv/cocodb/journal"
+    ],
+    "agy_owner": []
   },
   "home_mode": {
     "owner": "real",
     "codex_worker": "real",
     "dsh_worker": "real",
-    "sa_native": "isolated"
+    "sa_native": "isolated",
+    "agy_owner": "real"
   },
   "writable_paths": {
     "owner": [
@@ -32,8 +36,36 @@
       "~/.config/claude*",
       "/home/<user>/ObsNotes"
     ],
-    "codex_worker": ["~/.codex", "~/.cache"],
-    "dsh_worker": ["/home/<user>/.dsh", "~/.cache", "~/.mcporter", "~/.npm"]
+    "codex_worker": [
+      "~/.codex",
+      "~/.cache"
+    ],
+    "dsh_worker": [
+      "/home/<user>/.dsh",
+      "~/.cache",
+      "~/.mcporter",
+      "~/.npm"
+    ],
+    "agy_owner": [
+      "~/.gemini/antigravity-cli/log",
+      "~/.gemini/antigravity-cli/crashes",
+      "~/.gemini/antigravity-cli/conversations",
+      "~/.gemini/antigravity-cli/brain",
+      "~/.gemini/antigravity-cli/implicit",
+      "~/.gemini/antigravity-cli/annotations",
+      "~/.gemini/antigravity-cli/cache",
+      "~/.gemini/antigravity-cli/mcp",
+      "~/.gemini/antigravity-cli/conversation_summaries.db",
+      "~/.gemini/antigravity-cli/conversation_summaries.db-wal",
+      "~/.gemini/antigravity-cli/conversation_summaries.db-shm",
+      "~/.gemini/antigravity-cli/settings.json",
+      "~/.gemini/antigravity-cli/installation_id",
+      "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb",
+      "~/.gemini/antigravity-cli/jetski_state.pbtxt",
+      "~/.gemini/antigravity-cli/last_check.timestamp",
+      "~/.gemini/config/projects",
+      "~/.config/antigravity/plugin-secrets.json"
+    ]
   },
   "allowed_worktree_roots": [
     "/srv/cocodb/worktrees"

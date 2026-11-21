@@ -25,7 +25,7 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
     owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
-    for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim"):
+    for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim", "escalate", "report"):
         command = owner_actions.add_parser(action)
         command.add_argument("--json-file", required=True)
     init = commands.add_parser("init-journal")
@@ -487,7 +487,7 @@ def main(argv=None):
             print(json.dumps(issue_tree.project_execution(path, args.org, args.project, args.repo,
                 args.issue, args.hold == "true", args.active_turn), ensure_ascii=False))
         elif args.command == "publish-md":
-            owner.require_if_managed(path, args.task, "publish-md")
+            owner.require_if_managed(path, args.task, "publish-md" if args.push else "task.publish_md.local")
             result = issue_tree.publish_md(path, args.results_repo, args.task,
                 args.work_item, args.file, args.message, push=args.push)
             if result["status"] == "published":
@@ -561,6 +561,8 @@ def main(argv=None):
                 print("cocodb-bridge: " + warning, file=sys.stderr)
                 return 3
         elif args.command == "review":
+            if os.environ.get("COCODB_OWNER_CREDENTIAL"):
+                owner.require_owner(path, os.environ.get("COCODB_OWNER_TASK_REF"), "review " + args.review_action)
             if args.review_action == "prepare":
                 result = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,
                     args.declared_author, args.base_branch, args.repository_root,

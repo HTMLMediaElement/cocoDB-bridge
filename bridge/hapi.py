@@ -299,6 +299,13 @@ def spawn_body(directory, agent, model, permission_mode, effort=None):
         if permission_mode not in ("default", "acceptEdits", "auto", "bypassPermissions", "plan"):
             raise ValueError("invalid_permission_mode:claude")
         body.update(permissionMode=permission_mode, effort=effort or "high")
+    elif agent == "agy":
+        if not isinstance(model, str) or not re.fullmatch(r"gemini-[A-Za-z0-9_.-]+", model):
+            raise ValueError("agy_model_forbidden")
+        permission_mode = "always-proceed" if permission_mode == "yolo" else permission_mode
+        if permission_mode not in ("request-review", "acceptEdits", "plan", "always-proceed"):
+            raise ValueError("invalid_permission_mode:agy")
+        body["permissionMode"] = permission_mode
     elif agent == "codex":
         if permission_mode not in ("default", "read-only", "autoReview", "yolo"):
             raise ValueError("invalid_permission_mode:codex")
@@ -567,24 +574,34 @@ def inspect(path, operation_id, client):
     return {"operation_id": operation_id, "assistant_text": latest,
             "completed": completed and session.get("thinking") is False}
 
-NATIVE_ID_FIELD = "claudeSessionId"
+NATIVE_ID_FIELD = "claudeSessionId"  # Legacy public constant.
+NATIVE_ID_FIELDS = {"claude": NATIVE_ID_FIELD, "agy": "agySessionId"}
 
-def native_id(client, hapi_session_id):
-    """Read claudeSessionId (absent until SessionStart starts the first SDK query)."""
+def _native_identity(client, hapi_session_id):
+    """Read the flavor-specific native ID and its metadata field name."""
     body = client.get(session_path(hapi_session_id))
     session = body.get("session", body) if isinstance(body, dict) else None
     metadata = session.get("metadata") if isinstance(session, dict) else None
-    value = metadata.get(NATIVE_ID_FIELD) if isinstance(metadata, dict) else None
-    return value if isinstance(value, str) and value.strip() else None
+    flavor = metadata.get("flavor", session.get("flavor", "claude")) if isinstance(metadata, dict) else None
+    field = NATIVE_ID_FIELDS.get(flavor, NATIVE_ID_FIELD)
+    if flavor == "agy" and metadata.get("agyProtocol") != "acp":
+        return None, field
+    value = metadata.get(NATIVE_ID_FIELDS.get(flavor)) if isinstance(metadata, dict) else None
+    return (value if isinstance(value, str) and value.strip() else None), field
+
+
+def native_id(client, hapi_session_id):
+    return _native_identity(client, hapi_session_id)[0]
+
 
 def sync_native(path, operation_id, client):
     """Bind the operation to the native session ID HAPI already knows."""
     op = journal.operation(path, operation_id)
     if not op["hapi_session_id"]:
         raise ValueError("operation has no HAPI session ID")
-    value = native_id(client, op["hapi_session_id"])
+    value, field = _native_identity(client, op["hapi_session_id"])
     if value is None:
-        raise ValueError("HAPI session metadata has no " + NATIVE_ID_FIELD)
+        raise ValueError("HAPI session metadata has no " + field)
     bound = bind_native(path, operation_id, value)
     if bound["state"] in ("spawning", "delivering"):
         # Binding happened after delivery: re-read the queued state so the journal

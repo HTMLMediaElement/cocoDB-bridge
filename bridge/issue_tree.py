@@ -316,12 +316,13 @@ def git(directory, *args):
     return result.stdout.strip()
 def publish_md(path, results_repo, task, work_item, source, commit_message, push=False):
     from bridge import owner as owner_module
-    actor = owner_module.require_if_managed(path, task, "publish-md")
     configured = os.environ.get("COCODB_RESULTS_REPO")
     root = Path(results_repo or configured or "").resolve()
     if not results_repo and not configured:
         raise ValueError("results-repo or COCODB_RESULTS_REPO is required")
     push = push or bool(configured and root == Path(configured).resolve())
+    action = "publish-md" if push else "task.publish_md.local"
+    actor = owner_module.require_if_managed(path, task, action)
     if git(root, "rev-parse", "--show-toplevel") != str(root):
         raise ValueError("results directory must be a git repository root")
     source = Path(source)
@@ -340,7 +341,7 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
         raise ValueError("result path escapes repository")
     target.write_text(markdown.guarded(source.read_text(encoding="utf-8")), encoding="utf-8")
     if actor:
-        owner_module.require_owner(path, task, "publish-md", expected_epoch=actor["owner_epoch"])
+        owner_module.require_owner(path, task, action, expected_epoch=actor["owner_epoch"])
     git(root, "add", "-f", "--", str(relative))  # mirrored vault .gitignore whitelists /*, which hides results/
     git(root, "-c", "user.name=cocoDB-bot",
         "-c", "user.email=cocoDB-bot@users.noreply.github.com",
@@ -350,7 +351,7 @@ def publish_md(path, results_repo, task, work_item, source, commit_message, push
     result = {"commit_sha": sha, "path": relative.as_posix(), "evidence_ref": ref}
     if push:
         if actor:
-            owner_module.require_owner(path, task, "publish-md", expected_epoch=actor["owner_epoch"])
+            owner_module.require_owner(path, task, action, expected_epoch=actor["owner_epoch"])
         try:
             origin = git(root, "remote", "get-url", "origin")
             repo = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", origin)

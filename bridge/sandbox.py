@@ -15,8 +15,8 @@ import sqlite3
 import time
 
 
-ROLES = frozenset({"owner", "codex_worker", "dsh_worker", "sa_native"})
-REAL_HOME_ROLES = frozenset({"owner", "codex_worker", "dsh_worker"})
+ROLES = frozenset({"owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"})
+REAL_HOME_ROLES = frozenset({"agy_owner", "owner", "codex_worker", "dsh_worker"})
 DEFAULT_PASS_ENV = frozenset({"USER", "LANG", "TERM", "ANTHROPIC_API_KEY",
                               "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
                               "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"})
@@ -277,7 +277,7 @@ def _writable_paths(config, role, real_home, forbidden):
     # Validate the whole list before creating anything on the host.
     for raw in candidates:
         if not raw.exists():
-            if raw.suffix:
+            if raw.suffix or (role == "agy_owner" and raw.name == "installation_id"):
                 raw.parent.mkdir(parents=True, exist_ok=True)
                 raw.touch()
             else:
@@ -319,11 +319,13 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             raise SandboxError(f"writable_exceptions.{key} must be a path list")
     writable_exceptions = [_path(value, "writable_exceptions", directory=True)
                            for value in exceptions.get(role, [])]
+    if role == "agy_owner" and writable_exceptions:
+        raise SandboxError("agy_owner writable_exceptions must be empty")
     host_run = which("claude-host-run")
     if host_run:
         host_tools.append(_path(host_run, "claude-host-run", directory=False))
     elif not any(Path(value).name == "claude-host-run" for value in config["host_tools"]):
-        if config.get("allow_missing_host_run") is not True:
+        if role != "agy_owner" and config.get("allow_missing_host_run") is not True:
             raise SandboxError("claude-host-run must be configured or discoverable")
     if type(config.get("allow_missing_host_run", False)) is not bool:
         raise SandboxError("allow_missing_host_run must be boolean")
@@ -339,6 +341,13 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             raise SandboxError("writable exception must match an isolated path exactly")
     source_env = os.environ if environ is None else environ
     real_home = _path(source_env.get("HOME", os.environ.get("HOME", "")), "HOME", directory=True)
+    if role == "agy_owner":
+        for path in (real_home / ".config/cocodb-bridge", real_home / ".config/gh", real_home / ".ssh",
+                     real_home / ".netrc", Path("/run/docker.sock"), Path("/var/run/docker.sock")):
+            if path.exists() or path.is_socket():
+                resolved = path.resolve()
+                if resolved not in hidden:
+                    hidden.append(resolved)
     mode = _home_mode(config, role)
     for value in (home, tmp):
         candidate = Path(str(value))
@@ -392,24 +401,32 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         passed |= WORKER_PASS_ENV
     for key in sorted(passed - {"HOME", "PATH"}):
         # Enforce role isolation even with legacy global pass_env configurations.
-        if role != "owner" and key.startswith("COCODB_OWNER_") and not (
+        if role not in ("owner", "agy_owner") and key.startswith("COCODB_OWNER_") and not (
                 role in WORKER_ROLES and key == "COCODB_OWNER_BROKER_SOCKET"):
             continue
         if role not in WORKER_ROLES and key.startswith("COCODB_WORKER_"):
             continue
-        if role == "owner" and key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
+        if role in ("owner", "agy_owner") and key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
+            continue
+        if role == "agy_owner" and (key.startswith(("ANTHROPIC_", "CLAUDE_", "OPENAI_", "HAPI_", "COCODB_RUNNER_")) or key in ("GH_TOKEN", "GITHUB_TOKEN", "COCODB_OWNER_CREDENTIAL")):
             continue
         if key in source_env and key not in ("HOME", "PATH"):
             argv.extend(("--setenv", key, source_env[key]))
-    if role == "owner":
+    if role in ("owner", "agy_owner"):
         for key in ("COCODB_JOURNAL", "COCODB_OWNER_CREDENTIAL", "COCODB_OWNER_TASK_REF",
-                    "COCODB_OWNER_EPOCH", "HAPI_SESSION_ID", "COCODB_JOURNAL_REGISTRY",
+                    "COCODB_OWNER_EPOCH", "COCODB_OWNER_SLOT_ROLE", "HAPI_SESSION_ID", "COCODB_JOURNAL_REGISTRY",
                     "COCODB_OWNER_PROBE_COMMAND", "COCODB_OWNER_GUARD_RUNTIME", "COCODB_OWNER_BROKER_SOCKET",
                     "CLAUDE_BACKEND", "CLAUDE_GUARD_RUNTIME", "COCODB_BRIDGE_DAEMON_MODE"):
+            if role == "agy_owner" and key.startswith("CLAUDE_"):
+                continue
             if key == "COCODB_JOURNAL" and source_env.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
                 continue
             if key in source_env:
                 argv.extend(("--setenv", key, source_env[key]))
+    if role == "agy_owner":
+        git_path = worktree_path / ".git"
+        if git_path.exists():
+            argv.extend(("--ro-bind", str(git_path), str(git_path)))
     argv.extend(("--chdir", str(worktree_path), "--", *command))
     return argv
 

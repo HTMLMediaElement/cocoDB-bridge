@@ -40,6 +40,18 @@ def set_field(issue, url):
 
 
 def main(work_item):
+    if os.environ.get("COCODB_OWNER_CREDENTIAL"):
+        sys.path.insert(0, str(ROOT))
+        from bridge import daemon_client, journal, owner
+        if os.environ.get("COCODB_OWNER_BROKER_SOCKET"):
+            # This endpoint is a signing operation, checked by core before I/O.
+            response = daemon_client.send(os.environ["COCODB_OWNER_BROKER_SOCKET"], "task.session_link", {},
+                                          auth=daemon_client.owner_auth_from_env())
+            if response.get("error_code") == "secondary_owner_forbidden":
+                raise ValueError("secondary_owner_forbidden")
+            daemon_client.result(response)
+        else:
+            owner.require_owner(journal.journal_path(), os.environ.get("COCODB_OWNER_TASK_REF"), "session-link")
     try:
         result = json.loads(sys.stdin.read() or "{}")
     except ValueError:
