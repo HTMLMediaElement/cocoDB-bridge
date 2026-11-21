@@ -11,13 +11,310 @@ import signal
 import socket
 import socketserver
 import stat
+import subprocess
+import tempfile
+import threading
 
 SCHEMA = "cocodb-fs-helper/v1"
 MAX_FRAME = 4096
+MAX_GIT_FRAME = 65536
+GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref", "worktree.acquire", "worktree.release"}
+_GIT_LOCK = threading.Lock()
 
 
 class Error(ValueError):
     pass
+
+
+def repositories(config_path=None):
+    """Only the service configuration selects repositories; requests cannot."""
+    config_path = config_path or os.environ.get("COCODB_REPOS_CONFIG")
+    if not config_path:
+        raise Error("repos_unconfigured")
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(config.get("repos"), dict):
+        raise Error("invalid_repos_config")
+    return config
+
+
+def validate_branch(branch, spec):
+    prefixes = spec.get("allowed_branch_prefixes", ["agent/", "p10/"])
+    protected = {"main", "master", *spec.get("protected_branches", [])}
+    if not isinstance(branch, str) or branch in protected or branch.startswith("refs/") or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9/._-]*", branch) or ".." in branch or branch.endswith(
+                ("/", ".", ".lock")) or "//" in branch or any(
+                    part.startswith(".") or part.endswith(".lock") for part in branch.split("/")) or not any(
+                    isinstance(prefix, str) and prefix and branch.startswith(prefix) for prefix in prefixes):
+        raise Error("branch_denied")
+    return branch
+
+
+def validate_message(message):
+    if not isinstance(message, str) or not message.strip() or "\0" in message or re.search(
+            r"co-authored-by\s*:|(?:generated|written|authored) (?:by|with).*"
+            r"(?:ai|claude|codex|cursor|hapi|openai|anthropic|gemini|deepseek)", message, re.I):
+        raise Error("message_denied")
+    return message
+
+
+class ManagedGit:
+    """Offline, fixed-argv Git operations on registered standard repositories."""
+
+    def __init__(self, config, repo_id):
+        if not isinstance(repo_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", repo_id):
+            raise Error("invalid_repo")
+        self.spec = config["repos"].get(repo_id)
+        if not isinstance(self.spec, dict) or self.spec.get("kind", "standard") != "standard":
+            raise Error("unsupported_repo")
+        self.repo_id = repo_id
+        self.repo = self.directory(self.spec["path"])
+        self.common = self.directory(self.repo / ".git")
+        if not isinstance(config.get("worktree_root"), str) or not Path(config["worktree_root"]).is_absolute():
+            raise Error("invalid_path")
+        if not Path(config["worktree_root"]).exists():
+            raise Error("worktree_root_missing")
+        self.root = self.directory(config["worktree_root"])
+        self.author = self.spec.get("author", config.get("author", {
+            "name": "cocoDB", "email": "cocodb@localhost"}))
+        self.git = os.environ.get("COCODB_FS_HELPER_GIT", "/usr/bin/git")
+        if not Path(self.git).is_absolute():
+            raise Error("invalid_git_executable")
+        self.flags = ["--literal-pathspecs"]
+        for key, value in {
+            "core.hooksPath": "/dev/null", "core.fsmonitor": "false",
+            "core.symlinks": "false", "core.autocrlf": "false",
+            "core.attributesFile": "/dev/null", "core.pager": "cat",
+            "protocol.ext.allow": "never", "credential.helper": "",
+            "diff.external": "", "filter.lfs.process": "", "filter.lfs.clean": "",
+            "filter.lfs.smudge": "", "filter.lfs.required": "false",
+            "commit.gpgsign": "false", "safe.directory": "*",
+            "submodule.recurse": "false",
+        }.items():
+            self.flags.extend(("-c", key + "=" + value))
+        # A whitelist also discards inherited GIT_*, loader and credential envs.
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "/bin/false",
+                    "GIT_ALLOW_PROTOCOL": "file", "GIT_ATTR_NOSYSTEM": "1",
+                    "GIT_OPTIONAL_LOCKS": "0"}
+        try:
+            probe = subprocess.run([self.git, "--version"], capture_output=True, env=self.env,
+                                   shell=False, timeout=10)
+            if probe.returncode != 0:
+                raise Error("helper_git_unavailable")
+        except (OSError, subprocess.SubprocessError):
+            raise Error("helper_git_unavailable") from None
+
+    @staticmethod
+    def directory(path):
+        if not Path(path).is_absolute():
+            raise Error("invalid_path")
+        fd = open_directory(path)
+        os.close(fd)
+        return Path(os.path.abspath(path))
+
+    def run(self, cwd, *args, env=None, input=None, allowed=(0,)):
+        try:
+            child = subprocess.run([self.git, *self.flags, "-C", str(cwd), *args],
+                input=input, capture_output=True, env={**self.env, **(env or {})},
+                shell=False, timeout=60)
+        except OSError:
+            raise Error("helper_git_unavailable") from None
+        if child.returncode not in allowed:
+            # Never echo arbitrary repo content, configuration or identities;
+            # map only fixed diagnostic prefixes so operator can distinguish faults.
+            err = child.stderr.decode("utf-8", errors="ignore").lower()
+            for needle, code in (
+                ("read-only file system", "git_read_only"),
+                ("permission denied", "git_permission_denied"),
+                ("not a git repository", "not_a_git_repository"),
+                ("bad object", "git_bad_object"),
+                ("needed a single revision", "invalid_base_ref"),
+                ("unknown revision", "invalid_base_ref"),
+            ):
+                if needle in err:
+                    raise Error(code)
+            raise Error("git_failed")
+        return child.stdout.decode("utf-8", errors="surrogateescape").strip() if "-z" not in args else \
+            child.stdout.decode("utf-8", errors="surrogateescape")
+
+    def harden(self, cwd):
+        # config itself executes no helpers. Read local/worktree files without
+        # includes, then the effective keys too, so includeIf cannot hide a filter.
+        keys = set()
+        scopes = [("--local", "--no-includes"), ()]
+        if self.run(cwd, "config", "--bool", "--get", "extensions.worktreeConfig", allowed=(0, 1)) == "true":
+            scopes.append(("--worktree", "--no-includes"))
+        for scope in scopes:
+            raw = self.run(cwd, "config", *scope, "--null", "--name-only", "--get-regexp",
+                           r"^(filter\..*\.(clean|smudge|process|required)|diff\..*\.textconv|merge\..*\.driver)$",
+                           allowed=(0, 1))
+            keys.update(key for key in raw.split("\0") if key)
+        for key in sorted(keys):
+            self.flags.extend(("-c", key + ("=false" if key.endswith(".required") else "=")))
+
+    def branch(self, branch):
+        validate_branch(branch, self.spec)
+        try:
+            self.run(self.repo, "check-ref-format", "refs/heads/" + branch)
+        except Error:
+            raise Error("branch_denied") from None
+        return branch
+
+    @staticmethod
+    def oid(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+            raise Error("old_oid_required_or_invalid")
+        return value
+
+    def worktree(self, value):
+        path = self.directory(value)
+        if path == self.root or self.root not in path.parents or path == self.repo or self.common in path.parents:
+            raise Error("worktree_mismatch")
+        common = self.run(path, "rev-parse", "--git-common-dir")
+        if self.directory(path / common) != self.common:
+            raise Error("worktree_mismatch")
+        if self.run(path, "rev-parse", "--show-toplevel") != str(path):
+            raise Error("worktree_mismatch")
+        return path
+
+    def status(self, path):
+        return {"worktree": str(path), "repo": str(self.repo), "repo_id": self.repo_id,
+                "branch": self.run(path, "symbolic-ref", "--short", "HEAD"),
+                "head_oid": self.run(path, "rev-parse", "--verify", "HEAD"),
+                "dirty": bool(self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"))}
+
+    @staticmethod
+    def clean_identity(text):
+        if not isinstance(text, str) or not text.strip() or any(c in text for c in "\0\r\n<>") or re.search(
+                r"claude|codex|cursor|hapi|openai|anthropic|gemini|deepseek", text, re.I):
+            raise Error("identity_denied")
+        return text
+
+    @staticmethod
+    def check_paths(path, paths):
+        if not isinstance(paths, list) or not paths:
+            raise Error("explicit_paths_required")
+        for item in paths:
+            if not isinstance(item, str) or not item or "\0" in item or item.startswith("/") or any(
+                    part == ".." or part.lower() == ".git" for part in Path(item).parts):
+                raise Error("path_denied")
+            # Git stores a leaf symlink as a link, never read through its parents.
+            current = path
+            for part in Path(item).parts[:-1]:
+                current /= part
+                if current.is_symlink():
+                    raise Error("path_denied")
+
+    def commit(self, path, params, branch):
+        old = self.oid(params.get("old_oid"))
+        if self.run(path, "rev-parse", "HEAD") != old:
+            raise Error("cas_conflict")
+        message = validate_message(params.get("message"))
+        name = self.clean_identity(self.author["name"])
+        email = self.clean_identity(self.author["email"])
+        staged = params.get("staged", False)
+        if type(staged) is not bool or (staged and params.get("paths")):
+            raise Error("invalid_request")
+        if staged:
+            paths = self.run(path, "diff", "--cached", "--name-only", "-z").split("\0")[:-1]
+            self.check_paths(path, paths)
+        else:
+            self.check_paths(path, params.get("paths"))
+        with tempfile.TemporaryDirectory(prefix="cocodb-git-") as folder:
+            env = {"GIT_INDEX_FILE": str(Path(folder) / "index"),
+                   "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                   "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+            tree = self.run(path, "write-tree") if staged else old
+            self.run(path, "read-tree", tree, env=env)
+            if not staged:
+                self.run(path, "add", "--", *params["paths"], env=env)
+            tree = self.run(path, "write-tree", env=env)
+            if tree == self.run(path, "rev-parse", old + "^{tree}"):
+                raise Error("nothing_to_commit")
+            new = self.run(path, "commit-tree", tree, "-p", old, env=env, input=message.encode())
+            try:
+                self.run(path, "update-ref", "refs/heads/" + branch, new, old)
+            except Error:
+                raise Error("cas_conflict") from None
+            # Ref has moved. A failed refresh must not cause a second commit.
+            try:
+                self.run(path, "read-tree", new)
+                refreshed = True
+            except Error:
+                refreshed = False
+            return {"branch": branch, "old_oid": old, "new_oid": new,
+                    "tree_oid": tree, "index_refreshed": refreshed}
+
+    def execute(self, action, params):
+        if action == "worktree.acquire":
+            branch = self.branch(params.get("branch"))
+            lease = params.get("lease_id")
+            if not isinstance(lease, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", lease):
+                raise Error("invalid_lease")
+            if "base_ref" in params and "base_oid" in params and params["base_ref"] != params["base_oid"]:
+                raise Error("invalid_request")
+            base = params.get("base_ref", params.get("base_oid", "main"))
+            if not isinstance(base, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/._-]*", base) or ".." in base:
+                raise Error("invalid_base_ref")
+            self.harden(self.repo)
+            base_oid = self.run(self.repo, "rev-parse", "--verify", base + "^{commit}")
+            parent = self.root / self.repo_id
+            parent.mkdir(mode=0o700, exist_ok=True)
+            self.directory(parent)
+            target = parent / lease
+            if target.exists() or target.is_symlink():
+                raise Error("worktree_exists")
+            # Pre-create 0700, so checkout never exposes an intermediate 0755 tree.
+            target.mkdir(mode=0o700)
+            try:
+                probe = self.run(self.repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch,
+                                 allowed=(0, 1))
+                resumed = bool(probe)
+                if resumed:
+                    self.run(self.repo, "worktree", "add", str(target), branch)
+                else:
+                    self.run(self.repo, "worktree", "add", "-b", branch, str(target), base_oid)
+            except BaseException:
+                if target.exists() and not any(target.iterdir()):
+                    target.rmdir()
+                raise
+            info = self.status(self.worktree(target))
+            return {**info, "lease_id": lease, "base_oid": info["head_oid"] if resumed else base_oid,
+                    "requested_base_oid": base_oid, "resumed": resumed}
+        path = self.worktree(params.get("worktree", ""))
+        self.harden(path)
+        if action == "git.status":
+            return self.status(path)
+        branch = self.branch(params.get("branch"))
+        if self.run(path, "symbolic-ref", "--short", "HEAD") != branch:
+            raise Error("branch_mismatch")
+        if action == "git.commit":
+            return self.commit(path, params, branch)
+        if action == "git.update_ref":
+            old, new = self.oid(params.get("old_oid")), self.oid(params.get("new_oid"))
+            if self.run(path, "rev-parse", "--verify", new + "^{commit}") != new:
+                raise Error("invalid_new_oid")
+            try:
+                self.run(path, "update-ref", "refs/heads/" + branch, new, old)
+            except Error:
+                raise Error("cas_conflict") from None
+            return {"branch": branch, "old_oid": old, "new_oid": new}
+        if action == "worktree.release":
+            status = self.status(path)
+            if type(params.get("allow_dirty", False)) is not bool:
+                raise Error("invalid_request")
+            if status["dirty"] and not params.get("allow_dirty", False):
+                raise Error("worktree_dirty")
+            if not params.get("allow_dirty", False):
+                # Re-verify immediately before removal to narrow any external write race.
+                if self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
+                    raise Error("worktree_dirty")
+            self.run(self.repo, "worktree", "remove", *(["--force"] if params.get("allow_dirty") else []), str(path))
+            self.run(self.repo, "worktree", "prune")
+            retained = self.run(self.repo, "rev-parse", "refs/heads/" + branch)
+            return {**status, "branch_retained": retained == status["head_oid"], "released": True}
+        raise Error("invalid_action_or_params")
 
 
 def open_directory(path):
@@ -68,24 +365,38 @@ def ensure_owner_dir(owner_root, name, dir_mode=0o750):
         os.close(root_fd)
 
 
-def handle_request(raw, *, owner_root, dir_mode=0o750):
+def handle_request(raw, *, owner_root, dir_mode=0o750, repos_config=None):
     try:
-        if len(raw) > MAX_FRAME:
+        if len(raw) > MAX_GIT_FRAME:
             raise Error("request_too_large")
         data = json.loads(raw)
         if not isinstance(data, dict) or set(data) != {"schema_version", "action", "params"} or data["schema_version"] != SCHEMA:
             raise Error("invalid_request")
         params = data["params"]
+        if len(raw) > (MAX_GIT_FRAME if data["action"] in GIT_ACTIONS else MAX_FRAME):
+            raise Error("request_too_large")
         if data["action"] == "health.ping" and params == {}:
             fd = open_directory(owner_root)
             os.close(fd)
             result = {"ok": True}
         elif data["action"] == "ensure_owner_dir" and isinstance(params, dict) and set(params) == {"name"}:
             result = ensure_owner_dir(owner_root, params["name"], dir_mode)
+        elif data["action"] in GIT_ACTIONS and isinstance(params, dict):
+            allowed = {"repo_id", "worktree", "branch"} | {
+                "git.status": set(), "git.commit": {"paths", "staged", "message", "old_oid"},
+                "git.update_ref": {"old_oid", "new_oid"},
+                "worktree.acquire": {"lease_id", "base_ref", "base_oid"},
+                "worktree.release": {"allow_dirty"}}[data["action"]]
+            if set(params) - allowed:
+                raise Error("invalid_request")
+            with _GIT_LOCK:
+                result = ManagedGit(repositories(repos_config), params.get("repo_id")).execute(data["action"], params)
         else:
             raise Error("invalid_action_or_params")
         return {"status": "ok", "result": result}
-    except (OSError, ValueError, TypeError):
+    except Error as exc:
+        return {"status": "failed", "error_code": str(exc), "exit_code": 1}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return {"status": "failed", "error_code": "request_rejected", "exit_code": 1}
 
 
@@ -93,15 +404,16 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(1)
         try:
-            raw = self.rfile.readline(MAX_FRAME + 2)
-            response = handle_request(raw[:-1], owner_root=self.server.owner_root, dir_mode=self.server.dir_mode) if raw.endswith(b"\n") else {
+            raw = self.rfile.readline(MAX_GIT_FRAME + 2)
+            response = handle_request(raw[:-1], owner_root=self.server.owner_root, dir_mode=self.server.dir_mode,
+                repos_config=getattr(self.server, "repos_config", None)) if raw.endswith(b"\n") else {
                 "status": "failed", "error_code": "invalid_frame", "exit_code": 1}
             self.wfile.write(json.dumps(response).encode() + b"\n")
         except OSError:
             pass
 
 
-def serve(socket_path, owner_root, *, dir_mode=0o750, pid_file=None):
+def serve(socket_path, owner_root, *, dir_mode=0o750, pid_file=None, repos_config=None):
     fd = open_directory(owner_root)
     os.close(fd)
     path = Path(socket_path)
@@ -136,6 +448,7 @@ def serve(socket_path, owner_root, *, dir_mode=0o750, pid_file=None):
             bound = True
             path.chmod(0o660)
             server.owner_root, server.dir_mode = owner_root, dir_mode
+            server.repos_config = repos_config
             server.timeout = 0.1
             if pid_file:
                 with open(pid_file, "x", encoding="ascii") as stream:
@@ -158,11 +471,13 @@ def main(argv=None):
     parser.add_argument("--owner-root", required=True)
     parser.add_argument("--dir-mode", type=lambda value: int(value, 8), default=0o750)
     parser.add_argument("--pid-file")
+    parser.add_argument("--repos-config", default=os.environ.get("COCODB_REPOS_CONFIG"))
     args = parser.parse_args(argv)
     try:
         if not 0 <= args.dir_mode <= 0o777:
             raise Error("invalid_mode")
-        serve(args.socket, args.owner_root, dir_mode=args.dir_mode, pid_file=args.pid_file)
+        serve(args.socket, args.owner_root, dir_mode=args.dir_mode, pid_file=args.pid_file,
+              repos_config=args.repos_config)
         return 0
     except (OSError, ValueError):
         parser.exit(1, "cocodb-fs-helper: startup failed\n")

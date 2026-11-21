@@ -98,6 +98,72 @@ class SandboxTests(unittest.TestCase):
                    which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
         self.assertFalse(unused_home.exists())
 
+    def test_managed_git_metadata_is_readonly_after_legacy_writable_mounts(self):
+        repo = self.prod / "repo"
+        for args in (("init", "-b", "main", str(repo)),):
+            subprocess.run(["git", *args], check=True, capture_output=True)
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "initial")
+        linked = self.worktree / "linked"
+        git("worktree", "add", "-b", "agent/task", str(linked))
+        common = repo / ".git"
+        gitdir = common / "worktrees" / "linked"
+        # A production path cannot appear in writable_paths; use a separate
+        # target repo to model legacy P9 configurations with writable metadata.
+        config = json.loads(self.config.read_text())
+        config["protected_ro"] = [str(self.prod / "other")]
+        (self.prod / "other").mkdir()
+        config["writable_paths"] = {role: [str(common), str(common / "objects"), str(linked / ".git")]
+                                    for role in ("owner", "codex_worker", "dsh_worker")}
+        self.config.write_text(json.dumps(config))
+        for role in ("owner", "codex_worker", "dsh_worker"):
+            with self.subTest(role=role):
+                argv = self.build(role=role, worktree=linked)
+                triples = list(zip(argv, argv[1:], argv[2:]))
+                for path in (linked / ".git", common, gitdir, common / "objects"):
+                    self.assertIn(("--ro-bind", str(path), str(path)), triples)
+                    mounts = [triple[0] for triple in triples if triple[0] in ("--bind", "--ro-bind")
+                              and triple[1:] == (str(path), str(path))]
+                    self.assertEqual(mounts[-1], "--ro-bind")
+                self.assertIn(("--setenv", "GIT_OPTIONAL_LOCKS", "0"), triples)
+        script = """import errno,json,subprocess,sys
+from pathlib import Path
+work=Path(sys.argv[1])
+def git(*args):
+    return subprocess.run(['/usr/bin/git','-c','user.name=Test','-c','user.email=test@example.test',*args],
+                          capture_output=True,text=True)
+reads=[git(*args).returncode for args in [('status','--porcelain'),('diff',),('log','-1','--oneline')]]
+writes=[git(*args) for args in [('commit','--allow-empty','-m','denied'),
+    ('update-ref','refs/heads/agent/task','HEAD'),('checkout','agent/task')]]
+try:
+    (work/'.git').write_text('replaced')
+    error=0
+except OSError as exc:
+    error=exc.errno
+print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stderr for p in writes],error]))
+"""
+        for role in ("owner", "codex_worker", "dsh_worker"):
+            argv = build_argv(self.config, role, linked, self.home, self.tmp,
+                              [sys.executable, "-c", script, str(linked)],
+                              environ={"HOME": str(self.home)},
+                              which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+            result = subprocess.run(argv, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), [[0, 0, 0], [True, True, True], errno.EROFS])
+
+    def test_regular_repository_git_directory_is_forced_readonly(self):
+        (self.worktree / ".git").mkdir()
+        for role in ("owner", "codex_worker", "dsh_worker"):
+            argv = self.build(role=role)
+            path = str(self.worktree / ".git")
+            self.assertIn(("--ro-bind", path, path), list(zip(argv, argv[1:], argv[2:])))
+
+    def test_gitfile_cannot_unmask_an_isolated_directory(self):
+        (self.worktree / ".git").write_text("gitdir: " + str(self.secret))
+        with self.assertRaisesRegex(SandboxError, "isolated"):
+            self.build()
+
     def test_writable_path_conflicts_and_missing_outside_home(self):
         link = self.home / "alias"
         link.symlink_to(self.prod, target_is_directory=True)

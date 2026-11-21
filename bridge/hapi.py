@@ -333,6 +333,7 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     required(prompt, "prompt")
     operation_id = str(uuid.uuid4())
     values = {"operation_id": operation_id, "slot_id": slot_id(task_ref, work_item_id),
+              "worktree": directory,
               "task_ref": task_ref, "work_item_id": work_item_id, "machine_id": machine_id,
               "local_id": "cocodb-" + operation_id,
               "request_fingerprint": fingerprint(contract_revision, role, agent, model,

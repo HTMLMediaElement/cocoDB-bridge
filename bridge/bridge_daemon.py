@@ -6,6 +6,7 @@ threaded requests never install Owner credentials in the daemon environment.
 
 import argparse
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import uuid
 
 from bridge import cli, gate, hapi, journal, owner, owner_broker, review
 from bridge.daemon_client import SCHEMA
@@ -35,6 +38,11 @@ OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
                   "wrapper.claim_worker", "gate.decide", "health.ping"}
 WORKER_ACTIONS = {"worker.probe"}
+GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref"}
+MANAGED_ACTIONS = GIT_ACTIONS | {"worktree.acquire", "worktree.release", "worktree.list"}
+OWNER_ACTIONS |= MANAGED_ACTIONS
+WORKER_ACTIONS |= GIT_ACTIONS
+_MANAGED_LOCK = threading.Lock()
 ROOT = Path(__file__).resolve().parents[1]
 Error = owner_broker.BrokerError
 
@@ -327,6 +335,11 @@ def _runner(path, action, params):
             worktree == Path(root).resolve() or Path(root).resolve() in worktree.parents for root in roots)
         if not inside:
             raise Error("worktree_mismatch")
+        with closing(journal.connect(path)) as conn:
+            bound = conn.execute("SELECT l.worktree_path FROM operations o JOIN worktree_leases l "
+                "ON l.lease_id=o.lease_id WHERE o.hapi_session_id=?", (params["hapi_session_id"],)).fetchone()
+        if bound and os.path.normpath(params["cwd"]) != bound[0]:
+            raise Error("worktree_mismatch")
         return owner.claim_worker(path, {"hapi_session_id": params["hapi_session_id"]},
                                   runner_marker=params["runner_marker"])
     if action == "gate.decide":
@@ -349,6 +362,231 @@ def _runner(path, action, params):
         except OSError:
             helper = "unavailable"
     return {"ok": True, "journal_schema": schema, "fs_helper": helper}
+
+
+def _git_helper(action, params):
+    """Use the existing private helper socket, never the host runner plane."""
+    from bridge.fs_helper import SCHEMA as HELPER_SCHEMA
+    try:
+        raw = json.dumps({"schema_version": HELPER_SCHEMA, "action": action, "params": params}).encode() + b"\n"
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise Error("request_too_large")
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(120)
+            conn.connect(os.environ["COCODB_FS_HELPER_SOCKET"])
+            conn.sendall(raw)
+            with conn.makefile("rb") as stream:
+                reply = stream.readline(MAX_REQUEST_BYTES + 1)
+        if len(reply) > MAX_REQUEST_BYTES or not reply.endswith(b"\n"):
+            raise Error("helper_unavailable")
+        response = json.loads(reply)
+        if response.get("status") != "ok":
+            code = response.get("error_code")
+            raise Error(code if code in MANAGED_ERRORS else "managed_git_failed")
+        return response["result"]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        raise Error("helper_unavailable") from None
+
+
+MANAGED_ERRORS = {"worker_scope_denied", "lease_mismatch", "lease_inactive", "branch_denied",
+    "branch_busy", "branch_mismatch", "cas_conflict", "old_oid_required_or_invalid", "invalid_new_oid",
+    "worktree_dirty", "worktree_exists", "worktree_root_missing", "identity_denied", "message_denied",
+    "path_denied", "explicit_paths_required", "nothing_to_commit", "invalid_base_ref", "invalid_lease",
+    "invalid_repo", "unsupported_repo", "repos_unconfigured", "invalid_repos_config", "request_conflict",
+    "operation_pending", "helper_unavailable", "helper_git_unavailable", "git_read_only",
+    "git_permission_denied", "not_a_git_repository", "git_bad_object", "managed_git_failed",
+    "git_failed", "invalid_request", "worktree_mismatch", "task_mismatch", "stale_owner", "owner_held"}
+
+
+def _managed_auth(path, action, auth):
+    if isinstance(auth, dict) and "operation_id" in auth:
+        owner_broker._object(auth, {"operation_id", "hapi_session_id", "credential"},
+                             {"operation_id", "hapi_session_id", "credential"})
+        if not all(owner_broker._string(auth[key]) for key in auth):
+            raise Error("invalid_auth")
+        actor = owner.require_worker(path, auth["operation_id"], credential=auth["credential"],
+                                     session=auth["hapi_session_id"])
+        if action not in GIT_ACTIONS:
+            raise Error("worker_scope_denied")
+        return actor
+    owner_broker._object(auth, {"task_ref", "owner_epoch", "hapi_session_id", "credential"},
+                         {"task_ref", "owner_epoch", "hapi_session_id", "credential"})
+    if not all(owner_broker._string(auth[key]) for key in ("task_ref", "hapi_session_id", "credential")) \
+            or type(auth["owner_epoch"]) is not int or auth["owner_epoch"] < 1:
+        raise Error("invalid_auth")
+    return owner.require_owner(path, auth["task_ref"], action, credential=auth["credential"],
+                               session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
+
+
+def managed_git(path, action, params, actor):
+    """Authorize immutable lease bindings and journal intent before any mutation."""
+    from bridge.fs_helper import repositories, validate_branch, validate_message
+    allowed = ({"request_id", "lease_id", "repo_id", "worktree", "branch", "task_ref"} if action != "worktree.list" else set()) | {
+        "git.status": set(), "git.commit": {"paths", "staged", "message", "old_oid"},
+        "git.update_ref": {"old_oid", "new_oid"}, "worktree.acquire": {"base_ref", "base_oid", "work_item_id", "operation_id"},
+        "worktree.release": {"allow_dirty"}, "worktree.list": set()}[action]
+    owner_broker._object(params, allowed)
+    if params.get("task_ref", actor["task_ref"]) != actor["task_ref"]:
+        raise Error("task_mismatch")
+    if actor["kind"] == "worker" and action not in GIT_ACTIONS:
+        raise Error("worker_scope_denied")
+    with _MANAGED_LOCK:
+        if action == "worktree.list":
+            with closing(journal.connect(path)) as conn:
+                return [dict(row) for row in conn.execute("SELECT * FROM worktree_leases WHERE task_ref=?",
+                                                         (actor["task_ref"],))]
+        request_id = params.get("request_id", uuid.uuid4().hex)
+        if not isinstance(request_id, str) or not re_request_id(request_id):
+            raise Error("invalid_request")
+        fingerprint = hashlib.sha256(json.dumps({"action": action, "params": params,
+            "actor": {key: actor.get(key) for key in ("kind", "task_ref", "operation_id", "owner_epoch")}},
+            sort_keys=True).encode()).hexdigest()
+        with journal.transaction(path) as conn:
+            previous = conn.execute("SELECT * FROM git_operations WHERE request_id=?", (request_id,)).fetchone()
+            if previous:
+                if previous["request_sha256"] != fingerprint:
+                    raise Error("request_conflict")
+                if previous["status"] == "ok":
+                    return json.loads(previous["result_json"])
+                if previous["status"] == "failed":
+                    raise Error(json.loads(previous["result_json"])["error_code"])
+                raise Error("operation_pending")
+            if action == "worktree.acquire":
+                if not owner_broker._string(params.get("work_item_id")) or params["work_item_id"] == "owner":
+                    raise Error("invalid_request")
+                config = repositories()
+                spec = config["repos"].get(params.get("repo_id"))
+                if not isinstance(spec, dict) or spec.get("kind", "standard") != "standard":
+                    raise Error("unsupported_repo")
+                lease_id = uuid.uuid4().hex
+                worktree = os.path.join(config["worktree_root"], params["repo_id"], lease_id)
+                branch = validate_branch(params.get("branch"), spec)
+                if "base_ref" in params and "base_oid" in params and params["base_ref"] != params["base_oid"]:
+                    raise Error("invalid_request")
+                operation_id = params.get("operation_id")
+                if operation_id:
+                    op = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+                    if not op or op["task_ref"] != actor["task_ref"] or op["work_item_id"] != params["work_item_id"] \
+                            or op["lease_id"] or op["state"] not in owner.WORKER_ACTIVE_STATES or (
+                            op["caller_owner_epoch"] is not None and op["caller_owner_epoch"] != actor["owner_epoch"]):
+                        raise Error("lease_mismatch")
+                busy_row = conn.execute(
+                    "SELECT lease_id FROM worktree_leases WHERE repo_id=? AND branch=? "
+                    "AND status IN ('intent','active','releasing','unknown') LIMIT 1",
+                    (params["repo_id"], branch)).fetchone()
+                if busy_row:
+                    now = time.time()
+                    conn.execute("INSERT INTO git_operations (request_id,lease_id,action,task_ref,actor_kind,operation_id,"
+                        "repo,worktree,branch,old_oid,new_oid,status,request_sha256,result_json,created_at,updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (request_id, busy_row["lease_id"], action,
+                        actor["task_ref"], actor["kind"], actor.get("operation_id"), spec["path"], worktree, branch,
+                        None, None, "failed", fingerprint, json.dumps({"error_code": "branch_busy"}), now, now))
+                    conn.commit()
+                    raise Error("branch_busy")
+                prev_lease_row = conn.execute(
+                    "SELECT lease_id, task_ref FROM worktree_leases WHERE repo_id=? AND branch=? AND status='released' "
+                    "ORDER BY released_at DESC LIMIT 1", (params["repo_id"], branch)).fetchone()
+                if prev_lease_row and prev_lease_row["task_ref"] != actor["task_ref"]:
+                    now = time.time()
+                    conn.execute("INSERT INTO git_operations (request_id,lease_id,action,task_ref,actor_kind,operation_id,"
+                        "repo,worktree,branch,old_oid,new_oid,status,request_sha256,result_json,created_at,updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (request_id, prev_lease_row["lease_id"], action,
+                        actor["task_ref"], actor["kind"], actor.get("operation_id"), spec["path"], worktree, branch,
+                        None, None, "failed", fingerprint, json.dumps({"error_code": "branch_denied"}), now, now))
+                    conn.commit()
+                    raise Error("branch_denied")
+                previous_lease_id = prev_lease_row["lease_id"] if prev_lease_row else None
+                now = time.time()
+                conn.execute("INSERT INTO worktree_leases (lease_id,repo_id,repo,worktree_path,branch,previous_lease_id,task_ref,"
+                    "work_item_id,operation_id,actor_kind,owner_epoch,status,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (lease_id, params["repo_id"], spec["path"], worktree,
+                    branch, previous_lease_id, actor["task_ref"], params["work_item_id"], operation_id, actor["kind"],
+                    actor["owner_epoch"], "intent", now, now))
+                lease = dict(conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (lease_id,)).fetchone())
+                forwarded = {"repo_id": lease["repo_id"], "branch": branch, "lease_id": lease_id,
+                             "base_ref": params.get("base_ref", params.get("base_oid", "main"))}
+            else:
+                row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?", (params.get("lease_id"),)).fetchone()
+                if not row or row["task_ref"] != actor["task_ref"]:
+                    raise Error("task_mismatch")
+                lease = dict(row)
+                if lease["status"] != "active":
+                    raise Error("lease_inactive")
+                if action != "git.status":
+                    config = repositories()
+                    spec = config["repos"].get(lease["repo_id"])
+                    if not isinstance(spec, dict) or spec.get("kind", "standard") != "standard" \
+                            or spec["path"] != lease["repo"]:
+                        raise Error("lease_mismatch")
+                    validate_branch(lease["branch"], spec)
+                for key, column in (("repo_id", "repo_id"), ("worktree", "worktree_path"), ("branch", "branch")):
+                    if key in params and params[key] != lease[column]:
+                        raise Error("lease_mismatch")
+                if actor["kind"] == "worker":
+                    op = conn.execute("SELECT * FROM operations WHERE operation_id=?", (actor["operation_id"],)).fetchone()
+                    caller_role = op["caller_slot_role"] if op and "caller_slot_role" in op.keys() else "owner"
+                    slot = conn.execute(f"SELECT * FROM {journal.slot_table(caller_role)} WHERE task_ref=?",
+                                        (actor["task_ref"],)).fetchone()
+                    primary_slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?",
+                                                (actor["task_ref"],)).fetchone() if caller_role == "secondary_owner" else slot
+                    lease_epoch_ok = (slot is not None and slot["owner_epoch"] == lease["owner_epoch"]) or (
+                        caller_role == "secondary_owner" and primary_slot is not None
+                        and primary_slot["status"] == "ready" and primary_slot["owner_epoch"] == lease["owner_epoch"])
+                    if not op or op["lease_id"] != lease["lease_id"] or lease["operation_id"] != actor["operation_id"] \
+                            or op["work_item_id"] != lease["work_item_id"] or not slot \
+                            or not lease_epoch_ok or slot["status"] != "ready" or (
+                            op["caller_owner_epoch"] is not None and op["caller_owner_epoch"] != slot["owner_epoch"]):
+                        raise Error("worker_scope_denied")
+                    if journal.root_held(conn, actor["task_ref"]):
+                        raise Error("owner_held")
+                forwarded = {key: value for key, value in params.items() if key in
+                             {"paths", "staged", "message", "old_oid", "new_oid", "allow_dirty"}}
+                forwarded.update(repo_id=lease["repo_id"], worktree=lease["worktree_path"], branch=lease["branch"])
+            if action == "git.commit":
+                validate_message(params.get("message"))
+            now = time.time()
+            conn.execute("INSERT INTO git_operations (request_id,lease_id,action,task_ref,actor_kind,operation_id,"
+                "repo,worktree,branch,old_oid,new_oid,status,request_sha256,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (request_id, lease["lease_id"], action, actor["task_ref"],
+                actor["kind"], actor.get("operation_id"), lease["repo"], lease["worktree_path"], lease["branch"],
+                params.get("old_oid"), params.get("new_oid"), "intent", fingerprint, now, now))
+        try:
+            result = {**_git_helper(action, forwarded), "lease_id": lease["lease_id"], "request_id": request_id}
+            if action == "worktree.acquire":
+                result["previous_lease_id"] = lease.get("previous_lease_id")
+        except Exception as exc:
+            code = str(exc) if str(exc) in MANAGED_ERRORS else "managed_git_failed"
+            status = "unknown" if code in ("helper_unavailable", "git_failed", "managed_git_failed") else "failed"
+            now = time.time()
+            with journal.transaction(path) as conn:
+                conn.execute("UPDATE git_operations SET status=?,result_json=?,updated_at=? WHERE request_id=?",
+                    (status, json.dumps({"error_code": code}), now, request_id))
+                if action == "worktree.acquire":
+                    conn.execute("UPDATE worktree_leases SET status=?,updated_at=? WHERE lease_id=?",
+                                 (status, now, lease["lease_id"]))
+            raise Error(code) from None
+        now = time.time()
+        with journal.transaction(path) as conn:
+            conn.execute("UPDATE git_operations SET status='ok',old_oid=?,new_oid=?,result_json=?,updated_at=? "
+                "WHERE request_id=?", (result.get("old_oid"), result.get("new_oid", result.get("head_oid")),
+                json.dumps(result), now, request_id))
+            if action == "worktree.acquire":
+                conn.execute("UPDATE worktree_leases SET status='active',base_oid=?,new_oid=?,updated_at=? WHERE lease_id=?",
+                    (result["base_oid"], result["head_oid"], now, lease["lease_id"]))
+                if lease["operation_id"]:
+                    conn.execute("UPDATE operations SET lease_id=? WHERE operation_id=?",
+                                 (lease["lease_id"], lease["operation_id"]))
+            elif action == "worktree.release":
+                conn.execute("UPDATE worktree_leases SET status='released',released_at=?,updated_at=?,new_oid=? WHERE lease_id=?",
+                             (now, now, result["head_oid"], lease["lease_id"]))
+            elif action in ("git.commit", "git.update_ref"):
+                conn.execute("UPDATE worktree_leases SET old_oid=?,new_oid=?,updated_at=? WHERE lease_id=?",
+                             (result["old_oid"], result["new_oid"], now, lease["lease_id"]))
+        return result
+
+
+def re_request_id(value):
+    return 0 < len(value) <= 128 and all(char.isascii() and (char.isalnum() or char in "_-") for char in value)
 
 
 def handle_request(raw, plane, *, path=None, client_factory=None):
@@ -378,6 +616,11 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
         path = path or journal.journal_path()
         if plane == "runner":
             value = _runner(path, action, params)
+        elif action in MANAGED_ACTIONS:
+            auth = data.get("auth")
+            credential = auth.get("credential") if isinstance(auth, dict) else None
+            actor = _managed_auth(path, action, auth)
+            value = managed_git(path, action, params, actor)
         elif action == "worker.probe":
             owner_broker._object(params, set())
             auth = owner_broker._object(data.get("auth"),
@@ -505,7 +748,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",
                 "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden"}
-        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe else "operation_failed"
+        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe | MANAGED_ERRORS else "operation_failed"
         response = {"status": "failed", "error_code": code, "exit_code": 1}
     secrets = [credential, *(os.environ.get(name) for name in
                ("HAPI_ACCESS_TOKEN", "CLI_API_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))]
@@ -544,6 +787,8 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 def serve(owner_socket, runner_socket, pid_file=None):
+    with closing(journal.connect(journal.journal_path(), write=True)):
+        pass
     if Path(owner_socket).resolve() == Path(runner_socket).resolve():
         raise Error("socket_paths_must_differ")
     servers = []

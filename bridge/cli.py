@@ -23,6 +23,31 @@ from bridge import owner
 def parser():
     root = argparse.ArgumentParser(prog="cocodb-bridge")
     commands = root.add_subparsers(dest="command", required=True)
+    for group, names in (("git", ("status", "commit", "update-ref")),
+                         ("worktree", ("acquire", "release", "list"))):
+        actions = commands.add_parser(group).add_subparsers(dest="managed_action", required=True)
+        for name in names:
+            command = actions.add_parser(name)
+            command.add_argument("--task", dest="task_ref")
+            command.add_argument("--request-id")
+            if name not in ("acquire", "list"):
+                command.add_argument("--lease", "--lease-id", dest="lease_id", required=True)
+            if name == "acquire":
+                command.add_argument("--repo", "--repo-id", dest="repo_id", required=True)
+                command.add_argument("--work-item", dest="work_item_id", required=True)
+                command.add_argument("--operation-id")
+                command.add_argument("--branch", required=True)
+                command.add_argument("--base-ref", "--base-oid", dest="base_ref", default="main")
+            elif name in ("commit", "update-ref"):
+                command.add_argument("--expected-head", "--old-oid", dest="old_oid", required=True)
+                if name == "commit":
+                    command.add_argument("-m", "--message", required=True)
+                    command.add_argument("--staged", action="store_true")
+                    command.add_argument("paths", nargs="*")
+                else:
+                    command.add_argument("--new-oid", required=True)
+            elif name == "release":
+                command.add_argument("--allow-dirty", action="store_true")
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
     owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
     for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim", "escalate", "report"):
@@ -328,6 +353,13 @@ def labels_command(args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command in ("git", "worktree"):
+            from bridge import daemon_client
+            action, params = managed_arguments(args)
+            response = daemon_client.send(os.environ["COCODB_OWNER_BROKER_SOCKET"], action, params,
+                                          auth=daemon_client.managed_auth_from_env(), timeout=120)
+            print(json.dumps(response, ensure_ascii=False))
+            return response.get("exit_code", 0 if response.get("status") == "ok" else 1)
         if args.command == "owner":
             try:
                 data = json.loads(Path(args.json_file).read_text(encoding="utf-8"))
@@ -599,3 +631,10 @@ def main(argv=None):
             print(json.dumps({"status": "failed", "error_code": str(exc)}, ensure_ascii=False))
         print(f"cocodb-bridge: {exc}", file=sys.stderr)
         return 1
+
+
+def managed_arguments(args):
+    action = args.command + "." + args.managed_action.replace("-", "_")
+    params = {key: value for key, value in vars(args).items()
+              if key not in ("command", "managed_action") and value is not None}
+    return action, params

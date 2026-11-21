@@ -11,6 +11,14 @@ case "${1:-}" in
         exec python3 -m bridge.atlassian "$@"
         ;;
 esac
+if [[ ${1:-} == git || ${1:-} == worktree ]]; then
+    if [[ ${COCODB_SA_READONLY:-0} == 1 ]]; then
+        printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
+        exit 1
+    fi
+    export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+    exec python3 -m bridge.daemon_client "$@"
+fi
 if [[ -n ${COCODB_OWNER_BROKER_SOCKET:-} && -n ${COCODB_OWNER_CREDENTIAL:-} ]]; then
     if [[ ${COCODB_BRIDGE_DAEMON_MODE:-} == 1 ]]; then
         case "${1:-}" in

@@ -1,0 +1,14 @@
+{
+  "worktree_root": "/srv/cocodb/worktrees/managed",
+  "author": {
+    "name": "Project Maintainer",
+    "email": "maintainer@example.com"
+  },
+  "repos": {
+    "example": {
+      "path": "/srv/cocodb/repos/example",
+      "kind": "standard",
+      "allowed_branch_prefixes": ["agent/", "p10/"]
+    }
+  }
+}
