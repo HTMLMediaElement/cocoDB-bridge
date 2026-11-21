@@ -58,6 +58,15 @@ def owner_auth_from_env(environ=None):
             "credential": env.get("COCODB_OWNER_CREDENTIAL", "")}
 
 
+def managed_auth_from_env(environ=None):
+    env = os.environ if environ is None else environ
+    if env.get("COCODB_WORKER_CREDENTIAL"):
+        return {"operation_id": env.get("COCODB_WORKER_OPERATION_ID", ""),
+                "hapi_session_id": env.get("HAPI_SESSION_ID", ""),
+                "credential": env["COCODB_WORKER_CREDENTIAL"]}
+    return owner_auth_from_env(env)
+
+
 def _arguments(argv):
     """Upload host files as text; never ask the daemon to open a host filename."""
     if not argv:
@@ -66,6 +75,9 @@ def _arguments(argv):
     if command == "owner" and len(argv) == 4 and argv[1] in ("escalate", "report") and argv[2] == "--json-file":
         with open(argv[3], encoding="utf-8") as stream:
             return "owner." + argv[1], json.load(stream)
+    if command in ("git", "worktree"):
+        from bridge.cli import managed_arguments, parser
+        return managed_arguments(parser().parse_args(argv))
     workers = {"dispatch", "retry", "inspect", "reconcile", "redeliver"}
     tasks = {"task-message": "message", "publish-md": "publish_md",
              "work-item": "work_item", "labels": "labels", "review": "review"}
@@ -98,7 +110,8 @@ def main(argv=None):
     try:
         action, params = _arguments(sys.argv[1:] if argv is None else argv)
         response = send(os.environ["COCODB_OWNER_BROKER_SOCKET"], action, params,
-                        auth=owner_auth_from_env(), timeout=120 if action.startswith("task.") else 60)
+                        auth=managed_auth_from_env() if action.startswith(("git.", "worktree.")) else owner_auth_from_env(),
+                        timeout=120 if action.startswith(("task.", "git.", "worktree.")) else 60)
     except DaemonUnavailableError:
         response = {"status": "failed", "error_code": "broker_unavailable", "exit_code": 1}
     except (ValueError, OSError, KeyError, IndexError):

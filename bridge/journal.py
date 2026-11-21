@@ -143,9 +143,25 @@ CREATE TABLE IF NOT EXISTS reviews (
     created_at REAL NOT NULL, updated_at REAL NOT NULL,
     PRIMARY KEY(repo, pr)
 );
+CREATE TABLE IF NOT EXISTS worktree_leases (
+    lease_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, repo TEXT NOT NULL,
+    worktree_path TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, base_oid TEXT,
+    previous_lease_id TEXT,
+    task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL, operation_id TEXT,
+    actor_kind TEXT NOT NULL, owner_epoch INTEGER NOT NULL, status TEXT NOT NULL,
+    old_oid TEXT, new_oid TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    released_at REAL
+);
+CREATE TABLE IF NOT EXISTS git_operations (
+    request_id TEXT PRIMARY KEY, lease_id TEXT NOT NULL, action TEXT NOT NULL,
+    task_ref TEXT NOT NULL, actor_kind TEXT NOT NULL, operation_id TEXT,
+    repo TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL,
+    old_oid TEXT, new_oid TEXT, status TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+    result_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
+);
 """
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -174,7 +190,9 @@ def connect(path, write=False, writable=False):
                            "resolver_evidence_json": "TEXT", "permission_mode_effective": "TEXT",
                            "spawn_request_key": "TEXT", "worker_credential_hash": "TEXT",
                            "worker_credential_issued_at": "REAL", "worker_process_marker": "TEXT",
-                           "caller_slot_role": "TEXT NOT NULL DEFAULT 'owner'"},
+                           "caller_slot_role": "TEXT NOT NULL DEFAULT 'owner'",
+                           "lease_id": "TEXT"},
+            "worktree_leases": {"previous_lease_id": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
             "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0",
                                 "worktree": "TEXT"},
@@ -223,6 +241,8 @@ def connect(path, write=False, writable=False):
         conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS owner_events_seq ON owner_events(seq)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_migration ON owner_instances(task_ref,migration_id,slot_role)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_git_branch ON worktree_leases(repo_id,branch) "
+                     "WHERE status IN ('intent','active','releasing','unknown')")
         conn.commit()
     else:
         mode = "rw" if writable else "ro"
@@ -529,6 +549,16 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
              values.get("spawn_request_key")))
         conn.execute("UPDATE operations SET caller_slot_role=? WHERE operation_id=?",
                      (caller.get("slot_role", "owner") if caller else "owner", values["operation_id"]))
+        if values.get("worktree"):
+            lease = conn.execute("SELECT * FROM worktree_leases WHERE worktree_path=? "
+                                 "AND status='active'", (os.path.normpath(values["worktree"]),)).fetchone()
+            if lease:
+                if lease["task_ref"] != values["task_ref"] or lease["work_item_id"] != values["work_item_id"]:
+                    raise ValueError("task_mismatch")
+                conn.execute("UPDATE operations SET lease_id=? WHERE operation_id=?",
+                             (lease["lease_id"], values["operation_id"]))
+                conn.execute("UPDATE worktree_leases SET operation_id=? WHERE lease_id=?",
+                             (values["operation_id"], lease["lease_id"]))
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
         return dict(row), True

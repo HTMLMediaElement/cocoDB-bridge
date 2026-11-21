@@ -1,5 +1,23 @@
-FROM python:3.13.14-slim-trixie
+ARG BASE_IMAGE=python:3.13.14-slim-trixie
+ARG GIT_IMAGE=vmdev/kernel-upstream-check:ubuntu22.04
+FROM ${GIT_IMAGE} AS git
+# Prepared local image, identical to core's offline Git layer; no apt/network.
+RUN mkdir /git-libs && ldd /usr/bin/git \
+    | awk '/=> \// {print $3}' | sort -u \
+    | while read library; do \
+        case "$(basename "$library")" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*) continue;; esac; \
+        cp -L "$library" /git-libs/; \
+      done
+FROM ${BASE_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY --from=git /usr/bin/git /opt/git/bin/git
+COPY --from=git /usr/lib/git-core/ /usr/lib/git-core/
+COPY --from=git /git-libs/ /opt/git-libs/
+RUN printf '#!/bin/sh\nLD_LIBRARY_PATH=/opt/git-libs exec /opt/git/bin/git "$@"\n' > /usr/bin/git \
+    && chmod 0755 /usr/bin/git && /usr/bin/git --version \
+    && /usr/bin/git init -q /tmp/git-smoke \
+    && GIT_EXEC_PATH=/usr/lib/git-core /usr/bin/git -C /tmp/git-smoke worktree list --porcelain >/dev/null \
+    && rm -rf /tmp/git-smoke
 WORKDIR /opt/cocodb
 COPY bridge/__init__.py bridge/fs_helper.py /opt/cocodb/bridge/
 COPY bin/cocodb-fs-helper /opt/cocodb/bin/cocodb-fs-helper

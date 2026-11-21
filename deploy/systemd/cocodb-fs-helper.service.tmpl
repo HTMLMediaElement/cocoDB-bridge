@@ -8,7 +8,7 @@ StartLimitIntervalSec=120
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/docker run --rm --name cocodb-fs-helper --user 0:0 --network=none --read-only --cap-drop ALL --security-opt no-new-privileges:true --mount type=bind,src=@OWNER_ROOT@,dst=/owner --mount type=volume,src=cocodb-helper-sock,dst=/run/cocodb-helper @FS_HELPER_IMAGE@ --socket /run/cocodb-helper/helper.sock --owner-root /owner
+ExecStart=/usr/bin/docker run --rm --name cocodb-fs-helper --user 0:0 --network=none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --mount type=bind,src=@OWNER_ROOT@,dst=/owner --mount type=volume,src=cocodb-helper-sock,dst=/run/cocodb-helper @FS_HELPER_IMAGE@ --socket /run/cocodb-helper/helper.sock --owner-root /owner
 ExecStartPost=/usr/bin/timeout 20 /bin/sh -c "until /usr/bin/docker exec --user 0:0 cocodb-fs-helper /usr/local/bin/python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('/run/cocodb-helper/helper.sock')\"; do sleep 0.2; done"
 ExecStop=/usr/bin/docker stop --time 15 cocodb-fs-helper
 Restart=on-failure

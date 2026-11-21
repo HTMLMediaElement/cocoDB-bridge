@@ -285,6 +285,30 @@ def _writable_paths(config, role, real_home, forbidden):
     return [path.resolve(strict=True) for path in candidates]
 
 
+def _git_metadata(worktree):
+    """Find both a linked worktree's pointer and its shared Git database."""
+    for root in (worktree, *worktree.parents):
+        pointer = root / ".git"
+        if pointer.is_symlink():
+            raise SandboxError("symlink Git metadata is not supported")
+        if not pointer.exists():
+            continue
+        if pointer.is_dir():
+            gitdir = pointer.resolve(strict=True)
+        else:
+            text = pointer.read_text(encoding="utf-8").strip()
+            if not text.startswith("gitdir: ") or "\n" in text:
+                raise SandboxError("invalid worktree gitdir")
+            gitdir = _path(str(root / text[8:]), "gitdir", directory=True)
+        paths = {pointer, gitdir}
+        common = gitdir / "commondir"
+        if common.exists():
+            target = common.read_text(encoding="utf-8").strip()
+            paths.add(_path(str(gitdir / target), "common gitdir", directory=True))
+        return sorted(paths, key=lambda path: (len(path.parts), str(path)))
+    return []
+
+
 def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
                which=shutil.which):
     """Return bwrap argv; validate all host paths before starting a process."""
@@ -330,6 +354,9 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     if type(config.get("allow_missing_host_run", False)) is not bool:
         raise SandboxError("allow_missing_host_run must be boolean")
     worktree_path = _path(str(worktree), "worktree", directory=True)
+    git_metadata = _git_metadata(worktree_path) if role in REAL_HOME_ROLES else []
+    if any(_overlap(path, item) for path in git_metadata for item in hidden + host_tools):
+        raise SandboxError("Git metadata overlaps an isolated path")
     if any(_overlap(worktree_path, item) for item in protected + hidden + host_tools):
         raise SandboxError("writable path overlaps a protected or isolated path")
     for path in writable_exceptions:
@@ -394,12 +421,22 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         _mount_mask(argv, path)
     for path in (*writable, *writable_exceptions, *extra_writable):
         argv.extend(("--bind", str(path), str(path)))
+    # Apply last, including after legacy writable_paths. Never allow a nested
+    # writable mount to reopen an index, objects directory, or gitfile pointer.
+    for path in git_metadata:
+        for writable_path in (*writable, *writable_exceptions, *extra_writable):
+            if path == writable_path or path in writable_path.parents:
+                if writable_path != path:
+                    argv.extend(("--ro-bind", str(writable_path), str(writable_path)))
+        argv.extend(("--ro-bind", str(path), str(path)))
+    if git_metadata:
+        argv.extend(("--setenv", "GIT_OPTIONAL_LOCKS", "0"))
     argv.extend(("--setenv", "HOME", str(home_path), "--setenv", "TMPDIR", str(tmp_path),
                  "--setenv", "PATH", source_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")))
     passed = DEFAULT_PASS_ENV | set(pass_env)
     if role in WORKER_ROLES:
         passed |= WORKER_PASS_ENV
-    for key in sorted(passed - {"HOME", "PATH"}):
+    for key in sorted(passed - {"HOME", "PATH", "GIT_OPTIONAL_LOCKS"}):
         # Enforce role isolation even with legacy global pass_env configurations.
         if role not in ("owner", "agy_owner") and key.startswith("COCODB_OWNER_") and not (
                 role in WORKER_ROLES and key == "COCODB_OWNER_BROKER_SOCKET"):

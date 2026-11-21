@@ -46,7 +46,9 @@ Owner 经 bridge 受控出口发布讨论、阶段简报和最终成果。正式
 
 审阅最多两轮，无阻断就结束；有阻断则修复后按变化复审。新提交使旧审阅失效。PR 仍需审阅、修复，或合并结果未确认时保留工作树；确认合并后才由 `review finish` 回收。
 
-P9 工作树操作以宿主 Git 2.34.1 的实测行为为准。Worker 角色的 `writable_paths` 仅可加入本任务目标仓的公共 `.git`，不得包含 `cocodb-bridge` 或 SA 生产仓；该边界只防误操作。E5e 已撤回，生产控制面由 E5c 的 PR-only 与漂移检测兜底。
+P10-b 受管 Git 写已替代 P9 的 Worker 可写公共 `.git` 边界。Owner 与 Worker 的工作树可写，但工作树 `.git` 指针和公共 Git 数据库强制只读，即使旧 `writable_paths` 配置要求可写也不能覆盖。`git status/diff/log` 保持可用；提交与 CAS ref 更新经 `owner.sock` 鉴权后由离线 fs-helper 执行，只能写本任务租约绑定的进度分支，禁止写 `main`/`master`。`standard` 受管工作树由 Owner 前台回收，目录移除后分支与提交继续保留；该回收不依赖 PR 合并。
+
+core 与 fs-helper 通过 `COCODB_REPOS_CONFIG` 读取同一受信 `repos.json`（格式见 `deploy/repos.example.json`）；helper 也接受 `--repos-config`。部署时将注册表只读挂载到两容器，仅向 helper 挂载登记的仓库和 `worktree_root`，保持其原有宿主绝对路径，并提供私有 `/tmp` tmpfs。`worktree_root` 须预先创建；helper 拒绝符号链接目录。Owner 用 `worktree acquire --repo <id> --work-item <id> --branch agent/<name>` 取得租约；派发到该目录时 operation 自动绑定租约。提交使用 `git commit --lease <id> --expected-head <oid> -m '<说明>' -- <路径...>`，或显式 `--staged`；`git update-ref` 必须带 `--old-oid` 和 `--new-oid`。写操作可带稳定 `--request-id`，断连未知请求不自动重放。生产挂载、镜像构建与切换留给部署阶段。
 
 ## 5. 部署、会话保护和用量
 
