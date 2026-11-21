@@ -524,6 +524,52 @@ trust_level = "trusted"
         finally:
             shutil.rmtree(hapi_dir, ignore_errors=True)
 
+    def test_pre_webhook_claim_worker_binds_spawning_operation_by_lease(self):
+        from bridge import bridge_daemon, journal
+        db = self.root / "journal.sqlite"
+        with journal.transaction(db) as conn:
+            conn.execute("""INSERT INTO worktree_leases
+                (lease_id,repo_id,repo,worktree_path,branch,base_oid,task_ref,work_item_id,
+                 operation_id,actor_kind,owner_epoch,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("lease-1", "repo", "/repo", str(self.wt), "agent/test", "abc",
+                 "o/r#1", "issue:1", "op-spawn-1", "owner", 1, "active", 1.0, 1.0))
+            conn.execute("""INSERT INTO operations
+                (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,
+                 machine_id,hapi_session_id,lease_id,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("op-spawn-1", "slot-1", "o/r#1", "issue:1", 1, "spawning", "fp-1",
+                 "m1", None, "lease-1", 1.0, 1.0))
+        req = {
+            "schema_version": bridge_daemon.SCHEMA,
+            "action": "wrapper.claim_worker",
+            "params": {
+                "hapi_session_id": "sess-prewebhook-1",
+                "runner_marker": "999:Sun Nov 22 04:00:00 2026",
+                "cwd": str(self.wt),
+                "allowed_worktree_roots": [str(self.root)],
+            },
+        }
+        with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}):
+            resp = bridge_daemon.handle_request(json.dumps(req).encode(), "runner", path=str(db))
+            self.assertEqual(resp["status"], "ok")
+            self.assertEqual(resp["result"]["status"], "claimed")
+            self.assertEqual(resp["result"]["operation_id"], "op-spawn-1")
+            # Second claim on same session must fail closed (one-shot credential).
+            resp2 = bridge_daemon.handle_request(json.dumps(req).encode(), "runner", path=str(db))
+            self.assertEqual(resp2["status"], "failed")
+            self.assertEqual(resp2["error_code"], "credential_already_claimed")
+            # Unrelated worktree inside allowed roots still returns direct (not claimed).
+            other_wt = self.wt / "unrelated-subdir"
+            other_wt.mkdir()
+            req_other = dict(req, params=dict(req["params"], hapi_session_id="sess-direct", cwd=str(other_wt)))
+            resp3 = bridge_daemon.handle_request(json.dumps(req_other).encode(), "runner", path=str(db))
+            self.assertEqual(resp3["status"], "ok")
+            self.assertEqual(resp3["result"]["status"], "direct")
+        with journal.connect(db) as conn:
+            row = conn.execute("SELECT hapi_session_id FROM operations WHERE operation_id='op-spawn-1'").fetchone()
+            self.assertEqual(row[0], "sess-prewebhook-1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -345,7 +345,7 @@ def _runner(path, action, params):
         if bound and os.path.normpath(params["cwd"]) != bound[0]:
             raise Error("worktree_mismatch")
         return owner.claim_worker(path, {"hapi_session_id": params["hapi_session_id"]},
-                                  runner_marker=params["runner_marker"])
+                                  runner_marker=params["runner_marker"], cwd=str(worktree))
     if action == "gate.decide":
         owner_broker._object(params, {"payload"}, {"payload"})
         if not isinstance(params["payload"], dict):

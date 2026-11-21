@@ -821,7 +821,7 @@ def claim(path, data, runner_marker=None):
 WORKER_ACTIVE_STATES = frozenset({"delivering", "running", "spawning"})
 
 
-def claim_worker(path, data, runner_marker=None):
+def claim_worker(path, data, runner_marker=None, cwd=None):
     """Issue one worker secret through the host runner; persist only its hash."""
     # Only the runner plane may supply runner_marker; local callers must prove ancestry.
     session = field(data, "hapi_session_id")
@@ -833,6 +833,16 @@ def claim_worker(path, data, runner_marker=None):
     with journal.transaction(path) as conn:
         rows = conn.execute("SELECT * FROM operations WHERE hapi_session_id=? AND work_item_id!='owner'",
                             (session,)).fetchall()
+        if not rows and cwd:
+            # HAPI codex spawns app-server before sending the session webhook, so /spawn has
+            # not yet published hapi_session_id. Match the unique spawning worker bound to cwd.
+            rows = conn.execute("""SELECT o.* FROM operations o
+                JOIN worktree_leases l ON l.lease_id=o.lease_id
+                WHERE o.state='spawning' AND o.work_item_id!='owner'
+                AND o.hapi_session_id IS NULL AND o.worker_credential_hash IS NULL
+                AND l.worktree_path=?""", (os.path.normpath(cwd),)).fetchall()
+            if len(rows) > 1:
+                raise ValueError("ambiguous_spawning_worker")
         if not rows:
             # /spawn may still be publishing this session; managed wrappers retry this result.
             return {"status": "direct"}
@@ -849,9 +859,10 @@ def claim_worker(path, data, runner_marker=None):
             raise ValueError("credential_already_claimed")
         secret = os.urandom(32).hex()
         # The host-only runner attests the wrapper ancestry on first issuance.
-        conn.execute("""UPDATE operations SET worker_credential_hash=?,
-            worker_credential_issued_at=?,worker_process_marker=? WHERE operation_id=?""",
-            (hashlib.sha256(secret.encode()).hexdigest(), time.time(), marker, row["operation_id"]))
+        conn.execute("""UPDATE operations SET hapi_session_id=COALESCE(hapi_session_id, ?),
+            worker_credential_hash=?,worker_credential_issued_at=?,worker_process_marker=?
+            WHERE operation_id=?""",
+            (session, hashlib.sha256(secret.encode()).hexdigest(), time.time(), marker, row["operation_id"]))
         return {"status": "claimed", "operation_id": row["operation_id"],
                 "task_ref": row["task_ref"], "work_item_id": row["work_item_id"],
                 "owner_epoch": row["owner_epoch"], "credential": secret}
