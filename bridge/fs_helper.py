@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import socket
 import socketserver
 import stat
@@ -18,7 +22,8 @@ import threading
 SCHEMA = "cocodb-fs-helper/v1"
 MAX_FRAME = 4096
 MAX_GIT_FRAME = 65536
-GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref", "worktree.acquire", "worktree.release"}
+GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref", "worktree.acquire",
+               "worktree.release", "worktree.audit", "git.bundle_export"}
 _GIT_LOCK = threading.Lock()
 
 
@@ -37,9 +42,9 @@ def repositories(config_path=None):
     return config
 
 
-def validate_branch(branch, spec):
+def validate_push_ref(branch, spec):
     prefixes = spec.get("allowed_branch_prefixes", ["agent/", "p10/"])
-    protected = {"main", "master", *spec.get("protected_branches", [])}
+    protected = {"main", "master", "HEAD", *spec.get("protected_branches", [])}
     if not isinstance(branch, str) or branch in protected or branch.startswith("refs/") or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9/._-]*", branch) or ".." in branch or branch.endswith(
                 ("/", ".", ".lock")) or "//" in branch or any(
@@ -49,26 +54,64 @@ def validate_branch(branch, spec):
     return branch
 
 
+# Worktree creation and push share the same allowed branch namespace.
+validate_branch = validate_push_ref
+
+
 def validate_message(message):
     if not isinstance(message, str) or not message.strip() or "\0" in message or re.search(
-            r"co-authored-by\s*:|(?:generated|written|authored) (?:by|with).*"
-            r"(?:ai|claude|codex|cursor|hapi|openai|anthropic|gemini|deepseek)", message, re.I):
+            r"co-authored-by\s*:|(?:generated|written|authored)[ -](?:by|with)\s*:?.*"
+            r"(?:ai|claude|codex|cursor|hapi|openai|anthropic|gemini|deepseek)|"
+            r"(?:signed-off-by|assisted-by|tool|model)\s*:.*(?:claude|codex|cursor|hapi|openai|anthropic|gemini|deepseek)", message, re.I):
         raise Error("message_denied")
     return message
 
 
+DEFAULT_MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+MAX_BUNDLE_REPLY = ((MAX_BUNDLE_BYTES + 2) // 3) * 4 + MAX_GIT_FRAME
+
+
+def repo_limits(config, spec):
+    kind = spec.get("kind", "standard")
+    if kind not in ("standard", "monorepo_pool", "android_subproject"):
+        raise Error("unsupported_repo")
+    slots = spec.get("max_slots", 6 if kind == "standard" else None)
+    minimum = spec.get("min_free_gb", config.get("min_free_gb", 20))
+    maximum = spec.get("max_bundle_bytes", config.get("max_bundle_bytes", DEFAULT_MAX_BUNDLE_BYTES))
+    if (slots is not None and (type(slots) is not int or slots < 1)) or (kind == "monorepo_pool" and slots is None):
+        raise Error("invalid_repos_config")
+    if type(minimum) not in (int, float) or not 0 <= minimum < float("inf"):
+        raise Error("invalid_repos_config")
+    if type(maximum) is not int or not 1 <= maximum <= MAX_BUNDLE_BYTES:
+        raise Error("invalid_repos_config")
+    return slots, minimum, maximum
+
+
 class ManagedGit:
-    """Offline, fixed-argv Git operations on registered standard repositories."""
+    """Offline, fixed-argv Git operations on registered repositories."""
 
     def __init__(self, config, repo_id):
         if not isinstance(repo_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", repo_id):
             raise Error("invalid_repo")
         self.spec = config["repos"].get(repo_id)
-        if not isinstance(self.spec, dict) or self.spec.get("kind", "standard") != "standard":
+        if not isinstance(self.spec, dict):
             raise Error("unsupported_repo")
+        self.max_slots, self.min_free_gb, self.max_bundle_bytes = repo_limits(config, self.spec)
+        self.kind = self.spec.get("kind", "standard")
         self.repo_id = repo_id
         self.repo = self.directory(self.spec["path"])
-        self.common = self.directory(self.repo / ".git")
+        if ".repo" in self.repo.parts:
+            raise Error("unsupported_repo")
+        if self.kind == "android_subproject":
+            self.common = self.directory(self.spec.get("git_dir", ""))
+            parts = self.common.parts
+            project_dir = any(parts[i:i + 2] == (".repo", "projects") for i in range(len(parts) - 1))
+            if (not project_dir or not self.common.name.endswith(".git") or self.common.name == ".repo"
+                    or not (self.common / "HEAD").is_file() or not (self.common / "objects").is_dir()):
+                raise Error("unsupported_repo")
+        else:
+            self.common = self.directory(self.repo / ".git")
         if not isinstance(config.get("worktree_root"), str) or not Path(config["worktree_root"]).is_absolute():
             raise Error("invalid_path")
         if not Path(config["worktree_root"]).exists():
@@ -96,7 +139,7 @@ class ManagedGit:
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "/bin/false",
                     "GIT_ALLOW_PROTOCOL": "file", "GIT_ATTR_NOSYSTEM": "1",
-                    "GIT_OPTIONAL_LOCKS": "0"}
+                    "GIT_OPTIONAL_LOCKS": "0", "TMPDIR": tempfile.gettempdir()}
         try:
             probe = subprocess.run([self.git, "--version"], capture_output=True, env=self.env,
                                    shell=False, timeout=10)
@@ -115,7 +158,10 @@ class ManagedGit:
 
     def run(self, cwd, *args, env=None, input=None, allowed=(0,)):
         try:
-            child = subprocess.run([self.git, *self.flags, "-C", str(cwd), *args],
+            location = ["-C", str(cwd)]
+            if self.kind == "android_subproject" and Path(cwd) == self.repo:
+                location += ["--git-dir=" + str(self.common), "--work-tree=" + str(self.repo)]
+            child = subprocess.run([self.git, *self.flags, *location, *args],
                 input=input, capture_output=True, env={**self.env, **(env or {})},
                 shell=False, timeout=60)
         except OSError:
@@ -153,8 +199,13 @@ class ManagedGit:
         for key in sorted(keys):
             self.flags.extend(("-c", key + ("=false" if key.endswith(".required") else "=")))
 
+    def _harden_all(self, path):
+        self.harden(self.repo)
+        if path != self.repo:
+            self.harden(path)
+
     def branch(self, branch):
-        validate_branch(branch, self.spec)
+        validate_push_ref(branch, self.spec)
         try:
             self.run(self.repo, "check-ref-format", "refs/heads/" + branch)
         except Error:
@@ -171,6 +222,7 @@ class ManagedGit:
         path = self.directory(value)
         if path == self.root or self.root not in path.parents or path == self.repo or self.common in path.parents:
             raise Error("worktree_mismatch")
+        self._harden_all(path)
         common = self.run(path, "rev-parse", "--git-common-dir")
         if self.directory(path / common) != self.common:
             raise Error("worktree_mismatch")
@@ -246,7 +298,57 @@ class ManagedGit:
             return {"branch": branch, "old_oid": old, "new_oid": new,
                     "tree_oid": tree, "index_refreshed": refreshed}
 
+    def audit(self):
+        raw = self.run(self.repo, "-c", "core.quotePath=false", "worktree", "list", "--porcelain", "--expire=now")
+        entries = []
+        for block in raw.split("\n\n"):
+            entry = {"repo_id": self.repo_id}
+            for line in block.splitlines():
+                key, _, value = line.partition(" ")
+                if key:
+                    if key == "worktree" and value.startswith('"'):
+                        value = ast.literal_eval(value)
+                    entry[key] = value if value else True
+            if "worktree" in entry:
+                entry["exists_on_disk"] = Path(entry["worktree"]).is_dir()
+                entries.append(entry)
+        return entries
+
+    def bundle_export(self, params):
+        branch = self.branch(params.get("branch"))
+        self.harden(self.repo)
+        ref = "refs/heads/" + branch
+        head = self.run(self.repo, "rev-parse", "--verify", ref + "^{commit}")
+        if params.get("expected_head") is not None and self.oid(params["expected_head"]) != head:
+            raise Error("cas_conflict")
+        base = params.get("base_oid")
+        message_range = self.oid(base) + ".." + head if base else head
+        for message in self.run(self.repo, "log", "--format=%B%x00", message_range).split("\0"):
+            if message.strip():
+                validate_message(message)
+        revisions = [ref]
+        prerequisite = params.get("prerequisite_oid")
+        if prerequisite and self.oid(prerequisite) != head:
+            revisions.append("^" + prerequisite)
+        # Bound the selected object payload before allocating any bundle on tmpfs.
+        disk_bytes = int(self.run(self.repo, "rev-list", "--objects", "--disk-usage", *revisions))
+        if disk_bytes + 1024 > self.max_bundle_bytes:
+            raise Error("bundle_too_large")
+        with tempfile.TemporaryDirectory(prefix="cocodb-bundle-") as folder:
+            target = Path(folder) / "branch.bundle"
+            self.run(self.repo, "bundle", "create", str(target), *revisions)
+            size = target.stat().st_size
+            if size > self.max_bundle_bytes:
+                raise Error("bundle_too_large")
+            payload = target.read_bytes()
+        return {"bundle_base64": base64.b64encode(payload).decode("ascii"), "head_oid": head,
+                "size_bytes": size, "sha256": hashlib.sha256(payload).hexdigest()}
+
     def execute(self, action, params):
+        if action == "worktree.audit":
+            return self.audit()
+        if action == "git.bundle_export":
+            return self.bundle_export(params)
         if action == "worktree.acquire":
             branch = self.branch(params.get("branch"))
             lease = params.get("lease_id")
@@ -262,28 +364,46 @@ class ManagedGit:
             parent = self.root / self.repo_id
             parent.mkdir(mode=0o700, exist_ok=True)
             self.directory(parent)
-            target = parent / lease
-            if target.exists() or target.is_symlink():
-                raise Error("worktree_exists")
-            # Pre-create 0700, so checkout never exposes an intermediate 0755 tree.
-            target.mkdir(mode=0o700)
+            slot = params.get("slot_name")
+            if self.kind == "monorepo_pool":
+                if slot not in {f"slot-{i}" for i in range(1, self.max_slots + 1)}:
+                    raise Error("invalid_lease")
+            elif slot is not None:
+                raise Error("invalid_lease")
+            target = parent / (slot or lease)
+            reused = target.exists() or target.is_symlink()
+            if reused:
+                if self.kind != "monorepo_pool":
+                    raise Error("worktree_exists")
+                self.worktree(target)
+                if self.run(target, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
+                    raise Error("worktree_dirty")
+            else:
+                if shutil.disk_usage(self.root).free < self.min_free_gb * (1024 ** 3):
+                    raise Error("disk_space_low")
+                target.mkdir(mode=0o700)
             try:
                 probe = self.run(self.repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch,
                                  allowed=(0, 1))
                 resumed = bool(probe)
-                if resumed:
-                    self.run(self.repo, "worktree", "add", str(target), branch)
-                else:
-                    self.run(self.repo, "worktree", "add", "-b", branch, str(target), base_oid)
+                if reused:
+                    self.run(target, "checkout", "--detach", base_oid)
+                    if self.run(target, "rev-parse", "--verify", "HEAD") != base_oid:
+                        raise Error("cas_conflict")
+                if not resumed:
+                    self.run(self.repo, "update-ref", "--stdin",
+                             input=f"create refs/heads/{branch} {base_oid}\n".encode())
+                if not reused:
+                    self.run(self.repo, "worktree", "add", "--detach", str(target), base_oid)
+                self.run(target, "checkout", branch)
             except BaseException:
                 if target.exists() and not any(target.iterdir()):
                     target.rmdir()
                 raise
             info = self.status(self.worktree(target))
             return {**info, "lease_id": lease, "base_oid": info["head_oid"] if resumed else base_oid,
-                    "requested_base_oid": base_oid, "resumed": resumed}
+                    "requested_base_oid": base_oid, "resumed": resumed, "slot_name": slot, "slot_reused": reused}
         path = self.worktree(params.get("worktree", ""))
-        self.harden(path)
         if action == "git.status":
             return self.status(path)
         branch = self.branch(params.get("branch"))
@@ -310,6 +430,13 @@ class ManagedGit:
                 # Re-verify immediately before removal to narrow any external write race.
                 if self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
                     raise Error("worktree_dirty")
+            if self.kind == "monorepo_pool":
+                if params.get("allow_dirty"):
+                    self.run(path, "reset", "--hard", status["head_oid"])
+                    self.run(path, "clean", "-ffd", "-x")
+                self.run(path, "checkout", "--detach", status["head_oid"])
+                retained = self.run(self.repo, "rev-parse", "refs/heads/" + branch)
+                return {**status, "branch_retained": retained == status["head_oid"], "released": True}
             self.run(self.repo, "worktree", "remove", *(["--force"] if params.get("allow_dirty") else []), str(path))
             self.run(self.repo, "worktree", "prune")
             retained = self.run(self.repo, "rev-parse", "refs/heads/" + branch)
@@ -385,7 +512,8 @@ def handle_request(raw, *, owner_root, dir_mode=0o750, repos_config=None):
             allowed = {"repo_id", "worktree", "branch"} | {
                 "git.status": set(), "git.commit": {"paths", "staged", "message", "old_oid"},
                 "git.update_ref": {"old_oid", "new_oid"},
-                "worktree.acquire": {"lease_id", "base_ref", "base_oid"},
+                "worktree.acquire": {"lease_id", "base_ref", "base_oid", "slot_name"},
+                "worktree.audit": set(), "git.bundle_export": {"expected_head", "base_oid", "prerequisite_oid"},
                 "worktree.release": {"allow_dirty"}}[data["action"]]
             if set(params) - allowed:
                 raise Error("invalid_request")
