@@ -1,0 +1,21 @@
+#!/usr/bin/env node
+// Standard-library-only, byte-transparent stdio <-> AF_UNIX transport.
+const net = require('node:net');
+const path = process.argv[2];
+if (process.argv.length !== 3 || !path.startsWith('/') || !path.endsWith('.sock')) {
+  process.stderr.write('mcp-stdio-bridge: one absolute Unix socket path required\n');
+  process.exit(2);
+}
+const socket = net.createConnection({path, allowHalfOpen: true});
+socket.on('connect', () => {
+  process.stdin.pipe(socket);
+  socket.pipe(process.stdout);
+});
+socket.on('error', () => {
+  process.stderr.write('mcp-stdio-bridge: connection failed\n');
+  process.stdin.destroy();
+  process.exitCode = 1;
+});
+socket.on('end', () => process.stdin.destroy());
+socket.on('close', () => process.stdin.destroy());
+process.stdout.on('error', () => socket.destroy());
