@@ -470,9 +470,9 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             wrapper["main"]()
             self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "--version"]))
         direct_env = dict(self.env, COCODB_UPSTREAM_AGY="/bin/echo", COCODB_RUNNER_BROKER_SOCKET="/runner.sock")
-        # HAPI runs `agy models` and `agy --version` inside the session dir before `agy acp`;
+        # HAPI runs `agy --output-format=json models` and `agy --version` inside the session dir before `agy acp`;
         # exact read-only metadata probes must pass through without claiming the one-shot Owner credential.
-        for probe_argv in (["agy", "--version"], ["agy", "models"], ["agy", "acp", "--help"]):
+        for probe_argv in (["agy", "--version"], ["agy", "models"], ["agy", "--output-format=json", "models"], ["agy", "acp", "--help"]):
             with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", probe_argv), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send") as send_mock, mock.patch("os.execv") as execute:
                 wrapper["main"]()
                 send_mock.assert_not_called()

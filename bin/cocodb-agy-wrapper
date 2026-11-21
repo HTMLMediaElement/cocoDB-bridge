@@ -43,11 +43,13 @@ def _identity():
 def main():
     upstream = os.environ.get("COCODB_UPSTREAM_AGY", "/home/cclt/.local/bin/agy")
     argv = list(sys.argv[1:])
-    # HAPI v0.34.5 runs `agy models` and `agy --version` inside the session dir
-    # before spawning `agy acp`; exact read-only metadata probes are the sole
-    # pre-identity passthrough so they never consume the one-shot Owner claim.
+    # HAPI v0.34.5 runs `agy --output-format=json models` and `agy --version`
+    # inside the session dir before spawning `agy acp`; exact read-only metadata
+    # probes are the sole pre-identity passthrough so they never consume the
+    # one-shot Owner claim.
     if argv in (["--version"], ["-v"], ["-V"], ["--help"], ["-h"],
                 ["models"], ["models", "-h"], ["models", "--help"],
+                ["--output-format=json", "models"], ["--output-format", "json", "models"],
                 ["acp", "--help"], ["acp", "-h"]):
         os.execv(upstream, [upstream, *argv])
         return
