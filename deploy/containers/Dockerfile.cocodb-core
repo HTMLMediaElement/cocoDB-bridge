@@ -15,7 +15,7 @@ RUN mkdir /git-libs && ldd /usr/bin/git /usr/lib/git-core/git-remote-https \
       done
 FROM ${BASE_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-    PATH=/opt/cocodb/bin:/usr/local/bin:/usr/bin:/bin \
+    PATH=/opt/cocodb/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     HOME=/var/lib/cocodb/home \
     COCODB_JOURNAL=/var/lib/cocodb/journal/journal.sqlite \
     COCODB_SA_PROD_DIR=/var/lib/cocodb \
@@ -52,7 +52,8 @@ COPY deploy/containers/cocodb-core-healthcheck.py /opt/cocodb/healthcheck.py
 RUN ln -s /opt/cocodb/bin/cocodb-sa-prod /opt/cocodb/bin/cocodb-sa \
     && printf '#!/bin/sh\nexec /usr/local/bin/gh "$@"\n' > /opt/cocodb/bin/gh-cocodb-agent \
     && printf '#!/bin/sh\nLD_LIBRARY_PATH=/opt/git-libs exec /opt/git/bin/git "$@"\n' > /usr/bin/git \
-    && chmod 0755 /opt/cocodb/bin/gh-cocodb-agent /usr/local/bin/gh /usr/bin/git
+    && chmod -R a+rX /opt/cocodb/bin /opt/git /opt/git-libs /usr/lib/git-core \
+    && chmod 0755 /opt/cocodb/bin/gh-cocodb-agent /usr/local/bin/gh /usr/bin/git /usr/local/bin/cocodb-core-entrypoint
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 CMD ["/usr/local/bin/python3", "/opt/cocodb/healthcheck.py"]
 USER 1000:1000
 ENTRYPOINT ["/bin/bash", "/usr/local/bin/cocodb-core-entrypoint"]

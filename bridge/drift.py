@@ -81,8 +81,8 @@ def check_containers(config, *, docker_runner=None, ping_fn=None) -> list[str]:
     from bridge import daemon_client
     runner = docker_runner or subprocess.run
     ping = ping_fn or daemon_client.send
-    if not isinstance(config, dict):
-        raise DeployError("invalid container configuration")
+    if not isinstance(config, dict) or not isinstance(config.get("runner_socket"), str) or not config["runner_socket"].strip():
+        raise DeployError("invalid container config: runner_socket required")
     entries = config.get("containers", {})
     if isinstance(entries, dict):
         if not all(isinstance(value, dict) for value in entries.values()):
@@ -123,7 +123,7 @@ def check_containers(config, *, docker_runner=None, ping_fn=None) -> list[str]:
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError):
             changed.append(f"container:{name}:inspect_failed")
     try:
-        response = ping(str(config["runner_socket"]), "health.ping", {}, timeout=5)
+        response = ping(config["runner_socket"], "health.ping", {}, timeout=5)
         health = daemon_client.result(response)
         if not isinstance(health, dict) or health.get("ok") is not True or health.get("fs_helper") != "ok":
             changed.append("container:runner:health")

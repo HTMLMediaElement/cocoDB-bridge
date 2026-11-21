@@ -73,6 +73,15 @@ class ContainerDriftTests(unittest.TestCase):
         with self.assertRaises(DeployError):
             self.check()
 
+    def test_invalid_runner_socket_is_rejected_before_runtime_checks(self):
+        configs = [None, [], {}, {"containers": self.config["containers"]}]
+        configs += [{**self.config, "runner_socket": value} for value in (None, "", " \t", 123, False, [])]
+        for config in configs:
+            with self.subTest(config=config), mock.patch.object(drift.subprocess, "run") as runner, \
+                 self.assertRaisesRegex(DeployError, "^invalid container config: runner_socket required$"):
+                drift.check_containers(config, docker_runner=runner, ping_fn=mock.Mock())
+            runner.assert_not_called()
+
     def test_list_configuration(self):
         self.config["containers"] = [{"name": name, "image_digest": DIGEST} for name in self.info]
         self.assertEqual(self.check(), [])

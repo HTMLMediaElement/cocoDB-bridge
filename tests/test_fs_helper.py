@@ -1,4 +1,5 @@
 """Owner helper validation and real Unix socket lifecycle."""
+import io
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,19 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(self.request(action, params)["status"], "failed")
         for raw in (b"{}", b"[]", b"not json", b"x" * 4097):
             self.assertEqual(helper.handle_request(raw, owner_root=self.owner)["status"], "failed")
+
+    def test_frame_boundary_excludes_trailing_newline(self):
+        request = json.dumps({"schema_version": helper.SCHEMA, "action": "health.ping", "params": {}}).encode()
+        frame = request + b" " * (helper.MAX_FRAME - len(request))
+        for raw, status in ((frame + b"\n", "ok"), (frame + b" \n", "failed"), (frame, "failed")):
+            with self.subTest(length=len(raw), newline=raw.endswith(b"\n")):
+                handler = helper._Handler.__new__(helper._Handler)
+                handler.connection = mock.Mock()
+                handler.server = mock.Mock(owner_root=self.owner, dir_mode=0o750)
+                handler.rfile = io.BytesIO(raw)
+                handler.wfile = io.BytesIO()
+                handler.handle()
+                self.assertEqual(json.loads(handler.wfile.getvalue())["status"], status)
 
 
 class UnixSocketTests(unittest.TestCase):

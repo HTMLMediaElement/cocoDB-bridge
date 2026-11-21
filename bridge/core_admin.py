@@ -23,9 +23,16 @@ MAX_SECRET = 64 * 1024
 SECRET_TARGETS = {"hmac-key": "hmac.key", "gh-hosts": "gh-cocodb-agent/hosts.yml",
                   "proxy-env": "proxy.env", "hapi-token": "hapi-cli-token"}
 STATE_TARGETS = {"journal/journal.sqlite", "journal.sqlite", "sa-state/orchestrator.sqlite", "sa-hold.json"}
+MAX_STATE_FILE = 4 * 1024 * 1024
+MAX_SQLITE_FILE = 256 * 1024 * 1024
+MAX_ARCHIVE_TOTAL = 512 * 1024 * 1024
 
 
 class Error(ValueError):
+    pass
+
+
+class AdminError(Error):
     pass
 
 
@@ -217,10 +224,12 @@ def restore(state_dir, archive):
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=state_dir) as temporary:
         staging = Path(temporary)
         with tarfile.open(fileobj=archive if hasattr(archive, "read") else None,
-                          name=None if hasattr(archive, "read") else archive, mode="r:gz") as bundle:
-            members = bundle.getmembers()
+                          name=None if hasattr(archive, "read") else archive, mode="r|gz") as bundle:
             names = set()
-            for member in members:
+            declared_total = streamed_total = 0
+            files = []
+            versions = {}
+            for member in bundle:
                 path = PurePosixPath(member.name)
                 if path.is_absolute() or ".." in path.parts or "\\" in member.name or not (member.isfile() or member.isdir()):
                     raise Error("unsafe archive member")
@@ -230,15 +239,22 @@ def restore(state_dir, archive):
                 names.add(name)
                 if member.isdir() and name not in {"journal", "sa-state"}:
                     raise Error("unexpected archive directory")
-            files = []
-            versions = {}
-            for member in members:
+                limit = MAX_SQLITE_FILE if path.suffix == ".sqlite" else MAX_STATE_FILE
+                declared_total += member.size
+                if member.size > limit or declared_total > MAX_ARCHIVE_TOTAL:
+                    raise AdminError("archive_too_large")
                 if member.isdir():
                     continue
-                target = staging / member.name
+                target = staging / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with bundle.extractfile(member) as source, target.open("xb") as destination:
-                    shutil.copyfileobj(source, destination)
+                    streamed_size = 0
+                    while chunk := source.read(64 * 1024):
+                        streamed_size += len(chunk)
+                        streamed_total += len(chunk)
+                        if streamed_size > limit or streamed_total > MAX_ARCHIVE_TOTAL:
+                            raise AdminError("archive_too_large")
+                        destination.write(chunk)
                 target.chmod(0o600)
                 if target.suffix == ".sqlite":
                     versions[member.name] = verify_sqlite(target)
@@ -274,6 +290,53 @@ def _docker_env():
             if key in {"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR", "DOCKER_CONFIG"}}
 
 
+def _container_restore(args):
+    options = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "env": _docker_env()}
+    inspected = subprocess.run(["docker", "inspect", args.container], **options)
+    if inspected.returncode:
+        raise Error("container inspect failed")
+    try:
+        info = json.loads(inspected.stdout)[0]
+        image = info.get("Config", {}).get("Image") or info.get("Image")
+        running = info["State"]["Running"]
+        mount = next(item for item in info["Mounts"] if item.get("Destination") == "/var/lib/cocodb")
+        source = mount.get("Name") if mount.get("Type") == "volume" else (
+            mount.get("Source") if mount.get("Type") == "bind" else None)
+        if not isinstance(image, str) or not image.strip() or not isinstance(running, bool):
+            raise ValueError()
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError()
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, StopIteration):
+        raise Error("invalid container image, state or /var/lib/cocodb mount") from None
+    # Open the archive before stopping writers so a bad local path leaves them running.
+    with Path(args.archive).open("rb") as archive:
+        if running:
+            stopped = subprocess.run(["docker", "stop", args.container], **options)
+            if stopped.returncode:
+                raise Error("container stop failed")
+        command = ["docker", "run", "--rm", "-i", "--user", "1000:1000",
+                   "--network=none", "--read-only", "--cap-drop", "ALL", "--security-opt",
+                   "no-new-privileges:true", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+                   "-v", f"{source}:/var/lib/cocodb", "--entrypoint", "/usr/local/bin/python3",
+                   image, "/opt/cocodb/bin/cocodb-core-admin", "--state-dir", "/var/lib/cocodb",
+                   "restore", "--archive", "-"]
+        try:
+            completed = subprocess.run(command, stdin=archive, **options)
+        except (OSError, subprocess.SubprocessError):
+            raise Error("container restore failed; container left stopped") from None
+        if completed.returncode:
+            raise Error("container restore failed; container left stopped")
+    if running:
+        try:
+            started = subprocess.run(["docker", "start", args.container], **options)
+        except (OSError, subprocess.SubprocessError):
+            raise Error("container restore succeeded but container restart failed") from None
+        if started.returncode:
+            raise Error("container restore succeeded but container restart failed")
+    sys.stdout.buffer.write(completed.stdout)
+    return 0
+
+
 def container_main(args):
     command = [args.command]
     payload = None
@@ -288,14 +351,7 @@ def container_main(args):
             payload = read_secret(sys.stdin.buffer)
             validate_secret("hmac-key", payload)
     elif args.command == "restore":
-        command += ["--archive", "-"]
-        with Path(args.archive).open("rb") as source:
-            completed = subprocess.run(_docker_command(args, command), stdin=source,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_docker_env())
-        if completed.returncode:
-            raise Error("container restore failed")
-        sys.stdout.buffer.write(completed.stdout)
-        return 0
+        return _container_restore(args)
     elif args.command == "backup":
         command += ["--out", "/tmp", "--stream"]
         if args.include_secrets:
@@ -383,6 +439,9 @@ def main(argv=None):
             result = restore(args.state_dir, sys.stdin.buffer if args.archive == "-" else args.archive)
         print(json.dumps(result, sort_keys=True))
         return 0
+    except Error as exc:
+        print(f"cocodb-core-admin: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, sqlite3.Error, tarfile.TarError):
         print("cocodb-core-admin: operation failed; check input, paths and permissions", file=sys.stderr)
         return 1

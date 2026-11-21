@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -50,10 +51,13 @@ def ensure_owner_dir(owner_root, name, dir_mode=0o750):
             created = True
         except FileExistsError:
             pass
-        info = os.lstat(name, dir_fd=root_fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise Error("unsafe_target")
-        target_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            target_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=root_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                raise Error("unsafe_target") from None
+            raise
         try:
             if created:
                 os.fchmod(target_fd, dir_mode)
@@ -89,8 +93,8 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(1)
         try:
-            raw = self.rfile.readline(MAX_FRAME + 1)
-            response = handle_request(raw, owner_root=self.server.owner_root, dir_mode=self.server.dir_mode) if raw.endswith(b"\n") else {
+            raw = self.rfile.readline(MAX_FRAME + 2)
+            response = handle_request(raw[:-1], owner_root=self.server.owner_root, dir_mode=self.server.dir_mode) if raw.endswith(b"\n") else {
                 "status": "failed", "error_code": "invalid_frame", "exit_code": 1}
             self.wfile.write(json.dumps(response).encode() + b"\n")
         except OSError:

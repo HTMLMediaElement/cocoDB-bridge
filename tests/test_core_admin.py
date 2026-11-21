@@ -177,6 +177,104 @@ class AdminTests(unittest.TestCase):
         self.assertEqual((self.state / "sa-hold.json").read_bytes(), b"original")
         self.assertFalse((self.state / "journal.sqlite").exists())
 
+    def test_compressed_oversized_hold_rejected_before_extraction(self):
+        hold = self.state / "sa-hold.json"
+        hold.write_bytes(b"original")
+        bundle = self.archive([(tarfile.TarInfo("sa-hold.json"), b"x" * (5 * 1024 * 1024))])
+        self.assertLess(len(bundle.getvalue()), 16 * 1024)
+        with mock.patch.object(tarfile.TarFile, "extractfile") as extract, \
+             self.assertRaisesRegex(admin.AdminError, "^archive_too_large$"):
+            admin.restore(self.state, bundle)
+        extract.assert_not_called()
+        self.assertEqual(hold.read_bytes(), b"original")
+        self.assertEqual(list(self.state.iterdir()), [hold])
+
+    def test_declared_sqlite_and_total_size_limits(self):
+        cases = [({"MAX_SQLITE_FILE": 8}, [("journal/journal.sqlite", b"x" * 9)]),
+                 ({"MAX_ARCHIVE_TOTAL": 10}, [("sa-hold.json", b"x" * 6),
+                                             ("journal.sqlite", b"x" * 6)])]
+        for limits, entries in cases:
+            with self.subTest(limits=limits), mock.patch.multiple(admin, **limits), \
+                 self.assertRaisesRegex(admin.AdminError, "^archive_too_large$"):
+                admin.restore(self.state, self.archive([(tarfile.TarInfo(name), data) for name, data in entries]))
+            self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_streamed_sizes_cannot_bypass_declared_sizes(self):
+        cases = [({"MAX_STATE_FILE": 8}, [("sa-hold.json", b"x" * 9)]),
+                 ({"MAX_SQLITE_FILE": 8}, [("sa-state/orchestrator.sqlite", b"x" * 9)]),
+                 ({"MAX_ARCHIVE_TOTAL": 10}, [("sa-hold.json", b"x" * 6),
+                                             ("journal.sqlite", b"x" * 6)])]
+        for limits, entries in cases:
+            bundle = mock.MagicMock()
+            bundle.__enter__.return_value = bundle
+            bundle.__iter__.return_value = iter([tarfile.TarInfo(name) for name, _ in entries])
+            bundle.extractfile.side_effect = [io.BytesIO(data) for _, data in entries]
+            with self.subTest(limits=limits), mock.patch.multiple(admin, **limits), \
+                 mock.patch.object(admin.tarfile, "open", return_value=bundle), \
+                 self.assertRaisesRegex(admin.AdminError, "^archive_too_large$"):
+                admin.restore(self.state, io.BytesIO())
+            self.assertEqual(list(self.state.iterdir()), [])
+
+    def container_restore(self, *, mount_type="volume", running=True, restore_code=0, fallback_image=False):
+        archive = self.root / "restore.tar.gz"
+        archive.write_bytes(b"archive bytes")
+        args = Namespace(container="cocodb-core", command="restore", archive=str(archive))
+        source = "cocodb-state" if mount_type == "volume" else "/srv/cocodb/state"
+        info = {"Config": {"Image": "cocodb-core:test"}, "Image": "sha256:fallback",
+                "State": {"Running": running},
+                "Mounts": [{"Destination": "/var/lib/cocodb", "Type": mount_type,
+                            "Name": source if mount_type == "volume" else "",
+                            "Source": source if mount_type == "bind" else "/ignored/volume/path"}]}
+        if fallback_image:
+            info["Config"] = {}
+        calls = []
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            if argv[1] == "inspect":
+                return subprocess.CompletedProcess(argv, 0, json.dumps([info]).encode())
+            if argv[1] == "run":
+                self.assertEqual(kwargs["stdin"].read(), b"archive bytes")
+                return subprocess.CompletedProcess(argv, restore_code, b'{}\n')
+            return subprocess.CompletedProcess(argv, 0, b"")
+        stdout = io.TextIOWrapper(io.BytesIO())
+        with mock.patch.object(admin.subprocess, "run", side_effect=runner), mock.patch.object(sys, "stdout", stdout):
+            if restore_code:
+                with self.assertRaisesRegex(admin.Error, "container restore failed; container left stopped"):
+                    admin.container_main(args)
+            else:
+                self.assertEqual(admin.container_main(args), 0)
+        return calls, source, info.get("Config", {}).get("Image") or info["Image"]
+
+    def test_container_restore_inspect_stop_isolated_run_start(self):
+        for mount_type, fallback in (("volume", False), ("bind", True)):
+            with self.subTest(mount_type=mount_type):
+                calls, source, image = self.container_restore(mount_type=mount_type, fallback_image=fallback)
+                self.assertEqual(calls, [
+                    ["docker", "inspect", "cocodb-core"], ["docker", "stop", "cocodb-core"],
+                    ["docker", "run", "--rm", "-i", "--user", "1000:1000", "--network=none",
+                     "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                     "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", source + ":/var/lib/cocodb",
+                     "--entrypoint", "/usr/local/bin/python3", image, "/opt/cocodb/bin/cocodb-core-admin",
+                     "--state-dir", "/var/lib/cocodb", "restore", "--archive", "-"],
+                    ["docker", "start", "cocodb-core"]])
+
+    def test_container_restore_failure_does_not_restart(self):
+        calls, _, _ = self.container_restore(restore_code=1)
+        self.assertEqual([call[1] for call in calls], ["inspect", "stop", "run"])
+
+    def test_container_restore_keeps_initially_stopped_container_stopped(self):
+        calls, _, _ = self.container_restore(running=False)
+        self.assertEqual([call[1] for call in calls], ["inspect", "run"])
+
+    def test_container_restore_missing_mount_rejected_before_stop(self):
+        info = {"Config": {"Image": "cocodb-core:test"}, "State": {"Running": True}, "Mounts": []}
+        args = Namespace(container="cocodb-core", command="restore", archive="unused")
+        with mock.patch.object(admin.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps([info]).encode())) as runner, \
+             self.assertRaisesRegex(admin.Error, "/var/lib/cocodb mount"):
+            admin.container_main(args)
+        self.assertEqual([call.args[0] for call in runner.call_args_list], [["docker", "inspect", "cocodb-core"]])
+
     def test_container_secret_transport_is_stdin_only(self):
         data = b"private-key-value-123456789"
         args = Namespace(container="cocodb-core", state_dir=self.state, secrets_dir=self.secrets,
@@ -199,9 +297,15 @@ class AdminTests(unittest.TestCase):
         remote_tmp.mkdir()
         docker = fake_bin / "docker"
         docker.write_text("#!" + sys.executable + "\n" +
-            "import os, sys\n" +
-            "assert sys.argv[1:6] == ['exec', '-i', '--user', '1000:1000', 'cocodb-core']\n" +
-            "args = sys.argv[8:]\n" +
+            "import json, os, sys\n" +
+            "if sys.argv[1] == 'inspect':\n" +
+            "    print(json.dumps([{'Config': {'Image': 'test-image'}, 'State': {'Running': True},\n" +
+            "        'Mounts': [{'Destination': '/var/lib/cocodb', 'Type': 'volume', 'Name': 'test-state'}]}]))\n" +
+            "    sys.exit(0)\n" +
+            "if sys.argv[1] in ('stop', 'start'): sys.exit(0)\n" +
+            "assert sys.argv[1] in ('exec', 'run')\n" +
+            "args = sys.argv[sys.argv.index('/opt/cocodb/bin/cocodb-core-admin') + 1:]\n" +
+            "if sys.argv[1] == 'run': args[args.index('--state-dir') + 1] = " + repr(str(self.state)) + "\n" +
             "if '--out' in args: args[args.index('--out') + 1] = " + repr(str(remote_tmp)) + "\n" +
             "os.execv(sys.executable, [sys.executable, " + repr(str(ROOT / "bin/cocodb-core-admin")) + ", *args])\n")
         docker.chmod(0o755)
