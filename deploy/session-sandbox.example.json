@@ -33,7 +33,7 @@
       "/home/<user>/ObsNotes"
     ],
     "codex_worker": ["~/.codex", "~/.cache"],
-    "dsh_worker": ["/home/<user>/.dsh", "~/.cache"]
+    "dsh_worker": ["/home/<user>/.dsh", "~/.cache", "~/.mcporter", "~/.npm"]
   },
   "allowed_worktree_roots": [
     "/srv/cocodb/worktrees"
