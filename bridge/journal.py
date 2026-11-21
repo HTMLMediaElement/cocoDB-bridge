@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS worker_outbox (
     owner_epoch INTEGER, target_hapi_session_id TEXT, local_id TEXT UNIQUE,
     state TEXT NOT NULL, delivered_at REAL, payload_json TEXT
 );
+CREATE TABLE IF NOT EXISTS circuit_breakers (
+    scope TEXT NOT NULL, subject_key TEXT NOT NULL, task_ref TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    first_failure_at REAL, last_failure_at REAL, backoff_until REAL, tripped_at REAL,
+    last_reason TEXT, alerted_at REAL, PRIMARY KEY(scope, subject_key)
+);
+CREATE INDEX IF NOT EXISTS circuit_breakers_task ON circuit_breakers(task_ref, tripped_at);
 CREATE TABLE IF NOT EXISTS holds (
     task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
     held INTEGER NOT NULL CHECK(held IN (0,1)), control_seq INTEGER NOT NULL,
@@ -161,7 +168,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -471,6 +478,8 @@ def set_hold(path, task_ref, work_item_id, held, control_seq, source_event_id):
             (task_ref, work_item_id, int(held), control_seq, time.time(), source_event_id))
         conn.execute("INSERT INTO control_events VALUES (?,?,?)",
                      (task_ref, work_item_id, source_event_id))
+        if not held:
+            conn.execute("DELETE FROM circuit_breakers WHERE task_ref=?", (task_ref,))
     return True
 def binding_and_hold(conn, session_id):
     binding = conn.execute("SELECT * FROM bindings WHERE session_id=?", (session_id,)).fetchone()

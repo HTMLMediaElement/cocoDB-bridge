@@ -255,6 +255,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
                 # predecessor pointing at the replacement actually being created.
                 conn.execute("UPDATE owner_instances SET superseded_by_epoch=? WHERE task_ref=? AND superseded_by_epoch=? AND slot_role=?",
                              (epoch, task_ref, old["owner_epoch"], slot_role))
+            conn.execute("DELETE FROM circuit_breakers WHERE task_ref=?", (task_ref,))
             held = journal.root_held(conn, task_ref)
             operation_id = str(uuid.uuid4())
             conn.execute(f"""INSERT INTO {journal.slot_table(slot_role)} VALUES (?,?,?,?,?,?,?,?)
@@ -1427,8 +1428,7 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         try:
             result = start(path, request, client, resolver)
         except Exception:
-            with journal.transaction(path) as conn:
-                conn.execute("UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=? AND pool=?", (task_ref, request_pool))
+            # Retain the claim for the same bounded retry interval as failed starts.
             raise
         if result["status"] == "quota_queued":
             with journal.transaction(path) as conn:

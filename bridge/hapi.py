@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from bridge import journal
+from bridge import breaker, journal
 
 class HapiError(Exception):
     def __init__(self, message, unknown=False, retry_after=None):
@@ -316,6 +316,18 @@ def spawn_body(directory, agent, model, permission_mode, effort=None):
 
 
 def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
+             permission_mode, directory, prompt_file, contract_revision, role,
+             client, parent_operation_id=None, session_name_override=None,
+             allowed=(), caller=None, effort=None, requested_tier=None,
+             resolver_evidence=None):
+    breaker.dispatch_guard(path, task_ref, work_item_id)
+    result = _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
+                       permission_mode, directory, prompt_file, contract_revision, role,
+                       client, parent_operation_id, session_name_override, allowed, caller,
+                       effort, requested_tier, resolver_evidence)
+    return breaker.dispatch_result(path, task_ref, work_item_id, result, caller)
+
+def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
              client, parent_operation_id=None, session_name_override=None,
              allowed=(), caller=None, effort=None, requested_tier=None,

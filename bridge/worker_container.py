@@ -402,8 +402,11 @@ class UnixSocketRelay:
         return self
 
     def _run(self):
+        from bridge.breaker import _number
         target = None
-        while not self.stop_event.is_set():
+        deadline = time.monotonic() + _number("COCODB_RELAY_CONNECT_TIMEOUT", 60.0, 0.01, 3600.0)
+        delay = 0.05
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
             candidate = _resolve_container_sock(self.container_link, self.daemon_dir)
             if candidate is not None:
                 try:
@@ -418,7 +421,8 @@ class UnixSocketRelay:
                         probe.close()
                     except OSError:
                         pass
-            time.sleep(0.05)
+            self.stop_event.wait(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(0.5, delay * 2)
         if target is None or self.stop_event.is_set():
             return
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
