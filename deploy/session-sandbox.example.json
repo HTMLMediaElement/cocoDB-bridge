@@ -47,6 +47,7 @@
       "~/.npm"
     ],
     "agy_owner": [
+      "~/.gemini/antigravity-cli/bin",
       "~/.gemini/antigravity-cli/log",
       "~/.gemini/antigravity-cli/crashes",
       "~/.gemini/antigravity-cli/conversations",

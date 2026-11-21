@@ -12,19 +12,21 @@ from bridge.sandbox import (SandboxError, claim_worker_environment, managed_work
 def main():
     try:
         config = os.environ.get("COCODB_SESSION_SANDBOX_CONFIG")
+        argv = sys.argv[1:]
         if managed_worker_session(config, Path.cwd()):
             from bridge.worker_container import worker_runtime
+            resolved = Path(__file__).resolve()
             if worker_runtime(config) == "container":
-                launcher = str(Path(__file__).with_name("cocodb-worker-container"))
+                launcher = str(resolved.with_name("cocodb-worker-container"))
                 os.execv(launcher, [launcher, "--config", config, "--worktree", str(Path.cwd()),
-                                    "--", *sys.argv[1:]])
+                                    "--", *argv])
                 return
-            args = worker_argv(config, "codex_worker", Path.cwd(), sys.argv[1:])
+            args = worker_argv(config, "codex_worker", Path.cwd(), argv)
             claim_worker_environment(config, Path.cwd())
-            launcher = str(Path(__file__).with_name("cocodb-session-sandbox"))
+            launcher = str(resolved.with_name("cocodb-session-sandbox"))
             os.execv(launcher, [launcher, *args])
         upstream = worker_upstream(config, "codex_worker")
-        os.execv(upstream, [upstream, *sys.argv[1:]])
+        os.execv(upstream, [upstream, *argv])
     except (OSError, SandboxError) as exc:
         print("Codex sandbox refused: " + str(exc), file=sys.stderr)
         raise SystemExit(1)

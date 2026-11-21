@@ -288,6 +288,200 @@ class StdioSocketBridge:
         self.path.unlink(missing_ok=True)
 
 
+def _extract_hapi_listen(command):
+    """Rewrite HAPI's `--listen unix:///tmp/hapi-cx-.../engine.sock` into a private mount."""
+    rewritten = list(command)
+    host_sock = None
+    tmp_roots = {Path("/tmp").resolve(), Path(tempfile.gettempdir()).resolve()}
+    for idx, arg in enumerate(rewritten):
+        prefix = None
+        value = None
+        if arg == "--listen" and idx + 1 < len(rewritten):
+            value = rewritten[idx + 1]
+            target_idx = idx + 1
+            prefix = ""
+        elif arg.startswith("--listen="):
+            value = arg.split("=", 1)[1]
+            target_idx = idx
+            prefix = "--listen="
+        if not value or not value.startswith("unix://"):
+            continue
+        raw_path = value[len("unix://"):]
+        sock = Path(raw_path)
+        parent = sock.parent
+        if (not sock.is_absolute() or sock.name != "engine.sock"
+                or not re.fullmatch(r"hapi-cx-[A-Za-z0-9_-]+", parent.name)
+                or parent.is_symlink() or parent.parent.resolve() not in tmp_roots):
+            raise SandboxError("unsupported codex unix listen path")
+        try:
+            info = os.lstat(parent)
+        except OSError as exc:
+            raise SandboxError("codex listen directory unavailable") from exc
+        if not os.path.isdir(parent) or info.st_uid != os.getuid():
+            raise SandboxError("codex listen directory owner mismatch")
+        # Both checks are intentional: is_symlink() catches dangling symlinks where exists() is False.
+        if sock.exists() or sock.is_symlink():
+            raise SandboxError("codex listen socket already exists")
+        if host_sock is not None:
+            raise SandboxError("duplicate codex listen argument")
+        host_sock = sock
+        rewritten[target_idx] = prefix + "unix:///run/cocodb-codex/engine.sock"
+    return rewritten, host_sock
+
+
+def _resolve_container_sock(link_path, daemon_dir):
+    if link_path.is_symlink():
+        target = os.readlink(link_path)
+        prefix = "/tmp/codex-daemon-0/"
+        if not target.startswith(prefix):
+            return None
+        leaf = target[len(prefix):]
+        if not leaf or "/" in leaf or leaf in (".", ".."):
+            return None
+        candidate = daemon_dir / leaf
+        return candidate if candidate.exists() and not candidate.is_symlink() and candidate.is_socket() else None
+    if (link_path.name == "engine.sock" and link_path.parent.resolve() == (daemon_dir.parent / "hapi-cx").resolve()
+            and not link_path.is_symlink() and link_path.exists() and link_path.is_socket()):
+        return link_path
+    return None
+
+
+def _pump_sockets(left, right, stop_event):
+    selector = selectors.DefaultSelector()
+    open_read = {left, right}
+    peer = {left: right, right: left}
+    try:
+        for sock in (left, right):
+            sock.setblocking(False)
+            selector.register(sock, selectors.EVENT_READ)
+        while open_read and not stop_event.is_set():
+            for key, _ in selector.select(timeout=0.2):
+                src = key.fileobj
+                dst = peer[src]
+                try:
+                    chunk = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(src)
+                    open_read.discard(src)
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    continue
+                dst.settimeout(5.0)
+                try:
+                    dst.sendall(chunk)
+                except OSError:
+                    return
+                finally:
+                    dst.setblocking(False)
+    finally:
+        selector.close()
+
+
+class UnixSocketRelay:
+    """Expose the containerized codex app-server socket on HAPI's host listen path."""
+
+    def __init__(self, host_sock, container_link, daemon_dir):
+        self.host_sock = Path(host_sock)
+        self.container_link = Path(container_link)
+        self.daemon_dir = Path(daemon_dir)
+        self.stop_event = threading.Event()
+        self.listener = None
+        self.bound = False
+        self.clients = []
+        self.slots = threading.BoundedSemaphore(16)
+
+    def __enter__(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return self
+
+    def _run(self):
+        target = None
+        while not self.stop_event.is_set():
+            candidate = _resolve_container_sock(self.container_link, self.daemon_dir)
+            if candidate is not None:
+                try:
+                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    probe.settimeout(0.5)
+                    probe.connect(str(candidate))
+                    probe.close()
+                    target = candidate
+                    break
+                except OSError:
+                    try:
+                        probe.close()
+                    except OSError:
+                        pass
+            time.sleep(0.05)
+        if target is None or self.stop_event.is_set():
+            return
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(self.host_sock))
+            self.bound = True
+            os.chmod(self.host_sock, 0o600)
+            listener.listen(16)
+            listener.settimeout(0.2)
+            self.listener = listener
+        except OSError:
+            listener.close()
+            return
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not self.slots.acquire(blocking=False):
+                conn.close()
+                continue
+            thread = threading.Thread(target=self._serve, args=(conn, target), daemon=True)
+            self.clients.append((conn, thread))
+            thread.start()
+
+    def _serve(self, conn, target):
+        upstream = None
+        try:
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.settimeout(5)
+            upstream.connect(str(target))
+            _pump_sockets(conn, upstream, self.stop_event)
+        except OSError:
+            pass
+        finally:
+            for sock in (conn, upstream):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            self.slots.release()
+
+    def __exit__(self, *_):
+        self.stop_event.set()
+        if self.listener is not None:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+        self.thread.join(timeout=2)
+        for conn, thread in self.clients:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            thread.join(timeout=2)
+        if self.bound:
+            self.host_sock.unlink(missing_ok=True)
+
+
 def mcp_commands(options, agentsdb, environ):
     names = options.get("mcp_allowlist", sorted(MCP_NAMES))
     if not isinstance(names, list) or any(not isinstance(name, str) or name not in MCP_NAMES for name in names):
@@ -371,6 +565,7 @@ class WorkerContainer:
         self.worktree, self.host_home = _validated_worktree(self.config, worktree, self.env)
         self.metadata = git_metadata(self.worktree)
         self.command = list(command)
+        self.container_command, self.host_listen_sock = _extract_hapi_listen(self.command)
         self.options = self.config.get("worker_container", {})
         if not isinstance(self.options, dict):
             raise SandboxError("worker_container must be an object")
@@ -405,6 +600,9 @@ class WorkerContainer:
             self.codex_home = prepare_codex_home(self.session_tmp, self.host_home, self.worktree, self.commands)
             (self.session_tmp / "home").mkdir(mode=0o700)
             (self.session_tmp / "mcp").mkdir(mode=0o700)
+            if self.host_listen_sock is not None:
+                (self.session_tmp / "hapi-cx").mkdir(mode=0o700)
+                (self.session_tmp / "codex-daemon").mkdir(mode=0o700)
             self.env_file = self.session_tmp / "worker.env"
             values = {key: self.env[key] for key in WORKER_PASS_ENV if key in self.env}
             if any(not isinstance(v, str) or any(c in v for c in ("\0", "\n", "\r")) for v in values.values()):
@@ -426,6 +624,10 @@ class WorkerContainer:
         for name, command in self.commands.items():
             self.stack.enter_context(StdioSocketBridge(self.session_tmp / "mcp" / (name + ".sock"),
                                                        command, self.mcp_env))
+        if self.host_listen_sock is not None:
+            self.stack.enter_context(UnixSocketRelay(
+                self.host_listen_sock, self.session_tmp / "hapi-cx" / "engine.sock",
+                self.session_tmp / "codex-daemon"))
 
     def argv(self, docker="docker"):
         image = self.options.get("image", "cocodb-worker-codex:latest")
@@ -451,8 +653,11 @@ class WorkerContainer:
             args += ["-v", f"{_mount_path(path)}:{_mount_path(path)}:ro"]
         args += ["-v", f"{self.session_tmp}/codex-home:/var/tmp/codex-home:rw", "-v",
                  f"{self.session_tmp}/home:/var/tmp/worker-home:rw", "-v",
-                 f"{self.session_tmp}/mcp:/run/cocodb-mcp:ro",
-                 "--entrypoint", BIN + "/codex-entry", image, *self.command]
+                 f"{self.session_tmp}/mcp:/run/cocodb-mcp:ro"]
+        if self.host_listen_sock is not None:
+            args += ["-v", f"{self.session_tmp}/hapi-cx:/run/cocodb-codex:rw",
+                     "-v", f"{self.session_tmp}/codex-daemon:/tmp/codex-daemon-0:rw"]
+        args += ["--entrypoint", BIN + "/codex-entry", image, *self.container_command]
         return args
 
 
