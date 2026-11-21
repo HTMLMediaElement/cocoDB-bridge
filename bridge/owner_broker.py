@@ -78,7 +78,7 @@ def _private_prompt(text, notice=False):
 def _owned_operation(path, operation_id, task_ref):
     op = journal.operation(path, operation_id)
     work_item_id = op.get("work_item_id")
-    if op["task_ref"] != task_ref or work_item_id == "owner":
+    if op["task_ref"] != task_ref or work_item_id in ("owner", "secondary_owner"):
         raise BrokerError("operation_task_mismatch")
     if work_item_id:
         with journal.connect(path) as conn:
@@ -153,7 +153,7 @@ def _dispatch(path, auth, params, caller, client):
     for name in DISPATCH_OPTIONAL:
         if name in params and not _string(params[name]):
             raise BrokerError("invalid_request")
-    if params["work_item"] == "owner":
+    if params["work_item"] in ("owner", "secondary_owner"):
         raise BrokerError("invalid_work_item")
     if os.environ.get("COCODB_HAPI_DISPATCH") == "0":
         raise BrokerError("hapi_dispatch_disabled")
@@ -199,7 +199,7 @@ def _dispatch(path, auth, params, caller, client):
                                                   waiting_on="Worker")
         result["hapi_reference"] = autoreg.worker_operation(path, result, client)
     # Link publication is best effort, like the SA wrapper's existing dispatch path.
-    if previous is None and result["state"] in ("running", "delivering"):
+    if caller.get("slot_role", "owner") == "owner" and previous is None and result["state"] in ("running", "delivering"):
         try:
             subprocess.run([str(Path(__file__).resolve().parents[1] /
                                 "bin/cocodb-session-link"), params["work_item"]],
@@ -290,7 +290,7 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
         code = str(exc) if isinstance(exc, BrokerError) and str(exc) in safe_codes else \
                str(exc) if isinstance(exc, ValueError) and str(exc) in {
                    "stale_owner", "owner_credential_invalid", "owner_credential_required",
-                   "owner_not_ready", "owner_native_unbound", "owner_held"} else "operation_failed"
+                   "owner_not_ready", "owner_native_unbound", "owner_held", "secondary_owner_forbidden"} else "operation_failed"
         response = {"status": "failed", "error_code": code, "exit_code": 1}
     secrets = (credential,)
     for field in ("result", "warning"):

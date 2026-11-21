@@ -29,7 +29,8 @@ TASK_COMMANDS = {"task.message": "task-message", "task.publish_md": "publish-md"
 TASK_FILES = {"body": "--body-file", "report": "--report-file", "markdown": "--file",
               "review": "--review-file", "mapping": "--mapping-file"}
 OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool_use",
-                 "owner.probe", "worker.dispatch", "worker.inspect", "worker.reconcile",
+                 "owner.probe", "owner.report", "owner.escalate", "task.session_link", "task.pr_merge",
+                 "worker.dispatch", "worker.inspect", "worker.reconcile",
                  "worker.redeliver", *TASK_COMMANDS}
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
                   "wrapper.claim_worker", "gate.decide", "health.ping"}
@@ -58,8 +59,13 @@ def _hook(path, payload, auth=None):
     module = "owner_hook" if auth else "gate"
     code = ("import json,sys; from bridge import " + module +
             "; print(json.dumps(" + module + ".decide(json.load(sys.stdin)),ensure_ascii=False))")
+    env = _env(path, auth)
+    if auth and "hookEventName" in payload:
+        env.setdefault("HAPI_PUBLIC_URL", os.environ.get("COCODB_BROKER_HAPI_URL", "http://127.0.0.1:3006"))
+        if not env.get("HAPI_ACCESS_TOKEN"):
+            env["HAPI_ACCESS_TOKEN"] = owner_broker._token()
     child = subprocess.run([sys.executable, "-c", code], input=json.dumps(payload),
-                           text=True, capture_output=True, cwd=ROOT, env=_env(path, auth), timeout=10)
+                           text=True, capture_output=True, cwd=ROOT, env=env, timeout=10)
     if child.returncode:
         raise Error("operation_failed")
     return json.loads(child.stdout)
@@ -247,11 +253,29 @@ def _task(path, action, params, auth):
 
 def _runner(path, action, params):
     if action == "wrapper.is_managed_owner":
-        owner_broker._object(params, {"hapi_session_id"}, {"hapi_session_id"})
-        return {"managed": owner.is_managed_session(path, params["hapi_session_id"])}
+        owner_broker._object(params, {"hapi_session_id", "cwd"}, {"hapi_session_id"})
+        result = {"managed": owner.is_managed_session(path, params["hapi_session_id"])}
+        if params.get("cwd"):
+            worktree = str(Path(params["cwd"]).resolve())
+            with closing(journal.connect(path)) as conn:
+                result["pending"] = conn.execute("""SELECT 1 FROM owner_instances i
+                    JOIN operations o ON o.operation_id=i.operation_id
+                    WHERE i.worktree=? AND i.runtime='agy' AND i.hapi_session_id IS NULL
+                    AND i.ended_at IS NULL AND o.state IN ('intent','spawning','spawn_unknown')""",
+                    (worktree,)).fetchone() is not None
+        return result
     if action == "wrapper.claim_owner":
         owner_broker._object(params, {"hapi_session_id", "runner_marker", "cwd"},
-                             {"hapi_session_id", "runner_marker"})
+                             {"runner_marker"})
+        if not params.get("hapi_session_id"):
+            if not owner_broker._string(params.get("cwd")):
+                raise Error("invalid_request")
+            with closing(journal.connect(path)) as conn:
+                matches = conn.execute("SELECT hapi_session_id FROM owner_instances WHERE process_marker=? AND worktree=? AND credential_hash IS NULL AND ended_at IS NULL",
+                                       (params["runner_marker"], params["cwd"])).fetchall()
+            if len(matches) != 1:
+                raise Error("stale_owner")
+            params = dict(params, hapi_session_id=matches[0][0])
         if not owner_broker._string(params["runner_marker"]):
             raise Error("invalid_request")
         # Check cwd before consuming the one-time credential.
@@ -375,8 +399,35 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                     or auth["owner_epoch"] < 1:
                 raise Error("invalid_auth")
             credential = auth["credential"]
+            # Authenticate before parsing action-specific arguments. Invalid
+            # credentials always fail before any command preparation or I/O.
+            owner.require_owner(path, auth["task_ref"], "hook", credential=credential,
+                                session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
             verb = "hook" if action.startswith("hook.") or action == "owner.probe" else \
                 action.removeprefix("worker.")
+            if action == "owner.report":
+                verb = "report"
+            elif action == "owner.escalate":
+                verb = "escalate"
+            elif action == "task.work_item":
+                requested = _upload_args(_task_request(action, params))
+                verb = "task.work_item." + requested.work_command
+            elif action == "task.labels":
+                if "mode" in params:
+                    verb = "task.labels." + str(params.get("mode"))
+                else:
+                    requested = _upload_args(_task_request(action, params))
+                    if requested.labels_action == "plan":
+                        verb = "task.labels.plan"
+                    elif requested.labels_action == "apply" and requested.dry_run:
+                        verb = "task.labels.dry-run"
+                    else:
+                        verb = "task.labels." + str(requested.labels_action)
+            elif action == "task.publish_md":
+                requested = _upload_args(_task_request(action, params))
+                configured = os.environ.get("COCODB_RESULTS_REPO")
+                implicit_push = configured and (not requested.results_repo or Path(requested.results_repo).resolve() == Path(configured).resolve())
+                verb = "task.publish_md" if requested.push or implicit_push else "task.publish_md.local"
             if verb == "redeliver":
                 verb = "reconcile"
             actor = owner.require_owner(path, auth["task_ref"], verb, credential=credential,
@@ -386,7 +437,10 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 payload = dict(params.get("payload", {}))
                 event = {"hook.session_start": "SessionStart", "hook.user_prompt_submit": "UserPromptSubmit",
                          "hook.pre_tool_use": "PreToolUse"}[action]
-                payload["hook_event_name"] = event
+                if "hookEventName" in payload:
+                    payload["hookEventName"] = "PreInvocation" if event == "UserPromptSubmit" else event
+                else:
+                    payload["hook_event_name"] = event
                 if "native_session_id" in params:
                     payload["session_id"] = params["native_session_id"]
                 if params.get("hapi_session_id", auth["hapi_session_id"]) != auth["hapi_session_id"]:
@@ -394,8 +448,11 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 value = _hook(path, payload, auth)
                 if action == "hook.session_start":
                     with closing(journal.connect(path)) as conn:
-                        slot = owner._slot(conn, auth["task_ref"])
-                        if not slot or not payload.get("session_id") or slot["current_native_session_id"] !=                                 payload["session_id"] or slot["status"] not in ("ready", "held"):
+                        slot = owner._slot(conn, auth["task_ref"], actor["slot_role"])
+                        native = payload.get("conversationId", payload.get("session_id"))
+                        pending_acp = bool(slot and "hookEventName" in payload and native and
+                            slot["current_native_session_id"] is None and slot["status"] in ("provisioning", "held"))
+                        if not pending_acp and (not slot or not native or slot["current_native_session_id"] != native or slot["status"] not in ("ready", "held")):
                             raise Error("operation_failed")
             elif action == "owner.probe":
                 owner_broker._object(params, set())
@@ -404,6 +461,29 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                     conn.execute("UPDATE owner_slots SET updated_at=updated_at WHERE task_ref=?", (auth["task_ref"],))
                     conn.rollback()
                 value = {"ok": True, "owner_epoch": actor["owner_epoch"]}
+            elif action in ("owner.report", "owner.escalate"):
+                if params.get("task_ref", auth["task_ref"]) != auth["task_ref"]:
+                    raise Error("task_mismatch")
+                values = dict(params, task_ref=auth["task_ref"])
+                if action == "owner.escalate":
+                    client = client_factory() if client_factory else owner_broker._client()
+                    value = owner.escalate(path, values, client=client, actor=actor)
+                else:
+                    if values.get("state") == "failed":
+                        client = client_factory() if client_factory else owner_broker._client()
+                    value = owner.report(path, values, client=client, actor=actor)
+            elif action == "task.labels" and "mode" in params:
+                owner_broker._object(params, {"task_ref", "mode", "labels"}, {"mode"})
+                if params.get("task_ref", auth["task_ref"]) != auth["task_ref"]:
+                    raise Error("task_mismatch")
+                if params["mode"] not in ("plan", "dry-run"):
+                    raise Error("invalid_request")
+                value = {"task_ref": auth["task_ref"], "mode": params["mode"], "labels": params.get("labels", []), "applied": False}
+            elif action == "task.session_link":
+                owner_broker._object(params, set())
+                value = {"authorized": True}
+            elif action == "task.pr_merge":
+                raise Error("invalid_request")
             elif action.startswith("worker."):
                 params = _worker_params(action, params, auth)
                 client = client_factory() if client_factory else owner_broker._client()
@@ -424,7 +504,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "hapi_dispatch_disabled", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",
-                "invalid_work_item"}
+                "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden"}
         code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe else "operation_failed"
         response = {"status": "failed", "error_code": code, "exit_code": 1}
     secrets = [credential, *(os.environ.get(name) for name in

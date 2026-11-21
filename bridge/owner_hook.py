@@ -4,12 +4,13 @@ import hashlib
 import json
 import os
 import sys
+import time
 import uuid
 
 from bridge import daemon_client, gate, journal, owner
 
 
-def decide(payload):
+def _decide(payload):
     if os.environ.get("COCODB_OWNER_BROKER_SOCKET") and (
             not os.environ.get("COCODB_JOURNAL") or
             os.environ.get("COCODB_BRIDGE_DAEMON_MODE") == "1"):
@@ -36,15 +37,31 @@ def decide(payload):
     try:
         actor = owner.require_owner(path, task_ref, "hook", native=None)
         if event == "SessionStart":
-            owner.bind_native(path, {"task_ref": task_ref, "hapi_session_id": session,
-                                    "native_session_id": native,
-                                    "owner_epoch": actor["owner_epoch"]})
+            try:
+                owner.bind_native(path, {"task_ref": task_ref, "hapi_session_id": session,
+                                        "native_session_id": native,
+                                        "owner_epoch": actor["owner_epoch"]})
+            except ValueError as exc:
+                if "hookEventName" not in payload or str(exc) != "agy_native_not_ready":
+                    raise
+                # ACP publishes the native ID after session/new returns; the
+                # bootstrap PreInvocation performs the authoritative bind.
             return None
         if not native:
             return gate.block(event, "受管 Owner native session 未绑定")
+        if "hookEventName" in payload and event == "UserPromptSubmit":
+            with journal.connect(path) as conn:
+                pending = owner._slot(conn, task_ref, actor["slot_role"])
+            if pending and not pending["current_native_session_id"]:
+                owner.bind_native(path, {"task_ref": task_ref, "hapi_session_id": session,
+                    "conversationId": native, "owner_epoch": actor["owner_epoch"]})
         owner.require_owner(path, task_ref, "hook", native=native)
         if event == "UserPromptSubmit":
-            prompt = payload.get("prompt", "")
+            prompt = payload.get("prompt")
+            if prompt is None and "hookEventName" in payload:
+                prompt = owner.controlled_agy_prompt(path, task_ref, session, actor)
+            if prompt is None:
+                prompt = ""
             if not isinstance(prompt, str):
                 return gate.block(event, "Owner 输入格式错误")
             if prompt.startswith("cocodb-owner-bootstrap:"):
@@ -52,31 +69,33 @@ def decide(payload):
             if prompt.startswith("cocodb-owner-input:"):
                 local = prompt.split("\n", 1)[0].removeprefix("cocodb-owner-input:")
                 with journal.connect(path) as conn:
-                    row = conn.execute("SELECT input_id FROM owner_inputs WHERE task_ref=? AND local_id=?",
-                                       (task_ref, local)).fetchone()
-                if row:
+                    row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
+                                       (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
+                if row and row["state"] in ("accepted", "queued", "unknown", "held", "invoked"):
                     with journal.transaction(path) as conn:
                         if journal.root_held(conn, task_ref):
-                            conn.execute("UPDATE owner_inputs SET state='held' WHERE task_ref=? AND local_id=?",
+                            conn.execute("UPDATE owner_inputs SET state='held' WHERE task_ref=? AND local_id=? AND invoked_at IS NULL",
                                          (task_ref, local))
                             return gate.block(event, f"任务已 park，消息已保存为 held input ID {row[0]}")
+                        conn.execute("UPDATE owner_inputs SET state='invoked',invoked_at=COALESCE(invoked_at,?) WHERE id=?", (time.time(), row["id"]))
                     return gate.decide(payload)
+            if owner.accept_worker_prompt(path, actor, prompt):
+                return gate.decide(payload)
             # HAPI v0.34.5 direct message ID is not in this hook payload. Preserve
             # the exact text and block execution until the controlled route handles it.
             with journal.transaction(path) as conn:
-                slot = conn.execute("SELECT owner_epoch FROM owner_slots WHERE task_ref=?",
-                                    (task_ref,)).fetchone()
+                slot = owner._slot(conn, task_ref, actor["slot_role"])
                 identity = uuid.uuid4().hex
                 held = journal.root_held(conn, task_ref)
-                row = owner._input(conn, task_ref, slot[0], None, None, {
+                row = owner._input(conn, task_ref, slot["owner_epoch"], None, None, {
                     "input_id": "hapi:" + identity, "source": "hapi",
                     "source_event_id": identity, "text": prompt,
-                    "payload_sha256": hashlib.sha256(prompt.encode()).hexdigest()}, True)
+                    "payload_sha256": hashlib.sha256(prompt.encode()).hexdigest()}, True, actor["slot_role"])
             return gate.block(event, f"受管 Owner direct 输入已保存为 held input ID {row['input_id']}；请通过受控入口继续")
         if event == "PreToolUse":
             with journal.connect(path) as conn:
-                slot = conn.execute("SELECT status FROM owner_slots WHERE task_ref=?", (task_ref,)).fetchone()
-                if not slot or slot[0] != "ready":
+                slot = owner._slot(conn, task_ref, actor["slot_role"])
+                if not slot or slot["status"] != "ready":
                     return gate.block(event, "Owner 尚未 ready，禁止工具调用")
             return gate.decide(payload)
         return None
@@ -97,6 +116,11 @@ def main():
     except Exception:
         print(json.dumps(gate.block("UserPromptSubmit", "Owner hook 不可用"), ensure_ascii=False))
         return 0
+
+def decide(payload):
+    normalized = gate.normalize_payload(payload)
+    result = _decide(normalized)
+    return gate.adapt_result(payload, result)
 
 
 if __name__ == "__main__":

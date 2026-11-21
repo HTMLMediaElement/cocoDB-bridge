@@ -34,7 +34,8 @@ def task(data):
 
 
 def resolve(role, tier, runner=subprocess.run):
-    target = {"owner": "opus_claude", "code": "sol", "worker": "luna",
+    target = {"owner": "neon" if tier == "neon" else "opus_claude",
+              "neon_owner": "neon", "secondary_owner": "neon", "code": "sol", "worker": "luna",
               "tool_user": "flash_amd", "crossreview_small": "flash_amd"}.get(role)
     if not target:
         raise ValueError("unsupported role")
@@ -54,7 +55,16 @@ def resolve(role, tier, runner=subprocess.run):
         raise ValueError("model_resolver_schema_incompatible")
     if data.get("requested_tier") != tier or not data.get("execution_target"):
         raise ValueError("model_resolver_tier_mismatch")
+    if target == "neon":
+        validate_neon(data)
     return data
+
+
+def validate_neon(model):
+    value = model.get("resolved_id", model.get("execution_target"))
+    target = model.get("execution_target")
+    if model.get("runtime") != "agy" or not isinstance(value, str) or not re.fullmatch(r"gemini-.*-neon-high", value) or target != value:
+        raise ValueError("agy_model_forbidden")
 
 
 def _event(conn, task_ref, epoch, kind, input_id=None, assignment_id=None, payload=None):
@@ -68,7 +78,7 @@ def _event(conn, task_ref, epoch, kind, input_id=None, assignment_id=None, paylo
     return event_id
 
 
-def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held):
+def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held, slot_role="owner"):
     input_id = field(item, "input_id")
     source = field(item, "source")
     if source not in SOURCES:
@@ -81,15 +91,15 @@ def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held):
     row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND (input_id=? OR (source=? AND source_event_id=?))",
                        (task_ref, input_id, source, source_event_id)).fetchone()
     if row:
-        if row["input_id"] != input_id or row["payload_sha256"] != digest or \
-                row["source"] != source or row["source_event_id"] != source_event_id:
+        if row["input_id"] != input_id or row["payload_sha256"] != digest or\
+                row["source"] != source or row["source_event_id"] != source_event_id or row["slot_role"] != slot_role:
             raise ValueError("input identity conflict")
         return dict(row)
     cursor = conn.execute("""INSERT INTO owner_inputs
         (task_ref,owner_epoch,ticket_id,assignment_id,input_id,source,source_event_id,
-         payload_sha256,text,state,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+         payload_sha256,text,state,received_at,slot_role) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (task_ref, epoch, ticket_id, assignment_id, input_id, source, source_event_id,
-         digest, text, "held" if held else "accepted", time.time()))
+         digest, text, "held" if held else "accepted", time.time(), slot_role))
     local_id = "cocodb-owner-input-" + str(cursor.lastrowid)
     conn.execute("UPDATE owner_inputs SET local_id=? WHERE id=?", (local_id, cursor.lastrowid))
     _event(conn, task_ref, epoch, "accepted", input_id, assignment_id,
@@ -101,8 +111,8 @@ def _receipt(row):
     return {"input_id": row["input_id"], "local_id": row["local_id"], "state": row["state"]}
 
 
-def _slot(conn, task_ref):
-    return conn.execute("SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,)).fetchone()
+def _slot(conn, task_ref, slot_role="owner"):
+    return conn.execute(f"SELECT * FROM {journal.slot_table(slot_role)} WHERE task_ref=?", (task_ref,)).fetchone()
 
 
 def is_managed_session(path, session):
@@ -121,30 +131,31 @@ def _assign(conn, data, epoch, state="authorized"):
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
     old = conn.execute("SELECT * FROM owner_assignments WHERE assignment_id=?", (assignment_id,)).fetchone()
     if old:
-        if old["ticket_id"] != ticket_id or old["task_ref"] != data["task_ref"] or old["owner_epoch"] != epoch:
+        if old["ticket_id"] != ticket_id or old["task_ref"] != data["task_ref"] or old["owner_epoch"] != epoch or old["slot_role"] != data.get("slot_role", "owner"):
             raise ValueError("assignment identity conflict")
         if old["state"] == "ended":
             raise ValueError("assignment_ended")
     else:
-        conn.execute("INSERT INTO owner_assignments VALUES (?,?,?,?,?,NULL)",
-                     (ticket_id, assignment_id, data["task_ref"], epoch, state))
+        conn.execute("INSERT INTO owner_assignments (ticket_id,assignment_id,task_ref,owner_epoch,state,slot_role) VALUES (?,?,?,?,?,?)",
+                     (ticket_id, assignment_id, data["task_ref"], epoch, state, data.get("slot_role", "owner")))
 
 
 def _deliver_one(path, row, slot, client):
+    slot_role = row.get("slot_role", "owner")
     if row["state"] in ("invoked", "turn_ended", "failed"):
         return _receipt(row)
     if slot["status"] != "ready" or slot["current_native_session_id"] is None:
         return _receipt(row)
     with journal.transaction(path) as conn:
-        current = _slot(conn, row["task_ref"])
-        if current["owner_epoch"] != row["owner_epoch"] or journal.root_held(conn, row["task_ref"]):
+        current = _slot(conn, row["task_ref"], slot_role)
+        if not current or current["owner_epoch"] != row["owner_epoch"] or journal.root_held(conn, row["task_ref"]):
             return _receipt(row)
     endpoint = hapi.session_path(slot["current_hapi_session_id"])
     lookup = {"local_id": row["local_id"], "hapi_session_id": slot["current_hapi_session_id"]}
     try:
         if row["state"] in ("queued", "unknown"):
             state = hapi.queued_state(client, lookup)
-            status = "invoked" if state == "running" else \
+            status = "invoked" if state == "running" else\
                      "queued" if state == "delivering" else "unknown"
         else:
             response = client.post(endpoint + "/messages", {
@@ -154,18 +165,24 @@ def _deliver_one(path, row, slot, client):
     except hapi.HapiError as exc:
         status = "unknown" if exc.unknown else "failed"
     with journal.transaction(path) as conn:
-        current = _slot(conn, row["task_ref"])
-        if current["owner_epoch"] != row["owner_epoch"]:
+        current = _slot(conn, row["task_ref"], slot_role)
+        if not current or current["owner_epoch"] != row["owner_epoch"]:
             return _receipt(row)
         conn.execute("UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ?='invoked' THEN ? ELSE invoked_at END WHERE id=?",
                      (status, status, time.time(), row["id"]))
         _event(conn, row["task_ref"], row["owner_epoch"], "invoked" if status == "invoked" else
                "failed" if status == "failed" else "accepted", row["input_id"], row["assignment_id"],
                {"state": status, "local_id": row["local_id"]})
-        return _receipt(dict(conn.execute("SELECT * FROM owner_inputs WHERE id=?", (row["id"],)).fetchone()))
+        receipt = _receipt(dict(conn.execute("SELECT * FROM owner_inputs WHERE id=?", (row["id"],)).fetchone()))
+    if status == "failed" and slot_role == "owner":
+        upgrade = maybe_upgrade(path, row["task_ref"], "failed: input delivery rejected", client)
+        if upgrade:
+            receipt["upgrade"] = upgrade
+    return receipt
 
 
-def start(path, data, client=None, resolver=resolve):
+def _start(path, data, client=None, resolver=resolve):
+    slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
     input_id, text = field(data, "input_id"), field(data, "text")
@@ -173,7 +190,7 @@ def start(path, data, client=None, resolver=resolve):
     machine, directory = field(data, "machine_id"), field(data, "directory")
     if not os.path.isabs(directory):
         raise ValueError("directory must be absolute")
-    if data.get("role") != "owner" or data.get("tier") != "opus":
+    if data.get("role") not in ("owner", "secondary_owner") or data.get("tier") not in ("opus", "neon"):
         raise ValueError("owner role/tier required")
     if field(data, "contract_revision") != "p9-e1":
         raise ValueError("contract_revision_incompatible")
@@ -192,9 +209,9 @@ def start(path, data, client=None, resolver=resolve):
     client = client or hapi.Client()
     digest = hashlib.sha256(text.encode()).hexdigest()
     with journal.transaction(path) as conn:
-        old = _slot(conn, task_ref)
+        old = _slot(conn, task_ref, slot_role)
         if old and migration_id:
-            current_migration = conn.execute("SELECT migration_id FROM owner_instances WHERE task_ref=? AND owner_epoch=?",
+            current_migration = conn.execute(f"SELECT migration_id FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                                              (task_ref, old["owner_epoch"])).fetchone()
             if current_migration and current_migration[0] != migration_id:
                 raise ValueError("migration_id_conflict")
@@ -211,53 +228,53 @@ def start(path, data, client=None, resolver=resolve):
             held = journal.root_held(conn, task_ref) or old["status"] == "held"
             row = _input(conn, task_ref, epoch, ticket_id, assignment_id,
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
-                          "text": text, "payload_sha256": digest}, held)
+                          "text": text, "payload_sha256": digest}, held, slot_role)
             slot = dict(old)
             attached = True
         else:
-            epoch = (max(old["owner_epoch"], journal.current_epoch(conn, task_ref, "owner") + 1)
+            epoch = (max(old["owner_epoch"], journal.current_epoch(conn, task_ref, slot_role) + 1)
                      if old and old["status"] == "replacing" else
-                     max(journal.current_epoch(conn, task_ref, "owner"),
+                     max(journal.current_epoch(conn, task_ref, slot_role),
                          old["owner_epoch"] if old else 0) + 1)
             if data.get("expected_old_epoch") is not None and data["expected_old_epoch"] != (old["owner_epoch"] if old else 0):
                 raise ValueError("migration_epoch_conflict")
             if old and old["status"] == "replacing" and epoch != old["owner_epoch"]:
                 # Rollback may invalidate the epoch reserved by stop. Keep the
                 # predecessor pointing at the replacement actually being created.
-                conn.execute("UPDATE owner_instances SET superseded_by_epoch=? WHERE task_ref=? AND superseded_by_epoch=?",
-                             (epoch, task_ref, old["owner_epoch"]))
+                conn.execute("UPDATE owner_instances SET superseded_by_epoch=? WHERE task_ref=? AND superseded_by_epoch=? AND slot_role=?",
+                             (epoch, task_ref, old["owner_epoch"], slot_role))
             held = journal.root_held(conn, task_ref)
             operation_id = str(uuid.uuid4())
-            conn.execute("""INSERT INTO owner_slots VALUES (?,?,?,?,?,?,?,?)
+            conn.execute(f"""INSERT INTO {journal.slot_table(slot_role)} VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(task_ref) DO UPDATE SET owner_epoch=excluded.owner_epoch,
                 current_hapi_session_id=NULL,current_native_session_id=NULL,
                 current_operation_id=excluded.current_operation_id,status=excluded.status,
-                updated_at=excluded.updated_at,previous_session_id=owner_slots.current_hapi_session_id""",
+                updated_at=excluded.updated_at,previous_session_id={journal.slot_table(slot_role)}.current_hapi_session_id""",
                 (task_ref, epoch, None, None, operation_id, "held" if held else "provisioning", time.time(),
                  old["current_hapi_session_id"] if old else None))
             conn.execute("""INSERT INTO owner_instances
-                (task_ref,owner_epoch,operation_id,started_at,migration_id,worktree) VALUES (?,?,?,?,?,?)""",
-                (task_ref, epoch, operation_id, time.time(), migration_id, directory))
+                (task_ref,owner_epoch,operation_id,started_at,migration_id,worktree,slot_role,role,runtime) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (task_ref, epoch, operation_id, time.time(), migration_id, directory, slot_role, slot_role, data["runtime"]))
             attempt = conn.execute("SELECT COALESCE(MAX(attempt_no),0)+1 FROM operations WHERE slot_id=?",
-                                   ("owner:" + task_ref,)).fetchone()[0]
+                                   ("owner:" + task_ref + (":secondary" if slot_role == "secondary_owner" else ""),)).fetchone()[0]
             conn.execute("""INSERT INTO operations
                 (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,
                  request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch,kind,
                  spawn_request_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (operation_id, "owner:" + task_ref, task_ref, "owner", attempt, "intent",
+                (operation_id, "owner:" + task_ref + (":secondary" if slot_role == "secondary_owner" else ""), task_ref, slot_role, attempt, "intent",
                  hashlib.sha256((task_ref + str(epoch) + data["contract_revision"]).encode()).hexdigest(),
                  machine, "cocodb-owner-bootstrap-" + operation_id, time.time(), time.time(),
-                 epoch, "owner", "owner:" + task_ref + ":" + str(epoch)))
+                 epoch, "owner", "owner:" + task_ref + (":secondary" if slot_role == "secondary_owner" else "") + ":" + str(epoch)))
             _assign(conn, data, epoch)
             for legacy in data.get("legacy_assignments", []):
                 if not isinstance(legacy, dict):
                     raise ValueError("invalid legacy assignment")
                 _assign(conn, {"task_ref": task_ref, "ticket_id": field(legacy, "ticket_id"),
-                               "assignment_id": field(legacy, "assignment_id")}, epoch, "waiting")
+                               "assignment_id": field(legacy, "assignment_id"), "slot_role": slot_role}, epoch, "waiting")
             row = _input(conn, task_ref, epoch, ticket_id, assignment_id,
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
-                          "text": text, "payload_sha256": digest}, held)
-            slot = dict(_slot(conn, task_ref))
+                          "text": text, "payload_sha256": digest}, held, slot_role)
+            slot = dict(_slot(conn, task_ref, slot_role))
             attached = False
     if attached:
         receipt = _deliver_one(path, row, slot, client)
@@ -274,16 +291,19 @@ def start(path, data, client=None, resolver=resolve):
                 "error_code": operation[0] if slot["status"] == "unknown" and operation else None}
     # Resolver failure is deterministic; no HAPI spawn has happened yet.
     try:
-        model = resolver("owner", "opus")
-        if model["runtime"] != "claude":
+        tier, runtime = data["tier"], data["runtime"]
+        model = resolver(slot_role, tier)
+        if runtime == "agy":
+            validate_neon(model)
+        elif model["runtime"] != "claude":
             raise ValueError("owner resolver runtime mismatch")
-        body = hapi.spawn_body(directory, "claude", model["execution_target"],
-                               "bypassPermissions", model["effort"])
+        permission = "always-proceed" if runtime == "agy" else "bypassPermissions"
+        body = hapi.spawn_body(directory, runtime, model["execution_target"], permission, model.get("effort"))
         with journal.transaction(path) as conn:
             conn.execute("""UPDATE operations SET state='spawning',resolved_model=?,requested_tier=?,
                 effort=?,resolver_evidence_json=?,permission_mode_effective=?,updated_at=?
-                WHERE operation_id=?""", (model["execution_target"], "opus", model["effort"],
-                json.dumps(model, ensure_ascii=False), "bypassPermissions", time.time(),
+                WHERE operation_id=?""", (model["execution_target"], tier, model.get("effort"),
+                json.dumps(model, ensure_ascii=False), permission, time.time(),
                 slot["current_operation_id"]))
         result, _ = client.post_with_raw("/api/machines/" + urllib.parse.quote(machine, safe="") + "/spawn", body)
         if result.get("type") != "success" or not result.get("sessionId"):
@@ -291,7 +311,7 @@ def start(path, data, client=None, resolver=resolve):
     except hapi.HapiError as exc:
         status = "spawn_unknown" if exc.unknown else "failed"
         compatibility = hapi.incompatibility_code(exc)
-        error = "spawn_unknown" if exc.unknown else "rate_limited" if exc.retry_after is not None else \
+        error = "spawn_unknown" if exc.unknown else "rate_limited" if exc.retry_after is not None else\
                 compatibility or "spawn_failed"
         retry_after = exc.retry_after
         result = None
@@ -302,7 +322,7 @@ def start(path, data, client=None, resolver=resolve):
              "model_resolver_tier_mismatch", "owner resolver runtime mismatch")) else None
     if result is None:
         with journal.transaction(path) as conn:
-            conn.execute("UPDATE owner_slots SET status=?,updated_at=? WHERE task_ref=? AND owner_epoch=?",
+            conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status=?,updated_at=? WHERE task_ref=? AND owner_epoch=?",
                          ("unknown" if status == "spawn_unknown" else "stopped", time.time(), task_ref, epoch))
             conn.execute("UPDATE operations SET state=?,last_error=?,updated_at=? WHERE operation_id=?",
                          ("spawn_unknown" if status == "spawn_unknown" else
@@ -315,12 +335,12 @@ def start(path, data, client=None, resolver=resolve):
                 "error_code": error, "retry_after": retry_after}
     session = result["sessionId"]
     with journal.transaction(path) as conn:
-        current = _slot(conn, task_ref)
-        if current["owner_epoch"] != epoch:
+        current = _slot(conn, task_ref, slot_role)
+        if not current or current["owner_epoch"] != epoch:
             raise ValueError("stale_owner")
-        conn.execute("UPDATE owner_slots SET current_hapi_session_id=?,updated_at=? WHERE task_ref=?",
+        conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET current_hapi_session_id=?,updated_at=? WHERE task_ref=?",
                      (session, time.time(), task_ref))
-        conn.execute("UPDATE owner_instances SET hapi_session_id=? WHERE task_ref=? AND owner_epoch=?",
+        conn.execute(f"UPDATE owner_instances SET hapi_session_id=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                      (session, task_ref, epoch))
         conn.execute("UPDATE operations SET state='delivering',hapi_session_id=?,hapi_url=?,updated_at=? WHERE operation_id=?",
                      (session, client.base + "/sessions/" + urllib.parse.quote(session, safe=""),
@@ -333,15 +353,24 @@ def start(path, data, client=None, resolver=resolve):
         metadata = info.get("session", {}).get("metadata", {}) if isinstance(info, dict) else {}
         pid = metadata.get("hostPid") if isinstance(metadata, dict) else None
         started = metadata.get("hostStartMarker") if isinstance(metadata, dict) else None
-        if not isinstance(metadata, dict) or metadata.get("startedBy") != "runner" or metadata.get("machineId") != machine or \
+        if not isinstance(metadata, dict) or metadata.get("startedBy") != "runner" or metadata.get("machineId") != machine or\
                 not isinstance(pid, int) or pid <= 1 or not isinstance(started, str) or not started:
             raise hapi.HapiError("runner_marker_unavailable", unknown=True)
         with journal.transaction(path) as conn:
-            current = _slot(conn, task_ref)
+            current = _slot(conn, task_ref, slot_role)
             if not current or current["owner_epoch"] != epoch or current["current_hapi_session_id"] != session:
                 raise ValueError("stale_owner")
-            conn.execute("UPDATE owner_instances SET process_marker=? WHERE task_ref=? AND owner_epoch=?",
+            conn.execute(f"UPDATE owner_instances SET process_marker=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                          (f"{pid}:{started}", task_ref, epoch))
+        if data["runtime"] == "agy":
+            for _ in range(150):
+                meta = info.get("session", {}).get("metadata", {})
+                if meta.get("agyProtocol") == "acp" and meta.get("agySessionId"):
+                    break
+                time.sleep(0.1)
+                info = client.get(hapi.session_path(session))
+            else:
+                raise hapi.HapiError("agy_acp_not_ready", unknown=True)
         ack = client.post(hapi.session_path(session) + "/messages", {
             "text": "cocodb-owner-bootstrap:" + slot["current_operation_id"] +
                     "\n等待身份绑定；此消息不得执行工具或业务动作。",
@@ -350,7 +379,7 @@ def start(path, data, client=None, resolver=resolve):
             raise hapi.HapiError("bootstrap rejected", unknown=True)
     except hapi.HapiError:
         with journal.transaction(path) as conn:
-            conn.execute("UPDATE owner_slots SET status='unknown' WHERE task_ref=? AND owner_epoch=?",
+            conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status='unknown' WHERE task_ref=? AND owner_epoch=?",
                          (task_ref, epoch))
             conn.execute("UPDATE operations SET state='delivery_unknown',last_error='bootstrap_unknown' WHERE operation_id=?",
                          (slot["current_operation_id"],))
@@ -366,6 +395,7 @@ def start(path, data, client=None, resolver=resolve):
 
 
 def deliver(path, data, client=None):
+    slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
     items = data.get("inputs")
@@ -373,12 +403,12 @@ def deliver(path, data, client=None):
         raise ValueError("inputs must be nonempty array")
     client = client or hapi.Client()
     with journal.transaction(path) as conn:
-        slot = _slot(conn, task_ref)
+        slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "unrelated", "owner_epoch": None, "receipts": []}
         _assign(conn, data, slot["owner_epoch"])
         held = journal.root_held(conn, task_ref) or slot["status"] == "held"
-        rows = [_input(conn, task_ref, slot["owner_epoch"], ticket_id, assignment_id, item, held)
+        rows = [_input(conn, task_ref, slot["owner_epoch"], ticket_id, assignment_id, item, held, slot_role)
                 for item in items]
         slot = dict(slot)
     receipts = [_deliver_one(path, row, slot, client) for row in rows]
@@ -388,31 +418,43 @@ def deliver(path, data, client=None):
 
 
 def bind_native(path, data):
+    slot_role = session_role(path, data.get("hapi_session_id"))
     task_ref = task(data)
-    session, native = field(data, "hapi_session_id"), field(data, "native_session_id")
+    session = field(data, "hapi_session_id")
+    native = field(data, "native_session_id" if data.get("native_session_id") else "conversationId")
     require_owner(path, task_ref, "bind-native", session=session, native=None)
     if not probe_environment():
         raise ValueError("owner_environment_probe_failed")
     with journal.connect(path) as conn:
-        current = _slot(conn, task_ref)
+        instance = conn.execute("SELECT runtime FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
+        if instance and instance[0] == "agy":
+            info = hapi.Client().get(hapi.session_path(session))
+            metadata = info.get("session", {}).get("metadata", {})
+            if metadata.get("agyProtocol") != "acp" or not metadata.get("agySessionId"):
+                raise ValueError("agy_native_not_ready")
+            if metadata["agySessionId"] != native:
+                raise ValueError("agy_native_session_mismatch")
+        current = _slot(conn, task_ref, slot_role)
         if not current or current["owner_epoch"] != data.get("owner_epoch"):
             raise ValueError("stale_owner")
-    journal.bind(path, native, task_ref, "owner", "managed", data["owner_epoch"])
+    journal.bind(path, native, task_ref, slot_role, "managed", data["owner_epoch"])
     with journal.transaction(path) as conn:
-        slot = _slot(conn, task_ref)
+        slot = _slot(conn, task_ref, slot_role)
         if not slot or slot["current_hapi_session_id"] != session:
             raise ValueError("stale_owner")
         if slot["owner_epoch"] != data.get("owner_epoch"):
             raise ValueError("stale_owner")
         if slot["current_native_session_id"] and slot["current_native_session_id"] != native:
             raise ValueError("native_session_conflict")
-        conn.execute("UPDATE owner_slots SET current_native_session_id=?,status=?,updated_at=? WHERE task_ref=?",
+        conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET current_native_session_id=?,status=?,updated_at=? WHERE task_ref=?",
                      (native, "held" if journal.root_held(conn, task_ref) else "ready", time.time(), task_ref))
-        conn.execute("""UPDATE owner_instances SET native_session_id=?,environment_probe_passed=1
-            WHERE task_ref=? AND owner_epoch=?""", (native, task_ref, slot["owner_epoch"]))
+        conn.execute(f"""UPDATE owner_instances SET native_session_id=?,environment_probe_passed=1
+            WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'""", (native, task_ref, slot["owner_epoch"]))
         conn.execute("UPDATE operations SET state='running',native_session_id=?,updated_at=? WHERE operation_id=?",
                      (native, time.time(), slot["current_operation_id"]))
         _event(conn, task_ref, slot["owner_epoch"], "accepted", payload={"native_session_id": native})
+        if slot_role == "owner":
+            conn.execute("UPDATE owner_modes SET upgrade_state='ready' WHERE task_ref=? AND upgraded=1", (task_ref,))
     return {"status": "ready", "owner_epoch": slot["owner_epoch"]}
 
 
@@ -434,24 +476,28 @@ def probe_environment():
 
 
 def stop(path, data, runner=subprocess.run):
+    slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
     scope, reason = field(data, "scope"), field(data, "reason")
     if scope not in ("assignment", "owner") or reason not in ("ticket_ended", "operator_replace", "shutdown"):
         raise ValueError("invalid stop scope/reason")
+    secondary = None
     with journal.transaction(path) as conn:
-        slot = _slot(conn, task_ref)
+        slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "already_gone", "owner_epoch": None, "hapi_session_id": None}
         conn.execute("UPDATE owner_assignments SET state='ended' WHERE task_ref=? AND ticket_id=? AND assignment_id=?",
                      (task_ref, ticket_id, assignment_id))
         status = "detached"
         next_epoch = slot["owner_epoch"]
-        if scope == "owner" and reason == "operator_replace":
-            next_epoch = max(journal.current_epoch(conn, task_ref, "owner"), slot["owner_epoch"]) + 1
-            conn.execute("UPDATE owner_slots SET status='replacing',owner_epoch=?,updated_at=? WHERE task_ref=?",
+        if scope == "owner" and reason in ("operator_replace", "shutdown"):
+            if slot_role == "owner":
+                secondary = _invalidate_secondary(conn, task_ref)
+            next_epoch = max(journal.current_epoch(conn, task_ref, slot_role), slot["owner_epoch"]) + 1
+            conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status='replacing',owner_epoch=?,updated_at=? WHERE task_ref=?",
                          (next_epoch, time.time(), task_ref))
-            conn.execute("UPDATE owner_instances SET ended_at=?,superseded_by_epoch=? WHERE task_ref=? AND owner_epoch=?",
+            conn.execute(f"UPDATE owner_instances SET ended_at=?,superseded_by_epoch=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                          (time.time(), next_epoch, task_ref, slot["owner_epoch"]))
             conn.execute("""UPDATE operations SET state='cancelled',finished_at=?,updated_at=?,
                 last_error='owner replaced; external work may still be active' WHERE operation_id=?""",
@@ -459,6 +505,8 @@ def stop(path, data, runner=subprocess.run):
             status = "still_alive"
         receipt = {"status": status, "owner_epoch": next_epoch,
                    "hapi_session_id": slot["current_hapi_session_id"]}
+    if secondary:
+        _stop_session(secondary, runner)
     if status == "still_alive" and slot["current_hapi_session_id"]:
         executable = os.environ.get("COCODB_HAPI_RUNNER_CLI")
         if not executable:
@@ -520,10 +568,10 @@ def _launch_exit_detail(client, session_id):
     return None
 
 
-def _reconcile_launch_exit(path, task_ref, client):
+def _reconcile_launch_exit(path, task_ref, client, slot_role="owner"):
     with journal.connect(path) as conn:
-        slot = _slot(conn, task_ref)
-        if not slot or slot["status"] != "provisioning" or slot["current_native_session_id"] is not None or \
+        slot = _slot(conn, task_ref, slot_role)
+        if not slot or slot["status"] != "provisioning" or slot["current_native_session_id"] is not None or\
                 not slot["current_hapi_session_id"] or not slot["current_operation_id"]:
             return
         epoch, session, operation_id = (slot["owner_epoch"], slot["current_hapi_session_id"],
@@ -532,13 +580,13 @@ def _reconcile_launch_exit(path, task_ref, client):
     if detail is None:
         return
     with journal.transaction(path) as conn:
-        slot = _slot(conn, task_ref)
-        if not slot or slot["owner_epoch"] != epoch or slot["status"] != "provisioning" or \
-                slot["current_native_session_id"] is not None or \
+        slot = _slot(conn, task_ref, slot_role)
+        if not slot or slot["owner_epoch"] != epoch or slot["status"] != "provisioning" or\
+                slot["current_native_session_id"] is not None or\
                 slot["current_hapi_session_id"] != session or slot["current_operation_id"] != operation_id:
             return
         now = time.time()
-        conn.execute("UPDATE owner_slots SET status='unknown',updated_at=? WHERE task_ref=?", (now, task_ref))
+        conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status='unknown',updated_at=? WHERE task_ref=?", (now, task_ref))
         conn.execute("""UPDATE operations SET state='spawn_failed',last_error='owner_process_exited',
             updated_at=? WHERE operation_id=?""", (now, operation_id))
         _event(conn, task_ref, epoch, "failed", payload={"error_code": "owner_process_exited",
@@ -546,20 +594,30 @@ def _reconcile_launch_exit(path, task_ref, client):
 
 
 def inspect(path, data, client=None):
+    slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
     ticket_id = data.get("ticket_id")
     if ticket_id is not None:
         field(data, "ticket_id")
     with journal.connect(path) as schema_conn:
         try:
-            schema_conn.execute("SELECT 1 FROM owner_slots LIMIT 1")
+            schema_conn.execute(f"SELECT 1 FROM {journal.slot_table(slot_role)} LIMIT 1")
         except journal.sqlite3.OperationalError as exc:
             if "no such table" in str(exc):
                 raise ValueError("schema_incompatible") from exc
             raise
     if client is not None:
-        _reconcile_launch_exit(path, task_ref, client)
-        reconcile_inputs(path, task_ref, client)
+        _reconcile_launch_exit(path, task_ref, client, slot_role)
+        reconcile_inputs(path, task_ref, client, slot_role)
+        collect_agy_usage(path, task_ref, client, slot_role)
+        if slot_role == "owner":
+            _reconcile_launch_exit(path, task_ref, client, "secondary_owner")
+            reconcile_inputs(path, task_ref, client, "secondary_owner")
+            collect_agy_usage(path, task_ref, client, "secondary_owner")
+            with journal.connect(path) as failed_conn:
+                failed = failed_conn.execute("SELECT 1 FROM operations o JOIN owner_slots s ON s.current_operation_id=o.operation_id WHERE s.task_ref=? AND o.state='spawn_failed'", (task_ref,)).fetchone()
+            if failed:
+                maybe_upgrade(path, task_ref, "failed: owner_process_exited", client)
         with journal.connect(path) as pending_conn:
             pending_worker = [row[0] for row in pending_conn.execute(
                 """SELECT operation_id FROM worker_outbox WHERE task_ref=?
@@ -570,7 +628,7 @@ def inspect(path, data, client=None):
     cursor = data.get("since_event_id")
     with journal.connect(path) as conn:
         try:
-            slot = _slot(conn, task_ref)
+            slot = _slot(conn, task_ref, slot_role)
         except Exception as exc:
             if "no such table" in str(exc):
                 raise ValueError("schema_incompatible") from exc
@@ -585,7 +643,7 @@ def inspect(path, data, client=None):
             if not row:
                 raise ValueError("unknown since_event_id")
             cursor_seq = row["seq"]
-        delivery_sql = "SELECT input_id,local_id,state,source,source_event_id FROM owner_inputs WHERE task_ref=?"
+        delivery_sql = f"SELECT input_id,local_id,state,source,source_event_id FROM owner_inputs WHERE task_ref=? AND slot_role='{slot_role}'"
         delivery_args = [task_ref]
         event_sql = "SELECT * FROM owner_events WHERE task_ref=? AND seq>?"
         event_args = [task_ref, cursor_seq]
@@ -599,8 +657,8 @@ def inspect(path, data, client=None):
         events = [dict(r) for r in conn.execute(event_sql + " ORDER BY seq", event_args)]
         for event in events:
             event["payload"] = json.loads(event.pop("payload_json"))
-        instance = conn.execute("""SELECT * FROM owner_instances
-            WHERE task_ref=? AND owner_epoch=?""", (task_ref, slot["owner_epoch"])).fetchone()
+        instance = conn.execute(f"""SELECT * FROM owner_instances
+            WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'""", (task_ref, slot["owner_epoch"])).fetchone()
         authenticated = bool(instance and slot["current_hapi_session_id"] and
             slot["current_native_session_id"] and instance["hapi_session_id"] == slot["current_hapi_session_id"] and
             instance["native_session_id"] == slot["current_native_session_id"] and
@@ -608,20 +666,28 @@ def inspect(path, data, client=None):
         status = ("held" if held else "unknown" if slot["status"] in ("unknown", "stopped", "replacing")
                   else "provisioning" if slot["status"] != "ready" or not authenticated
                   else "unknown" if client is None else "current")
-        return {"status": status, "owner": dict(slot), "deliveries": deliveries, "events": events}
+        result = {"status": status, "owner": dict(slot), "deliveries": deliveries, "events": events}
+        mode = conn.execute("SELECT owner_mode,upgraded,upgrade_reason,receipt_text,upgrade_state FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
+        if mode and mode["owner_mode"] != "single_opus":
+            result.update(dict(mode))
+            secondary = _slot(conn, task_ref, "secondary_owner")
+            result["secondary_owner"] = dict(secondary) if secondary else None
+        return result
 
 
 def flush_worker(path, operation_id, client=None):
+    slot_role = "owner"
     """Deliver one completed worker result to its own current Owner, idempotently."""
     with journal.connect(path) as conn:
         row = conn.execute("SELECT * FROM worker_outbox WHERE operation_id=?", (operation_id,)).fetchone()
         if row is None:
             return {"status": "absent"}
         row = dict(row)
-        slot = _slot(conn, row["task_ref"])
+        slot_role = row["slot_role"]
+        slot = _slot(conn, row["task_ref"], slot_role)
         if row["state"] in ("stale_evidence", "invoked"):
             return {"status": row["state"], "local_id": row["local_id"]}
-        if not slot or slot["owner_epoch"] != row["owner_epoch"] or \
+        if not slot or slot["owner_epoch"] != row["owner_epoch"] or\
                 slot["current_hapi_session_id"] != row["target_hapi_session_id"]:
             with journal.transaction(path) as writer:
                 writer.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?",
@@ -643,7 +709,7 @@ def flush_worker(path, operation_id, client=None):
     except hapi.HapiError as exc:
         status = "unknown" if exc.unknown else "failed"
     with journal.transaction(path) as conn:
-        slot = _slot(conn, row["task_ref"])
+        slot = _slot(conn, row["task_ref"], slot_role)
         if slot["owner_epoch"] != row["owner_epoch"]:
             status = "stale_evidence"
         conn.execute("UPDATE worker_outbox SET state=?,delivered_at=? WHERE operation_id=?",
@@ -681,6 +747,7 @@ def _runner_marker(session):
 
 
 def claim(path, data, runner_marker=None):
+    slot_role = session_role(path, data.get("hapi_session_id"))
     """Wrapper-only one-time credential claim; never logs or persists the secret."""
     session = field(data, "hapi_session_id")
     if runner_marker is None and os.environ.get("HAPI_SESSION_ID") != session:
@@ -692,8 +759,8 @@ def claim(path, data, runner_marker=None):
         row = conn.execute("SELECT * FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
         if not row:
             return {"status": "direct"}
-        slot = _slot(conn, row["task_ref"])
-        if not slot or slot["owner_epoch"] != row["owner_epoch"] or \
+        slot = _slot(conn, row["task_ref"], slot_role)
+        if not slot or slot["owner_epoch"] != row["owner_epoch"] or\
                 slot["current_hapi_session_id"] != session:
             raise ValueError("stale_owner")
         if not row["process_marker"] or row["process_marker"] != marker:
@@ -701,11 +768,11 @@ def claim(path, data, runner_marker=None):
         if row["credential_hash"]:
             raise ValueError("credential_already_claimed")
         secret = os.urandom(32).hex()
-        conn.execute("""UPDATE owner_instances SET credential_hash=?,credential_issued_at=?
-            WHERE task_ref=? AND owner_epoch=?""",
+        conn.execute(f"""UPDATE owner_instances SET credential_hash=?,credential_issued_at=?
+            WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'""",
             (hashlib.sha256(secret.encode()).hexdigest(), time.time(),
              row["task_ref"], row["owner_epoch"]))
-        return {"status": "claimed", "task_ref": row["task_ref"],
+        return {"status": "claimed", "slot_role": slot_role, "runtime": row["runtime"], "task_ref": row["task_ref"],
                 "owner_epoch": row["owner_epoch"], "credential": secret,
                 "worktree": row["worktree"]}
 
@@ -766,23 +833,30 @@ def require_worker(path, operation_id, credential=None, session=None):
                 "hapi_session_id": session}
 
 
+def session_role(path, session):
+    with journal.connect(path) as conn:
+        row = conn.execute("SELECT slot_role FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
+    return row[0] if row else "owner"
+
+
 def require_owner(path, task_ref, action, credential=None, session=None, native=None,
-                  expected_epoch=None, required_role="owner"):
+                  expected_epoch=None, required_role=None):
     credential = credential or os.environ.get("COCODB_OWNER_CREDENTIAL")
     session = session or os.environ.get("HAPI_SESSION_ID")
     if not credential or not session:
         raise ValueError("owner_credential_required")
     with journal.connect(path) as conn:
-        slot = _slot(conn, task_ref)
-        if not slot or slot["current_hapi_session_id"] != session or (expected_epoch is not None and
-                slot["owner_epoch"] != expected_epoch):
+        instance = conn.execute("SELECT * FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
+        slot_role = instance["slot_role"] if instance else "owner"
+        slot = _slot(conn, task_ref, slot_role)
+        if not slot or slot["current_hapi_session_id"] != session or (expected_epoch is not None and slot["owner_epoch"] != expected_epoch):
             raise ValueError("stale_owner")
-        instance = conn.execute("SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=?",
-                                (task_ref, slot["owner_epoch"])).fetchone()
-        if not instance or instance["role"] != required_role or instance["hapi_session_id"] != session or \
-                not instance["credential_hash"] or not hmac.compare_digest(
-                instance["credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):
+        if not instance or instance["task_ref"] != task_ref or instance["owner_epoch"] != slot["owner_epoch"] or instance["ended_at"] is not None:
+            raise ValueError("stale_owner")
+        if instance["role"] != slot_role or (required_role and slot_role != required_role) or not instance["credential_hash"] or not hmac.compare_digest(instance["credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):
             raise ValueError("owner_credential_invalid")
+        if slot_role == "secondary_owner" and action not in ("hook", "bind-native", "dispatch", "inspect", "reconcile", "report", "escalate", "task.work_item.list", "task.labels.plan", "task.labels.dry-run", "task.publish_md.local", "owner.probe"):
+            raise ValueError("secondary_owner_forbidden")
         environmental_epoch = os.environ.get("COCODB_OWNER_EPOCH")
         if environmental_epoch is not None and environmental_epoch != str(slot["owner_epoch"]):
             raise ValueError("stale_owner")
@@ -795,26 +869,25 @@ def require_owner(path, task_ref, action, credential=None, session=None, native=
             raise ValueError("owner_native_unbound")
         if journal.root_held(conn, task_ref) and action not in ("inspect", "bind-native", "hook"):
             raise ValueError("owner_held")
-        return {"kind": "owner", "task_ref": task_ref, "owner_epoch": slot["owner_epoch"],
-                "hapi_session_id": session, "native_session_id": slot["current_native_session_id"],
-                "credential": credential}
+        return {"kind": "owner", "slot_role": slot_role, "task_ref": task_ref, "owner_epoch": slot["owner_epoch"],
+                "hapi_session_id": session, "native_session_id": slot["current_native_session_id"], "credential": credential}
 
 
-def resume(path, task_ref, client=None):
+def _resume_slot(path, task_ref, client=None, slot_role="owner"):
     """Release and reconcile held Owner inputs using their original local IDs."""
     with journal.transaction(path) as conn:
         if journal.root_held(conn, task_ref):
             raise ValueError("continue requires released root hold")
-        slot = _slot(conn, task_ref)
+        slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "absent", "receipts": []}
         if slot["status"] == "held":
             state = "ready" if slot["current_native_session_id"] else "provisioning"
-            conn.execute("UPDATE owner_slots SET status=?,updated_at=? WHERE task_ref=?",
+            conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status=?,updated_at=? WHERE task_ref=?",
                          (state, time.time(), task_ref))
-        slot = dict(_slot(conn, task_ref))
-        rows = [dict(row) for row in conn.execute("""SELECT * FROM owner_inputs WHERE task_ref=?
-            AND owner_epoch=? AND state IN ('held','queued','unknown') ORDER BY id""",
+        slot = dict(_slot(conn, task_ref, slot_role))
+        rows = [dict(row) for row in conn.execute(f"""SELECT * FROM owner_inputs WHERE task_ref=?
+            AND owner_epoch=? AND slot_role='{slot_role}' AND state IN ('accepted','held','queued','unknown') AND invoked_at IS NULL ORDER BY id""",
             (task_ref, slot["owner_epoch"]))]
         outbox = [row[0] for row in conn.execute("SELECT operation_id FROM worker_outbox WHERE task_ref=? AND state IN ('pending','queued','unknown') ORDER BY rowid", (task_ref,))]
     if slot["status"] != "ready":
@@ -826,20 +899,21 @@ def resume(path, task_ref, client=None):
 
 
 def ingest(path, task_ref, source, source_event_id, text, client=None):
+    slot_role = "owner"
     """Route a known GitHub/HAPI event to its parent without SA reassessment."""
     if not TASK.fullmatch(task_ref) or source not in ("github", "hapi"):
         raise ValueError("invalid known input route")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("input text is required")
     with journal.transaction(path) as conn:
-        slot = _slot(conn, task_ref)
+        slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "unrelated"}
         held = journal.root_held(conn, task_ref) or slot["status"] == "held"
         item = {"input_id": source + ":" + source_event_id, "source": source,
                 "source_event_id": source_event_id, "text": text,
                 "payload_sha256": hashlib.sha256(text.encode()).hexdigest()}
-        row = _input(conn, task_ref, slot["owner_epoch"], None, None, item, held)
+        row = _input(conn, task_ref, slot["owner_epoch"], None, None, item, held, slot_role)
         slot = dict(slot)
     if slot["status"] != "ready" or held:
         return {"status": "held" if held else "unknown", "receipt": _receipt(row)}
@@ -849,14 +923,14 @@ def ingest(path, task_ref, source, source_event_id, text, client=None):
 
 def require_if_managed(path, task_ref, action):
     with journal.connect(path, write=True) as conn:
-        managed = _slot(conn, task_ref) is not None
+        managed = _slot(conn, task_ref) is not None or _slot(conn, task_ref, "secondary_owner") is not None
     return require_owner(path, task_ref, action) if managed else None
 
 
 REPORT_STATES = {"progress", "waiting", "ready", "blocked", "failed", "dropped"}
 
 
-def record_report(path, task_ref, data, commit=True):
+def record_report(path, task_ref, data, commit=True, actor=None, client=None):
     """Project one confirmed Owner report to SA, keyed by its caller report ID."""
     if not isinstance(data, dict) or data.get("task_ref") != task_ref:
         raise ValueError("report task_ref mismatch")
@@ -868,16 +942,18 @@ def record_report(path, task_ref, data, commit=True):
     question = data.get("question")
     if question is not None and (not isinstance(question, str) or not question.strip()):
         raise ValueError("invalid report question")
-    actor = require_owner(path, task_ref, "report")
+    actor = actor or require_owner(path, task_ref, "report")
+    if actor["slot_role"] == "secondary_owner" and state != "progress":
+        raise ValueError("secondary_owner_forbidden")
     payload = {"report_id": report_id, "state": state, "summary": summary}
     for key in ("question", "askedBy", "answers"):
         if key in data:
             payload[key] = data[key]
     with journal.transaction(path) as conn:
-        journal.require_caller(conn, actor, task_ref)
+        journal.require_caller(conn, actor, task_ref, "report")
         assignment = conn.execute("""SELECT 1 FROM owner_assignments WHERE task_ref=?
-            AND ticket_id=? AND assignment_id=? AND owner_epoch=? AND state!='ended'""",
-            (task_ref, ticket_id, assignment_id, actor["owner_epoch"])).fetchone()
+            AND ticket_id=? AND assignment_id=? AND owner_epoch=? AND slot_role=? AND state!='ended'""",
+            (task_ref, ticket_id, assignment_id, actor["owner_epoch"], actor["slot_role"])).fetchone()
         if not assignment:
             raise ValueError("report assignment not active")
         for row in conn.execute("SELECT event_id,assignment_id,payload_json FROM owner_events WHERE task_ref=? AND kind='report'",
@@ -897,7 +973,10 @@ def record_report(path, task_ref, data, commit=True):
                    assignment_id=assignment_id, payload=attention)
         conn.execute("UPDATE owner_assignments SET last_report_event_id=? WHERE assignment_id=?",
                      (event_id, assignment_id))
-        return {"status": "recorded", "event_id": event_id}
+        result = {"status": "recorded", "event_id": event_id}
+    if state == "failed":
+        result["upgrade"] = maybe_upgrade(path, task_ref, "failed: " + summary, client)
+    return result
 
 
 def _turn_finished(client, session_id, local_id):
@@ -928,22 +1007,29 @@ def _turn_finished(client, session_id, local_id):
     return False
 
 
-def reconcile_inputs(path, task_ref, client):
+def reconcile_inputs(path, task_ref, client, slot_role="owner"):
     with journal.connect(path) as conn:
-        slot = _slot(conn, task_ref)
+        slot = _slot(conn, task_ref, slot_role)
         if not slot or not slot["current_hapi_session_id"]:
             return
-        rows = [dict(row) for row in conn.execute("""SELECT * FROM owner_inputs WHERE task_ref=?
-            AND owner_epoch=? AND state IN ('queued','unknown','invoked') ORDER BY id""",
+        rows = [dict(row) for row in conn.execute(f"""SELECT * FROM owner_inputs WHERE task_ref=?
+            AND owner_epoch=? AND slot_role='{slot_role}' AND state IN ('accepted','held','queued','unknown','invoked') ORDER BY id""",
             (task_ref, slot["owner_epoch"]))]
         slot = dict(slot)
+        mode = conn.execute("SELECT owner_mode FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
+        legacy = not mode or mode[0] == "single_opus"
     for row in rows:
         try:
+            if row["state"] == "accepted" and legacy:
+                continue
+            if row["state"] in ("accepted", "held"):
+                _deliver_one(path, row, slot, client)
+                continue
             state = row["state"]
             if state in ("queued", "unknown"):
                 observed = hapi.queued_state(client, {"hapi_session_id": slot["current_hapi_session_id"],
                                                       "local_id": row["local_id"]})
-                state = "invoked" if observed == "running" else \
+                state = "invoked" if observed == "running" else\
                         "queued" if observed == "delivering" else "unknown"
             if state == "invoked" and _turn_finished(client, slot["current_hapi_session_id"],
                                                        row["local_id"]):
@@ -952,8 +1038,8 @@ def reconcile_inputs(path, task_ref, client):
             continue
         if state != row["state"]:
             with journal.transaction(path) as conn:
-                current = _slot(conn, task_ref)
-                if current["owner_epoch"] != row["owner_epoch"]:
+                current = _slot(conn, task_ref, slot_role)
+                if not current or current["owner_epoch"] != row["owner_epoch"]:
                     continue
                 conn.execute("""UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ? IN
                     ('invoked','turn_ended') THEN COALESCE(invoked_at,?) ELSE invoked_at END,
@@ -963,3 +1049,230 @@ def reconcile_inputs(path, task_ref, client):
                        "turn_ended" if state == "turn_ended" else "invoked" if state == "invoked"
                        else "accepted", row["input_id"], row["assignment_id"],
                        {"state": state, "local_id": row["local_id"]})
+
+
+def _advance_epoch(conn, task_ref, slot_role, epoch):
+    conn.execute("""INSERT INTO owner_epochs VALUES (?,?,?)
+        ON CONFLICT(task_ref,work_item_id) DO UPDATE SET owner_epoch=MAX(owner_epoch,excluded.owner_epoch)""",
+                 (task_ref, slot_role, epoch))
+
+
+def _invalidate_secondary(conn, task_ref):
+    secondary = _slot(conn, task_ref, "secondary_owner")
+    if not secondary:
+        return None
+    epoch = secondary["owner_epoch"] + 1
+    _advance_epoch(conn, task_ref, "secondary_owner", epoch)
+    conn.execute("UPDATE secondary_owner_slots SET owner_epoch=?,status='replacing',updated_at=? WHERE task_ref=?",
+                 (epoch, time.time(), task_ref))
+    conn.execute("""UPDATE owner_instances SET ended_at=?,superseded_by_epoch=?
+        WHERE task_ref=? AND slot_role='secondary_owner' AND ended_at IS NULL""",
+                 (time.time(), epoch, task_ref))
+    conn.execute("UPDATE operations SET state='cancelled',last_error='stale secondary_owner',finished_at=? WHERE operation_id=?",
+                 (time.time(), secondary["current_operation_id"]))
+    _event(conn, task_ref, epoch, "secondary_stale", payload={"slot_role": "secondary_owner"})
+    return secondary["current_hapi_session_id"]
+
+
+def _stop_session(session, runner=subprocess.run):
+    executable = os.environ.get("COCODB_HAPI_RUNNER_CLI")
+    if session and executable:
+        try:
+            runner([executable, "runner", "stop-session", session], capture_output=True,
+                   text=True, timeout=15, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The durable epoch fence is authoritative even if stop is unknown.
+
+
+def start(path, data, client=None, resolver=resolve):
+    from bridge.owner_routing import OWNER_MODES, select_owner_mode
+    data = dict(data)
+    task_ref = task(data)
+    role = data.get("slot_role", "secondary_owner" if data.get("role") == "secondary_owner" else "owner")
+    journal.slot_table(role)
+    with journal.transaction(path) as conn:
+        existing = conn.execute("SELECT * FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
+        mode = data.get("owner_mode", existing["owner_mode"] if existing else
+                        "dual_opus_neon" if role == "secondary_owner" else
+                        "single_neon" if data.get("runtime") == "agy" or data.get("tier") == "neon" else "single_opus")
+        if any(key in data for key in ("labels", "comment_text", "complexity")) and "owner_mode" not in data and not existing:
+            mode = select_owner_mode(data.get("labels", ()), data.get("comment_text", ""),
+                                     data.get("complexity", "complex"),
+                                     comment_author=data.get("comment_author"))
+        if mode not in OWNER_MODES:
+            raise ValueError("invalid owner_mode")
+        if existing and existing["owner_mode"] != mode:
+            raise ValueError("owner_mode_conflict")
+        expected_runtime = "agy" if mode == "single_neon" or role == "secondary_owner" else "claude"
+        if role == "secondary_owner" and mode != "dual_opus_neon":
+            raise ValueError("secondary_owner_requires_dual")
+        if data.get("runtime", expected_runtime) != expected_runtime:
+            raise ValueError("owner_runtime_mismatch")
+        expected_tier = "neon" if expected_runtime == "agy" else "opus"
+        if data.get("tier", expected_tier) != expected_tier or data.get("role", role) != role:
+            raise ValueError("owner role/tier required")
+        current_slot = _slot(conn, task_ref, role)
+        if current_slot and current_slot["status"] not in ("stopped", "replacing"):
+            instance = conn.execute(
+                "SELECT runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?",
+                (task_ref, current_slot["owner_epoch"], role)).fetchone()
+            if instance and instance[0] != expected_runtime:
+                raise ValueError("owner_runtime_mismatch")
+        data.update(slot_role=role, owner_mode=mode, runtime=expected_runtime, tier=expected_tier, role=role)
+        # Persist only restart inputs, never any credential or arbitrary request keys.
+        config = {key: data[key] for key in ("task_ref", "ticket_id", "assignment_id", "source_event_id",
+            "machine_id", "directory", "contract_revision", "input_id", "text", "facts_ref") if key in data}
+        if not existing:
+            conn.execute("INSERT INTO owner_modes(task_ref,owner_mode,start_json) VALUES (?,?,?)",
+                         (task_ref, mode, json.dumps(config, ensure_ascii=False)))
+    result = _start(path, data, client, resolver)
+    if mode != "single_opus" or role != "owner":
+        result.update(owner_mode=mode, slot_role=role)
+    if mode == "dual_opus_neon" and role == "owner" and result["status"] in ("created", "attached", "held"):
+        secondary = dict(config, slot_role="secondary_owner", role="secondary_owner", tier="neon", runtime="agy",
+                         owner_mode=mode, assignment_id=config["assignment_id"] + ":secondary",
+                         input_id=config["input_id"] + ":secondary", source_event_id=config["source_event_id"] + ":secondary")
+        result["secondary_owner"] = start(path, secondary, client, resolver)
+    if mode == "single_neon" and result["status"] == "failed" and result.get("error_code") in ("spawn_failed", "owner_process_exited"):
+        result["upgrade"] = maybe_upgrade(path, task_ref, "failed: " + result["error_code"], client, resolver)
+    return result
+
+
+def resume(path, task_ref, client=None):
+    result = _resume_slot(path, task_ref, client)
+    with journal.connect(path) as conn:
+        secondary = _slot(conn, task_ref, "secondary_owner")
+    if secondary:
+        result["secondary_owner"] = _resume_slot(path, task_ref, client, "secondary_owner")
+    return result
+
+
+def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explicit=False):
+    """Demote Neon atomically before provisioning Opus; old signing rights end now."""
+    with journal.transaction(path) as conn:
+        mode = conn.execute("SELECT * FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
+        if not mode or mode["owner_mode"] != "single_neon":
+            return None
+        primary = _slot(conn, task_ref)
+        if not primary:
+            return None
+        turns = conn.execute("SELECT COUNT(*) FROM owner_inputs WHERE task_ref=? AND slot_role='owner' AND owner_epoch=? AND invoked_at IS NOT NULL",
+                             (task_ref, primary["owner_epoch"])).fetchone()[0]
+        if turns > 2 and not explicit:
+            return None
+        receipt = ("Owner 自动升级 single_neon → dual_opus_neon；原因：" + reason +
+                   "。Opus 主 Owner 接管决策与对外签名；Neon 转为 secondary_owner 推进，等待 Opus 握手就绪。")
+        conn.execute("UPDATE owner_modes SET owner_mode='dual_opus_neon',upgraded=1,upgrade_reason=?,receipt_text=?,upgrade_state='provisioning' WHERE task_ref=?",
+                     (reason, receipt, task_ref))
+        conn.execute("INSERT INTO secondary_owner_slots SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,))
+        conn.execute("UPDATE owner_instances SET slot_role='secondary_owner',role='secondary_owner' WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'",
+                     (task_ref, primary["owner_epoch"]))
+        conn.execute("UPDATE owner_inputs SET slot_role='secondary_owner' WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'", (task_ref, primary["owner_epoch"]))
+        conn.execute("UPDATE owner_assignments SET slot_role='secondary_owner' WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'", (task_ref, primary["owner_epoch"]))
+        conn.execute("UPDATE operations SET slot_id=slot_id || ':secondary',work_item_id='secondary_owner' WHERE operation_id=?", (primary["current_operation_id"],))
+        conn.execute("UPDATE bindings SET work_item_id='secondary_owner' WHERE session_id=?", (primary["current_native_session_id"],))
+        conn.execute("UPDATE operations SET caller_slot_role='secondary_owner' WHERE caller_hapi_session_id=?", (primary["current_hapi_session_id"],))
+        conn.execute("UPDATE worker_outbox SET slot_role='secondary_owner' WHERE target_hapi_session_id=?", (primary["current_hapi_session_id"],))
+        _advance_epoch(conn, task_ref, "secondary_owner", primary["owner_epoch"])
+        _advance_epoch(conn, task_ref, "owner", primary["owner_epoch"])
+        conn.execute("DELETE FROM owner_slots WHERE task_ref=?", (task_ref,))
+        _event(conn, task_ref, primary["owner_epoch"], "owner_upgraded", payload={"reason": reason, "receipt_text": receipt, "owner_mode": "dual_opus_neon"})
+        config = json.loads(mode["start_json"])
+    takeover = dict(config, owner_mode="dual_opus_neon", slot_role="owner", role="owner", runtime="claude", tier="opus",
+        assignment_id=config["assignment_id"] + ":upgrade", input_id=config["input_id"] + ":upgrade",
+        source_event_id=config["source_event_id"] + ":upgrade", text=receipt + "\n请经签名出口发布升级回执，然后审阅原任务：\n" + config["text"])
+    # Use _start: Neon is already in the secondary slot; don't spawn a second one.
+    result = _start(path, takeover, client, resolver)
+    with journal.transaction(path) as conn:
+        conn.execute("UPDATE owner_modes SET upgrade_state=? WHERE task_ref=?",
+                     ("failed" if result["status"] == "failed" else "provisioning", task_ref))
+    return {"owner_mode": "dual_opus_neon", "upgraded": True, "reason": reason, "receipt_text": receipt, "primary": result}
+
+
+def escalate(path, data, client=None, actor=None, resolver=resolve):
+    task_ref = task(data)
+    actor = actor or require_owner(path, task_ref, "escalate")
+    summary = field(data, "summary")
+    result = maybe_upgrade(path, task_ref, "escalate: " + summary, client, resolver, explicit=True)
+    if result:
+        return result
+    event_id = field(data, "request_id")
+    with journal.transaction(path) as conn:
+        journal.require_caller(conn, actor, task_ref, "escalate")
+        primary = _slot(conn, task_ref)
+        if not primary:
+            raise ValueError("owner_not_ready")
+        text = "secondary_owner 审阅请求：\n" + summary
+        row = _input(conn, task_ref, primary["owner_epoch"], None, None,
+            {"input_id": "escalate:" + event_id, "source": "control", "source_event_id": "escalate:" + event_id,
+             "text": text, "payload_sha256": hashlib.sha256(text.encode()).hexdigest()}, journal.root_held(conn, task_ref))
+        primary = dict(primary)
+    return {"status": "escalated", "input": _deliver_one(path, row, primary, client or hapi.Client())}
+
+
+def report(path, data, client=None, actor=None):
+    return record_report(path, task(data), data, actor=actor, client=client)
+
+
+def controlled_agy_prompt(path, task_ref, session_id, actor):
+    """PreInvocation has no prompt field: authorize the newest HAPI user input.
+
+    Read it in core, never from a hook-supplied transcript filename. A direct or
+    unidentifiable input is refused even if an older controlled input exists.
+    """
+    messages = hapi.Client().get(hapi.session_path(session_id) + "/messages").get("messages", [])
+    for message in sorted(messages, key=lambda value: value.get("seq", 0), reverse=True):
+        content = message.get("content", {})
+        if isinstance(content, str):
+            content = json.loads(content)
+        if not isinstance(content, dict) or message.get("role", content.get("role")) != "user":
+            continue
+        local = message.get("localId")
+        with journal.connect(path) as conn:
+            row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
+                (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
+            outbox = conn.execute("SELECT * FROM worker_outbox WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=? AND target_hapi_session_id=?",
+                (task_ref, local, actor["owner_epoch"], actor["slot_role"], session_id)).fetchone()
+        if row and row["state"] in ("accepted", "queued", "invoked", "unknown", "held"):
+            return "cocodb-owner-input:" + local + "\n" + row["text"]
+        if outbox and outbox["state"] in ("pending", "queued", "unknown", "invoked"):
+            return outbox["payload_json"]
+        raise ValueError("agy_uncontrolled_input")
+    raise ValueError("agy_input_evidence_unavailable")
+
+
+def collect_agy_usage(path, task_ref, client, slot_role="owner"):
+    with journal.connect(path) as conn:
+        slot = _slot(conn, task_ref, slot_role)
+        if not slot or not slot["current_hapi_session_id"]:
+            return
+        session = slot["current_hapi_session_id"]
+        instance = conn.execute("SELECT runtime FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
+    if not instance or instance[0] != "agy":
+        return
+    try:
+        messages = client.get(hapi.session_path(session) + "/messages").get("messages", [])
+    except hapi.HapiError:
+        return
+    journal.record_agy_messages(path, session, task_ref, messages)
+
+
+def accept_worker_prompt(path, actor, prompt):
+    """Recognize only the exact result journaled for this session and role."""
+    try:
+        content = json.loads(prompt)
+    except ValueError:
+        return False
+    if not isinstance(content, dict) or not content.get("operation_id"):
+        return False
+    with journal.transaction(path) as conn:
+        row = conn.execute("SELECT * FROM worker_outbox WHERE operation_id=? AND task_ref=? AND slot_role=? AND owner_epoch=? AND target_hapi_session_id=?",
+            (content["operation_id"], actor["task_ref"], actor["slot_role"], actor["owner_epoch"], actor["hapi_session_id"])).fetchone()
+        if not row or row["payload_json"] != prompt or row["state"] not in ("pending", "queued", "unknown", "invoked"):
+            return False
+        journal.require_caller(conn, actor, actor["task_ref"], "inspect")
+        if journal.root_held(conn, actor["task_ref"]):
+            return False
+        conn.execute("UPDATE worker_outbox SET state='invoked',delivered_at=COALESCE(delivered_at,?) WHERE operation_id=?",
+                     (time.time(), content["operation_id"]))
+    return True

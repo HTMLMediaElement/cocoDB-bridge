@@ -63,6 +63,9 @@ def _arguments(argv):
     if not argv:
         raise DaemonError("invalid_client_arguments")
     command = argv[0]
+    if command == "owner" and len(argv) == 4 and argv[1] in ("escalate", "report") and argv[2] == "--json-file":
+        with open(argv[3], encoding="utf-8") as stream:
+            return "owner." + argv[1], json.load(stream)
     workers = {"dispatch", "retry", "inspect", "reconcile", "redeliver"}
     tasks = {"task-message": "message", "publish-md": "publish_md",
              "work-item": "work_item", "labels": "labels", "review": "review"}

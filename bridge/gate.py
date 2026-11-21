@@ -8,6 +8,28 @@ from bridge import daemon_client, journal, journal_guard
 
 READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch"}
 
+def normalize_payload(payload):
+    result = dict(payload)
+    if "hookEventName" in payload:
+        event = payload["hookEventName"]
+        result["hook_event_name"] = "UserPromptSubmit" if event == "PreInvocation" else event
+        result["session_id"] = payload.get("conversationId", "")
+        result["tool_name"] = payload.get("toolName", payload.get("tool_name", ""))
+    return result
+
+
+def adapt_result(payload, result):
+    if result is None or "hookEventName" not in payload:
+        return result
+    if "terminationBehavior" in result or result.get("decision") == "deny":
+        return result
+    detail = result.get("hookSpecificOutput", {})
+    reason = result.get("reason") or detail.get("permissionDecisionReason") or "Owner invocation blocked"
+    if payload.get("hookEventName") == "PreToolUse":
+        return {"decision": "deny", "reason": reason}
+    return {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": reason}]}
+
+
 def denied_tool(tool):
     """Fail closed: while held, only known read-only tools (plus the env allowlist) run."""
     if not isinstance(tool, str) or not tool:
@@ -21,7 +43,7 @@ def block(event, reason):
                 "permissionDecision": "deny", "permissionDecisionReason": reason}}
     return {"decision": "block", "reason": reason}
 
-def decide(payload):
+def _decide(payload):
     event = payload.get("hook_event_name", "")
     if os.environ.get("COCODB_RUNNER_BROKER_SOCKET"):
         try:
@@ -46,7 +68,13 @@ def decide(payload):
         with journal.connect(path) as conn:
             journal_guard.verify(path, conn)
             binding, hold = journal.binding_and_hold(conn, session_id)
+            if "hookEventName" in payload and binding and binding["mode"] == "managed" and binding["work_item_id"] in ("owner", "secondary_owner"):
+                slot = conn.execute(f"SELECT * FROM {journal.slot_table(binding['work_item_id'])} WHERE task_ref=?", (binding["task_ref"],)).fetchone()
+                if slot and (slot["owner_epoch"] != binding["owner_epoch"] or slot["current_native_session_id"] != session_id):
+                    return block(event, "stale owner epoch")
             if binding and binding["mode"] == "managed" and journal.is_stale(conn, binding):
+                if "hookEventName" in payload:
+                    return block(event, "stale owner epoch")
                 print(f"hold gate: session owner_epoch {binding['owner_epoch']} is stale; "
                       "not the current managed session", file=sys.stderr)
             if not binding or binding["mode"] != "managed" or not hold or not hold["held"]:
@@ -94,3 +122,13 @@ def main():
     if result is not None:
         print(json.dumps(result, ensure_ascii=False))
     return 0
+
+
+def decide(payload):
+    normalized = normalize_payload(payload)
+    result = _decide(normalized)
+    return adapt_result(payload, result)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

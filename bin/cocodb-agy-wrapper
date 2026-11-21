@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Runner PATH shim. Ordinary agy is unchanged; managed Owners are fenced."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bridge import daemon_client, journal, owner
+from bridge.sandbox import _home_mode, _worker_session_id, inside_worktree_roots
+
+
+def _identity():
+    session = os.environ.get("HAPI_SESSION_ID") or _worker_session_id(os.environ)
+    if not session:
+        # HAPI ACP may omit HAPI_SESSION_ID in the backend's environment.
+        pid = os.getppid()
+        for _ in range(12):
+            try:
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                args = [arg.decode(errors="replace") for arg in args if arg]
+                for i, arg in enumerate(args):
+                    if arg in ("--existing-session-id", "--hapi-session-id") and i + 1 < len(args):
+                        session = args[i + 1]
+                    elif arg.startswith(("--existing-session-id=", "--hapi-session-id=")):
+                        session = arg.split("=", 1)[1]
+                if session:
+                    break
+                pid = int(Path(f"/proc/{pid}/stat").read_text().split()[3])
+                if pid <= 1:
+                    break
+            except (OSError, ValueError):
+                break
+    return session, owner._runner_marker(session) if session else None
+
+
+def main():
+    upstream = os.environ.get("COCODB_UPSTREAM_AGY", "/home/cclt/.local/bin/agy")
+    argv = list(sys.argv[1:])
+    sock = os.environ.get("COCODB_RUNNER_BROKER_SOCKET")
+    session, marker = _identity()
+    if not sock or not session:
+        managed_local = bool(session and os.environ.get("COCODB_JOURNAL") and
+                             owner.is_managed_session(journal.journal_path(), session))
+        if os.environ.get("COCODB_OWNER_CREDENTIAL") or managed_local:
+            raise ValueError("managed agy requires runner.sock")
+        os.execv(upstream, [upstream, *argv])
+        return
+    try:
+        classification = daemon_client.result(daemon_client.send(sock, "wrapper.is_managed_owner",
+                    {"hapi_session_id": session, "cwd": str(Path.cwd())}))
+        managed = classification["managed"]
+    except daemon_client.DaemonUnavailableError:
+        if os.environ.get("COCODB_OWNER_CREDENTIAL") or inside_worktree_roots(
+                os.environ.get("COCODB_SESSION_SANDBOX_CONFIG"), Path.cwd()):
+            raise ValueError(daemon_client.UNAVAILABLE) from None
+        os.execv(upstream, [upstream, *argv])
+        return
+    if not managed and classification.get("pending"):
+        # Wait only for an actual spawn intent in this cwd. Losing the spawn
+        # acknowledgement must never turn a managed backend into a direct one.
+        for _ in range(30):
+            time.sleep(0.1)
+            classification = daemon_client.result(daemon_client.send(sock, "wrapper.is_managed_owner",
+                        {"hapi_session_id": session, "cwd": str(Path.cwd())}))
+            managed = classification["managed"]
+            if managed or not classification.get("pending"):
+                break
+        if not managed and classification.get("pending"):
+            raise ValueError("agy Owner spawn identity unresolved")
+    if not managed:
+        os.execv(upstream, [upstream, *argv])
+        return
+    if not marker:
+        raise ValueError("hapi_runner_ancestry_missing")
+    config_path = os.environ.get("COCODB_SESSION_SANDBOX_CONFIG")
+    if not config_path:
+        raise ValueError("managed agy requires sandbox configuration")
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if config.get("writable_exceptions", {}).get("agy_owner", []) != []:
+        raise ValueError("agy_owner writable_exceptions must be empty")
+    claim = None
+    for _ in range(30):
+        response = daemon_client.send(sock, "wrapper.claim_owner",
+            {"cwd": str(Path.cwd()), "runner_marker": marker, "hapi_session_id": session})
+        if response.get("error_code") != "hapi_runner_marker_mismatch":
+            claim = daemon_client.result(response)
+            break
+        time.sleep(0.1)
+    if not claim or claim.get("status") != "claimed" or claim.get("runtime") != "agy":
+        raise ValueError("agy Owner claim unavailable")
+    worktree = claim.get("worktree")
+    if not worktree or Path(worktree).resolve(strict=True) != Path.cwd().resolve(strict=True):
+        raise ValueError("worktree_mismatch")
+    # This file remains under the bound workspace and is readable inside bwrap.
+    token = hashlib.sha256((claim["task_ref"] + "\0" + str(claim["owner_epoch"]) + "\0" + session).encode()).hexdigest()[:24]
+    folder = Path(worktree) / ".cocodb-session" / token
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    command = shlex.quote(str(Path(__file__).with_name("cocodb-owner-hook")))
+    handler = {"type": "command", "command": command, "timeout": 10}
+    settings = {"cocodb-owner": {"SessionStart": [handler], "PreInvocation": [handler],
+                                 "PreToolUse": [{"matcher": "*", "hooks": [handler]}]}}
+    target = folder / "agy-hooks.json"
+    target.write_text(json.dumps(settings), encoding="utf-8")
+    target.chmod(0o600)
+    # agy --settings loads named hook specs, not Claude's hooks settings shape.
+    argv.extend(("--settings", str(target)))
+    os.environ.update(COCODB_OWNER_CREDENTIAL=claim["credential"], COCODB_OWNER_TASK_REF=claim["task_ref"],
+        COCODB_OWNER_EPOCH=str(claim["owner_epoch"]), COCODB_OWNER_SLOT_ROLE=claim["slot_role"],
+        HAPI_SESSION_ID=session, COCODB_BRIDGE_DAEMON_MODE="1")
+    os.environ.pop("COCODB_JOURNAL", None)
+    launcher = str(Path(__file__).with_name("cocodb-session-sandbox"))
+    home = os.environ.get("HOME", "") if _home_mode(config, "agy_owner") == "real" else str(folder / "home")
+    os.execv(launcher, [launcher, "--config", config_path, "--role", "agy_owner", "--worktree", worktree,
+        "--home", home, "--tmp", str(folder / "tmp"), "--", upstream, *argv])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("agy Owner wrapper refused: " + type(exc).__name__, file=sys.stderr)
+        raise SystemExit(1)

@@ -128,7 +128,7 @@ class OwnerContractTests(unittest.TestCase):
                 'running','fp','machine',NULL,NULL,'local',NULL,NULL,1,1);""")
         for _ in range(2):
             with journal.connect(self.path, write=True) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
                 self.assertEqual(conn.execute("SELECT kind,caller_owner_epoch FROM operations WHERE operation_id='legacy'").fetchone()[0], "worker")
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 1)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM owner_slots").fetchone()[0], 0)
@@ -144,7 +144,7 @@ class OwnerContractTests(unittest.TestCase):
             self.assertEqual(len(output.getvalue().splitlines()), 1)
             self.assertEqual(json.loads(output.getvalue())["status"], "absent")
             with journal.connect(self.path) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
             output = io.StringIO()
             with redirect_stdout(output):
                 code = bridge_main(["owner", "inspect", "--json-file", str(request)])
@@ -185,7 +185,7 @@ class OwnerContractTests(unittest.TestCase):
             self.assertEqual([(event["event_id"], event["seq"]) for event in receipt["events"]],
                              [("z-first", 1), ("a-second", 2)])
         with journal.connect(self.path) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
             self.assertEqual([row[1] for row in conn.execute("PRAGMA table_info(owner_events)")][-1], "seq")
 
     def test_cli_inspect_readonly_legacy_migration_is_schema_incompatible(self):
