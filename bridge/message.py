@@ -165,6 +165,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
             actor = owner.require_owner(path, task_ref, "task-message")
     if role in reply_scope.ROLES:
         reply_scope.check(path, repo, int(issue), body, runner=runner)
+    receipt_usage_line = receipt_source_sha = None
     if role == "owner":
         if actor and kind in ("brief", "final"):
             with journal.connect(path) as conn:
@@ -172,7 +173,17 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
             if upgrade and upgrade[0] and upgrade[0] not in body:
                 body = body.rstrip() + "\n\n" + upgrade[0]
         if kind in ("brief", "final") or first:
+            receipt_source_sha = body_hash(markdown.guarded(body))
             status_line = usage.line(path, task_ref)
+            # A retry must preserve the exact signed body even if live quota
+            # changes after an unconfirmed POST.
+            with journal.connect(path) as conn:
+                pending_usage = conn.execute("""SELECT receipt_usage_line,receipt_source_sha
+                    FROM messages_out WHERE repo=? AND issue=? AND comment_id IS NULL
+                    ORDER BY seq DESC LIMIT 1""", (repo, issue)).fetchone()
+            if pending_usage and pending_usage["receipt_source_sha"] == receipt_source_sha:
+                status_line = pending_usage["receipt_usage_line"]
+            receipt_usage_line = status_line
             if status_line:
                 body = body.rstrip() + "\n\n" + status_line
     body = markdown.guarded(body)
@@ -199,9 +210,9 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
                                (repo, issue)).fetchone()[0]
             now = int(time.time())
             conn.execute("""INSERT INTO messages_out
-                (repo,issue,seq,role,kind,op,body_sha,comment_id,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (repo, issue, seq, role, kind, op, sha, None, now))
+                (repo,issue,seq,role,kind,op,body_sha,comment_id,created_at,receipt_usage_line,receipt_source_sha)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (repo, issue, seq, role, kind, op, sha, None, now, receipt_usage_line, receipt_source_sha))
             row = conn.execute("SELECT * FROM messages_out WHERE repo=? AND issue=? AND seq=?",
                                (repo, issue, seq)).fetchone()
         data = dict(row)

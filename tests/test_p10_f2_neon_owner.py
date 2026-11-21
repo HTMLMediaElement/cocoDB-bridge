@@ -63,6 +63,8 @@ class FakeHapi:
         return {"ok": True}
 
     def get(self, path):
+        if path == "/api/sessions":
+            return {"sessions": [dict(value, id=key) for key, value in self.sessions.items()]}
         if path == "/api/machines":
             return {"machines": [{"id": "machine-1", "active": True}]}
         session = self.sessions[path.split("/")[3]]
@@ -338,7 +340,7 @@ requested_tier:neon?'neon':code?'sol':'opus',resolved_id:model,execution_target:
         owner.inspect(self.path, {"task_ref": TASK}, self.fake)
         with journal.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*),total_tokens FROM agy_usage_ledger").fetchone()[:], (1, 17))
-            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='claude_usage_ledger'").fetchone())
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM claude_usage_ledger").fetchone()[0], 0)
         for model in ("claude-opus-5-5", "gpt-6.1-sol"):
             with self.assertRaisesRegex(ValueError, "agy_model_forbidden"):
                 hapi.spawn_body(str(self.work), "agy", model, "always-proceed")

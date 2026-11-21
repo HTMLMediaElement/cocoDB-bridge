@@ -53,6 +53,12 @@ def parser():
     for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim", "escalate", "report"):
         command = owner_actions.add_parser(action)
         command.add_argument("--json-file", required=True)
+    quota_command = owner_actions.add_parser("quota")
+    quota_command.add_argument("--sync", action="store_true")
+    quota_command.add_argument("--drain", action="store_true")
+    quota_command.add_argument("--utilization-pct", type=float)
+    quota_command.add_argument("--limited", action="store_true")
+    quota_command.add_argument("--reset-at")
     init = commands.add_parser("init-journal")
     init.add_argument("--force-empty", action="store_true")
     init.add_argument("--reason")
@@ -362,6 +368,18 @@ def main(argv=None):
             return response.get("exit_code", 0 if response.get("status") == "ok" else 1)
         if args.command == "owner":
             try:
+                if args.owner_action == "quota":
+                    from bridge import quota
+                    path = journal.journal_path()
+                    if args.sync or args.drain or args.utilization_pct is not None or args.limited:
+                        with journal.connect(path, write=True):
+                            pass
+                    if args.utilization_pct is not None or args.limited:
+                        quota.record_signal(path, "operator", args.utilization_pct, args.reset_at, args.limited)
+                    result = (owner.drain_quota_queue(path) if args.drain else
+                              owner.quota_status(path, hapi.Client() if args.sync else None))
+                    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+                    return 0
                 data = json.loads(Path(args.json_file).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("owner JSON must be object")

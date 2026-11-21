@@ -7,7 +7,7 @@ import sys
 import time
 import uuid
 
-from bridge import daemon_client, gate, journal, owner
+from bridge import daemon_client, gate, journal, owner, quota
 
 
 def _decide(payload):
@@ -78,8 +78,10 @@ def _decide(payload):
                                          (task_ref, local))
                             return gate.block(event, f"任务已 park，消息已保存为 held input ID {row[0]}")
                         conn.execute("UPDATE owner_inputs SET state='invoked',invoked_at=COALESCE(invoked_at,?) WHERE id=?", (time.time(), row["id"]))
+                    quota.reset_turn(path, session, local)
                     return gate.decide(payload)
             if owner.accept_worker_prompt(path, actor, prompt):
+                quota.reset_turn(path, session, payload.get("prompt_id"))
                 return gate.decide(payload)
             # HAPI v0.34.5 direct message ID is not in this hook payload. Preserve
             # the exact text and block execution until the controlled route handles it.
@@ -97,7 +99,7 @@ def _decide(payload):
                 slot = owner._slot(conn, task_ref, actor["slot_role"])
                 if not slot or slot["status"] != "ready":
                     return gate.block(event, "Owner 尚未 ready，禁止工具调用")
-            return gate.decide(payload)
+            return gate.decide(payload) or quota.tool_decision(path, actor, payload)
         return None
     except Exception as exc:
         print("owner hook: " + type(exc).__name__, file=sys.stderr)
