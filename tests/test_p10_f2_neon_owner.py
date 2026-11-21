@@ -570,19 +570,43 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             local_id = conn.execute("SELECT local_id FROM owner_inputs WHERE task_ref=? AND input_id='input'",
                                     (TASK,)).fetchone()[0]
             conn.execute("UPDATE owner_inputs SET state='turn_ended' WHERE local_id=?", (local_id,))
-        # Page 1 has only 50 agent messages (seq 51..100); page 2 (beforeSeq=51) holds the controlling user input.
-        page1 = {"messages": [{"seq": i, "role": "agent", "content": {"text": "step"}} for i in range(51, 101)],
-                 "hasMore": True}
-        page2 = {"messages": [{"seq": 10, "role": "user", "localId": local_id, "content": {"text": "task"}}],
-                 "hasMore": False}
+        # Page 1 has only 50 agent messages (seq 51..100); page 2 uses HAPI's real nested page cursor
+        # requiring both beforeAt and beforeSeq.
+        page1 = {
+            "messages": [{"seq": i, "role": "agent", "content": {"text": "step"}} for i in range(51, 101)],
+            "page": {"limit": 100, "hasMore": True, "nextBeforeAt": 1700000051000, "nextBeforeSeq": 51},
+        }
+        page2 = {
+            "messages": [{"seq": 10, "role": "user", "localId": local_id, "content": {"text": "task"}}],
+            "page": {"limit": 100, "hasMore": False, "nextBeforeAt": None, "nextBeforeSeq": None},
+        }
+        seen_paths = []
         def paged_get(path):
-            if "beforeSeq=51" in path:
+            seen_paths.append(path)
+            if "beforeAt=1700000051000" in path and "beforeSeq=51" in path:
                 return page2
+            if "beforeSeq=" in path or "beforeAt=" in path:
+                raise AssertionError(f"HAPI requires both beforeAt and beforeSeq: {path}")
             return page1
         actor = {"task_ref": TASK, "owner_epoch": auth["owner_epoch"], "slot_role": "owner"}
         with mock.patch.object(self.fake, "get", side_effect=paged_get):
             prompt = owner.controlled_agy_prompt(self.path, TASK, session, actor)
         self.assertTrue(prompt.startswith("cocodb-owner-input:" + local_id + "\n"))
+        self.assertEqual(len(seen_paths), 2)
+        self.assertIn("beforeAt=1700000051000", seen_paths[1])
+        self.assertIn("beforeSeq=51", seen_paths[1])
+        # A newer uncontrolled user message on page 1 must still be refused even when an older
+        # turn_ended controlled input exists on page 2.
+        page1_uncontrolled = {
+            "messages": [
+                {"seq": 99, "role": "user", "localId": "direct-human-prompt", "content": {"text": "override"}},
+                {"seq": 100, "role": "agent", "content": {"text": "step"}},
+            ],
+            "page": {"limit": 100, "hasMore": True, "nextBeforeAt": 1700000051000, "nextBeforeSeq": 51},
+        }
+        with mock.patch.object(self.fake, "get", return_value=page1_uncontrolled):
+            with self.assertRaisesRegex(ValueError, "agy_uncontrolled_input"):
+                owner.controlled_agy_prompt(self.path, TASK, session, actor)
 
 
 

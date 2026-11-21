@@ -319,11 +319,13 @@ def _extract_hapi_listen(command):
             raise SandboxError("codex listen directory unavailable") from exc
         if not os.path.isdir(parent) or info.st_uid != os.getuid():
             raise SandboxError("codex listen directory owner mismatch")
+        # Both checks are intentional: is_symlink() catches dangling symlinks where exists() is False.
         if sock.exists() or sock.is_symlink():
             raise SandboxError("codex listen socket already exists")
+        if host_sock is not None:
+            raise SandboxError("duplicate codex listen argument")
         host_sock = sock
         rewritten[target_idx] = prefix + "unix:///run/cocodb-codex/engine.sock"
-        break
     return rewritten, host_sock
 
 
@@ -338,7 +340,8 @@ def _resolve_container_sock(link_path, daemon_dir):
             return None
         candidate = daemon_dir / leaf
         return candidate if candidate.exists() and not candidate.is_symlink() and candidate.is_socket() else None
-    if link_path.exists() and link_path.is_socket():
+    if (link_path.name == "engine.sock" and link_path.parent.resolve() == (daemon_dir.parent / "hapi-cx").resolve()
+            and not link_path.is_symlink() and link_path.exists() and link_path.is_socket()):
         return link_path
     return None
 
@@ -369,7 +372,7 @@ def _pump_sockets(left, right, stop_event):
                     except OSError:
                         pass
                     continue
-                dst.setblocking(True)
+                dst.settimeout(5.0)
                 try:
                     dst.sendall(chunk)
                 except OSError:
@@ -389,6 +392,7 @@ class UnixSocketRelay:
         self.daemon_dir = Path(daemon_dir)
         self.stop_event = threading.Event()
         self.listener = None
+        self.bound = False
         self.clients = []
         self.slots = threading.BoundedSemaphore(16)
 
@@ -420,6 +424,7 @@ class UnixSocketRelay:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             listener.bind(str(self.host_sock))
+            self.bound = True
             os.chmod(self.host_sock, 0o600)
             listener.listen(16)
             listener.settimeout(0.2)
@@ -473,7 +478,8 @@ class UnixSocketRelay:
             except OSError:
                 pass
             thread.join(timeout=2)
-        self.host_sock.unlink(missing_ok=True)
+        if self.bound:
+            self.host_sock.unlink(missing_ok=True)
 
 
 def mcp_commands(options, agentsdb, environ):

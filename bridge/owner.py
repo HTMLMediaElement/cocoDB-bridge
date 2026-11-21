@@ -1255,18 +1255,23 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
 
     Read it in core, never from a hook-supplied transcript filename. A direct or
     unidentifiable input is refused even if an older controlled input exists.
-    Paginate backwards so turns with >50 agent messages still locate the newest
-    controlling user input instead of failing with agy_input_evidence_unavailable.
+    Paginate backwards via HAPI's `page` cursor (`nextBeforeAt` + `nextBeforeSeq`)
+    so turns with >50 agent messages still locate the newest controlling user
+    input instead of failing with agy_input_evidence_unavailable. `turn_ended`
+    is accepted for the newest controlling input because autonomous agy timers
+    and background-task wakeups fire PreInvocation after the first turn ends;
+    any newer uncontrolled user message still has a higher seq and is refused.
     """
     client = hapi.Client()
-    endpoint = hapi.session_path(session_id) + "/messages"
-    before = None
-    seen_min_seq = None
-    for page_idx in range(20):
-        query = f"?beforeSeq={before}&limit=100" if before is not None else ""
-        response = client.get(endpoint + query)
-        messages = response.get("messages", []) if isinstance(response, dict) else []
-        if not messages:
+    base = hapi.session_path(session_id) + "/messages"
+    endpoint = base
+    seen = set()
+    for _ in range(20):
+        response = client.get(endpoint)
+        if not isinstance(response, dict):
+            break
+        messages = response.get("messages", [])
+        if not isinstance(messages, list) or not messages:
             break
         ordered = sorted(messages, key=lambda value: value.get("seq", 0), reverse=True)
         for message in ordered:
@@ -1294,14 +1299,14 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
             if outbox and outbox["state"] in ("pending", "queued", "unknown", "invoked"):
                 return outbox["payload_json"]
             raise ValueError("agy_uncontrolled_input")
-        seqs = [m.get("seq") for m in messages if isinstance(m.get("seq"), int)]
-        if not seqs or not response.get("hasMore"):
+        page = response.get("page")
+        if not isinstance(page, dict) or not page.get("hasMore"):
             break
-        min_seq = min(seqs)
-        if seen_min_seq is not None and min_seq >= seen_min_seq:
+        cursor = (page.get("nextBeforeAt"), page.get("nextBeforeSeq"))
+        if None in cursor or cursor in seen:
             break
-        seen_min_seq = min_seq
-        before = min_seq
+        seen.add(cursor)
+        endpoint = f"{base}?limit=100&beforeAt={cursor[0]}&beforeSeq={cursor[1]}"
     raise ValueError("agy_input_evidence_unavailable")
 
 
