@@ -43,7 +43,9 @@ def check(path, repo, issue, body, runner=None):
             if row["issue_number"] is not None:
                 allowed.add((repo.lower(), row["issue_number"]))
             for evidence in json.loads(row["evidence_refs"] or "[]"):
-                allowed.update(references(evidence, repo))
+                # Internal role metadata is not an outbound reference.
+                if isinstance(evidence, str):
+                    allowed.update(references(evidence, repo))
     pending = [ref for ref in pending if ref not in allowed]
     if not pending:
         return

@@ -67,7 +67,7 @@ def _find(repo, parent, row, key, runner):
                 return issue, endpoint.endswith("/sub_issues")
     return None, False
 def create_work_item(path, repo, parent, key, title, body, role, runner=None, *, project=None,
-                     own_labels=None):
+                     own_labels=None, caller=None, tool_metadata=None):
     """Create and attach a child Issue once.
 
     ``own_labels`` None skips labels; a list (possibly empty) gives the new child its
@@ -80,7 +80,9 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
     if not title.strip():
         raise ValueError("title is required")
     from bridge import owner
-    actor = owner.require_if_managed(path, task, "work-item create")
+    actor = caller or owner.require_if_managed(path, task, "work-item create")
+    if caller and (caller.get("kind") != "tool" or caller.get("tool_key") != key or not tool_metadata):
+        raise ValueError("tool_scope_denied")
     vault_task.root(project) if project else None  # Owner judges the project; exists check
     with journal.transaction(path) as conn:
         if actor:
@@ -91,10 +93,15 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
         if existing is None:
             conn.execute("""INSERT INTO work_items
                 (task_ref,logical_key,title,created_at,evidence_refs,project) VALUES (?,?,?,?,?,?)""",
-                (task, key, title, time.time(), "[]", project))
+                (task, key, title, time.time(), json.dumps([tool_metadata]) if tool_metadata else "[]", project))
             existing = conn.execute("SELECT rowid,* FROM work_items WHERE task_ref=? AND logical_key=?",
                                     (task, key)).fetchone()
         row = dict(existing)
+        if tool_metadata:
+            registered = [value for value in json.loads(row["evidence_refs"] or "[]")
+                          if isinstance(value, dict) and value.get("type") == "tool-role/v1"]
+            if registered != [tool_metadata]:
+                raise ValueError("tool_request_conflict")
     if project and row.get("project") not in (None, project):
         raise ValueError("work item already belongs to another project")
     if row["issue_number"]:
@@ -118,7 +125,7 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
         signed = message.sign(body, "owner", "brief", f"work-item:{key}",
                               row["rowid"], int(row["created_at"]), message.read_key())
         if actor:
-            owner.require_owner(path, task, "work-item create", expected_epoch=actor["owner_epoch"])
+            _require_create_actor(path, task, actor)
         try:
             issue = api(f"repos/{repo}/issues", "POST",
                         {"title": title, "body": signed, "type": "Task"}, runner=runner)
@@ -128,7 +135,7 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
     try:
         if not attached:
             if actor:
-                owner.require_owner(path, task, "work-item create", expected_epoch=actor["owner_epoch"])
+                _require_create_actor(path, task, actor)
             api(f"repos/{repo}/issues/{parent}/sub_issues", "POST",
                 {"sub_issue_id": issue["id"]}, runner=runner)
         number, node_id = int(issue["number"]), issue["node_id"]
@@ -150,6 +157,14 @@ def create_work_item(path, repo, parent, key, title, body, role, runner=None, *,
     if inherited is not None:
         result["labels"] = inherited
     return result
+def _require_create_actor(path, task, actor):
+    from bridge import owner
+    if actor.get("kind") == "tool":
+        with journal.transaction(path) as conn:
+            journal.require_caller(conn, actor, task, "work-item create")
+    else:
+        owner.require_owner(path, task, "work-item create", expected_epoch=actor["owner_epoch"])
+
 def _inherit_labels(path, task, repo, parent, child, own, actor, runner):
     """The child Issue already exists: a label failure is reported, never raised."""
     from bridge import labels, owner

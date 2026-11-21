@@ -306,9 +306,21 @@ trust_level = "trusted"
         context.mkdir()
         codex = self.root / "codex"
         codex.write_text("test fixture")
-        args = mock.Mock(tools_image=None, tools_root=None, deb_dir=None, codex=None)
+        tools = self.root / "tools/usr/bin"
+        tools.mkdir(parents=True)
+        (tools / "rg").write_text("test fixture")
+        args = mock.Mock(tools_image=None, tools_root=tools.parent.parent, deb_dir=None, codex=None)
         with mock.patch.dict(build["prepare_context"].__globals__, resolve_codex=lambda _: codex):
             build["prepare_context"](args, context, "docker")
+        # The packaged specialist CLI works outside the source checkout and
+        # needs neither a journal nor HAPI/GitHub credentials to parse help.
+        packaged = subprocess.run([str(context / "worker-bin/cocodb-bridge-sa"), "tool-role", "--help"],
+                                  cwd=self.root, env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+                                  capture_output=True, text=True)
+        self.assertEqual(packaged.returncode, 0, packaged.stderr)
+        self.assertIn("invoke", packaged.stdout)
+        self.assertIn("COPY bridge/ /opt/cocodb-worker/bridge/", (context / "Dockerfile").read_text())
+        self.assertFalse(list((context / "bridge").rglob("*.pyc")))
         self.assertEqual({p.name for p in (context / "stubs").iterdir()}, set(wc.COMPILER_STUBS))
         env = {**os.environ, "PATH": str(context / "stubs") + ":" + os.environ["PATH"]}
         for name in wc.COMPILER_STUBS:
@@ -329,20 +341,26 @@ trust_level = "trusted"
         build = runpy.run_path(str(ROOT / "bin/cocodb-build-worker-codex"))
         toolroot = self.root / "tools"
         (toolroot / "usr/bin").mkdir(parents=True)
+        (toolroot / "usr/bin/rg").write_text("test fixture")
         compiler = toolroot / "usr/bin/gcc-12"
         compiler.write_text("fixture")
         compiler.chmod(0o755)
         context = self.root / "context"
         context.mkdir()
         args = mock.Mock(tools_image=None, tools_root=toolroot, deb_dir=None, codex=None)
-        with self.assertRaisesRegex(ValueError, "compiler/binutils"):
-            build["prepare_context"](args, context, "docker")
+        # This test targets offline-tool validation, independently of a host Codex install.
+        codex = self.root / "codex-fixture"
+        codex.write_text("fixture")
+        with mock.patch.dict(build["prepare_context"].__globals__, resolve_codex=lambda _: codex):
+            with self.assertRaisesRegex(ValueError, "compiler/binutils"):
+                build["prepare_context"](args, context, "docker")
         args.tools_root = None
         args.deb_dir = toolroot
         context = self.root / "context2"
         context.mkdir()
-        with self.assertRaisesRegex(ValueError, "no packages"):
-            build["prepare_context"](args, context, "docker")
+        with mock.patch.dict(build["prepare_context"].__globals__, resolve_codex=lambda _: codex):
+            with self.assertRaisesRegex(ValueError, "no packages"):
+                build["prepare_context"](args, context, "docker")
 
     def test_launcher_failure_cleans_credential_files(self):
         created = []
@@ -420,6 +438,7 @@ trust_level = "trusted"
             with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}), \
                  mock.patch.object(sys, "argv", ["shim", "app-server", "--flag"]), \
                  mock.patch.dict(shim.__globals__, managed_worker_session=mock.Mock(return_value=managed),
+                                 claim_worker_environment=mock.Mock(),
                                  worker_argv=mock.Mock(return_value=["bwrap-fixture"]),
                                  worker_upstream=mock.Mock(return_value="/upstream")), \
                  mock.patch.object(os, "execv", side_effect=SystemExit) as execute:

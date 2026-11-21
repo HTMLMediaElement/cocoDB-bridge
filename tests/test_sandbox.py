@@ -3,6 +3,7 @@ import errno
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -44,7 +45,7 @@ class SandboxTests(unittest.TestCase):
                           self.tmp, ["/bin/sh", "-c", "true"],
                           environ=environ or {"LANG": "C", "CLAUDE_HOST_TOOLS_SOCKET": "/host.sock",
                                               "CLAUDE_HOST_RUN": "/host-run"},
-                          which=which or (lambda name: "/usr/bin/bwrap" if name == "bwrap" else None))
+                          which=which or (lambda name: sys.executable if name == "bwrap" else None))
 
     def real_config(self, **changes):
         config = json.loads(self.config.read_text())
@@ -95,7 +96,7 @@ class SandboxTests(unittest.TestCase):
         unused_home = self.worktree / ".cocodb-session" / "unused" / "home"
         build_argv(self.config, "owner", self.worktree, unused_home, self.tmp,
                    ["/bin/true"], environ=env,
-                   which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                   which=lambda name: sys.executable if name == "bwrap" else None)
         self.assertFalse(unused_home.exists())
 
     def test_managed_git_metadata_is_readonly_after_legacy_writable_mounts(self):
@@ -127,6 +128,8 @@ class SandboxTests(unittest.TestCase):
                               and triple[1:] == (str(path), str(path))]
                     self.assertEqual(mounts[-1], "--ro-bind")
                 self.assertIn(("--setenv", "GIT_OPTIONAL_LOCKS", "0"), triples)
+        if not shutil.which("bwrap"):
+            self.skipTest("real bubblewrap is not installed; mount arguments checked above")
         script = """import errno,json,subprocess,sys
 from pathlib import Path
 work=Path(sys.argv[1])
@@ -147,7 +150,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
             argv = build_argv(self.config, role, linked, self.home, self.tmp,
                               [sys.executable, "-c", script, str(linked)],
                               environ={"HOME": str(self.home)},
-                              which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                              which=lambda name: shutil.which("bwrap") if name == "bwrap" else None)
             result = subprocess.run(argv, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), [[0, 0, 0], [True, True, True], errno.EROFS])
@@ -220,6 +223,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
                     else:
                         self.assertNotIn(("--bind", path, path), triples)
 
+    @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
     def test_real_bwrap_mounts_on_tmp_copies(self):
         vault = self.prod.parent / "ObsNotes"
         vault.mkdir()
@@ -242,7 +246,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
         argv = build_argv(self.config, "owner", self.worktree, self.home, self.tmp,
                           [sys.executable, "-c", script],
                           environ={"HOME": str(self.home), "TARGETS": json.dumps([str(p) for p in targets])},
-                          which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                          which=lambda name: shutil.which("bwrap") if name == "bwrap" else None)
         result = subprocess.run(argv, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [0, 0, 0, errno.EROFS, errno.EROFS, errno.EROFS])
@@ -369,7 +373,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
                           ["/bin/true"], environ={"COCODB_JOURNAL": str(self.secret / "journal.sqlite"),
                                                   "COCODB_OWNER_CREDENTIAL": "secret",
                                                   "HAPI_SESSION_ID": "session-1"},
-                          which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                          which=lambda name: sys.executable if name == "bwrap" else None)
         self.assertTrue(home.is_dir())
         self.assertTrue(tmp.is_dir())
         self.assertLess(argv.index("--tmpfs"), argv.index("--bind"))
@@ -378,7 +382,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
         self.assertIn(("--setenv", "COCODB_JOURNAL", str(self.secret / "journal.sqlite")),
                       list(zip(argv, argv[1:], argv[2:])))
         worker = build_argv(self.config, "codex_worker", self.worktree, self.home, self.tmp,
-                            ["/bin/true"], which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                            ["/bin/true"], which=lambda name: sys.executable if name == "bwrap" else None)
         self.assertNotIn(("--bind", str(self.secret), str(self.secret)), list(zip(worker, worker[1:], worker[2:])))
 
     def test_host_run_requires_declared_path_or_probe_or_explicit_exemption(self):
@@ -387,7 +391,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
         self.config.write_text(json.dumps(config))
         with self.assertRaisesRegex(SandboxError, "claude-host-run"):
             self.build()
-        argv = self.build(which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else
+        argv = self.build(which=lambda name: sys.executable if name == "bwrap" else
                           str(self.tool) if name == "claude-host-run" else None)
         self.assertIn(str(self.tool), argv)
         config["allow_missing_host_run"] = True
@@ -410,7 +414,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
         home = link / "owner" / "home"
         with self.assertRaisesRegex(SandboxError, "escapes worktree"):
             build_argv(self.config, "owner", self.worktree, home, link / "owner" / "tmp",
-                       ["/bin/true"], which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                       ["/bin/true"], which=lambda name: sys.executable if name == "bwrap" else None)
         self.assertFalse((self.prod / "owner").exists())
 
     def test_launcher_fake_bwrap_argv_and_two_line_error(self):

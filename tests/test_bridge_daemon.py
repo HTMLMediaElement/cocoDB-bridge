@@ -511,7 +511,7 @@ class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
             command_index = args.index("--")
             bwrap = sandbox.build_argv(self.config, "owner", self.work, args[args.index("--home") + 1],
                 args[args.index("--tmp") + 1], args[command_index + 1:], environ=dict(os.environ),
-                which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                which=lambda name: sys.executable if name == "bwrap" else None)
             self.assertIn("COCODB_BRIDGE_DAEMON_MODE", bwrap)
             self.assertNotIn("COCODB_JOURNAL", bwrap)
         config = json.loads(self.config.read_text())
@@ -588,7 +588,7 @@ class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
         t_dir.mkdir(exist_ok=True)
         bwrap_argv = sandbox.build_argv(
             env["COCODB_SESSION_SANDBOX_CONFIG"], "owner", str(self.work), str(h_dir), str(t_dir),
-            ["/bin/true"], environ={**env, "HOME": str(h_dir)}, which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else "/bin/true",
+            ["/bin/true"], environ={**env, "HOME": str(h_dir)}, which=lambda name: sys.executable if name == "bwrap" else "/bin/true",
         )
         runner_dir = str(Path(self.runner_sock).parent.resolve())
         self.assertIn(runner_dir, bwrap_argv)

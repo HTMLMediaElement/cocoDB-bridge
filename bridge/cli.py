@@ -587,7 +587,8 @@ def main(argv=None):
                 agent, model, permission_mode = args.agent, args.model, args.permission_mode
                 effort = tier = evidence = None
                 if caller:
-                    tier = args.tier or ("sol" if args.role == "code" else "flash")
+                    from bridge import tool_roles
+                    tier = args.tier or tool_roles.default_tier(args.role)
                     evidence = owner.resolve(args.role, tier)
                     agent = {"codex": "codex", "claude": "claude", "dsh": "dsh"}.get(evidence["runtime"])
                     if not agent:

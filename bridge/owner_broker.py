@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from bridge import autoreg, breaker, cli, hapi, journal, owner
+from bridge import autoreg, breaker, cli, hapi, journal, owner, tool_roles
 
 SCHEMA = "owner-broker/v1"
 MAX_REQUEST_BYTES = 65536
@@ -193,7 +193,7 @@ def _dispatch(path, auth, params, caller, client):
     if previous is not None:
         if previous["work_item_id"] != params["work_item"]:
             raise BrokerError("retry_work_item_mismatch")
-    tier = params.get("tier") or ("sol" if params["role"] == "code" else "flash")
+    tier = params.get("tier") or tool_roles.default_tier(params["role"])
     evidence = owner.resolve(params["role"], tier)
     agent = {"codex": "codex", "claude": "claude", "dsh": "dsh"}.get(evidence["runtime"])
     if not agent:
@@ -206,7 +206,7 @@ def _dispatch(path, auth, params, caller, client):
     permission_mode = "yolo" if agent == "codex" else \
                       "bypassPermissions" if agent == "claude" else "default"
     machine_id = _machine_id(client, params.get("machine"))
-    prompt_path = _private_prompt(params["prompt"], notice=True)
+    prompt_path = _private_prompt(params["prompt"], notice=params["role"] not in tool_roles.REGISTRY)
     try:
         result = hapi.dispatch(path, auth["task_ref"], params["work_item"],
                                machine_id, agent, model, permission_mode,
@@ -223,7 +223,7 @@ def _dispatch(path, auth, params, caller, client):
                                                   waiting_on="Worker")
         result["hapi_reference"] = autoreg.worker_operation(path, result, client)
     # Link publication is best effort, like the SA wrapper's existing dispatch path.
-    if caller.get("slot_role", "owner") == "owner" and previous is None and result["state"] in ("running", "delivering"):
+    if caller.get("kind") != "tool" and caller.get("slot_role", "owner") == "owner" and previous is None and result["state"] in ("running", "delivering"):
         try:
             subprocess.run([str(Path(__file__).resolve().parents[1] /
                                 "bin/cocodb-session-link"), params["work_item"]],

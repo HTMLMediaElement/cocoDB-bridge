@@ -1,0 +1,14 @@
+{
+  "external_writer": {
+    "tier": "sonnet",
+    "runtime": "claude",
+    "model": "sonnet",
+    "provider": "anthropic",
+    "effort": "high",
+    "purpose": "对外文字整理",
+    "result_contract": "external-writing/v1",
+    "result_field": "draft",
+    "template": "external_writer.md",
+    "revision": "external-writer/v1"
+  }
+}
