@@ -47,6 +47,7 @@
       "~/.npm"
     ],
     "agy_owner": [
+      "~/.gemini/antigravity-cli/bin",
       "~/.gemini/antigravity-cli/log",
       "~/.gemini/antigravity-cli/crashes",
       "~/.gemini/antigravity-cli/conversations",
@@ -64,7 +65,8 @@
       "~/.gemini/antigravity-cli/jetski_state.pbtxt",
       "~/.gemini/antigravity-cli/last_check.timestamp",
       "~/.gemini/config/projects",
-      "~/.config/antigravity/plugin-secrets.json"
+      "~/.config/antigravity/plugin-secrets.json",
+      "~/.cache"
     ]
   },
   "allowed_worktree_roots": [

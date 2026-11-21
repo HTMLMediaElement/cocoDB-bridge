@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -434,6 +435,84 @@ trust_level = "trusted"
         self.save_config()
         with self.assertRaises(wc.SandboxError):
             wc.worker_runtime(self.config)
+
+    def test_symlinked_codex_shim_and_hapi_unix_listen_relay(self):
+        # Symlinked PATH wrapper resolves cocodb-worker-container cleanly for managed workers
+        # and passes unmanaged codex invocations directly through to upstream.
+        sym_dir = self.root / "runner-bin"
+        sym_dir.mkdir()
+        sym_codex = sym_dir / "codex"
+        sym_codex.symlink_to(ROOT / "bin/cocodb-codex-sandboxed")
+        shim = runpy.run_path(str(sym_codex))["main"]
+        self.data["worker_runtime"] = {"codex_worker": "container"}
+        self.save_config()
+        with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}), \
+             mock.patch.object(sys, "argv", ["codex", "--version"]), \
+             mock.patch.dict(shim.__globals__, managed_worker_session=mock.Mock(return_value=False),
+                             worker_upstream=mock.Mock(return_value="/upstream")), \
+             mock.patch.object(os, "execv", side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                shim()
+        self.assertEqual(execute.call_args.args, ("/upstream", ["/upstream", "--version"]))
+        with mock.patch.dict(os.environ, {"COCODB_SESSION_SANDBOX_CONFIG": str(self.config)}), \
+             mock.patch.object(sys, "argv", ["codex", "app-server"]), \
+             mock.patch.dict(shim.__globals__, managed_worker_session=mock.Mock(return_value=True)), \
+             mock.patch.object(os, "execv", side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                shim()
+        self.assertEqual(execute.call_args.args[0], str((ROOT / "bin/cocodb-worker-container").resolve()))
+
+        # HAPI `--listen unix:///tmp/hapi-cx-.../engine.sock` is rewritten to private mount and proxied.
+        hapi_dir = Path(tempfile.mkdtemp(prefix="hapi-cx-test-", dir="/tmp"))
+        os.chmod(hapi_dir, 0o700)
+        try:
+            host_sock = hapi_dir / "engine.sock"
+            with wc.WorkerContainer(self.config, self.wt, ["app-server", "--listen", f"unix://{host_sock}"],
+                                    environ=self.env, tmp_root=self.root) as worker:
+                argv = worker.argv("docker")
+                self.assertIn("unix:///run/cocodb-codex/engine.sock", argv)
+                self.assertNotIn(f"unix://{host_sock}", argv)
+                self.assertIn(f"{worker.session_tmp}/hapi-cx:/run/cocodb-codex:rw", argv)
+                self.assertIn(f"{worker.session_tmp}/codex-daemon:/tmp/codex-daemon-0:rw", argv)
+                # Simulate container codex creating /tmp/codex-daemon-0/<hash> + symlink at engine.sock.
+                real_sock = worker.session_tmp / "codex-daemon" / "abc123"
+                server = self.bind_socket(real_sock)
+                server.listen(4)
+                def echo_server():
+                    while True:
+                        try:
+                            conn, _ = server.accept()
+                        except OSError:
+                            break
+                        with conn:
+                            try:
+                                data = conn.recv(64)
+                                if data:
+                                    conn.sendall(data[::-1])
+                                    break
+                            except OSError:
+                                continue
+                t = threading.Thread(target=echo_server, daemon=True)
+                t.start()
+                (worker.session_tmp / "hapi-cx" / "engine.sock").symlink_to("/tmp/codex-daemon-0/abc123")
+                with wc.UnixSocketRelay(host_sock, worker.session_tmp / "hapi-cx" / "engine.sock",
+                                        worker.session_tmp / "codex-daemon"):
+                    for _ in range(50):
+                        if host_sock.exists():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(host_sock.is_socket())
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                        client.settimeout(3)
+                        client.connect(str(host_sock))
+                        client.sendall(b"hello")
+                        client.shutdown(socket.SHUT_WR)
+                        self.assertEqual(client.recv(64), b"olleh")
+                server.close()
+                t.join(timeout=2)
+                self.assertFalse(host_sock.exists())
+        finally:
+            shutil.rmtree(hapi_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

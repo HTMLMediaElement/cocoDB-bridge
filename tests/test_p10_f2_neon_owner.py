@@ -561,6 +561,29 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "agy_uncontrolled_input"):
             owner.controlled_agy_prompt(self.path, TASK, auth["hapi_session_id"], actor)
 
+    def test_controlled_agy_prompt_paginates_past_agent_messages_and_allows_turn_ended(self):
+        started = self.start_owner("single_neon")
+        auth = self.bind(started)
+        owner.resume(self.path, TASK, self.fake)
+        session = auth["hapi_session_id"]
+        with journal.transaction(self.path) as conn:
+            local_id = conn.execute("SELECT local_id FROM owner_inputs WHERE task_ref=? AND input_id='input'",
+                                    (TASK,)).fetchone()[0]
+            conn.execute("UPDATE owner_inputs SET state='turn_ended' WHERE local_id=?", (local_id,))
+        # Page 1 has only 50 agent messages (seq 51..100); page 2 (beforeSeq=51) holds the controlling user input.
+        page1 = {"messages": [{"seq": i, "role": "agent", "content": {"text": "step"}} for i in range(51, 101)],
+                 "hasMore": True}
+        page2 = {"messages": [{"seq": 10, "role": "user", "localId": local_id, "content": {"text": "task"}}],
+                 "hasMore": False}
+        def paged_get(path):
+            if "beforeSeq=51" in path:
+                return page2
+            return page1
+        actor = {"task_ref": TASK, "owner_epoch": auth["owner_epoch"], "slot_role": "owner"}
+        with mock.patch.object(self.fake, "get", side_effect=paged_get):
+            prompt = owner.controlled_agy_prompt(self.path, TASK, session, actor)
+        self.assertTrue(prompt.startswith("cocodb-owner-input:" + local_id + "\n"))
+
 
 
 class NeonDaemonTests(NeonFlows, unittest.TestCase):

@@ -1255,33 +1255,53 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
 
     Read it in core, never from a hook-supplied transcript filename. A direct or
     unidentifiable input is refused even if an older controlled input exists.
+    Paginate backwards so turns with >50 agent messages still locate the newest
+    controlling user input instead of failing with agy_input_evidence_unavailable.
     """
-    messages = hapi.Client().get(hapi.session_path(session_id) + "/messages").get("messages", [])
-    for message in sorted(messages, key=lambda value: value.get("seq", 0), reverse=True):
-        content = message.get("content", {})
-        if isinstance(content, str):
-            content = json.loads(content)
-        if not isinstance(content, dict) or message.get("role", content.get("role")) != "user":
-            continue
-        local = message.get("localId")
-        with journal.connect(path) as conn:
-            slot = _slot(conn, task_ref, actor["slot_role"])
-            op = conn.execute(
-                "SELECT operation_id FROM operations WHERE operation_id=? AND task_ref=? AND owner_epoch=? "
-                "AND local_id=? AND state IN ('delivering','running','delivery_unknown')",
-                (slot["current_operation_id"], task_ref, actor["owner_epoch"], local),
-            ).fetchone() if slot and slot["owner_epoch"] == actor["owner_epoch"] and slot["current_operation_id"] else None
-            if op:
-                return "cocodb-owner-bootstrap:" + op["operation_id"]
-            row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
-                (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
-            outbox = conn.execute("SELECT * FROM worker_outbox WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=? AND target_hapi_session_id=?",
-                (task_ref, local, actor["owner_epoch"], actor["slot_role"], session_id)).fetchone()
-        if row and row["state"] in ("accepted", "queued", "invoked", "unknown", "held"):
-            return "cocodb-owner-input:" + local + "\n" + row["text"]
-        if outbox and outbox["state"] in ("pending", "queued", "unknown", "invoked"):
-            return outbox["payload_json"]
-        raise ValueError("agy_uncontrolled_input")
+    client = hapi.Client()
+    endpoint = hapi.session_path(session_id) + "/messages"
+    before = None
+    seen_min_seq = None
+    for page_idx in range(20):
+        query = f"?beforeSeq={before}&limit=100" if before is not None else ""
+        response = client.get(endpoint + query)
+        messages = response.get("messages", []) if isinstance(response, dict) else []
+        if not messages:
+            break
+        ordered = sorted(messages, key=lambda value: value.get("seq", 0), reverse=True)
+        for message in ordered:
+            content = message.get("content", {})
+            if isinstance(content, str):
+                content = json.loads(content)
+            if not isinstance(content, dict) or message.get("role", content.get("role")) != "user":
+                continue
+            local = message.get("localId")
+            with journal.connect(path) as conn:
+                slot = _slot(conn, task_ref, actor["slot_role"])
+                op = conn.execute(
+                    "SELECT operation_id FROM operations WHERE operation_id=? AND task_ref=? AND owner_epoch=? "
+                    "AND local_id=? AND state IN ('delivering','running','delivery_unknown')",
+                    (slot["current_operation_id"], task_ref, actor["owner_epoch"], local),
+                ).fetchone() if slot and slot["owner_epoch"] == actor["owner_epoch"] and slot["current_operation_id"] else None
+                if op:
+                    return "cocodb-owner-bootstrap:" + op["operation_id"]
+                row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
+                    (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
+                outbox = conn.execute("SELECT * FROM worker_outbox WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=? AND target_hapi_session_id=?",
+                    (task_ref, local, actor["owner_epoch"], actor["slot_role"], session_id)).fetchone()
+            if row and row["state"] in ("accepted", "queued", "invoked", "unknown", "held", "turn_ended"):
+                return "cocodb-owner-input:" + local + "\n" + row["text"]
+            if outbox and outbox["state"] in ("pending", "queued", "unknown", "invoked"):
+                return outbox["payload_json"]
+            raise ValueError("agy_uncontrolled_input")
+        seqs = [m.get("seq") for m in messages if isinstance(m.get("seq"), int)]
+        if not seqs or not response.get("hasMore"):
+            break
+        min_seq = min(seqs)
+        if seen_min_seq is not None and min_seq >= seen_min_seq:
+            break
+        seen_min_seq = min_seq
+        before = min_seq
     raise ValueError("agy_input_evidence_unavailable")
 
 
