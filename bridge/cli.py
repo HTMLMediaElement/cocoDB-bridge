@@ -297,7 +297,7 @@ def main(argv=None):
         if args.command == "resign":
             print(json.dumps(message.resign(args.repo,
                 Path(args.file).read_text(encoding="utf-8"), args.comment_id,
-                args.issue, args.title), ensure_ascii=False))
+                args.issue, args.title, scope_path=journal.journal_path()), ensure_ascii=False))
             return 0
         if args.command == "verify-execution":
             print(json.dumps(issue_tree.verify_execution(args.text)))
@@ -521,5 +521,8 @@ def main(argv=None):
         print(f"cocodb-bridge: 跨族审阅受阻：{exc}", file=sys.stderr)
         return 4
     except Exception as exc:
+        if (args.command in ("task-message", "resign") and isinstance(exc, ValueError)
+                and str(exc).startswith(("reply_scope_violation:", "reply_scope_unverified:"))):
+            print(json.dumps({"status": "failed", "error_code": str(exc)}, ensure_ascii=False))
         print(f"cocodb-bridge: {exc}", file=sys.stderr)
         return 1
