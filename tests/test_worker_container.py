@@ -604,6 +604,52 @@ trust_level = "trusted"
         self.assertIn('model_provider = "openai"', rendered)
         self.assertNotIn("[model_providers.", rendered)
 
+    def test_build_context_copies_validated_codex_code_mode_host(self):
+        build = runpy.run_path(str(ROOT / "bin/cocodb-build-worker-codex"))
+        vendor_bin = self.root / "vendor/x86_64-unknown-linux-musl/bin"
+        vendor_bin.mkdir(parents=True)
+        codex = vendor_bin / "codex"
+        helper = vendor_bin / "codex-code-mode-host"
+        for item in (codex, helper):
+            item.write_text("fixture")
+            item.chmod(0o755)
+        args = mock.Mock(tools_image=None, tools_root=None, deb_dir=None, codex=str(codex))
+        context = self.root / "context-helper"
+        context.mkdir()
+        fake_file = mock.Mock(stdout="ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped\n")
+        with mock.patch.dict(build["prepare_context"].__globals__,
+                             resolve_codex=lambda _: codex), \
+             mock.patch.object(subprocess, "run", return_value=fake_file):
+            build["prepare_context"](args, context, "docker")
+        self.assertTrue((context / "worker-bin/codex").is_file())
+        self.assertTrue((context / "worker-bin/codex-code-mode-host").is_file())
+        self.assertTrue((context / "worker-bin/codex-entry").is_file())
+        self.assertTrue((context / "worker-bin/mcp-stdio-bridge").is_file())
+        # Non-static-pie sibling helper must fail closed.
+        context_bad = self.root / "context-helper-bad"
+        context_bad.mkdir()
+        bad_file = mock.Mock(stdout="ELF 64-bit LSB pie executable, dynamically linked\n")
+        with mock.patch.dict(build["prepare_context"].__globals__,
+                             resolve_codex=lambda _: codex), \
+             mock.patch.object(subprocess, "run", return_value=bad_file):
+            with self.assertRaisesRegex(ValueError, "codex-code-mode-host"):
+                build["prepare_context"](args, context_bad, "docker")
+
+    def test_owner_broker_client_timeout_supports_container_cold_spawn(self):
+        from bridge import owner_broker
+        with mock.patch.dict(os.environ, {"HAPI_ACCESS_TOKEN": "tok-test"}, clear=False):
+            os.environ.pop("COCODB_BROKER_HAPI_TIMEOUT", None)
+            self.assertEqual(owner_broker._client().timeout, 45.0)
+        with mock.patch.dict(os.environ, {"HAPI_ACCESS_TOKEN": "tok-test",
+                                          "COCODB_BROKER_HAPI_TIMEOUT": "60"}, clear=False):
+            self.assertEqual(owner_broker._client().timeout, 60.0)
+        with mock.patch.dict(os.environ, {"HAPI_ACCESS_TOKEN": "tok-test",
+                                          "COCODB_BROKER_HAPI_TIMEOUT": "invalid"}, clear=False):
+            self.assertEqual(owner_broker._client().timeout, 45.0)
+        with mock.patch.dict(os.environ, {"HAPI_ACCESS_TOKEN": "tok-test",
+                                          "COCODB_BROKER_HAPI_TIMEOUT": "999"}, clear=False):
+            self.assertEqual(owner_broker._client().timeout, 120.0)
+
 
 if __name__ == "__main__":
     unittest.main()
