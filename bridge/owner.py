@@ -214,11 +214,17 @@ def start(path, data, client=None, resolver=resolve):
             slot = dict(old)
             attached = True
         else:
-            epoch = (old["owner_epoch"] if old and old["status"] == "replacing" else
+            epoch = (max(old["owner_epoch"], journal.current_epoch(conn, task_ref, "owner") + 1)
+                     if old and old["status"] == "replacing" else
                      max(journal.current_epoch(conn, task_ref, "owner"),
                          old["owner_epoch"] if old else 0) + 1)
             if data.get("expected_old_epoch") is not None and data["expected_old_epoch"] != (old["owner_epoch"] if old else 0):
                 raise ValueError("migration_epoch_conflict")
+            if old and old["status"] == "replacing" and epoch != old["owner_epoch"]:
+                # Rollback may invalidate the epoch reserved by stop. Keep the
+                # predecessor pointing at the replacement actually being created.
+                conn.execute("UPDATE owner_instances SET superseded_by_epoch=? WHERE task_ref=? AND superseded_by_epoch=?",
+                             (epoch, task_ref, old["owner_epoch"]))
             held = journal.root_held(conn, task_ref)
             operation_id = str(uuid.uuid4())
             conn.execute("""INSERT INTO owner_slots VALUES (?,?,?,?,?,?,?,?)
@@ -439,16 +445,18 @@ def stop(path, data, runner=subprocess.run):
         conn.execute("UPDATE owner_assignments SET state='ended' WHERE task_ref=? AND ticket_id=? AND assignment_id=?",
                      (task_ref, ticket_id, assignment_id))
         status = "detached"
+        next_epoch = slot["owner_epoch"]
         if scope == "owner" and reason == "operator_replace":
-            conn.execute("UPDATE owner_slots SET status='replacing',owner_epoch=owner_epoch+1,updated_at=? WHERE task_ref=?",
-                         (time.time(), task_ref))
+            next_epoch = max(journal.current_epoch(conn, task_ref, "owner"), slot["owner_epoch"]) + 1
+            conn.execute("UPDATE owner_slots SET status='replacing',owner_epoch=?,updated_at=? WHERE task_ref=?",
+                         (next_epoch, time.time(), task_ref))
             conn.execute("UPDATE owner_instances SET ended_at=?,superseded_by_epoch=? WHERE task_ref=? AND owner_epoch=?",
-                         (time.time(), slot["owner_epoch"] + 1, task_ref, slot["owner_epoch"]))
+                         (time.time(), next_epoch, task_ref, slot["owner_epoch"]))
             conn.execute("""UPDATE operations SET state='cancelled',finished_at=?,updated_at=?,
                 last_error='owner replaced; external work may still be active' WHERE operation_id=?""",
                 (time.time(), time.time(), slot["current_operation_id"]))
             status = "still_alive"
-        receipt = {"status": status, "owner_epoch": slot["owner_epoch"] + (status == "still_alive"),
+        receipt = {"status": status, "owner_epoch": next_epoch,
                    "hapi_session_id": slot["current_hapi_session_id"]}
     if status == "still_alive" and slot["current_hapi_session_id"]:
         executable = os.environ.get("COCODB_HAPI_RUNNER_CLI")
