@@ -1,0 +1,416 @@
+"""Independent rolling Claude quota accounting and Opus admission control."""
+
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import math
+import os
+import re
+import shlex
+import time
+
+from bridge import gate, hapi, journal
+
+
+@dataclass(frozen=True)
+class Config:
+    window_seconds: float = 18000
+    token_budget: float = 1_000_000
+    main_reserve_pct: float = 35
+    max_concurrent_opus_owners: int = 2
+    per_owner_budget_pct: float = 30
+    dispatch_only_threshold_pct: float = 70
+    queue_threshold_pct: float = 85
+
+    @classmethod
+    def from_env(cls):
+        values = {}
+        for name, field in cls.__dataclass_fields__.items():
+            key = 'COCODB_CLAUDE_5H_TOKEN_BUDGET' if name == 'token_budget' else 'COCODB_CLAUDE_' + name.upper()
+            value = os.environ.get(key)
+            values[name] = type(field.default)(value) if value is not None else field.default
+        config = cls(**values)
+        if not all(math.isfinite(getattr(config, key)) for key in values) or config.window_seconds <= 0 or config.token_budget <= 0 or config.max_concurrent_opus_owners < 1:
+            raise ValueError('invalid_claude_quota_config')
+        if any(not 0 <= getattr(config, key) <= 100 for key in (
+                'main_reserve_pct', 'per_owner_budget_pct', 'dispatch_only_threshold_pct', 'queue_threshold_pct')):
+            raise ValueError('invalid_claude_quota_config')
+        return config
+
+
+def timestamp(value, default=None):
+    if value is None:
+        return time.time() if default is None else default
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError('invalid_claude_quota_timestamp')
+    return value / 1000 if value > 100_000_000_000 else value
+
+
+def _objects(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            if isinstance(child, (dict, list, str)):
+                yield from _objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _objects(child)
+
+
+def record_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
+                  recorded_at=None, note='five_hour'):
+    pct = None if utilization_pct is None else float(utilization_pct)
+    if pct is not None and not 0 <= pct <= 100:
+        raise ValueError('invalid_claude_quota_signal')
+    with journal.transaction(path) as conn:
+        conn.execute('INSERT OR REPLACE INTO claude_quota_signals VALUES (?,?,?,?,?,?)',
+            (source, pct, timestamp(reset_at) if reset_at is not None else None,
+             int(bool(limited)), timestamp(recorded_at), note))
+
+
+def _signals(path, source, value, observed):
+    for obj in _objects(value):
+        text = obj.get('text', obj.get('message', ''))
+        if isinstance(text, str):
+            match = re.search(r'Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|five_hour(?:$|\s)', text)
+            if match:
+                record_signal(path, source, int(match[3]) if match[3] else None,
+                              float(match[2]), match[1] == 'reached', observed, 'five_hour')
+        nested = obj.get('five_hour')
+        signal = nested if isinstance(nested, dict) else obj
+        label = str(obj.get('rateLimitType', obj.get('rate_limit_type', obj.get('window', obj.get('type', '')))))
+        if not isinstance(nested, dict) and label != 'five_hour':
+            continue
+        pct = signal.get('utilization_pct', signal.get('utilization', signal.get('utilizationPct')))
+        if pct is not None and float(pct) <= 1 and 'utilization_pct' not in signal and 'utilizationPct' not in signal:
+            pct = float(pct) * 100
+        status = signal.get('status', '')
+        limited = signal.get('limited', signal.get('isLimited', status in ('rejected', 'limited', 'exceeded')))
+        record_signal(path, source, pct, signal.get('reset_at', signal.get('resetsAt', signal.get('resetAt'))),
+                      limited, observed, 'five_hour')
+
+
+def record_messages(path, session_id, task_ref, messages, model='claude'):
+    found = False
+    for message in messages:
+        identity = message.get('uuid', message.get('id'))
+        observed = timestamp(message.get('createdAt', message.get('timestamp')))
+        _signals(path, 'hapi:' + session_id, message, observed)
+        candidates = list(_objects(message.get('content', message)))
+        # Assistant usage is per response; result usage is cumulative for a query
+        # and must never be added to those same responses.
+        for obj in candidates:
+            usage = obj.get('usage', obj.get('claude_usage'))
+            if not isinstance(usage, dict) or obj.get('type') == 'result':
+                continue
+            if not any(key in usage for key in ('input_tokens', 'output_tokens', 'inputTokens', 'outputTokens')):
+                continue
+            if not identity:
+                continue
+            values = [usage.get(key, usage.get(alias, 0)) for key, alias in (
+                ('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'),
+                ('cache_read_input_tokens', 'cache_read_tokens'),
+                ('cache_creation_input_tokens', 'cache_creation_tokens'))]
+            if any(type(value) is not int or value < 0 for value in values):
+                continue
+            # Configured window budgets use an input-equivalent token estimate.
+            weighted = values[0] + 5 * values[1] + .1 * values[2] + 1.25 * values[3]
+            with journal.transaction(path) as conn:
+                conn.execute('INSERT OR IGNORE INTO claude_usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                    (session_id, str(identity), task_ref, 'managed_owner' if task_ref else 'unmanaged_claude',
+                     obj.get('model') or model or 'claude', *values, weighted, observed))
+            found = True
+            break
+    return found
+
+
+def _message_pages(client, session_id, cutoff):
+    endpoint = hapi.session_path(session_id) + '/messages'
+    seen = set()
+    while True:
+        result = client.get(endpoint)
+        messages = result.get('messages')
+        if not isinstance(messages, list):
+            raise ValueError('session_messages_unavailable')
+        yield messages
+        if 'page' in result and result['page'] is not None and not isinstance(result['page'], dict):
+            raise ValueError('session_messages_page_invalid')
+        if 'page' not in result and len(messages) >= 200:
+            raise ValueError('session_messages_pagination_missing')
+        page = result.get('page') or {}
+        if not page.get('hasMore'):
+            return
+        if messages and all(timestamp(row.get('createdAt')) < cutoff for row in messages):
+            return
+        cursor = (page.get('nextBeforeAt'), page.get('nextBeforeSeq'))
+        if None in cursor or cursor in seen:
+            raise ValueError('session_messages_cursor_invalid')
+        seen.add(cursor)
+        endpoint = hapi.session_path(session_id) + '/messages?limit=200&beforeAt=' + str(cursor[0]) + '&beforeSeq=' + str(cursor[1])
+
+
+def sync_claude_usage(path, client, now=None):
+    """Sample the full HAPI catalogue, including ordinary unbound Claude sessions."""
+    now = time.time() if now is None else now
+    missing, error = 0, None
+    try:
+        result = client.get('/api/sessions')
+        sessions = result.get('sessions', []) if isinstance(result, dict) else result
+        if not isinstance(sessions, list) or isinstance(result, dict) and 'sessions' not in result:
+            raise ValueError('session_catalogue_unavailable')
+        with journal.connect(path) as conn:
+            managed = {row['hapi_session_id']: row['task_ref'] for row in conn.execute(
+                "SELECT hapi_session_id,task_ref FROM owner_instances WHERE runtime='claude'")}
+        for session in sessions:
+            meta = session.get('metadata') or {}
+            model = str(session.get('model') or meta.get('model') or '')
+            flavor = session.get('flavor', meta.get('flavor'))
+            if flavor != 'claude' and not (not flavor and not model or any(name in model.lower() for name in ('claude', 'opus', 'sonnet', 'haiku'))):
+                continue
+            if flavor and flavor != 'claude':
+                continue
+            sid = session.get('id', session.get('sessionId'))
+            if not sid:
+                missing += 1
+                continue
+            if sid in managed and type(session.get('active')) is bool:
+                with journal.transaction(path) as conn:
+                    conn.execute('INSERT OR REPLACE INTO claude_session_activity VALUES (?,?,?)',
+                                 (sid, int(session['active']), now))
+            updated = session.get('updatedAt')
+            if session.get('active') is False and updated is not None and timestamp(updated) < now - Config.from_env().window_seconds:
+                continue
+            _signals(path, 'hapi:' + sid, session, now)
+            try:
+                found = False
+                for messages in _message_pages(client, sid, now - Config.from_env().window_seconds):
+                    found = record_messages(path, sid, managed.get(sid), messages, model) or found
+                # No usage in an ordinary session means the token estimate lacks coverage.
+                if not found and sid not in managed:
+                    missing += 1
+            except (hapi.HapiError, ValueError, KeyError, TypeError):
+                missing += 1
+    except (hapi.HapiError, ValueError, KeyError, IndexError, TypeError) as exc:
+        missing, error = 1, type(exc).__name__
+    with journal.transaction(path) as conn:
+        conn.execute('INSERT OR REPLACE INTO claude_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
+    return evaluate_quota(path, now=now)
+
+
+def _snapshot(conn, config, now):
+    cutoff = now - config.window_seconds
+    totals = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0),
+        COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
+        FROM claude_usage_ledger WHERE recorded_at>?''', (cutoff,)).fetchone()
+    active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
+        FROM owner_slots s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
+        AND i.slot_role='owner' WHERE i.runtime='claude' AND s.status IN ('ready','held','provisioning','unknown')
+        AND NOT EXISTS (SELECT 1 FROM claude_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
+        AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
+        AND o.state='spawn_failed')''', (now-config.window_seconds,))]
+    per_owner = {row[0]: row[1] / config.token_budget * 100 for row in conn.execute(
+        '''SELECT task_ref,SUM(weighted_tokens) FROM claude_usage_ledger
+        WHERE recorded_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
+    tokens_pct = totals[0] / config.token_budget * 100
+    signals = [dict(row) for row in conn.execute('''SELECT * FROM claude_quota_signals
+        WHERE recorded_at>? AND (reset_at IS NULL OR reset_at>?)
+        ORDER BY recorded_at''', (cutoff, now))]
+    # A later signal from the same source supersedes its previous observation.
+    latest = {row['source']: row for row in signals}
+    signal_pct = max((100 if row['limited'] else row['utilization_pct'] or 0 for row in latest.values()), default=0)
+    sample = conn.execute('SELECT * FROM claude_quota_sampling WHERE id=1').fetchone()
+    missing = sample['missing_sessions'] if sample else 0
+    sampling_error = sample['error'] if sample else None
+    mode = ('five_hour_signal_fallback' if missing and signal_pct else
+            'mixed_signal_and_tokens' if signal_pct > tokens_pct else 'all_claude_sessions')
+    utilization = max(tokens_pct, signal_pct)
+    # Fail conservatively into dispatch_only when sampling failed or missed ordinary sessions
+    # without a five_hour fallback signal; info/knowledge/dispatch/review tools remain open.
+    conservative_degrade = bool((missing or sampling_error) and not signal_pct)
+    dispatch = [row['task_ref'] for row in active if conservative_degrade
+                or utilization >= config.dispatch_only_threshold_pct
+                or per_owner.get(row['task_ref'], 0) >= config.per_owner_budget_pct]
+    managed_pct = totals[1] / config.token_budget * 100
+    queued = [dict(row) for row in conn.execute('SELECT task_ref,reason,queued_at FROM owner_quota_queue ORDER BY queued_at')]
+    return dict(utilization_pct=round(utilization, 3), token_utilization_pct=round(tokens_pct, 3),
+        weighted_tokens=totals[0], managed_owner_pct=managed_pct, main_reserve_pct=config.main_reserve_pct,
+        owner_capacity_remaining_pct=max(0, 100-config.main_reserve_pct-managed_pct),
+        active_opus_owners=len(active), max_concurrent_opus_owners=config.max_concurrent_opus_owners,
+        per_owner_pct=per_owner, dispatch_only=dispatch, quota_queued=len(queued), queue=queued,
+        estimation_mode=mode, missing_sessions=missing, sampling_error=sample['error'] if sample else None,
+        limited=any(row['limited'] for row in latest.values()), window_seconds=config.window_seconds,
+        token_budget=config.token_budget, per_owner_budget_pct=config.per_owner_budget_pct,
+        dispatch_only_threshold_pct=config.dispatch_only_threshold_pct, queue_threshold_pct=config.queue_threshold_pct,
+        coverage_complete=not missing, sampled_at=sample['sampled_at'] if sample else None)
+
+
+def evaluate_quota(path, now=None, config=None, update_modes=True):
+    config, now = config or Config.from_env(), time.time() if now is None else now
+    context = journal.transaction(path) if update_modes else journal.connect(path)
+    with context as conn:
+        snapshot = _snapshot(conn, config, now)
+        if update_modes:
+            conn.execute('UPDATE owner_quota_modes SET dispatch_only=0')
+            for task_ref in snapshot['dispatch_only']:
+                conn.execute('INSERT OR REPLACE INTO owner_quota_modes VALUES (?,1)', (task_ref,))
+    return snapshot
+
+
+def admit(conn, data):
+    """Called inside the same immediate transaction that reserves an Owner slot."""
+    config = Config.from_env()
+    snapshot = _snapshot(conn, config, time.time())
+    reason = ('five_hour_limited' if snapshot['limited'] else
+              'pool_threshold' if snapshot['utilization_pct'] >= config.queue_threshold_pct else
+              'concurrency_cap' if snapshot['active_opus_owners'] >= config.max_concurrent_opus_owners else
+              'main_reserve' if snapshot['owner_capacity_remaining_pct'] <= 0 else None)
+    keys = ('task_ref','ticket_id','assignment_id','source_event_id','machine_id','directory',
+            'contract_revision','input_id','text','facts_ref','owner_mode','slot_role','role','tier','runtime',
+            'migration_id','expected_old_epoch','legacy_assignments')
+    safe = {key: data[key] for key in keys if key in data}
+    old = conn.execute('SELECT start_json FROM owner_quota_queue WHERE task_ref=?', (data['task_ref'],)).fetchone()
+    if old and json.loads(old[0]) != safe:
+        raise ValueError('quota_queue_request_conflict')
+    if reason:
+        conn.execute('INSERT OR IGNORE INTO owner_quota_queue (task_ref,start_json,reason,queued_at) VALUES (?,?,?,?)',
+                     (data['task_ref'], json.dumps(safe, ensure_ascii=False), reason, time.time()))
+        return dict(status='quota_queued', reason=reason, quota=_snapshot(conn, config, time.time()), owner_mode=data['owner_mode'])
+    conn.execute('DELETE FROM owner_quota_queue WHERE task_ref=?', (data['task_ref'],))
+    return None
+
+
+def reset_turn(path, session_id, turn_id=None):
+    with journal.transaction(path) as conn:
+        conn.execute('INSERT OR REPLACE INTO owner_tool_turns VALUES (?,?,0,0,0,0)', (session_id, turn_id))
+
+
+INFORMATION_PREFIXES = ('mcp__qmd__', 'mcp__agentsdb_code__', 'mcp__mcpvault__',
+                        'mcp__obsidian-mcp-guard__', 'mcp__obsidian_mcp_guard__', 'mcp__cursor__')
+
+
+GIT_BRANCH_READONLY_FLAGS = frozenset({'-a', '--all', '-r', '--remotes', '-l', '--list', '-v', '-vv',
+                                       '--verbose', '--show-current', '--merged', '--no-merged',
+                                       '--contains', '--no-contains'})
+
+
+def _bash_action(command):
+    try:
+        shlex.split(command)
+    except ValueError:
+        return 'edit'
+    # Split shell compound commands and classify every segment. A dispatch or
+    # git inspection followed by a mutation must not inherit the allowlist.
+    segments = re.split(r'\s*(?:&&|\|\||;|\n|\|)\s*', command)
+    kinds = []
+    for segment in segments:
+        try:
+            parts = shlex.split(segment)
+        except ValueError:
+            kinds.append('edit')
+            continue
+        if not parts:
+            continue
+        executable = os.path.basename(parts[0])
+        redirects = re.findall(r'(?<![<0-9])>{1,2}(?![>&])\s*("[^"]*"|\'[^\']*\'|[^\s;|]+)', segment)
+        targets = [target.strip("\'\"") for target in redirects]
+        scratch_redirects = targets and all(os.path.normpath(target).startswith('/tmp/') or target == '/dev/null' for target in targets)
+        mutation = bool(targets and not scratch_redirects or re.search(
+            r'\bsed\s+[^;]*(?:-i|--in-place)|\bdd\s+[^;]*of=', segment))
+        if executable == 'tee':
+            outputs = [part for part in parts[1:] if not part.startswith('-')]
+            mutation |= not outputs or not all(os.path.normpath(part).startswith('/tmp/') or part == '/dev/null' for part in outputs)
+        if mutation or executable == 'git' and any(x == '--output' or x.startswith('--output=') for x in parts):
+            kinds.append('edit')
+        elif executable == 'tee':
+            kinds.append('allow')
+        elif executable in ('cocodb-bridge', 'cocodb-bridge-sa', 'hapi', 'pwd', 'which', 'command', 'echo', 'printf', 'true'):
+            kinds.append('allow')
+        elif executable == 'git' and len(parts) > 1 and parts[1] in ('status', 'diff', 'log', 'show', 'rev-parse') and not any(
+                flag in parts for flag in ('--output',)) and not any(x.startswith('--output=') for x in parts):
+            kinds.append('allow')
+        elif executable == 'git' and len(parts) > 1 and parts[1] == 'branch':
+            kinds.append('allow' if all(arg in GIT_BRANCH_READONLY_FLAGS for arg in parts[2:]) else 'edit')
+        elif re.search(r'\b(pytest|unittest|make|ninja|meson|cmake|cargo|npm|pnpm|yarn|go\s+test)\b', segment):
+            kinds.append('long')
+        elif executable in ('cat', 'head', 'tail', 'rg', 'grep', 'find', 'ls', 'sed', 'awk', 'wc', 'stat', 'file', 'nl'):
+            non_flags = [x for x in parts[1:] if not x.startswith('-') and x not in ('2>&1', '1>&2')]
+            kinds.append('allow' if executable in ('cat', 'head', 'tail') and non_flags and all(
+                os.path.basename(x) in ('REVIEW.md', 'RESULT.md', 'DESIGN.md') for x in non_flags) else 'read')
+        else:
+            # Fail closed on unrecognized executables (e.g. curl -o, python3 script.py, node build.js).
+            kinds.append('edit')
+    return 'edit' if 'edit' in kinds else 'long' if 'long' in kinds else 'read' if 'read' in kinds else 'allow'
+
+
+def tool_decision(path, actor, payload):
+    """Quota policy is additional to identity, readiness and hold gates."""
+    if actor.get('slot_role', 'owner') != 'owner':
+        return None
+    tool = payload.get('tool_name', '')
+    # Information, knowledge retrieval, and orchestration MCP tools never touch DB locks or block.
+    if not tool or tool.startswith(INFORMATION_PREFIXES) or tool in ('WebSearch', 'WebFetch', 'ToolSearch', 'TodoWrite'):
+        return None
+    args = payload.get('tool_input') or {}
+    if tool in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
+        action = 'edit'
+    elif tool in ('Read', 'Grep', 'Glob'):
+        action = 'read'
+    elif tool == 'Bash':
+        action = _bash_action(args.get('command', ''))
+    else:
+        action = 'edit'
+    review = action == 'read' and os.path.basename(str(args.get('file_path', args.get('path', '')))) in ('REVIEW.md', 'RESULT.md', 'DESIGN.md')
+    if action == 'allow' or review:
+        return None
+    with journal.connect(path) as conn:
+        instance = conn.execute('SELECT runtime FROM owner_instances WHERE hapi_session_id=?', (actor['hapi_session_id'],)).fetchone()
+        if not instance or instance[0] != 'claude':
+            return None
+        mode_row = conn.execute('SELECT dispatch_only FROM owner_quota_modes WHERE task_ref=?', (actor['task_ref'],)).fetchone()
+    snapshot = evaluate_quota(path, update_modes=False)
+    is_dispatch_only = bool((mode_row and mode_row[0]) or actor['task_ref'] in snapshot['dispatch_only'])
+    session = actor['hapi_session_id']
+    row = {'read_calls': 0, 'read_bytes': 0}
+    try:
+        with journal.transaction(path) as conn:
+            conn.execute('INSERT OR IGNORE INTO owner_tool_turns VALUES (?,NULL,0,0,0,0)', (session,))
+            if action == 'read':
+                size = args.get('bytes', args.get('byte_count', 0))
+                size = size if type(size) is int and size >= 0 else 0
+                filename = args.get('file_path')
+                if not size and isinstance(filename, str):
+                    try:
+                        filename = os.path.join(payload.get('cwd', ''), filename)
+                        size = os.stat(filename).st_size
+                        if type(args.get('limit')) is int:
+                            size = min(size, max(0, args['limit']) * 160)
+                    except OSError:
+                        pass
+                conn.execute('UPDATE owner_tool_turns SET read_calls=read_calls+1,read_bytes=read_bytes+? WHERE hapi_session_id=?', (size, session))
+            if action in ('edit', 'long'):
+                column = 'edit_calls' if action == 'edit' else 'long_commands'
+                conn.execute(f'UPDATE owner_tool_turns SET {column}={column}+1 WHERE hapi_session_id=?', (session,))
+            row = dict(conn.execute('SELECT * FROM owner_tool_turns WHERE hapi_session_id=?', (session,)).fetchone())
+    except journal.sqlite3.OperationalError:
+        # Never turn transient SQLite lock contention into a false block on read tools.
+        if action == 'read':
+            return None
+    excess = action in ('edit', 'long') or (action == 'read' and (row['read_calls'] > 3 or row['read_bytes'] > 40960))
+    if not excess:
+        return None
+    reason = 'Opus Owner 请将编码下放 sol、机械工作下放 luna、批量读取下放 flash、独立审阅下放 crossreview_small。'
+    if is_dispatch_only:
+        return gate.block('PreToolUse', 'dispatch_only：' + reason)
+    return {'systemMessage': reason, 'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': reason}}

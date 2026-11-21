@@ -181,7 +181,7 @@ def _deliver_one(path, row, slot, client):
     return receipt
 
 
-def _start(path, data, client=None, resolver=resolve):
+def _start_slot(path, data, client=None, resolver=resolve):
     slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
@@ -208,6 +208,9 @@ def _start(path, data, client=None, resolver=resolve):
             raise ValueError("legacy_assignments must be array")
     client = client or hapi.Client()
     digest = hashlib.sha256(text.encode()).hexdigest()
+    from bridge import quota
+    if data["runtime"] == "claude":
+        quota.sync_claude_usage(path, client)
     with journal.transaction(path) as conn:
         old = _slot(conn, task_ref, slot_role)
         if old and migration_id:
@@ -232,6 +235,10 @@ def _start(path, data, client=None, resolver=resolve):
             slot = dict(old)
             attached = True
         else:
+            if data["runtime"] == "claude" and slot_role == "owner":
+                queued = quota.admit(conn, data)
+                if queued:
+                    return queued
             epoch = (max(old["owner_epoch"], journal.current_epoch(conn, task_ref, slot_role) + 1)
                      if old and old["status"] == "replacing" else
                      max(journal.current_epoch(conn, task_ref, slot_role),
@@ -394,6 +401,16 @@ def _start(path, data, client=None, resolver=resolve):
             "state": row["state"]}, "error_code": None}
 
 
+
+def _start(path, data, client=None, resolver=resolve):
+    result = _start_slot(path, data, client, resolver)
+    if data.get("runtime") == "claude":
+        from bridge import quota
+        snapshot = quota.evaluate_quota(path)
+        result.update(quota=snapshot, dispatch_only=data["task_ref"] in snapshot["dispatch_only"])
+    return result
+
+
 def deliver(path, data, client=None):
     slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
@@ -484,6 +501,12 @@ def stop(path, data, runner=subprocess.run):
         raise ValueError("invalid stop scope/reason")
     secondary = None
     with journal.transaction(path) as conn:
+        queued = conn.execute("SELECT start_json FROM owner_quota_queue WHERE task_ref=?", (task_ref,)).fetchone()
+        if queued and slot_role == "owner":
+            config = json.loads(queued[0])
+            if scope == "owner" or (config.get("ticket_id"), config.get("assignment_id")) == (ticket_id, assignment_id):
+                conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=?", (task_ref,))
+                return {"status": "stopped", "owner_epoch": None, "hapi_session_id": None}
         slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "already_gone", "owner_epoch": None, "hapi_session_id": None}
@@ -606,6 +629,13 @@ def inspect(path, data, client=None):
             if "no such table" in str(exc):
                 raise ValueError("schema_incompatible") from exc
             raise
+    from bridge import quota
+    quota_snapshot = (quota.sync_claude_usage(path, client) if client is not None else quota.evaluate_quota(path))
+    with journal.connect(path) as conn:
+        queued = conn.execute("SELECT reason FROM owner_quota_queue WHERE task_ref=?", (task_ref,)).fetchone()
+    if queued and slot_role == "owner":
+        return {"status": "quota_queued", "reason": queued[0], "quota": quota_snapshot,
+                "owner": None, "deliveries": [], "events": []}
     if client is not None:
         _reconcile_launch_exit(path, task_ref, client, slot_role)
         reconcile_inputs(path, task_ref, client, slot_role)
@@ -625,6 +655,7 @@ def inspect(path, data, client=None):
                 (task_ref,))]
         for operation_id in pending_worker:
             flush_worker(path, operation_id, client)
+    quota_snapshot = quota.evaluate_quota(path)
     cursor = data.get("since_event_id")
     with journal.connect(path) as conn:
         try:
@@ -666,7 +697,9 @@ def inspect(path, data, client=None):
         status = ("held" if held else "unknown" if slot["status"] in ("unknown", "stopped", "replacing")
                   else "provisioning" if slot["status"] != "ready" or not authenticated
                   else "unknown" if client is None else "current")
-        result = {"status": status, "owner": dict(slot), "deliveries": deliveries, "events": events}
+        result = {"status": status, "owner": dict(slot), "deliveries": deliveries, "events": events,
+                  "quota": quota_snapshot, "dispatch_only": bool(slot_role == "owner" and instance and
+                      instance["runtime"] == "claude" and task_ref in quota_snapshot["dispatch_only"])}
         mode = conn.execute("SELECT owner_mode,upgraded,upgrade_reason,receipt_text,upgrade_state FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
         if mode and mode["owner_mode"] != "single_opus":
             result.update(dict(mode))
@@ -1185,7 +1218,7 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
     result = _start(path, takeover, client, resolver)
     with journal.transaction(path) as conn:
         conn.execute("UPDATE owner_modes SET upgrade_state=? WHERE task_ref=?",
-                     ("failed" if result["status"] == "failed" else "provisioning", task_ref))
+                     ("failed" if result["status"] == "failed" else "quota_queued" if result["status"] == "quota_queued" else "provisioning", task_ref))
     return {"owner_mode": "dual_opus_neon", "upgraded": True, "reason": reason, "receipt_text": receipt, "primary": result}
 
 
@@ -1276,3 +1309,48 @@ def accept_worker_prompt(path, actor, prompt):
         conn.execute("UPDATE worker_outbox SET state='invoked',delivered_at=COALESCE(delivered_at,?) WHERE operation_id=?",
                      (time.time(), content["operation_id"]))
     return True
+
+
+def quota_status(path, client=None):
+    from bridge import quota
+    return quota.sync_claude_usage(path, client) if client else quota.evaluate_quota(path, update_modes=False)
+
+
+def drain_quota_queue(path, client=None, resolver=resolve):
+    from bridge import quota
+    client = client or hapi.Client()
+    with journal.connect(path) as conn:
+        provisioning = [row[0] for row in conn.execute(
+            "SELECT task_ref FROM owner_slots WHERE status='provisioning'")]
+    for task_ref in provisioning:
+        _reconcile_launch_exit(path, task_ref, client)
+    quota.sync_claude_usage(path, client)
+    with journal.connect(path) as conn:
+        requests = [json.loads(row[0]) for row in conn.execute(
+            "SELECT start_json FROM owner_quota_queue ORDER BY queued_at,task_ref")]
+    results = []
+    for request in requests:
+        task_ref = request["task_ref"]
+        now = time.time()
+        with journal.transaction(path) as conn:
+            if journal.root_held(conn, task_ref):
+                continue
+            claimed = conn.execute(
+                "UPDATE owner_quota_queue SET draining_at=? WHERE task_ref=? "
+                "AND (draining_at IS NULL OR draining_at<?)",
+                (now, task_ref, now - 120)).rowcount
+            if not claimed:
+                continue
+        try:
+            result = start(path, request, client, resolver)
+        except Exception:
+            with journal.transaction(path) as conn:
+                conn.execute("UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=?", (task_ref,))
+            raise
+        if result["status"] == "quota_queued":
+            with journal.transaction(path) as conn:
+                conn.execute("UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=?", (task_ref,))
+        results.append(dict(task_ref=task_ref, **result))
+        if result["status"] == "quota_queued":
+            break
+    return {"promoted": results, "quota": quota.evaluate_quota(path)}

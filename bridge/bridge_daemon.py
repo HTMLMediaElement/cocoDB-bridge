@@ -32,7 +32,7 @@ TASK_COMMANDS = {"task.message": "task-message", "task.publish_md": "publish-md"
 TASK_FILES = {"body": "--body-file", "report": "--report-file", "markdown": "--file",
               "review": "--review-file", "mapping": "--mapping-file"}
 OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool_use",
-                 "owner.probe", "owner.report", "owner.escalate", "task.session_link", "task.pr_merge",
+                 "owner.quota_status", "owner.probe", "owner.report", "owner.escalate", "task.session_link", "task.pr_merge",
                  "worker.dispatch", "worker.inspect", "worker.reconcile",
                  "worker.redeliver", *TASK_COMMANDS}
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
@@ -652,6 +652,8 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 verb = "report"
             elif action == "owner.escalate":
                 verb = "escalate"
+            elif action == "owner.quota_status":
+                verb = "inspect"
             elif action == "task.work_item":
                 requested = _upload_args(_task_request(action, params))
                 verb = "task.work_item." + requested.work_command
@@ -697,6 +699,9 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                             slot["current_native_session_id"] is None and slot["status"] in ("provisioning", "held"))
                         if not pending_acp and (not slot or not native or slot["current_native_session_id"] != native or slot["status"] not in ("ready", "held")):
                             raise Error("operation_failed")
+            elif action == "owner.quota_status":
+                owner_broker._object(params, set())
+                value = owner.quota_status(path)
             elif action == "owner.probe":
                 owner_broker._object(params, set())
                 with closing(journal.connect(path, writable=True)) as conn:
@@ -821,7 +826,11 @@ def serve(owner_socket, runner_socket, pid_file=None):
         if pid_file:
             Path(pid_file).parent.mkdir(parents=True, exist_ok=True)
             Path(pid_file).write_text(str(os.getpid()) + "\n", encoding="ascii")
-        stopped.wait()
+        while not stopped.wait(30):
+            try:
+                owner.drain_quota_queue(journal.journal_path(), owner_broker._client())
+            except (ValueError, hapi.HapiError, journal.sqlite3.Error):
+                pass
     finally:
         for server in servers:
             server.shutdown()

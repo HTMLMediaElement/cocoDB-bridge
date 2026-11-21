@@ -536,8 +536,9 @@ else:
     def test_old_journal_to_nine_plan_is_forward_migration(self):
         with sqlite3.connect(self.journal) as conn:
             for table in ("owner_slots", "owner_instances", "owner_assignments",
-                          "owner_inputs", "owner_events", "owner_modes"):
-                conn.execute(f"DROP TABLE {table}")
+                          "owner_inputs", "owner_events", "owner_modes",
+                          "owner_quota_queue", "owner_quota_modes", "owner_tool_turns"):
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
             conn.execute("PRAGMA user_version=0")
         self.manifest["schema"]["journal"] = {"from": 0, "to": journal.SCHEMA_VERSION,
                                                "allowed": [[0, journal.SCHEMA_VERSION]]}

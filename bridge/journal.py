@@ -161,7 +161,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -193,6 +193,7 @@ def connect(path, write=False, writable=False):
                            "caller_slot_role": "TEXT NOT NULL DEFAULT 'owner'",
                            "lease_id": "TEXT"},
             "worktree_leases": {"previous_lease_id": "TEXT"},
+            "messages_out": {"receipt_usage_line": "TEXT", "receipt_source_sha": "TEXT"},
             "held_inputs": {"delivered_at": "REAL", "delivery_ref": "TEXT"},
             "owner_instances": {"migration_id": "TEXT", "environment_probe_passed": "INTEGER NOT NULL DEFAULT 0",
                                 "worktree": "TEXT"},
@@ -236,6 +237,37 @@ def connect(path, write=False, writable=False):
             model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
             thinking_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL,
             total_tokens INTEGER NOT NULL, observed_at REAL NOT NULL)""")
+        quota_schema = """
+            CREATE TABLE IF NOT EXISTS claude_usage_ledger (
+                hapi_session_id TEXT NOT NULL, message_id TEXT NOT NULL, task_ref TEXT,
+                session_kind TEXT NOT NULL CHECK(session_kind IN ('managed_owner','unmanaged_claude')),
+                model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL, cache_creation_tokens INTEGER NOT NULL,
+                weighted_tokens REAL NOT NULL, recorded_at REAL NOT NULL,
+                PRIMARY KEY(hapi_session_id,message_id));
+            CREATE TABLE IF NOT EXISTS claude_quota_signals (
+                source TEXT NOT NULL, utilization_pct REAL, reset_at REAL, limited INTEGER NOT NULL,
+                recorded_at REAL NOT NULL, note TEXT, UNIQUE(source,recorded_at,note));
+            CREATE TABLE IF NOT EXISTS owner_quota_queue (
+                task_ref TEXT PRIMARY KEY, start_json TEXT NOT NULL, reason TEXT NOT NULL,
+                queued_at REAL NOT NULL, draining_at REAL);
+            CREATE TABLE IF NOT EXISTS owner_quota_modes (
+                task_ref TEXT PRIMARY KEY, dispatch_only INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS owner_tool_turns (
+                hapi_session_id TEXT PRIMARY KEY, turn_id TEXT, read_calls INTEGER NOT NULL DEFAULT 0,
+                read_bytes INTEGER NOT NULL DEFAULT 0, edit_calls INTEGER NOT NULL DEFAULT 0,
+                long_commands INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS claude_quota_sampling (
+                id INTEGER PRIMARY KEY CHECK(id=1), missing_sessions INTEGER NOT NULL,
+                sampled_at REAL NOT NULL, error TEXT);
+            CREATE TABLE IF NOT EXISTS claude_session_activity (
+                hapi_session_id TEXT PRIMARY KEY, active INTEGER NOT NULL, sampled_at REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS claude_usage_window ON claude_usage_ledger(recorded_at);
+            CREATE INDEX IF NOT EXISTS claude_signal_window ON claude_quota_signals(recorded_at);
+        """
+        for statement in quota_schema.split(";"):
+            if statement.strip():
+                conn.execute(statement)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         # Existing event rowids preserve insertion order during the additive migration.
         conn.execute("UPDATE owner_events SET seq=rowid WHERE seq IS NULL")
