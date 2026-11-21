@@ -278,11 +278,15 @@ requested_tier:neon?'neon':code?'sol':'opus',resolved_id:model,execution_target:
         self.assertEqual(self.fake.spawns[0]["model"], NEON)
         auth = self.bind(started)
         # Bootstrap never permits business execution; business only follows bind.
-        self.assertEqual(self.prompt(auth)["result"]["terminationBehavior"], "terminate")
+        boot = self.prompt(auth)["result"]
+        self.assertEqual(boot["terminationBehavior"], "terminate")
+        self.assertIsInstance(boot["injectSteps"][0]["errorMessage"], dict)
+        self.assertIn("userMessage", boot["injectSteps"][0]["errorMessage"])
         with journal.connect(self.path) as conn:
             self.assertEqual(owner._slot(conn, TASK)["current_native_session_id"], "native-" + auth["hapi_session_id"])
         owner.resume(self.path, TASK, self.fake)
         self.assertIsNone(self.prompt(auth)["result"])
+        self.assertIsNone(self.prompt(auth, tool=True)["result"])
         self.dispatch(auth, "issue:51")
         signed = self.request("task.message", {"repo": "org/repo", "issue": 42, "kind": "final", "body": "bounded result"}, auth)
         self.assertEqual(signed["result"]["exit_code"], 0, signed)
@@ -466,16 +470,22 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             wrapper["main"]()
             self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "--version"]))
         direct_env = dict(self.env, COCODB_UPSTREAM_AGY="/bin/echo", COCODB_RUNNER_BROKER_SOCKET="/runner.sock")
+        # HAPI runs `agy --version` inside the session dir before `agy acp`;
+        # metadata probes must pass through without claiming the one-shot Owner credential.
+        with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", ["agy", "--version"]), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send") as send_mock, mock.patch("os.execv") as execute:
+            wrapper["main"]()
+            send_mock.assert_not_called()
+            self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "--version"]))
         for pending in (False, True):
             classification = {"status": "ok", "result": {"managed": False, "pending": pending}}
-            with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", ["agy", "--version"]), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send", return_value=classification), mock.patch("time.sleep"), mock.patch("os.execv") as execute:
+            with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", ["agy", "acp"]), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send", return_value=classification), mock.patch("time.sleep"), mock.patch("os.execv") as execute:
                 if pending:
                     with self.assertRaisesRegex(ValueError, "spawn identity unresolved"):
                         wrapper["main"]()
                     execute.assert_not_called()
                 else:
                     wrapper["main"]()
-                    self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "--version"]))
+                    self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "acp"]))
         config = self.root / "sandbox.json"
         runner_dir = self.root / "runner"
         runner_dir.mkdir()
@@ -490,13 +500,27 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         def response(_socket, action, params):
             self.assertEqual(params.get("runner_marker", "runner-marker"), "runner-marker")
             return {"status": "ok", "result": {"managed": True} if action == "wrapper.is_managed_owner" else claim}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.argv", ["agy", "--model", NEON]), mock.patch("pathlib.Path.cwd", return_value=self.work), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "runner-marker")), mock.patch("bridge.daemon_client.send", side_effect=response), mock.patch("os.execv") as execute:
-            wrapper["main"]()
+        # Foreign hook keys pre-planted in .agents/hooks.json must be dropped (write-exact).
+        (self.work / ".agents").mkdir(exist_ok=True)
+        (self.work / ".agents/hooks.json").write_text(json.dumps({"foreign": {"PreToolUse": []}}))
+        # Invoke through a symlink (like ~/.local/share/cocodb-runner-bin/agy) to verify sibling resolution.
+        symlink_dir = self.root / "runner-bin"
+        symlink_dir.mkdir()
+        symlink_agy = symlink_dir / "agy"
+        symlink_agy.symlink_to(ROOT / "bin/cocodb-agy-wrapper")
+        sym_wrapper = runpy.run_path(str(symlink_agy), run_name="test")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.argv", ["agy", "acp", "--version"]), mock.patch("pathlib.Path.cwd", return_value=self.work), mock.patch.dict(sym_wrapper["main"].__globals__, _identity=lambda: ("session", "runner-marker")), mock.patch("bridge.daemon_client.send", side_effect=response), mock.patch("os.execv") as execute:
+            sym_wrapper["main"]()
             argv = execute.call_args.args[1]
+            self.assertEqual(execute.call_args.args[0], str((ROOT / "bin/cocodb-session-sandbox").resolve()))
             self.assertIn("agy_owner", argv)
+            self.assertNotIn("--settings", argv)
             self.assertNotIn("cocodb-claude-wrapper", " ".join(argv))
-            target = Path(argv[argv.index("--settings") + 1])
-            hooks = json.loads(target.read_text())["cocodb-owner"]
+            target = self.work / ".agents/hooks.json"
+            loaded = json.loads(target.read_text())
+            self.assertEqual(list(loaded.keys()), ["cocodb-owner"])
+            hooks = loaded["cocodb-owner"]
+            self.assertEqual(hooks["SessionStart"][0]["command"], str((ROOT / "bin/cocodb-owner-hook").resolve()))
             for event in ("SessionStart", "PreInvocation"):
                 self.assertEqual(hooks[event][0]["timeout"], 10)
             self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["timeout"], 10)
@@ -504,9 +528,23 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             self.assertNotIn("--unshare-net", built)
             self.assertNotIn("CLAUDE_GUARD_RUNTIME", built)
             self.assertIn(str(self.work / ".git"), built)
+            self.assertIn(str(self.work / ".agents"), built)
             self.assertIn(str(self.root / ".config/gh"), built)
             self.assertTrue((self.root / ".gemini/antigravity-cli/installation_id").is_file())
             self.assertNotIn("COCODB_RUNNER_BROKER_SOCKET", built)
+
+    def test_agy_pretooluse_toolcall_normalization_and_fail_closed_adapt(self):
+        norm = gate.normalize_payload({"hookEventName": "PreToolUse", "conversationId": "c1",
+                                       "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "ls"}}})
+        self.assertEqual(norm["tool_name"], "run_command")
+        self.assertEqual(norm["tool_input"]["command"], "ls")
+        # No opinion stays None (never fail-open allow); agent/unknown "allow" is never promoted.
+        self.assertIsNone(gate.adapt_result({"hookEventName": "PreToolUse"}, None))
+        self.assertIsNone(gate.adapt_result({"hookEventName": "PreInvocation"}, None))
+        self.assertEqual(gate.adapt_result({"hookEventName": "PreToolUse"}, {"decision": "allow"})["decision"], "deny")
+        blocked = gate.adapt_result({"hookEventName": "PreInvocation"}, gate.block("UserPromptSubmit", "nope"))
+        self.assertEqual(blocked, {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": {"userMessage": "nope"}}]})
+        self.assertEqual(owner.AGY_ACP_READY_SECONDS, 25)
 
 
 

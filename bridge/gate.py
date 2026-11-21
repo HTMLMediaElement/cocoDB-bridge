@@ -14,20 +14,28 @@ def normalize_payload(payload):
         event = payload["hookEventName"]
         result["hook_event_name"] = "UserPromptSubmit" if event == "PreInvocation" else event
         result["session_id"] = payload.get("conversationId", "")
-        result["tool_name"] = payload.get("toolName", payload.get("tool_name", ""))
+        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        result["tool_name"] = tool_call.get("name") or payload.get("toolName", payload.get("tool_name", ""))
+        args = tool_call.get("args")
+        if isinstance(args, dict) and payload.get("tool_input") is None:
+            normalized_input = dict(args)
+            if "CommandLine" in args and "command" not in normalized_input:
+                normalized_input["command"] = args["CommandLine"]
+            result["tool_input"] = normalized_input
     return result
 
 
 def adapt_result(payload, result):
     if result is None or "hookEventName" not in payload:
         return result
+    event = payload.get("hookEventName")
     if "terminationBehavior" in result or result.get("decision") == "deny":
         return result
     detail = result.get("hookSpecificOutput", {})
     reason = result.get("reason") or detail.get("permissionDecisionReason") or "Owner invocation blocked"
-    if payload.get("hookEventName") == "PreToolUse":
+    if event == "PreToolUse":
         return {"decision": "deny", "reason": reason}
-    return {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": reason}]}
+    return {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": {"userMessage": reason}}]}
 
 
 def denied_tool(tool):

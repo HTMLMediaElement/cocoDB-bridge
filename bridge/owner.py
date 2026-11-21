@@ -181,6 +181,9 @@ def _deliver_one(path, row, slot, client):
     return receipt
 
 
+AGY_ACP_READY_SECONDS = 25
+
+
 def _start_slot(path, data, client=None, resolver=resolve):
     slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
@@ -370,7 +373,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
             conn.execute(f"UPDATE owner_instances SET process_marker=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                          (f"{pid}:{started}", task_ref, epoch))
         if data["runtime"] == "agy":
-            for _ in range(150):
+            for _ in range(int(AGY_ACP_READY_SECONDS / 0.1)):
                 meta = info.get("session", {}).get("metadata", {})
                 if meta.get("agyProtocol") == "acp" and meta.get("agySessionId"):
                     break
@@ -1262,6 +1265,14 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
             continue
         local = message.get("localId")
         with journal.connect(path) as conn:
+            slot = _slot(conn, task_ref, actor["slot_role"])
+            op = conn.execute(
+                "SELECT operation_id FROM operations WHERE operation_id=? AND task_ref=? AND owner_epoch=? "
+                "AND local_id=? AND state IN ('delivering','running','delivery_unknown')",
+                (slot["current_operation_id"], task_ref, actor["owner_epoch"], local),
+            ).fetchone() if slot and slot["owner_epoch"] == actor["owner_epoch"] and slot["current_operation_id"] else None
+            if op:
+                return "cocodb-owner-bootstrap:" + op["operation_id"]
             row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
                 (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
             outbox = conn.execute("SELECT * FROM worker_outbox WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=? AND target_hapi_session_id=?",

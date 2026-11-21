@@ -58,7 +58,7 @@ def _exec_claude(upstream, argv, claimed=None):
                             os.environ["HAPI_SESSION_ID"]).encode()).hexdigest()[:24]
     session_root = Path(worktree) / ".cocodb-session" / token
     home = os.environ.get("HOME", "") if _home_mode(config_data, "owner") == "real" else str(session_root / "home")
-    launcher = str(Path(__file__).with_name("cocodb-session-sandbox"))
+    launcher = str(Path(__file__).resolve().with_name("cocodb-session-sandbox"))
     os.execv(launcher, [launcher, "--config", config, "--role", "owner",
                         "--worktree", worktree, "--home", home,
                         "--tmp", str(session_root / "tmp"), "--", upstream, *argv])
@@ -111,7 +111,7 @@ def main():
             (not claimed or claimed.get("status") != "claimed"):
         raise ValueError("managed Owner slot required for sandbox")
     hooks = settings.setdefault("hooks", {})
-    command = shlex.quote(str(Path(__file__).with_name("cocodb-owner-hook")))
+    command = shlex.quote(str(Path(__file__).resolve().with_name("cocodb-owner-hook")))
     for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
         item = {"hooks": [{"type": "command", "command": command}]}
         if event != "UserPromptSubmit":

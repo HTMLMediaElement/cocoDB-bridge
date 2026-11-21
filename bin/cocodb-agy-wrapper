@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
+import stat
 import sys
 import time
 
@@ -41,6 +43,12 @@ def _identity():
 def main():
     upstream = os.environ.get("COCODB_UPSTREAM_AGY", "/home/cclt/.local/bin/agy")
     argv = list(sys.argv[1:])
+    # HAPI v0.34.5 runs `agy --version` inside the session dir before spawning
+    # `agy acp`; exact read-only metadata probes pass through without claiming
+    # the one-shot Owner credential.
+    if argv in (["--version"], ["-v"], ["-V"], ["--help"], ["-h"]):
+        os.execv(upstream, [upstream, *argv])
+        return
     sock = os.environ.get("COCODB_RUNNER_BROKER_SOCKET")
     session, marker = _identity()
     if not sock or not session:
@@ -96,24 +104,51 @@ def main():
     worktree = claim.get("worktree")
     if not worktree or Path(worktree).resolve(strict=True) != Path.cwd().resolve(strict=True):
         raise ValueError("worktree_mismatch")
-    # This file remains under the bound workspace and is readable inside bwrap.
+    # Install only the cocodb-owner fence hook at <worktree>/.agents/hooks.json
+    # using dir-fd O_NOFOLLOW writes (write-exact, no foreign hook merging).
+    # sandbox.py mounts <worktree>/.agents read-only inside bwrap.
     token = hashlib.sha256((claim["task_ref"] + "\0" + str(claim["owner_epoch"]) + "\0" + session).encode()).hexdigest()[:24]
     folder = Path(worktree) / ".cocodb-session" / token
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    command = shlex.quote(str(Path(__file__).with_name("cocodb-owner-hook")))
+    resolved_bin = Path(__file__).resolve()
+    command = shlex.quote(str(resolved_bin.with_name("cocodb-owner-hook")))
     handler = {"type": "command", "command": command, "timeout": 10}
-    settings = {"cocodb-owner": {"SessionStart": [handler], "PreInvocation": [handler],
-                                 "PreToolUse": [{"matcher": "*", "hooks": [handler]}]}}
-    target = folder / "agy-hooks.json"
-    target.write_text(json.dumps(settings), encoding="utf-8")
-    target.chmod(0o600)
-    # agy --settings loads named hook specs, not Claude's hooks settings shape.
-    argv.extend(("--settings", str(target)))
+    agents_dir = Path(worktree) / ".agents"
+    if agents_dir.is_symlink():
+        raise ValueError("hooks_path_symlink")
+    agents_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    hooks_payload = json.dumps({"cocodb-owner": {
+        "SessionStart": [handler], "PreInvocation": [handler],
+        "PreToolUse": [{"matcher": "*", "hooks": [handler]}]}}, ensure_ascii=False).encode("utf-8")
+    dir_fd = os.open(str(agents_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.chmod(dir_fd, 0o700)
+        try:
+            if stat.S_ISLNK(os.lstat("hooks.json", dir_fd=dir_fd).st_mode):
+                raise ValueError("hooks_path_symlink")
+        except FileNotFoundError:
+            pass
+        tmp_name = ".hooks.json." + secrets.token_hex(8) + ".tmp"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(hooks_payload)
+            os.replace(tmp_name, "hooks.json", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        if not stat.S_ISREG(os.lstat("hooks.json", dir_fd=dir_fd).st_mode):
+            raise ValueError("hooks_path_not_regular")
+    finally:
+        os.close(dir_fd)
     os.environ.update(COCODB_OWNER_CREDENTIAL=claim["credential"], COCODB_OWNER_TASK_REF=claim["task_ref"],
         COCODB_OWNER_EPOCH=str(claim["owner_epoch"]), COCODB_OWNER_SLOT_ROLE=claim["slot_role"],
         HAPI_SESSION_ID=session, COCODB_BRIDGE_DAEMON_MODE="1")
     os.environ.pop("COCODB_JOURNAL", None)
-    launcher = str(Path(__file__).with_name("cocodb-session-sandbox"))
+    launcher = str(resolved_bin.with_name("cocodb-session-sandbox"))
     home = os.environ.get("HOME", "") if _home_mode(config, "agy_owner") == "real" else str(folder / "home")
     os.execv(launcher, [launcher, "--config", config_path, "--role", "agy_owner", "--worktree", worktree,
         "--home", home, "--tmp", str(folder / "tmp"), "--", upstream, *argv])
