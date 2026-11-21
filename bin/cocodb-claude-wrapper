@@ -119,4 +119,5 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         print("Owner wrapper refused: " + str(exc), file=sys.stderr)
+        print("Check cocodb-core.service and runner socket health before retrying.", file=sys.stderr)
         raise SystemExit(1)

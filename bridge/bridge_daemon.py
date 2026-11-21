@@ -371,7 +371,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
             response.update(warning=warning, exit_code=3)
     except Exception as exc:
         safe = {"invalid_request", "invalid_json", "invalid_schema_version", "unknown_action", "invalid_auth",
-                "request_too_large", "task_mismatch", "worktree_mismatch", "owner_role_mismatch",
+                "request_too_large", "task_mismatch", "worktree_mismatch", "owner_role_mismatch", "peer_denied",
                 "stale_owner", "owner_credential_invalid", "owner_credential_required", "owner_not_ready",
                 "owner_native_unbound", "owner_held", "hapi_runner_ancestry_missing", "hapi_runner_marker_mismatch",
                 "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",

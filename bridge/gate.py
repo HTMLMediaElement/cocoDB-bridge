@@ -30,8 +30,9 @@ def decide(payload):
                 timeout=10))
         except daemon_client.DaemonUnavailableError:
             from bridge.sandbox import inside_worktree_roots
+            target_cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
             if os.environ.get("COCODB_OWNER_CREDENTIAL") or inside_worktree_roots(
-                    os.environ.get("COCODB_SESSION_SANDBOX_CONFIG"), os.getcwd()):
+                    os.environ.get("COCODB_SESSION_SANDBOX_CONFIG"), target_cwd):
                 return block(event, daemon_client.UNAVAILABLE)
             return None
         except ValueError:

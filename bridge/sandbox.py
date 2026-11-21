@@ -240,6 +240,12 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         raise SandboxError("sandbox configuration must be an object")
     protected = _paths(config, "protected_ro")
     hidden = _paths(config, "hidden")
+    source_env = os.environ if environ is None else environ
+    runner_sock = source_env.get("COCODB_RUNNER_BROKER_SOCKET")
+    if runner_sock:
+        runner_dir = Path(os.path.abspath(runner_sock)).parent.resolve(strict=False)
+        if runner_dir.exists() and runner_dir not in hidden:
+            hidden.append(runner_dir)
     host_tools = _paths(config, "host_tools", allow_empty=True)
     exceptions = config.get("writable_exceptions", {})
     if not isinstance(exceptions, dict) or any(key not in ROLES for key in exceptions):

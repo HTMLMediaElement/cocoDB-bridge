@@ -365,8 +365,23 @@ class BridgeDaemonTests(unittest.TestCase):
             self.assertIn(client.UNAVAILABLE, output.stderr)
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("os.getcwd", return_value=str(self.outside)):
             self.assertIsNone(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "ordinary"}))
+            pre_deny = gate.decide({"hook_event_name": "PreToolUse", "session_id": "ordinary", "cwd": str(self.work)})
+            self.assertEqual(pre_deny["hookSpecificOutput"]["permissionDecision"], "deny")
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("os.getcwd", return_value=str(self.work)):
             self.assertEqual(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "ordinary"})["decision"], "block")
+        # Runner socket directory is always auto-hidden in bwrap even if omitted from sandbox config.
+        h_dir = self.outside / "h"
+        t_dir = self.outside / "t"
+        h_dir.mkdir(exist_ok=True)
+        t_dir.mkdir(exist_ok=True)
+        bwrap_argv = sandbox.build_argv(
+            env["COCODB_SESSION_SANDBOX_CONFIG"], "owner", str(self.work), str(h_dir), str(t_dir),
+            ["/bin/true"], environ={**env, "HOME": str(h_dir)}, which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else "/bin/true",
+        )
+        runner_dir = str(Path(self.runner_sock).parent.resolve())
+        self.assertIn(runner_dir, bwrap_argv)
+        idx = bwrap_argv.index(runner_dir)
+        self.assertEqual(bwrap_argv[idx - 1], "--tmpfs")
 
     def test_worker_payload_preserved_and_only_secrets_scrubbed(self):
         result = {"operation_id": "op", "state": "finished", "task_ref": TASK,

@@ -8,7 +8,9 @@
   "hidden": [
     "/srv/cocodb/journal",
     "/srv/cocodb/sa-state",
-    "/srv/cocodb/broker-private"
+    "/srv/cocodb/broker-private",
+    "/home/<user>/.local/state/cocodb-bridge-sock/runner",
+    "/run/user/<uid>/docker.sock"
   ],
   "host_tools": [
     "/opt/host-tools/claude-host-run"
