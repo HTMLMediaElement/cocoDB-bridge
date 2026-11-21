@@ -51,10 +51,19 @@ def _token():
     return token
 
 
+def _hapi_timeout():
+    raw = os.environ.get("COCODB_BROKER_HAPI_TIMEOUT", "45")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 45.0
+    return max(5.0, min(120.0, value))
+
+
 def _client():
     return hapi.Client(os.environ.get("COCODB_BROKER_HAPI_URL") or
                        os.environ.get("HAPI_PUBLIC_URL") or "http://127.0.0.1:3006",
-                       _token(), timeout=10)
+                       _token(), timeout=_hapi_timeout())
 
 
 def _private_prompt(text, notice=False):

@@ -5,7 +5,7 @@ ENV PATH=/opt/cocodb-worker/stubs:/opt/cocodb-worker/bin:/usr/local/bin:/usr/bin
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # rootfs contains only a validated runtime tool closure, never a compiler chain.
 COPY rootfs/ /
-COPY codex codex-entry mcp-stdio-bridge /opt/cocodb-worker/bin/
+COPY worker-bin/ /opt/cocodb-worker/bin/
 COPY stubs/ /opt/cocodb-worker/stubs/
 RUN /sbin/ldconfig && chmod 0755 /opt/cocodb-worker/bin/* /opt/cocodb-worker/stubs/* \
     && node --version && /opt/cocodb-worker/bin/codex --version \

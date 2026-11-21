@@ -27,6 +27,17 @@ def run(argv, **kwargs):
     return subprocess.run(argv, check=True, **kwargs)
 
 
+def _is_static_pie_musl(path):
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return False
+    kind = subprocess.run(["file", "-Lb", str(path)], capture_output=True, text=True, check=True).stdout
+    if "ELF" not in kind or "static-pie linked" not in kind:
+        return False
+    # static-pie has no ELF interpreter or NEEDED libraries; the approved
+    # package's target triple establishes musl provenance without executing it.
+    return "musl" in str(path)
+
+
 def resolve_codex(explicit=None):
     """Resolve the npm package payload, never copy the shell/JS launcher."""
     candidates = [explicit] if explicit else []
@@ -41,19 +52,21 @@ def resolve_codex(explicit=None):
                                 recursive=True)
     for value in candidates:
         path = Path(value)
-        if not path.is_file():
-            continue
-        kind = subprocess.run(["file", "-Lb", str(path)], capture_output=True, text=True, check=True).stdout
-        if "ELF" not in kind or "static-pie linked" not in kind:
-            continue
-        # static-pie has no ELF interpreter or NEEDED libraries; the approved
-        # package's target triple establishes musl provenance without executing it.
-        if "musl" not in str(path):
-            continue
-        if not os.access(path, os.X_OK):
-            continue
-        return path
+        if _is_static_pie_musl(path):
+            return path
     raise ValueError("native static-pie musl codex not found; use --codex with the vendor payload path")
+
+
+def resolve_codex_helpers(codex_path):
+    """Return validated static-pie musl sibling helper binaries shipped with codex."""
+    helpers = []
+    for name in ("codex-code-mode-host",):
+        helper = codex_path.parent / name
+        if helper.exists():
+            if not _is_static_pie_musl(helper):
+                raise ValueError(f"codex sibling helper {name} is not a static-pie musl executable")
+            helpers.append(helper)
+    return helpers
 
 
 def inspect_image(docker, image):
@@ -164,9 +177,13 @@ def prepare_context(args, context, docker):
         if (path.is_file() and os.access(path, os.X_OK) and (path.name in COMPILER_STUBS
                 or re.fullmatch(r"(?:.*-)?(?:gcc|g\+\+|cc|c\+\+|clang|clang\+\+|ld|as|ar|objcopy|cc1|cc1plus|collect2)(?:-\d+(?:\.\d+)*)?", path.name))):
             raise ValueError("tool closure contains a compiler/binutils executable")
-    shutil.copy2(codex_path, context / "codex")
+    worker_bin = context / "worker-bin"
+    worker_bin.mkdir()
+    shutil.copy2(codex_path, worker_bin / "codex")
+    for helper in resolve_codex_helpers(codex_path):
+        shutil.copy2(helper, worker_bin / helper.name)
     for name in ("codex-entry", "mcp-stdio-bridge"):
-        shutil.copy2(ASSETS / name, context / name)
+        shutil.copy2(ASSETS / name, worker_bin / name)
     stubs = context / "stubs"
     stubs.mkdir()
     for name in COMPILER_STUBS:
