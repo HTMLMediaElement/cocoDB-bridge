@@ -8,10 +8,12 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from bridge import atlassian
+from bridge import atlassian, bridge_daemon as daemon, daemon_client, journal
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,6 +129,7 @@ sys.exit(response.get('code', 0))
                 "fields": ["summary", "status", "assignee", "updated", "description"],
                 "updateHistory": False})
         self.assertTrue(body.endswith("未对 Atlassian 做任何在线写入。\n"))
+        self.assertIn("末行必须为：未对 Atlassian 做任何在线写入。", body)
 
     def test_worst_case_remit_budget(self):
         notice = (ROOT / "deploy/worker-notice.md").read_text()
@@ -157,6 +160,7 @@ sys.exit(response.get('code', 0))
                          "--machine": "machine-1", "--session-name": "atlassian-read amd SWDEV-123"})
         self.assertEqual(args[0], "dispatch")
         self.assertIn("$amd-atlassian", call["text"])
+        self.assertTrue((self.root / "reader").is_dir())
         self.assertFalse(Path(pairs["--prompt-file"]).exists())
 
     def test_prepare_only_overrides_and_default_directory(self):
@@ -169,7 +173,8 @@ sys.exit(response.get('code', 0))
         prepared = json.loads(out)
         args = prepared["argv"]
         directory = Path(args[args.index("--dir") + 1])
-        self.assertTrue(directory.is_dir())
+        self.assertFalse(directory.exists())
+        self.assertFalse(directory.parent.exists())
         self.assertEqual(directory.parent, self.root / "atlassian-read")
         self.assertEqual(args[args.index("--task") + 1], "override")
         self.assertEqual(args[args.index("--contract-revision") + 1], "explicit")
@@ -240,6 +245,40 @@ sys.exit(response.get('code', 0))
         self.assertEqual(json.loads(out)["result"]["exit_code"], 1)
         self.assertEqual(len(self.calls()), 3)
 
+    def test_report_requires_exact_last_nonempty_line(self):
+        for ending in ("", "未对 Atlassian 做任何在线写入", "末行必须为：未对 Atlassian 做任何在线写入。",
+                       " 未对 Atlassian 做任何在线写入。", "未对 Atlassian 做任何在线写入。 ",
+                       "未对 Atlassian 做任何在线写入。\n后续内容"):
+            with self.subTest(ending=ending):
+                self.log.unlink(missing_ok=True)
+                self.response("inspect", {"body": {"completed": True,
+                    "assistant_text": "## Atlassian 只读摘要（amd）\nSWDEV-123\n" + ending}})
+                code, out, _ = self.report()
+                self.assertEqual(code, 1, out)
+                self.assertIn("末行", json.loads(out)["error"])
+                self.assertEqual([call["argv"][0] for call in self.calls()], ["inspect"])
+        self.response("inspect", {"body": {"completed": True, "assistant_text": SUMMARY + "\n \n\n"}})
+        self.assertEqual(self.report()[0], 0)
+
+    def test_readonly_wrapper_rejects_both_entries_before_python(self):
+        fake_python = self.root / "bin/python3"
+        fake_python.write_text('#!/bin/sh\necho "unexpected python invocation" >&2\nexit 99\n')
+        fake_python.chmod(0o755)
+        for daemon_mode in ("0", "1"):
+            for action in ("atlassian-read", "atlassian-report"):
+                with self.subTest(daemon=daemon_mode, action=action):
+                    env = {**os.environ, "COCODB_SA_READONLY": "1",
+                           "COCODB_BRIDGE_DAEMON_MODE": daemon_mode,
+                           "COCODB_OWNER_BROKER_SOCKET": str(self.root / "absent.sock"),
+                           "COCODB_OWNER_CREDENTIAL": "fake",
+                           "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"]}
+                    result = subprocess.run([str(ROOT / "bin/cocodb-bridge-sa"), action],
+                                            env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(json.loads(result.stderr)["error_code"], "bridge_readonly")
+        self.assertFalse(self.calls())
+
     def test_report_wait_and_timeout(self):
         self.response("inspect", [{"body": {"completed": False}},
                                   {"body": {"assistant_text": SUMMARY, "completed": True}}])
@@ -266,6 +305,115 @@ sys.exit(response.get('code', 0))
                                             env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.splitlines(), ["-m", "bridge.atlassian", action, "--help"])
+
+
+class AtlassianDaemonReportTests(unittest.TestCase):
+    """Real client/daemon routing, with only HAPI and GitHub I/O substituted."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "journal.sqlite"
+        self.sock = str(self.root / "owner.sock")
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("COCODB_", "HAPI_"))}
+        self.env.update(COCODB_BRIDGE_DAEMON_MODE="1", COCODB_OWNER_BROKER_SOCKET=self.sock,
+                        COCODB_OWNER_CREDENTIAL="owner-test", COCODB_OWNER_TASK_REF="a/b#52",
+                        COCODB_OWNER_EPOCH="1", HAPI_SESSION_ID="owner-session")
+        with contextlib.closing(journal.connect(self.path, write=True)) as conn:
+            conn.execute("INSERT INTO owner_slots VALUES (?,?,?,?,?,?,?,?)",
+                         ("a/b#52", 1, "owner-session", "native", "owner-op", "ready", 1, None))
+            conn.execute("INSERT INTO owner_instances(task_ref,owner_epoch,hapi_session_id,"
+                         "native_session_id,operation_id,started_at,credential_hash) VALUES (?,?,?,?,?,?,?)",
+                         ("a/b#52", 1, "owner-session", "native", "owner-op", 1,
+                          hashlib.sha256(b"owner-test").hexdigest()))
+            conn.execute("INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,"
+                         "request_fingerprint,machine_id,state,local_id,created_at,updated_at,attempt_no,"
+                         "hapi_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         ("op-1", "slot", "a/b#52", "reader", "fp", "m", "running", "local", 1, 1, 1,
+                          "reader-session"))
+            conn.commit()
+        hapi_client = mock.Mock()
+        hapi_client.safe.side_effect = lambda text: text
+        hapi_client.get.side_effect = [{"session": {"thinking": False}}, {"messages": [
+            {"seq": seq, "content": {"role": "agent", "content": {"type": "event", "data": {
+                "type": "codex", "data": data}}}}
+            for seq, data in enumerate([{"type": "message", "message": SUMMARY}, {"type": "ready"}])]}]
+        self.frames, self.replies, self.publications = [], [], []
+        handler = daemon.handle_request
+
+        def route(raw, plane):
+            self.frames.append(json.loads(raw))
+            reply = handler(raw, plane, path=self.path, client_factory=lambda: hapi_client)
+            self.replies.append(reply)
+            return reply
+
+        def publish(argv, **kwargs):
+            # _task has already parsed uploads and checked authenticated task/role scope.
+            self.assertEqual(argv[2:9], ["task-message", "--repo", "a/b", "--issue", "52",
+                                         "--kind", "discussion"])
+            self.publications.append(Path(argv[argv.index("--body-file") + 1]).read_text())
+            return subprocess.CompletedProcess(argv, 0, '{"status":"sent","comment_id":"1"}', "")
+
+        for patch in (mock.patch.dict(os.environ, self.env, clear=True),
+                      mock.patch.object(daemon, "handle_request", side_effect=route),
+                      mock.patch.object(daemon, "subprocess", SimpleNamespace(run=publish)),
+                      mock.patch.object(daemon.owner_broker, "_token", return_value=None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.argv = ["atlassian-report", "--operation-id", "op-1", "--repo", "a/b", "--issue", "52"]
+
+    def assert_report(self, code, output):
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(output), {"status": "sent",
+            "publication": {"status": "sent", "comment_id": "1"}, "result": {"skipped": "daemon_mode"}})
+        self.assertEqual([frame["action"] for frame in self.frames], ["worker.inspect", "task.message"])
+        self.assertTrue(all(reply["status"] == "ok" and "error_code" not in reply for reply in self.replies))
+        self.assertEqual(self.replies[1]["result"]["exit_code"], 0)
+        self.assertEqual(self.publications, [SUMMARY])
+        self.assertEqual(journal.operation(self.path, "op-1")["state"], "running")
+
+    def test_real_daemon_client_route_without_socket_bind(self):
+        class Connection:
+            def __enter__(conn): return conn
+            def __exit__(conn, *_): pass
+            def settimeout(conn, timeout): pass
+            def connect(conn, path): self.assertEqual(path, self.sock)
+            def sendall(conn, raw):
+                conn.reply = json.dumps(daemon.handle_request(raw, "owner")).encode() + b"\n"
+            def recv(conn, size): return conn.reply
+
+        def run_client(argv, **kwargs):
+            self.assertEqual(argv[0], str(ROOT / "bin/cocodb-bridge-sa"))
+            output, error = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = daemon_client.main(argv[1:])
+            return subprocess.CompletedProcess(argv, code, output.getvalue(), error.getvalue())
+
+        output = io.StringIO()
+        with mock.patch.object(daemon_client.socket, "socket", return_value=Connection()), \
+                mock.patch.object(atlassian, "subprocess", SimpleNamespace(run=run_client)), \
+                contextlib.redirect_stdout(output):
+            code = atlassian.main(self.argv)
+        self.assert_report(code, output.getvalue())
+
+    def test_real_wrapper_and_daemon_over_unix_socket(self):
+        try:
+            server = daemon._Server(self.sock, daemon._Handler)
+        except PermissionError:
+            self.skipTest("Unix socket bind prohibited; real daemon_client route tested in memory")
+        server.plane = "owner"
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            result = subprocess.run([str(ROOT / "bin/cocodb-bridge-sa"), *self.argv],
+                                    env=self.env, capture_output=True, text=True, timeout=15)
+            self.assert_report(result.returncode, result.stdout + result.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ SA 使用 `bin/cocodb-bridge-sa owner <动作> --json-file <请求文件>`，动
 
 ## 3. Worker 与成果回流
 
-Atlassian 只读读取用 `atlassian-read` 派发 `tool_user` / `flash`，再由 `atlassian-report` 校验摘要并经 bridge 回帖；运维需在生产 `~/.config/cocodb-bridge/session-sandbox.json` 的 `writable_paths.dsh_worker` 同步增加 `~/.mcporter`、`~/.npm`（仓库只改示例配置）。
+Atlassian 只读读取用 `atlassian-read` 派发 `tool_user` / `flash`，再由 `atlassian-report` 校验摘要并经 bridge 回帖；本链路不含 Atlassian 在线写路径，任何 Atlassian 在线写操作必须另行由用户逐条审阅并显式确认后执行；运维需在生产 `~/.config/cocodb-bridge/session-sandbox.json` 的 `writable_paths.dsh_worker` 同步增加 `~/.mcporter`、`~/.npm`（仓库只改示例配置）。
 
 Owner 按需建立子工作项并派出受管 Worker，编码用 HAPI Codex sol 档。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
 

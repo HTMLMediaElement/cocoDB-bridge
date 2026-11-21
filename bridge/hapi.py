@@ -521,14 +521,11 @@ def wait(path, operation_id, client, deadline, interval=10):
             return {"status": "timeout", "last_error": last_error}
         time.sleep(max(1.0, float(interval)))
 def unwrap_dsh(data):
-    """Unwrap the bounded output/event/codex envelopes used by DSH."""
-    for _ in range(3):
-        if not isinstance(data, dict) or data.get("type") not in ("output", "event", "codex"):
-            break
-        inner = data.get("data")
-        if not isinstance(inner, dict):
-            break
-        data = inner
+    """Keep the legacy single output/event layer, then unwrap explicit codex."""
+    if isinstance(data, dict) and data.get("type") in ("output", "event"):
+        data = data.get("data", {})
+    if isinstance(data, dict) and data.get("type") == "codex":
+        data = data.get("data", {})
     return data
 
 

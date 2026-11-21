@@ -72,7 +72,7 @@ status 会刷新过期 token 并写 ~/.mcporter。若 status 或调用因 ~/.mcp
 最终回复即摘要全文，首行必须为：
 ## Atlassian 只读摘要（{selected}）
 每对象一段：KEY 标题 / 状态与关键字段 / 最新进展或结论（含时间）/ 工具返回的链接；失败对象单列错误，不凭印象补内容。
-末行固定：未对 Atlassian 做任何在线写入。
+末行必须为：未对 Atlassian 做任何在线写入。
 """
     notice = (ROOT / "deploy/worker-notice.md").read_text(encoding="utf-8")
     if len(body) + 2 + len(notice) > 2500:
@@ -111,7 +111,6 @@ def read(args):
     directory = Path(args.dir) if args.dir else Path.cwd() / "atlassian-read" / sha
     if not directory.is_absolute():
         raise ValueError("--dir 须为绝对路径")
-    directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md") as prompt:
         prompt.write(body)
         prompt.flush()
@@ -126,6 +125,7 @@ def read(args):
             print(json.dumps({"remit": body, "argv": [str(ROOT / "bin/cocodb-bridge-sa"), *argv]},
                              ensure_ascii=False))
             return 0
+        directory.mkdir(parents=True, exist_ok=True)
         return passthrough(callback(*argv))
 
 
@@ -151,6 +151,8 @@ def report(args):
     text = reply.get("assistant_text")
     if not isinstance(text, str) or not text or not TITLE.fullmatch(text.splitlines()[0]):
         raise ValueError("摘要首行须为 ## Atlassian 只读摘要（amd 或 amdhub），未发布")
+    if next((line for line in reversed(text.splitlines()) if line.strip()), "") != "未对 Atlassian 做任何在线写入。":
+        raise ValueError("摘要非空末行须为「未对 Atlassian 做任何在线写入。」，未发布")
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md") as summary:
         summary.write(text)
         summary.flush()
@@ -165,13 +167,16 @@ def report(args):
         if publication.get("status") != "sent":
             passthrough(published)
             return 1
-        try:
-            finished = callback("result", args.operation_id, "--outcome", "result_received",
-                                "--summary-file", summary.name)
-            result = {"exit_code": finished.returncode, "stdout": finished.stdout,
-                      "stderr": finished.stderr}
-        except OSError as exc:
-            result = {"error": str(exc)}
+        if os.environ.get("COCODB_BRIDGE_DAEMON_MODE") == "1":
+            result = {"skipped": "daemon_mode"}
+        else:
+            try:
+                finished = callback("result", args.operation_id, "--outcome", "result_received",
+                                    "--summary-file", summary.name)
+                result = {"exit_code": finished.returncode, "stdout": finished.stdout,
+                          "stderr": finished.stderr}
+            except OSError as exc:
+                result = {"error": str(exc)}
         print(json.dumps({"status": "sent", "publication": publication, "result": result},
                          ensure_ascii=False))
     return 0

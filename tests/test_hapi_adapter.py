@@ -145,6 +145,28 @@ class InspectDshTests(unittest.TestCase):
             self.assertEqual(hapi.inspect("unused", "op-1", client),
                              {"operation_id": "op-1", "assistant_text": "原回复", "completed": True})
 
+    def test_legacy_output_event_output_does_not_override_reply_or_completion(self):
+        for completed in (False, True):
+            for inner in ({"type": "assistant", "message": {"content": [{"type": "text", "text": "内层回复"}]}},
+                          {"type": "message", "message": "内层回复"}, {"type": "ready"}):
+                with self.subTest(completed=completed, inner=inner):
+                    nested = {"type": "output", "data": {"type": "event", "data": {
+                        "type": "output", "data": inner}}}
+                    self.assertEqual(hapi.unwrap_dsh(nested), nested["data"])
+                    events = [{"type": "output", "data": {"type": "assistant", "message": {
+                        "content": [{"type": "text", "text": "原回复"}]}}}]
+                    if completed:
+                        events.append({"type": "event", "data": {"type": "result"}})
+                    events.append(nested)
+                    client = mock.Mock()
+                    client.safe.side_effect = lambda text: text
+                    client.get.side_effect = [{"session": {"thinking": False}}, {"messages": [
+                        {"seq": seq, "content": {"role": "agent", "content": data}}
+                        for seq, data in enumerate(events)]}]
+                    with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "legacy-1"}):
+                        self.assertEqual(hapi.inspect("unused", "op-1", client), {
+                            "operation_id": "op-1", "assistant_text": "原回复", "completed": completed})
+
 
 class MemoryConnection:
     def __init__(self, data):
