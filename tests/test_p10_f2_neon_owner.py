@@ -470,12 +470,13 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             wrapper["main"]()
             self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "--version"]))
         direct_env = dict(self.env, COCODB_UPSTREAM_AGY="/bin/echo", COCODB_RUNNER_BROKER_SOCKET="/runner.sock")
-        # HAPI runs `agy --version` inside the session dir before `agy acp`;
-        # metadata probes must pass through without claiming the one-shot Owner credential.
-        with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", ["agy", "--version"]), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send") as send_mock, mock.patch("os.execv") as execute:
-            wrapper["main"]()
-            send_mock.assert_not_called()
-            self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", "--version"]))
+        # HAPI runs `agy models` and `agy --version` inside the session dir before `agy acp`;
+        # exact read-only metadata probes must pass through without claiming the one-shot Owner credential.
+        for probe_argv in (["agy", "--version"], ["agy", "models"], ["agy", "acp", "--help"]):
+            with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", probe_argv), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send") as send_mock, mock.patch("os.execv") as execute:
+                wrapper["main"]()
+                send_mock.assert_not_called()
+                self.assertEqual(execute.call_args.args, ("/bin/echo", ["/bin/echo", *probe_argv[1:]]))
         for pending in (False, True):
             classification = {"status": "ok", "result": {"managed": False, "pending": pending}}
             with mock.patch.dict(os.environ, direct_env, clear=True), mock.patch("sys.argv", ["agy", "acp"]), mock.patch.dict(wrapper["main"].__globals__, _identity=lambda: ("session", "marker")), mock.patch("bridge.daemon_client.send", return_value=classification), mock.patch("time.sleep"), mock.patch("os.execv") as execute:
@@ -545,6 +546,20 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         blocked = gate.adapt_result({"hookEventName": "PreInvocation"}, gate.block("UserPromptSubmit", "nope"))
         self.assertEqual(blocked, {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": {"userMessage": "nope"}}]})
         self.assertEqual(owner.AGY_ACP_READY_SECONDS, 25)
+
+    def test_controlled_agy_prompt_bootstrap_and_stale_refusal(self):
+        started = self.start_owner("single_neon")
+        auth = self.bind(started)
+        actor = {"task_ref": TASK, "owner_epoch": auth["owner_epoch"], "slot_role": "owner"}
+        self.assertEqual(
+            owner.controlled_agy_prompt(self.path, TASK, auth["hapi_session_id"], actor),
+            "cocodb-owner-bootstrap:" + started["operation_id"],
+        )
+        # Once the operation is no longer active, a stale bootstrap localId is refused.
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET state='finished' WHERE operation_id=?", (started["operation_id"],))
+        with self.assertRaisesRegex(ValueError, "agy_uncontrolled_input"):
+            owner.controlled_agy_prompt(self.path, TASK, auth["hapi_session_id"], actor)
 
 
 
