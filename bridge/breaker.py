@@ -76,7 +76,8 @@ def record_failure(path, scope, subject_key, task_ref, reason, now=None):
             task_ref=excluded.task_ref,consecutive_failures=excluded.consecutive_failures,
             first_failure_at=excluded.first_failure_at,last_failure_at=excluded.last_failure_at,
             backoff_until=excluded.backoff_until,tripped_at=excluded.tripped_at,
-            last_reason=excluded.last_reason,alerted_at=NULL""",
+            last_reason=excluded.last_reason,
+            alerted_at=COALESCE(circuit_breakers.alerted_at, excluded.alerted_at)""",
             (scope, subject_key, task_ref, failures, first, now, now + delay, tripped, str(reason)))
         row = conn.execute("SELECT * FROM circuit_breakers WHERE scope=? AND subject_key=?",
                            (scope, subject_key)).fetchone()

@@ -187,8 +187,8 @@ def _decide(payload):
                 if state["just_tripped"]:
                     breaker.trip_owner(path, scope, subject, task_ref, role, epoch, state, reason, session)
                     return gate.block(event, "circuit breaker is open; Owner slot held")
-            except Exception:
-                pass
+            except Exception as breaker_exc:
+                print("owner hook breaker: " + type(breaker_exc).__name__, file=sys.stderr)
         return gate.block(event, "受管 Owner 身份或 journal 不可用")
 
 
