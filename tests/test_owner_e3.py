@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 from contextlib import redirect_stdout
 
-from bridge import hapi, journal, owner, owner_hook, message
+from bridge import deploy, hapi, journal, owner, owner_hook, message
 from bridge.cli import main as bridge_main
 
 TASK = "HTMLMediaElement/cocoDB#42"
@@ -778,6 +778,79 @@ class OwnerContractTests(unittest.TestCase):
         self.assertEqual(owner.flush_worker(self.path, "worker-1", self.client)["status"],
                          "stale_evidence")
         self.assertEqual(len(self.client.spawns), 1)
+
+    def _bind_ready_owner(self, started, native):
+        claimed = owner.claim(self.path, {"hapi_session_id": started["hapi_session_id"]},
+                              runner_marker="123:1")
+        with mock.patch.dict("os.environ", {"COCODB_OWNER_CREDENTIAL": claimed["credential"],
+                                            "COCODB_OWNER_EPOCH": str(started["owner_epoch"])}), \
+             mock.patch("bridge.owner.probe_environment", return_value=True):
+            bound = owner.bind_native(self.path, {"task_ref": TASK,
+                "hapi_session_id": started["hapi_session_id"], "native_session_id": native,
+                "owner_epoch": started["owner_epoch"]})
+        self.assertEqual(bound, {"status": "ready", "owner_epoch": started["owner_epoch"]})
+
+    def _replace_owner_across_rollback(self, reserved_epoch, expected_epoch,
+                                     before_stop=None, after_stop=None):
+        first = self.start()
+        self.assertEqual(first["owner_epoch"], 1)
+        self._bind_ready_owner(first, "native-1")
+        key = (TASK, "owner")
+        if before_stop is not None:
+            deploy._invalidate_epochs(self.path, {key: 1}, {key: before_stop})
+        stopped = owner.stop(self.path, {"task_ref": TASK, "ticket_id": "ticket-1",
+            "assignment_id": "assignment-1", "scope": "owner", "reason": "operator_replace"})
+        self.assertEqual(stopped["owner_epoch"], reserved_epoch)
+        with journal.connect(self.path) as conn:
+            slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?", (TASK,)).fetchone()
+            self.assertEqual((slot["status"], slot["owner_epoch"]), ("replacing", reserved_epoch))
+            self.assertEqual(conn.execute("SELECT superseded_by_epoch FROM owner_instances WHERE task_ref=? AND owner_epoch=1",
+                                          (TASK,)).fetchone()[0], reserved_epoch)
+            mark = journal.current_epoch(conn, TASK, "owner")
+        if after_stop is not None:
+            deploy._invalidate_epochs(self.path, {key: mark}, {key: after_stop})
+        replacement = {"ticket_id": "ticket-next", "assignment_id": "assignment-next",
+                       "source_event_id": "gh:next", "input_id": "input-next"}
+        self.client.session_id = "owner-session-2"
+        if expected_epoch != reserved_epoch:
+            # Conflict checks use the slot epoch supplied by stop, even when
+            # rollback has forced start to allocate a higher epoch.
+            with self.assertRaisesRegex(ValueError, "migration_epoch_conflict"):
+                self.start(**replacement, expected_old_epoch=expected_epoch)
+            with journal.connect(self.path) as conn:
+                self.assertEqual(conn.execute("SELECT owner_epoch,status FROM owner_slots WHERE task_ref=?",
+                                              (TASK,)).fetchone()[:], (reserved_epoch, "replacing"))
+                self.assertEqual(conn.execute("SELECT superseded_by_epoch FROM owner_instances WHERE task_ref=? AND owner_epoch=1",
+                                              (TASK,)).fetchone()[0], reserved_epoch)
+            self.assertEqual(len(self.client.spawns), 1)
+        second = self.start(**replacement, expected_old_epoch=reserved_epoch)
+        self.assertEqual((second["status"], second["owner_epoch"]), ("created", expected_epoch))
+        self._bind_ready_owner(second, "native-2")
+        with journal.connect(self.path) as conn:
+            instances = [tuple(row) for row in conn.execute("""SELECT owner_epoch,hapi_session_id,
+                superseded_by_epoch FROM owner_instances WHERE task_ref=? ORDER BY owner_epoch""", (TASK,))]
+            slot = conn.execute("SELECT * FROM owner_slots WHERE task_ref=?", (TASK,)).fetchone()
+            operation = conn.execute("SELECT owner_epoch,state FROM operations WHERE operation_id=?",
+                                     (second["operation_id"],)).fetchone()
+            self.assertEqual(journal.current_epoch(conn, TASK, "owner"), expected_epoch)
+            self.assertEqual((slot["owner_epoch"], slot["status"], slot["current_native_session_id"]),
+                             (expected_epoch, "ready", "native-2"))
+            self.assertEqual(tuple(operation), (expected_epoch, "running"))
+        self.assertEqual(instances, [(1, "owner-session-1", expected_epoch),
+                                     (expected_epoch, "owner-session-2", None)])
+        self.assertEqual(len(self.client.spawns), 2)
+
+    def test_owner_replace_after_rollback_uses_journal_high_water_mark(self):
+        self._replace_owner_across_rollback(5, 5, before_stop=3)
+
+    def test_owner_start_after_replace_and_rollback_skips_invalidated_epochs(self):
+        self._replace_owner_across_rollback(2, 5, after_stop=3)
+
+    def test_owner_start_skips_rollback_epoch_equal_to_reserved_epoch(self):
+        self._replace_owner_across_rollback(2, 3, after_stop=1)
+
+    def test_owner_replace_without_rollback_increments_once(self):
+        self._replace_owner_across_rollback(2, 2)
 
     def test_single_parent_migration_keeps_old_instance_and_assignments(self):
         first = owner.start(self.path, start_input(migration_id="migration-42",
