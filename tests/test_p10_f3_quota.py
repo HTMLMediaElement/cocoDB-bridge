@@ -45,6 +45,9 @@ class QuotaTests(unittest.TestCase):
         self.patch = mock.patch.dict(os.environ, self.env, clear=True)
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        github = mock.patch('bridge.task_lifecycle.issue_tree.api', return_value={'state': 'open'})
+        github.start()
+        self.addCleanup(github.stop)
         with journal.connect(self.path, write=True):
             pass
         self.client = FakeHapi()

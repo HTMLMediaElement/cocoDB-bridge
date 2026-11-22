@@ -329,6 +329,8 @@ class BreakerTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM circuit_breakers").fetchone()[0], 0)
 
     def test_failed_quota_drain_keeps_claim_until_retry_interval(self):
+        from bridge import task_lifecycle
+        task_lifecycle.observe(self.path, TASK, 'open')
         request = json.dumps({"task_ref": TASK})
         with journal.transaction(self.path) as conn:
             conn.execute("INSERT INTO owner_quota_queue VALUES (?,?,'reason',1,NULL,'claude')", (TASK, request))

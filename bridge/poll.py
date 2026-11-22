@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 from datetime import datetime, timezone
-from bridge import handoff, issue_tree, journal, message, owner
+from bridge import handoff, issue_tree, journal, message, owner, task_lifecycle
 def targets(path, repo, issue, task=None, work_item=None):
     with journal.connect(path, write=True) as conn:
         rows = [dict(row) for row in conn.execute(
@@ -58,6 +58,7 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
         issue_data = {}
     if not isinstance(issue_data, dict):
         issue_data = {}
+    task_lifecycle.observe(path, issue_tree.task_ref(repo, issue), issue_data.get('state'))
     if issue_data.get("state") == "closed":
         with journal.connect(path, write=True) as conn:
             conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
@@ -266,6 +267,8 @@ def sweep(path, runner=None):
     for repo, issue in sorted(refs):
         try:
             state = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner)
+            task_lifecycle.observe(path, issue_tree.task_ref(repo, issue),
+                                   state.get('state') if isinstance(state, dict) else None)
             if isinstance(state, dict) and state.get("state") == "closed":
                 with journal.connect(path, write=True) as conn:
                     conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
@@ -280,5 +283,6 @@ def sweep(path, runner=None):
                 entry["error"] = failure["error"]
             output.append(entry)
         except Exception as exc:
+            task_lifecycle.observe(path, issue_tree.task_ref(repo, issue), None)
             output.append({"repo": repo, "issue": issue, "error": str(exc)})
     return output
