@@ -36,7 +36,7 @@ Opus Owner 只做理解需求与验收条件、任务拆解、派发与回收 Wo
 | 资料收集、只读核查、简单代码 | `flash`：`--role tool_user --tier flash` |
 | 实质改动独立复审 | 跨族 `flash`：`--role crossreview_small --tier flash` |
 
-`external_writer` 是工具类角色，固定 `sonnet`，区别于 #52 的 Owner 协作角色。Owner 或 subissue Worker 经 `tool-role invoke` 建立独立写作子 Issue，`tool-role inspect` 取回结构化草稿；它只与调用 agent 交互，不需要人类参与。人类可选择在该子 Issue 提供修改意见，由调用 agent 带入下一次请求。草稿发布仍走调用方既有受控出口。命令与迭代方法见 README「专项工具角色」。
+`external_writer` 是工具类角色，固定 `sonnet`，与 Owner 协作角色分开。Owner 或 subissue Worker 经 `tool-role invoke` 建立独立写作子 Issue，`tool-role inspect` 取回结构化草稿；它只与调用 agent 交互，不需要人类参与。人类可选择在该子 Issue 提供修改意见，由调用 agent 带入下一次请求。草稿发布仍走调用方既有受控出口。命令与迭代方法见 README「专项工具角色」。
 
 Owner 建立子工作项并派出受管 Worker。子工作项建成后自动继承父 Issue 的标签并加上自身维度，规则见 README「Issue 标签规范」；跨 Issue 批量打标签在签名简报确认后由宿主操作员执行。Worker 的 operation 完成后以 `operation_id` 进入 `worker_outbox`，按 `task_ref`、当前 HAPI session 与 `owner_epoch` 投递到对应 Owner 的稳定 `local_id`。队列确认 `invoked` 后才算 Owner 已读取；旧 epoch 的迟到结果记为 `stale_evidence`，仅保留历史证据，不自动推动新 Owner 的业务决定。网络不确定时先查 queued state；没有证据不能重复发送副作用。
 

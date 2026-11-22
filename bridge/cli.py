@@ -8,20 +8,16 @@ import subprocess
 import sys
 import time
 
-from bridge import autoreg
-from bridge import breaker
-from bridge import journal
-from bridge import journal_guard
-from bridge import hapi
-from bridge import handoff
-from bridge import message
-from bridge import issue_tree
-from bridge import labels
-from bridge import poll
-from bridge import review
-from bridge import owner
+# Host services stay lazy so the managed client can be packaged on its own.
+def __getattr__(name):
+    if name in {"autoreg", "breaker", "journal", "journal_guard", "hapi", "handoff",
+                "message", "issue_tree", "labels", "poll", "review", "owner"}:
+        import importlib
+        return importlib.import_module("bridge." + name)
+    raise AttributeError(name)
 
-def parser():
+
+def parser(*, managed_only=False):
     root = argparse.ArgumentParser(prog="cocodb-bridge")
     commands = root.add_subparsers(dest="command", required=True)
     for group, names in (("git", ("status", "commit", "update-ref", "push")),
@@ -58,6 +54,9 @@ def parser():
                 command.add_argument("--repo", "--repo-id", dest="repo_id")
             elif name == "release":
                 command.add_argument("--allow-dirty", action="store_true")
+    if managed_only:
+        return root
+    from bridge import journal, message, labels
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
     owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
     for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim", "escalate", "report"):
@@ -283,6 +282,7 @@ def rows(conn, query):
     return [dict(row) for row in conn.execute(query)]
 
 def owner_epoch_rows(conn):
+    from bridge import journal
     try:
         return rows(conn, "SELECT * FROM owner_epochs ORDER BY task_ref,work_item_id")
     except journal.sqlite3.OperationalError:
@@ -308,6 +308,7 @@ def finish_sync(runner=None):
         return {"status": "failed", "error": "sync-command-or-output"}
 
 def operation_project(path, operation, **fields):
+    from bridge import issue_tree
     task, item = operation["task_ref"], operation["work_item_id"]
     if "#" not in task or not item.startswith("issue:"):
         return {"status": "skipped"}
@@ -319,6 +320,7 @@ def operation_project(path, operation, **fields):
 
 def work_item_references(path, args, result):
     """Router intake (first time only) and Owner work-item registration; never raises."""
+    from bridge import issue_tree, autoreg
     try:
         total = len(issue_tree.work_item_list(path, issue_tree.task_ref(args.repo, args.parent)))
     except Exception:
@@ -331,6 +333,7 @@ def labels_command(args):
     """Label spec actions. ``plan`` only reads GitHub. With an Owner credential, ``inherit``
     is limited to the Owner's own work items and a real ``apply`` is refused: the batch
     write across Issues follows the signed brief and runs on the host."""
+    from bridge import issue_tree, labels, journal, owner
     repo = args.repo
     issue_tree.task_ref(repo, 1)  # repository name check
     managed = bool(os.environ.get("COCODB_OWNER_CREDENTIAL"))
@@ -368,6 +371,8 @@ def labels_command(args):
             "brief": labels.brief(desired, existing, issues, stale)}
 
 def main(argv=None):
+    from bridge import (autoreg, breaker, journal, journal_guard, hapi, handoff,
+                        message, issue_tree, labels, poll, review, owner)
     args = parser().parse_args(argv)
     try:
         if args.command in ("git", "worktree"):

@@ -16,7 +16,9 @@ SA 任务执行器通过 `COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner` 选择这�
 
 ## 专项工具角色
 
-`external_writer` 面向 upstream、commit message、ticket update 等对外文字，固定使用 Claude `sonnet` 档与 `bypassPermissions`。这是工具类 role，区别于 #52 的 Owner 协作机制；Owner 和已有 subissue Worker 均可通过 daemon 的窄接口调用，无需人工介入。每个稳定键自动创建一个独立写作子 Issue；bridge 把通过校验的草稿记在该 Issue，便于保留迭代过程及人类可选的语句反馈。工具只向调用 agent 返回结果，upstream 等正式发布由调用方负责。
+`external_writer` 面向 upstream、commit message、ticket update 等对外文字，固定使用 Claude `sonnet` 档与 `bypassPermissions`。这是工具类 role，与 Owner 协作机制分开；Owner 和已有 subissue Worker 均可通过 daemon 的窄接口调用，无需人工介入。每个稳定键自动创建一个独立写作子 Issue；bridge 把通过校验的草稿记在该 Issue，便于保留迭代过程及人类可选的语句反馈。工具只向调用 agent 返回结果，upstream 等正式发布由调用方负责。
+
+请求文件包含原文、受众、用途和同类文字/讨论的路径或链接。工具须先读仓库与上下文中其他人的类似内容，贴合表达形式和语调；不编造证据或测试结果，草稿排除生成过程、模型、工具与署名痕迹。返回 `draft`、内部 `notes`、实际阅读的 `references`；调用方只发布 `draft`。资料无法读取时通过内部说明回报，不等待人类。调用目录须由 agent 提前准备，与编码 worktree 分开；参考仓库只读。
 
 ```bash
 bin/cocodb-bridge-sa tool-role invoke --role external_writer --key upstream-update \
@@ -25,9 +27,7 @@ bin/cocodb-bridge-sa tool-role invoke --role external_writer --key upstream-upda
 bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 ```
 
-请求文件包含原文、受众、用途和同类文字/讨论的路径或链接。工具须先读仓库与上下文中其他人的类似内容，贴合表达形式和语调；不编造证据或测试结果，草稿排除生成过程、模型、工具与署名痕迹。返回 `draft`、内部 `notes`、实际阅读的 `references`；调用方只发布 `draft`。资料无法读取时通过内部说明回报，不等待人类。调用目录须由 agent 提前准备，与编码 worktree 分开；参考仓库只读。
-
-相同键和相同请求会附着已有运行。完成或失败后，在同一命令增加 `--retry-operation-id OPERATION_ID`，携带修订后的请求文件，即在同一子 Issue 创建下一次 attempt。并行冲突请求被拒绝；GitHub 创建结果不确定时先对账，不重复创建子 Issue。Worker 只能查询自己发起的工具调用，不能借此调用编码角色、覆盖模型或获取 Owner 权限；暂停、换代、过期身份和断路器继续生效。结果读取后结束工具 attempt，不进入 Owner 的普通 Worker outbox。
+相同键和相同请求会附着已有运行，包括已完成的结果。终态后修改请求，或失败、取消后重新调用，会在同一子 Issue 创建下一次 attempt；也可用 `--retry-operation-id OPERATION_ID` 显式重试最新终态 attempt。并行冲突请求被拒绝；GitHub 创建结果不确定时先对账，不重复创建子 Issue。Worker 只能查询自己发起的工具调用，不能借此调用编码角色、覆盖模型或获取 Owner 权限；暂停、换代、过期身份和断路器继续生效。结果读取后结束工具 attempt，不进入 Owner 的普通 Worker outbox。
 
 注册配置在 `bridge/settings/tool-roles.json`，模板在 `bridge/prompts/`，路由、能力校验和结果契约在 `bridge/tool_roles.py`，专项测试在 `tests/test_tool_roles.py`。新增工具按相同结构注册和补充模板/测试，不改变 Owner 角色集合。角色使用仓库注册的模型档位别名并保存解析证据，无需修改外部 resolver。journal 保持 schema v15，角色与调用来源使用现有 `work_items.evidence_refs` 的结构化记录，operation 继续使用既有字段；v12/v13/v14/v15 的表、字段、双池配额、worktree leases 与 circuit breakers 均保留。
 

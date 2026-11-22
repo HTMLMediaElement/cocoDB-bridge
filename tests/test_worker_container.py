@@ -319,6 +319,19 @@ trust_level = "trusted"
                                   capture_output=True, text=True)
         self.assertEqual(packaged.returncode, 0, packaged.stderr)
         self.assertIn("invoke", packaged.stdout)
+        self.assertEqual({p.name for p in (context / "bridge").iterdir()},
+                         {"__init__.py", "daemon_client.py", "cli.py", "tool_roles.py",
+                          "fs_helper.py", "message.py", "settings", "prompts"})
+        for excluded in ("owner_broker.py", "quota.py", "review.py", "bridge_daemon.py"):
+            self.assertFalse((context / "bridge" / excluded).exists(), excluded)
+        self.assertFalse(list((context / "bridge").glob("sa_*.py")))
+        managed = subprocess.run([sys.executable, "-c",
+                                  "from bridge.daemon_client import _arguments; "
+                                  "assert _arguments(['git', 'status', '--lease', 'test'])[0] == 'git.status'"],
+                                 cwd=self.root, env={"PATH": os.environ["PATH"],
+                                 "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(context)},
+                                 capture_output=True, text=True)
+        self.assertEqual(managed.returncode, 0, managed.stderr)
         self.assertIn("COPY bridge/ /opt/cocodb-worker/bridge/", (context / "Dockerfile").read_text())
         self.assertFalse(list((context / "bridge").rglob("*.pyc")))
         self.assertEqual({p.name for p in (context / "stubs").iterdir()}, set(wc.COMPILER_STUBS))
