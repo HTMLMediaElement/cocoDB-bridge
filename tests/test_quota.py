@@ -163,7 +163,7 @@ class QuotaCalibrationTests(unittest.TestCase):
                         (pool, 'history', self.NOW+index, count))
             _, evaluate, _ = self.api(pool)
             snap = evaluate(self.path, now=self.NOW+5)
-            self.assertEqual(snap['token_budget'], 2880)
+            self.assertEqual(snap['token_budget'], 4320 if pool == 'claude' else 2880)
             self.assertEqual(snap['calibration_samples_count'], 5)
 
     def test_cooldown_repeats_keep_first_hit_peak_and_earliest_reset(self):
@@ -230,15 +230,16 @@ class QuotaCalibrationTests(unittest.TestCase):
                         message['content']['content']['data']['message']['model'] = 'gemini-neon'
                     record(self.path, 'headroom-'+pool, 'managed-owner', [message])
                     snap = evaluate(self.path, now=self.NOW)
-                    self.assertEqual(snap['budget_adjusted_upward'], identity == 'headroom')
+                    self.assertEqual(snap['budget_adjusted_upward'], pool == 'claude' or identity == 'headroom')
                 signal(self.path, 'warning', utilization_pct=90, recorded_at=self.NOW)
                 snap = evaluate(self.path, now=self.NOW)
                 self.assertFalse(snap['limited'])
-                self.assertEqual(snap['token_budget'], 3_400_000)
+                self.assertEqual(snap['token_budget'], 4_200_000 if pool == 'claude' else 3_400_000)
                 self.assertEqual(snap['calibrated_token_budget'], 2_800_000)
                 self.assertLessEqual(snap['utilization_pct'], 100)
-                self.assertEqual(snap['managed_owner_pct'], 100)
-                self.assertEqual(snap['per_owner_pct']['managed-owner'], 100)
+                expected_pct = 3_400_000 / 4_200_000 * 100 if pool == 'claude' else 100
+                self.assertEqual(snap['managed_owner_pct'], expected_pct)
+                self.assertEqual(snap['per_owner_pct']['managed-owner'], expected_pct)
                 self.assertEqual(snap['calibration_samples_count'], 1)
                 # Continued growth past headroom cap must NOT ratchet token_budget unboundedly.
                 cap_msg = fixtures.tokens('over-cap', 2_000_000, self.NOW)

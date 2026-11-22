@@ -74,6 +74,9 @@ def parser(*, managed_only=False):
     quota_command.add_argument("--utilization-pct", type=float)
     quota_command.add_argument("--limited", action="store_true")
     quota_command.add_argument("--reset-at")
+    observation = owner_actions.add_parser('quota-import-observation', help='private verified Claude no-banner observation')
+    observation.add_argument('--operator', action='store_true', required=True)
+    observation.add_argument('--json-file', required=True, help='verified observation JSON path, or - for stdin')
     init = commands.add_parser("init-journal")
     init.add_argument("--force-empty", action="store_true")
     init.add_argument("--reason")
@@ -389,6 +392,15 @@ def main(argv=None):
             return response.get("exit_code", 0 if response.get("status") == "ok" else 1)
         if args.command == "owner":
             try:
+                if args.owner_action == 'quota-import-observation':
+                    from bridge import quota
+                    from bridge.core_admin import require_operator
+                    path = journal.journal_path()
+                    require_operator(path)  # authenticate before reading input or changing schema
+                    data = json.loads(sys.stdin.read() if args.json_file == '-' else Path(args.json_file).read_text(encoding='utf-8'))
+                    result = quota.import_no_banner_observation(path, data)
+                    print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+                    return 0
                 if args.owner_action == "quota":
                     from bridge import quota
                     path = journal.journal_path()

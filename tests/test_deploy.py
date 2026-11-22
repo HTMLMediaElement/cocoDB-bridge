@@ -534,16 +534,17 @@ else:
         with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
 
-    def test_schema17_to18_terminal_lifecycle_deploy_preview_and_backup(self):
+    def test_schema17_terminal_lifecycle_deploy_preview_and_backup(self):
         with sqlite3.connect(self.journal) as conn:
             conn.execute('DROP TABLE task_lifecycle')
             conn.execute('PRAGMA user_version=17')
-        self.manifest['schema']['journal'] = {'from': 17, 'to': 18, 'allowed': [[17, 18]]}
+        self.manifest['schema']['journal'] = {'from': 17, 'to': journal.SCHEMA_VERSION,
+                                            'allowed': [[17, journal.SCHEMA_VERSION]]}
         checked = []
         def check(kind, database, target, source):
             if kind == 'journal':
                 with sqlite3.connect(database) as conn:
-                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 18)
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], journal.SCHEMA_VERSION)
                     self.assertEqual(conn.execute('SELECT COUNT(*) FROM task_lifecycle').fetchone()[0], 0)
                     self.assertEqual(conn.execute('SELECT owner_epoch FROM owner_epochs').fetchone()[0], 2)
                 checked.append(kind)
@@ -823,7 +824,8 @@ class CalibrationMigrationTests(unittest.TestCase):
                     snap = evaluate(database, now=at('21T09:00:00'), update_modes=False)
                     self.assertEqual(snap['calibration_samples_count'], count)
                     self.assertEqual(snap['calibrated_token_budget'], budget)
-                    self.assertEqual(snap['token_budget'], budget)
+                    self.assertEqual(snap['token_budget'], max(snap['initial_token_budget'], 1.5*budget)
+                                     if evaluate is quota.evaluate_quota else budget)
 
 
 if __name__ == "__main__":
