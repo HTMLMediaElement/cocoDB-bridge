@@ -25,7 +25,7 @@ SCHEMA = "cocodb-fs-helper/v1"
 MAX_FRAME = 4096
 MAX_GIT_FRAME = 65536
 GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref", "worktree.acquire",
-               "worktree.release", "worktree.audit", "git.bundle_export", "review.prepare", "review.read"}
+               "worktree.release", "worktree.cleanup_terminal", "worktree.audit", "git.bundle_export", "review.prepare", "review.read"}
 _GIT_LOCK = threading.Lock()
 
 
@@ -349,6 +349,89 @@ class ManagedGit:
         return {"bundle_base64": base64.b64encode(payload).decode("ascii"), "head_oid": head,
                 "size_bytes": size, "sha256": hashlib.sha256(payload).hexdigest()}
 
+    def cleanup_terminal(self, params):
+        """Private core supplies registry bindings and verified PR evidence, never globs."""
+        branch = self.branch(params.get("branch"))
+        value = params.get("worktree")
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise Error("worktree_mismatch")
+        path = Path(os.path.abspath(value))
+        if path.parent != self.root / self.repo_id:
+            raise Error("worktree_mismatch")
+        # Check existing components even when the target has already gone away.
+        current = path
+        while not current.exists() and not current.is_symlink():
+            current = current.parent
+        self.directory(current)
+        self.harden(self.repo)
+        entries = self.audit()
+        registration = next((row for row in entries if row["worktree"] == str(path)), None)
+        ref = "refs/heads/" + branch
+        if any(row.get("branch") == ref and row["worktree"] != str(path) for row in entries):
+            raise Error("branch_busy")
+        if registration and "locked" in registration:
+            raise Error("worktree_locked")
+        if registration and not path.exists():
+            # A namespace-invisible host checkout is not a stale registration.
+            raise Error("worktree_not_visible")
+        head = self.run(self.repo, "rev-parse", "--verify", "--quiet", ref, allowed=(0, 1))
+        if path.exists():
+            self.worktree(path)
+            actual_branch = self.run(path, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
+            detached_pool = (self.kind == "monorepo_pool" and params.get("released") is True
+                             and not actual_branch and params.get("expected_head"))
+            if actual_branch != branch and not detached_pool:
+                raise Error("branch_mismatch")
+            if detached_pool and self.run(path, "rev-parse", "HEAD") != params["expected_head"]:
+                raise Error("branch_mismatch")
+            if self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
+                raise Error("worktree_dirty")
+            if not head:
+                raise Error("branch_mismatch")
+        if not head:
+            return {"changed": False, "worktree_removed": False, "branch_deleted": False}
+        base = self.spec.get("cleanup_base_ref", "main")
+        if not isinstance(base, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/._-]*", base) or ".." in base:
+            raise Error("invalid_repos_config")
+        integration_ref = "refs/remotes/origin/" + base
+        base_oid = self.run(self.repo, "rev-parse", "--verify", "--quiet",
+                            integration_ref + "^{commit}", allowed=(0, 1))
+        if not base_oid:
+            raise Error("integration_ref_missing")
+        def ancestor(oid, target=base_oid):
+            # rev-list produces an empty result exactly when oid is an ancestor.
+            return self.run(self.repo, "rev-list", "--max-count=1", oid, "--not", target) == ""
+        evidence = "ancestry"
+        if not ancestor(head):
+            merged = params.get("merged_oid")
+            pr_head = params.get("pr_head")
+            for oid in (merged, pr_head):
+                if (not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+                        or not self.run(self.repo, "rev-parse", "--verify", "--quiet",
+                                        oid + "^{commit}", allowed=(0, 1))):
+                    raise Error("branch_not_merged")
+            if not ancestor(head, pr_head) or not ancestor(merged):
+                raise Error("branch_not_merged")
+            evidence = "verified_merged_pr_ancestry"
+        removed = False
+        if path.exists():
+            # No --force; recheck ordinary tracked/staged/untracked changes.
+            if self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
+                raise Error("worktree_dirty")
+            if self.run(path, "rev-parse", "HEAD") != (params.get("expected_head") if detached_pool else head):
+                raise Error("cas_conflict")
+            self.run(self.repo, "worktree", "remove", str(path))
+            removed = True
+        if any(row.get("branch") == ref for row in self.audit()):
+            raise Error("branch_busy")
+        # Delete exactly the proven tip, including squash tips; never a moved ref.
+        self.run(self.repo, "update-ref", "-d", ref, head)
+        return {"changed": True, "worktree_removed": removed, "branch_deleted": True,
+                "head_oid": head, "merge_evidence": evidence,
+                "integration_ref": integration_ref, "integration_oid": base_oid,
+                **({"merged_oid": merged, "pr_head_oid": pr_head}
+                   if evidence == "verified_merged_pr_ancestry" else {})}
+
     def review_directory(self, review_id, create=False):
         if not isinstance(review_id, str) or not re.fullmatch(r"[0-9a-f]{64}", review_id):
             raise Error("invalid_request")
@@ -410,6 +493,8 @@ class ManagedGit:
         return {"directory": str(directory)}
 
     def execute(self, action, params):
+        if action == "worktree.cleanup_terminal":
+            return self.cleanup_terminal(params)
         if action in ("review.prepare", "review.read"):
             return self.review(action, params)
         if action == "worktree.audit":
@@ -583,7 +668,8 @@ def handle_request(raw, *, owner_root, dir_mode=0o750, repos_config=None):
                 "git.update_ref": {"old_oid", "new_oid"},
                 "worktree.acquire": {"lease_id", "base_ref", "base_oid", "slot_name"},
                 "worktree.audit": set(), "git.bundle_export": {"expected_head", "base_oid", "prerequisite_oid"},
-                "worktree.release": {"allow_dirty"}}[data["action"]]
+                "worktree.release": {"allow_dirty"},
+                "worktree.cleanup_terminal": {"released", "expected_head", "merged_oid", "pr_head"}}[data["action"]]
             if data["action"].startswith("review."):
                 allowed -= {"worktree", "branch"}
             if set(params) - allowed:
