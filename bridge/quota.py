@@ -166,6 +166,13 @@ def exhausted_until(conn, pool, now=None):
                         (now,)).fetchone()[0]
 
 
+def agy_long_exhausted(conn, now=None):
+    """Only a real, unexpired provider limit with >1h left permits takeover."""
+    now = time.time() if now is None else now
+    until = exhausted_until(conn, 'agy', now)
+    return until is not None and until - now > 3600
+
+
 def _signals(path, source, value, observed):
     for obj in _objects(value):
         text = obj.get('text', obj.get('message', obj.get('error', '')))
@@ -685,6 +692,8 @@ def _agy_snapshot(conn, config, now):
     active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
         FROM (SELECT *, 'owner' AS slot_role FROM owner_slots UNION ALL SELECT *, 'secondary_owner' AS slot_role FROM secondary_owner_slots) s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
         AND i.slot_role=s.slot_role WHERE i.runtime='agy' AND s.status IN ('ready','held','provisioning','unknown')
+        AND NOT EXISTS (SELECT 1 FROM owner_modes m WHERE m.task_ref=s.task_ref
+            AND m.upgraded=1 AND m.upgrade_reason IN ('agy_long_exhausted','operator_upgrade'))
         AND NOT EXISTS (SELECT 1 FROM agy_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
         AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
@@ -716,7 +725,8 @@ def _agy_snapshot(conn, config, now):
     return dict(utilization_pct=round(utilization, 3), token_utilization_pct=round(tokens_pct, 3),
         weighted_tokens=totals[0], managed_owner_pct=managed_pct, looper_reserve_pct=config.looper_reserve_pct,
         owner_capacity_remaining_pct=max(0, 100-config.looper_reserve_pct-max(managed_pct, utilization)),
-        active_neon_owners=len(active), max_concurrent_neon_owners=config.max_concurrent_neon_owners,
+        active_neon_owners=0 if until is not None else len(active),
+        max_concurrent_neon_owners=config.max_concurrent_neon_owners,
         per_owner_pct=per_owner, dispatch_only=dispatch, quota_queued=len(queued), queue=queued,
         estimation_mode=mode, missing_sessions=missing, sampling_error=sample['error'] if sample else None,
         limited=until is not None, exhausted=until is not None, exhausted_until=until,

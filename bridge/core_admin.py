@@ -36,6 +36,34 @@ class AdminError(Error):
     pass
 
 
+def require_operator(journal_path):
+    """Authenticate the existing private-state OS principal, never a wire actor.
+
+    Core admin/Docker exec runs inside the private control plane. Managed
+    sessions have sockets, not this state volume or Docker access. Env checks
+    are defense in depth; ownership, private directory and actual write access
+    to the existing journal are the authority.
+    """
+    if any(os.environ.get(key) for key in (
+            'COCODB_OWNER_CREDENTIAL', 'COCODB_WORKER_CREDENTIAL', 'HAPI_SESSION_ID')):
+        raise AdminError('operator_context_required')
+    path = Path(journal_path).absolute()
+    try:
+        if path.resolve(strict=True) != path:
+            raise AdminError('operator_context_required')
+        parent = path.parent.stat()
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+        uid = os.geteuid()
+        if (parent.st_uid != uid or parent.st_mode & 0o077 or
+                info.st_uid != uid or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode)):
+            raise AdminError('operator_context_required')
+    except OSError:
+        raise AdminError('operator_context_required') from None
+    return {'source': 'private_control_plane', 'uid': uid,
+            'journal_device': info.st_dev, 'journal_inode': info.st_ino}
+
+
 def _sha(data):
     return hashlib.sha256(data).hexdigest()[:8]
 

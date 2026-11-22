@@ -147,7 +147,78 @@ def _quota_exhausted(conn, slot, slot_role='owner'):
     from bridge import quota
     instance = conn.execute('SELECT runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
                             (slot['task_ref'], slot['owner_epoch'], slot_role)).fetchone()
-    return bool(instance and instance[0] in ('agy', 'claude') and quota.exhausted_until(conn, instance[0]))
+    return bool(instance and instance[0] in ('agy', 'claude') and (
+        quota.exhausted_until(conn, instance[0]) or
+        instance[0] == 'agy' and _fallback_mode(conn, slot['task_ref'])))
+
+
+AGY_FALLBACK_REASON = 'agy_long_exhausted'
+OPERATOR_UPGRADE_REASON = 'operator_upgrade'
+
+
+def _fallback_mode(conn, task_ref):
+    return conn.execute("SELECT 1 FROM owner_modes WHERE task_ref=? AND upgraded=1 AND upgrade_reason IN (?,?)",
+                        (task_ref, AGY_FALLBACK_REASON, OPERATOR_UPGRADE_REASON)).fetchone() is not None
+
+
+def _secondary_wait(reason='agy_exhausted'):
+    return {'status': 'suppressed', 'reason': reason,
+            'review_todo': {'executor': 'looper', 'backend': 'MCP',
+                            'requirement': 'Delegate independent cross-family review; do not wait for Neon.'}}
+
+
+def _ensure_quota_fallback(path, task_ref, client=None, resolver=None):
+    from bridge import quota
+    with journal.connect(path) as conn:
+        if journal.root_held(conn, task_ref):
+            return None
+        needed = quota.agy_long_exhausted(conn)
+    if needed:
+        result = maybe_upgrade(path, task_ref, AGY_FALLBACK_REASON, client, resolver or resolve, explicit=True)
+        if result:
+            return result
+    # Reconcile the existing upgrade's transaction/provisioning gap, including
+    # concurrent triggers and a process restart after demotion was committed.
+    with journal.connect(path) as conn:
+        if journal.root_held(conn, task_ref):
+            return None
+        mode = conn.execute('SELECT * FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+        pending = (_fallback_mode(conn, task_ref) and mode['upgrade_state'] == 'provisioning'
+                   and _slot(conn, task_ref, 'secondary_owner') and not _slot(conn, task_ref) and
+                   not conn.execute("SELECT 1 FROM owner_quota_queue WHERE task_ref=? AND pool='claude'", (task_ref,)).fetchone())
+    if pending:
+        result = _start(path, _upgrade_request(mode), client, resolver or resolve)
+        _adopt_fallback_inputs(path, task_ref)
+        with journal.transaction(path) as conn:
+            conn.execute('UPDATE owner_modes SET upgrade_state=? WHERE task_ref=?',
+                         ('quota_queued' if result['status'] == 'quota_queued' else
+                          'failed' if result['status'] == 'failed' else 'provisioning', task_ref))
+        return {'owner_mode': 'dual_opus_neon', 'upgraded': True, 'primary': result}
+    return None
+
+
+def _upgrade_request(mode):
+    config = json.loads(mode['start_json'])
+    return dict(config, owner_mode='dual_opus_neon', slot_role='owner', role='owner', runtime='claude', tier='opus',
+                assignment_id=config['assignment_id'] + ':upgrade', input_id=config['input_id'] + ':upgrade',
+                source_event_id=config['source_event_id'] + ':upgrade',
+                text=mode['receipt_text'] + '\n请经签名出口发布升级回执，然后审阅原任务：\n' + config['text'])
+
+
+def _adopt_fallback_inputs(path, task_ref):
+    """Keep durable input/assignment identities while Claude takes over."""
+    with journal.transaction(path) as conn:
+        if not _fallback_mode(conn, task_ref):
+            return
+        primary = _slot(conn, task_ref)
+        if not primary:
+            return
+        conn.execute("UPDATE owner_assignments SET slot_role='owner',owner_epoch=? WHERE task_ref=? AND slot_role='secondary_owner'",
+                     (primary['owner_epoch'], task_ref))
+        conn.execute("""UPDATE owner_inputs SET slot_role='owner',owner_epoch=?,
+            state=CASE WHEN invoked_at IS NULL AND state IN ('accepted','held','queued','unknown')
+                       THEN 'held' ELSE state END WHERE task_ref=? AND slot_role='secondary_owner'""",
+                     (primary['owner_epoch'], task_ref))
 
 
 def _deliver_one(path, row, slot, client):
@@ -427,6 +498,20 @@ def _start(path, data, client=None, resolver=resolve):
         from bridge import quota
         snapshot = (quota.evaluate_agy_quota if data["runtime"] == "agy" else quota.evaluate_quota)(path)
         result.update(quota=snapshot, dispatch_only=data["task_ref"] in snapshot["dispatch_only"])
+    # Queue admission/restart reconciliation must complete the same operator
+    # audit as the initial call, even if that process died after demotion.
+    with journal.transaction(path) as conn:
+        audit_row = conn.execute("SELECT event_id,payload_json FROM owner_events WHERE task_ref=? "
+                                 "AND kind='operator_upgrade' ORDER BY seq DESC LIMIT 1",
+                                 (data['task_ref'],)).fetchone()
+        if audit_row:
+            audit = json.loads(audit_row['payload_json'])
+            result.update(request_id=audit['request']['request_id'], event_id=audit_row['event_id'],
+                          owner_mode='dual_opus_neon', upgraded=True)
+            result.setdefault('owner_epoch', journal.current_epoch(conn, data['task_ref'], 'owner'))
+            audit.update(outcome=result['status'], result=result, after_epoch=result['owner_epoch'])
+            conn.execute('UPDATE owner_events SET payload_json=? WHERE event_id=?',
+                         (json.dumps(audit, ensure_ascii=False), audit_row['event_id']))
     return result
 
 
@@ -438,8 +523,14 @@ def deliver(path, data, client=None):
     if not isinstance(items, list) or not items:
         raise ValueError("inputs must be nonempty array")
     client = client or hapi.Client()
+    if slot_role == 'owner':
+        _ensure_quota_fallback(path, task_ref, client)
     with journal.transaction(path) as conn:
         slot = _slot(conn, task_ref, slot_role)
+        if not slot and slot_role == 'owner' and _fallback_mode(conn, task_ref):
+            slot_role = 'secondary_owner'
+            slot = _slot(conn, task_ref, slot_role)
+            data = dict(data, slot_role=slot_role)
         if not slot:
             return {"status": "unrelated", "owner_epoch": None, "receipts": []}
         _assign(conn, data, slot["owner_epoch"])
@@ -653,12 +744,18 @@ def inspect(path, data, client=None):
             raise
     from bridge import quota
     quota_snapshot = quota_status(path, client)
+    if slot_role == 'owner':
+        _ensure_quota_fallback(path, task_ref, client)
     with journal.connect(path) as conn:
         queued = next((row for row in conn.execute("SELECT reason,start_json,pool FROM owner_quota_queue WHERE task_ref=?", (task_ref,))
                        if json.loads(row['start_json']).get('slot_role', 'owner') == slot_role), None)
+        secondary_suppressed = _fallback_mode(conn, task_ref) or bool(quota.exhausted_until(conn, 'agy'))
     if queued:
-        return {"status": "quota_queued", "reason": queued[0], "quota": quota_snapshot,
-                "owner": None, "deliveries": [], "events": []}
+        result = {"status": "quota_queued", "reason": queued[0], "quota": quota_snapshot,
+                  "owner": None, "deliveries": [], "events": []}
+        if secondary_suppressed:
+            result['secondary_status'] = _secondary_wait()
+        return result
     if client is not None:
         _reconcile_launch_exit(path, task_ref, client, slot_role)
         reconcile_inputs(path, task_ref, client, slot_role)
@@ -727,6 +824,8 @@ def inspect(path, data, client=None):
             result.update(dict(mode))
             secondary = _slot(conn, task_ref, "secondary_owner")
             result["secondary_owner"] = dict(secondary) if secondary else None
+            if secondary_suppressed:
+                result['secondary_status'] = _secondary_wait()
         return result
 
 
@@ -734,6 +833,10 @@ def flush_worker(path, operation_id, client=None):
     slot_role = "owner"
     """Deliver one completed worker result to its own current Owner, idempotently."""
     with journal.connect(path) as conn:
+        task_row = conn.execute('SELECT task_ref FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()
+    if task_row:
+        _ensure_quota_fallback(path, task_row[0], client)
+    with journal.transaction(path) as conn:
         row = conn.execute("SELECT * FROM worker_outbox WHERE operation_id=?", (operation_id,)).fetchone()
         if row is None:
             return {"status": "absent"}
@@ -742,11 +845,23 @@ def flush_worker(path, operation_id, client=None):
         slot = _slot(conn, row["task_ref"], slot_role)
         if row["state"] in ("stale_evidence", "invoked"):
             return {"status": row["state"], "local_id": row["local_id"]}
+        if slot_role == 'secondary_owner' and _fallback_mode(conn, row['task_ref']):
+            if (not slot or slot['owner_epoch'] != row['owner_epoch'] or
+                    slot['current_hapi_session_id'] != row['target_hapi_session_id']):
+                conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?", (operation_id,))
+                return {'status': 'stale_evidence', 'local_id': row['local_id']}
+            primary = _slot(conn, row['task_ref'])
+            if not primary or not primary['current_hapi_session_id']:
+                return {'status': 'held', 'local_id': row['local_id']}
+            # Preserve the payload and local ID; only its delivery target changes.
+            conn.execute("""UPDATE worker_outbox SET slot_role='owner',owner_epoch=?,target_hapi_session_id=?,
+                state='pending' WHERE operation_id=?""",
+                (primary['owner_epoch'], primary['current_hapi_session_id'], operation_id))
+            row = dict(conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone())
+            slot_role, slot = 'owner', primary
         if not slot or slot["owner_epoch"] != row["owner_epoch"] or\
                 slot["current_hapi_session_id"] != row["target_hapi_session_id"]:
-            with journal.transaction(path) as writer:
-                writer.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?",
-                               (operation_id,))
+            conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?", (operation_id,))
             return {"status": "stale_evidence", "local_id": row["local_id"]}
         if journal.root_held(conn, row["task_ref"]) or slot["status"] != "ready" or _quota_exhausted(conn, slot, slot_role):
             return {"status": "held", "local_id": row["local_id"]}
@@ -953,6 +1068,8 @@ def require_owner(path, task_ref, action, credential=None, session=None, native=
             raise ValueError("owner_native_unbound")
         if journal.root_held(conn, task_ref) and action not in ("inspect", "bind-native", "hook"):
             raise ValueError("owner_held")
+        if instance['runtime'] == 'agy' and _quota_exhausted(conn, slot, slot_role):
+            raise ValueError('owner_held')
         return {"kind": "owner", "slot_role": slot_role, "task_ref": task_ref, "owner_epoch": slot["owner_epoch"],
                 "hapi_session_id": session, "native_session_id": slot["current_native_session_id"], "credential": credential}
 
@@ -989,11 +1106,15 @@ def ingest(path, task_ref, source, source_event_id, text, client=None):
         raise ValueError("invalid known input route")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("input text is required")
+    _ensure_quota_fallback(path, task_ref, client)
     with journal.transaction(path) as conn:
         slot = _slot(conn, task_ref, slot_role)
+        if not slot and _fallback_mode(conn, task_ref):
+            slot_role = 'secondary_owner'
+            slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "unrelated"}
-        held = journal.root_held(conn, task_ref) or slot["status"] == "held"
+        held = journal.root_held(conn, task_ref) or slot["status"] == "held" or _quota_exhausted(conn, slot, slot_role)
         item = {"input_id": source + ":" + source_event_id, "source": source,
                 "source_event_id": source_event_id, "text": text,
                 "payload_sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -1094,7 +1215,7 @@ def _turn_finished(client, session_id, local_id):
 def reconcile_inputs(path, task_ref, client, slot_role="owner"):
     with journal.connect(path) as conn:
         slot = _slot(conn, task_ref, slot_role)
-        if not slot or not slot["current_hapi_session_id"]:
+        if not slot or not slot["current_hapi_session_id"] or _quota_exhausted(conn, slot, slot_role):
             return
         rows = [dict(row) for row in conn.execute(f"""SELECT * FROM owner_inputs WHERE task_ref=?
             AND owner_epoch=? AND slot_role='{slot_role}' AND state IN ('accepted','held','queued','unknown','invoked') ORDER BY id""",
@@ -1170,10 +1291,17 @@ def _stop_session(session, runner=subprocess.run):
 
 def start(path, data, client=None, resolver=resolve):
     from bridge.owner_routing import OWNER_MODES, select_owner_mode
+    from bridge import quota
     data = dict(data)
     task_ref = task(data)
     role = data.get("slot_role", "secondary_owner" if data.get("role") == "secondary_owner" else "owner")
     journal.slot_table(role)
+    # start also initializes a new/legacy journal before quota routing reads it.
+    with journal.connect(path, write=True):
+        pass
+    if role == 'owner':
+        _ensure_quota_fallback(path, task_ref, client, resolver)
+        _adopt_fallback_inputs(path, task_ref)
     with journal.transaction(path) as conn:
         existing = conn.execute("SELECT * FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
         mode = data.get("owner_mode", existing["owner_mode"] if existing else
@@ -1185,6 +1313,17 @@ def start(path, data, client=None, resolver=resolve):
                                      comment_author=data.get("comment_author"))
         if mode not in OWNER_MODES:
             raise ValueError("invalid owner_mode")
+        fallback = _fallback_mode(conn, task_ref)
+        if role == 'owner' and (fallback or mode == 'single_neon' and quota.agy_long_exhausted(conn)
+                                and not journal.root_held(conn, task_ref)):
+            mode = 'dual_opus_neon'
+            data.update(runtime='claude', tier='opus')
+            if existing and existing['owner_mode'] == 'single_neon':
+                conn.execute("UPDATE owner_modes SET owner_mode=?,upgraded=1,upgrade_reason=? WHERE task_ref=?",
+                             (mode, AGY_FALLBACK_REASON, task_ref))
+                conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=? AND pool='agy'", (task_ref,))
+                existing = conn.execute('SELECT * FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+            fallback = True
         if existing and existing["owner_mode"] != mode:
             raise ValueError("owner_mode_conflict")
         expected_runtime = "agy" if mode == "single_neon" or role == "secondary_owner" else "claude"
@@ -1209,7 +1348,49 @@ def start(path, data, client=None, resolver=resolve):
         if not existing:
             conn.execute("INSERT INTO owner_modes(task_ref,owner_mode,start_json) VALUES (?,?,?)",
                          (task_ref, mode, json.dumps(config, ensure_ascii=False)))
+            if fallback:
+                conn.execute('UPDATE owner_modes SET upgraded=1,upgrade_reason=? WHERE task_ref=?',
+                             (AGY_FALLBACK_REASON, task_ref))
+        if role == 'secondary_owner' and (fallback or quota.exhausted_until(conn, 'agy')):
+            return _secondary_wait('sticky_claude_owner' if fallback else 'agy_exhausted')
+        queued = conn.execute("SELECT reason,start_json FROM owner_quota_queue WHERE task_ref=? AND pool='claude'", (task_ref,)).fetchone()
+        held = journal.root_held(conn, task_ref)
+        secondary = _slot(conn, task_ref, 'secondary_owner')
+        waiting_primary = fallback and secondary and not _slot(conn, task_ref)
+        takeover = json.loads(queued['start_json']) if queued else _upgrade_request(existing) if waiting_primary else None
+        if (waiting_primary and (queued or held) and data['input_id'] != takeover['input_id']):
+            if field(data, 'contract_revision') != 'p9-e1':
+                raise ValueError('contract_revision_incompatible')
+            if not os.path.isabs(field(data, 'directory')):
+                raise ValueError('directory must be absolute')
+            field(data, 'machine_id')
+            text, facts = field(data, 'text'), data.get('facts_ref', [])
+            if not isinstance(facts, list) or any(not isinstance(ref, str) for ref in facts):
+                raise ValueError('facts_ref must be string array')
+            if facts:
+                text += '\n\n已有成果引用：\n' + '\n'.join('- ' + ref for ref in facts)
+            _assign(conn, dict(data, slot_role='secondary_owner'), secondary['owner_epoch'])
+            row = _input(conn, task_ref, secondary['owner_epoch'], data['ticket_id'], data['assignment_id'],
+                         dict(data, text=text, source='control', payload_sha256=hashlib.sha256(text.encode()).hexdigest()),
+                         True, 'secondary_owner')
+            return dict(status='quota_queued' if queued else 'held',
+                        reason=queued[0] if queued else 'root_held', owner_mode=mode, input=_receipt(row),
+                        secondary_owner=_secondary_wait('sticky_claude_owner'))
+        if fallback and not _slot(conn, task_ref) and held and (queued or waiting_primary):
+            # A retry of the queued takeover must not consume Claude capacity
+            # while parked, even if quota has recovered since it was queued.
+            if any(data.get(key) != value for key, value in takeover.items()):
+                raise ValueError('quota_queue_request_conflict')
+            return dict(status='quota_queued' if queued else 'held',
+                        reason=queued['reason'] if queued else 'root_held', owner_mode=mode)
     result = _start(path, data, client, resolver)
+    if role == 'owner' and mode == 'single_neon':
+        with journal.connect(path) as conn:
+            discovered_limit = quota.agy_long_exhausted(conn) and not journal.root_held(conn, task_ref)
+        if discovered_limit:
+            # Admission's usage sync can discover the provider limit after routing.
+            return start(path, data, client, resolver)
+    _adopt_fallback_inputs(path, task_ref)
     if mode != "single_opus" or role != "owner":
         result.update(owner_mode=mode, slot_role=role)
     if mode == "dual_opus_neon" and role == "owner" and result["status"] in ("created", "attached", "held"):
@@ -1223,22 +1404,45 @@ def start(path, data, client=None, resolver=resolve):
 
 
 def resume(path, task_ref, client=None):
+    _ensure_quota_fallback(path, task_ref, client)
     result = _resume_slot(path, task_ref, client)
     with journal.connect(path) as conn:
         secondary = _slot(conn, task_ref, "secondary_owner")
+        suppressed = secondary and _quota_exhausted(conn, secondary, 'secondary_owner')
+        sticky = _fallback_mode(conn, task_ref)
     if secondary:
-        result["secondary_owner"] = _resume_slot(path, task_ref, client, "secondary_owner")
+        result["secondary_owner"] = (_secondary_wait('sticky_claude_owner' if sticky else 'agy_exhausted')
+                                     if suppressed else _resume_slot(path, task_ref, client, "secondary_owner"))
     return result
 
 
-def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explicit=False):
+def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explicit=False, operator_request=None):
     """Demote Neon atomically before provisioning Opus; old signing rights end now."""
     with journal.transaction(path) as conn:
+        if operator_request:
+            previous = conn.execute('SELECT payload_json FROM owner_events WHERE event_id=?',
+                                    (operator_request['event_id'],)).fetchone()
+            if previous:
+                previous = json.loads(previous[0])
+                if previous['request'] != operator_request['request']:
+                    raise ValueError('operator_request_conflict')
+                return dict(previous.get('result', {'status': 'provisioning'}),
+                            request_id=operator_request['request']['request_id'],
+                            event_id=operator_request['event_id'], duplicate=True)
         mode = conn.execute("SELECT * FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
         if not mode or mode["owner_mode"] != "single_neon":
+            if operator_request:
+                raise ValueError('owner_mode_conflict')
             return None
         primary = _slot(conn, task_ref)
         if not primary:
+            if operator_request:
+                raise ValueError('owner_not_ready')
+            return None
+        if operator_request and primary['status'] in ('stopped', 'replacing'):
+            raise ValueError('owner_not_ready')
+        if reason == AGY_FALLBACK_REASON and (primary['status'] in ('stopped', 'replacing')
+                                              or journal.root_held(conn, task_ref)):
             return None
         turns = conn.execute("SELECT COUNT(*) FROM owner_inputs WHERE task_ref=? AND slot_role='owner' AND owner_epoch=? AND invoked_at IS NOT NULL",
                              (task_ref, primary["owner_epoch"])).fetchone()[0]
@@ -1246,6 +1450,37 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
             return None
         receipt = ("Owner 自动升级 single_neon → dual_opus_neon；原因：" + reason +
                    "。Opus 主 Owner 接管决策与对外签名；Neon 转为 secondary_owner 推进，等待 Opus 握手就绪。")
+        if reason == AGY_FALLBACK_REASON:
+            receipt = ('AGY 长期耗尽，Claude Opus primary Owner 接管至关单；保留 Worker 与 worktree，不重做已完成 Worker。'
+                       'Neon secondary 在耗尽期间静默；需要独立异族审阅时由 looper 经 MCP 委派，不得等待 Neon。')
+        if operator_request:
+            request = operator_request['request']
+            config = json.loads(mode['start_json'])
+            handoff = request.get('handoff', {})
+            directory = handoff.get('worktree', config['directory'])
+            # Operator references describe existing artifacts; never run git or a Worker.
+            config['directory'] = directory
+            conn.execute('UPDATE owner_modes SET start_json=? WHERE task_ref=?',
+                         (json.dumps(config, ensure_ascii=False), task_ref))
+            mode = dict(mode, start_json=json.dumps(config, ensure_ascii=False))
+            workers = [dict(row) for row in conn.execute(
+                "SELECT operation_id,state,result_summary_sha,evidence_refs,lease_id FROM operations "
+                "WHERE task_ref=? AND kind='worker'", (task_ref,))]
+            outbox = [dict(row) for row in conn.execute(
+                'SELECT operation_id,local_id,state,payload_json FROM worker_outbox WHERE task_ref=?', (task_ref,))]
+            receipt = ('Operator 升级：' + request['reason'] +
+                       '\n继续原 worktree 和已有产物；不要重做或重新派发已完成 Worker。'
+                       '\nNeon secondary 保持静默；独立异族审阅由 looper 经 MCP 委派。'
+                       '\n交接引用：' + json.dumps(dict(handoff, worktree=directory), ensure_ascii=False) +
+                       '\n已有 Worker：' + json.dumps(workers, ensure_ascii=False) +
+                       '\n已有结果 outbox 快照（不依赖旧投递路由）：' + json.dumps(outbox, ensure_ascii=False))
+            epoch = primary['owner_epoch']
+            payload = dict(operator_request, before_epoch=epoch, after_epoch=epoch+1,
+                           before_mode='single_neon', after_mode='dual_opus_neon', outcome='provisioning')
+            conn.execute('''INSERT INTO owner_events
+                (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
+                VALUES (?,?,?,'operator_upgrade',?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))''',
+                (operator_request['event_id'], task_ref, epoch+1, json.dumps(payload, ensure_ascii=False), time.time()))
         conn.execute("UPDATE owner_modes SET owner_mode='dual_opus_neon',upgraded=1,upgrade_reason=?,receipt_text=?,upgrade_state='provisioning' WHERE task_ref=?",
                      (reason, receipt, task_ref))
         conn.execute("INSERT INTO secondary_owner_slots SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,))
@@ -1259,18 +1494,51 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
         conn.execute("UPDATE worker_outbox SET slot_role='secondary_owner' WHERE target_hapi_session_id=?", (primary["current_hapi_session_id"],))
         _advance_epoch(conn, task_ref, "secondary_owner", primary["owner_epoch"])
         _advance_epoch(conn, task_ref, "owner", primary["owner_epoch"])
+        if operator_request:
+            # Fence immediately, including when Claude has no capacity. The
+            # successor may use a later epoch; epochs need not be contiguous.
+            _advance_epoch(conn, task_ref, 'owner', primary['owner_epoch'] + 1)
         conn.execute("DELETE FROM owner_slots WHERE task_ref=?", (task_ref,))
+        if reason in (AGY_FALLBACK_REASON, OPERATOR_UPGRADE_REASON):
+            conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=? AND pool='agy'", (task_ref,))
         _event(conn, task_ref, primary["owner_epoch"], "owner_upgraded", payload={"reason": reason, "receipt_text": receipt, "owner_mode": "dual_opus_neon"})
-        config = json.loads(mode["start_json"])
-    takeover = dict(config, owner_mode="dual_opus_neon", slot_role="owner", role="owner", runtime="claude", tier="opus",
-        assignment_id=config["assignment_id"] + ":upgrade", input_id=config["input_id"] + ":upgrade",
-        source_event_id=config["source_event_id"] + ":upgrade", text=receipt + "\n请经签名出口发布升级回执，然后审阅原任务：\n" + config["text"])
+        takeover = _upgrade_request(dict(mode, receipt_text=receipt))
     # Use _start: Neon is already in the secondary slot; don't spawn a second one.
     result = _start(path, takeover, client, resolver)
+    _adopt_fallback_inputs(path, task_ref)
     with journal.transaction(path) as conn:
         conn.execute("UPDATE owner_modes SET upgrade_state=? WHERE task_ref=?",
                      ("failed" if result["status"] == "failed" else "quota_queued" if result["status"] == "quota_queued" else "provisioning", task_ref))
+        if operator_request:
+            return result
     return {"owner_mode": "dual_opus_neon", "upgraded": True, "reason": reason, "receipt_text": receipt, "primary": result}
+
+
+def upgrade(path, data, client=None, resolver=resolve):
+    """Local admin entry only; intentionally absent from both daemon planes."""
+    from bridge.core_admin import require_operator
+    identity = require_operator(path)
+    task_ref = task(data)
+    request_id, reason = field(data, 'request_id'), field(data, 'reason')
+    if len(request_id) > 128 or data.get('to', 'dual_opus_neon') != 'dual_opus_neon':
+        raise ValueError('invalid_upgrade_request')
+    if set(data) - {'task_ref', 'request_id', 'reason', 'to', 'handoff'}:
+        raise ValueError('invalid_upgrade_request')
+    handoff = data.get('handoff', {})
+    if not isinstance(handoff, dict) or set(handoff) - {'worktree', 'head', 'dirty_refs'}:
+        raise ValueError('invalid_handoff')
+    if 'worktree' in handoff and not os.path.isabs(field(handoff, 'worktree')):
+        raise ValueError('invalid_handoff')
+    if 'head' in handoff:
+        field(handoff, 'head')
+    if 'dirty_refs' in handoff and (not isinstance(handoff['dirty_refs'], list) or
+            any(not isinstance(ref, str) or not ref.strip() for ref in handoff['dirty_refs'])):
+        raise ValueError('invalid_handoff')
+    request = dict(task_ref=task_ref, request_id=request_id, reason=reason,
+                   to='dual_opus_neon', handoff=handoff)
+    event_id = 'operator-upgrade:' + hashlib.sha256((task_ref + '\0' + request_id).encode()).hexdigest()
+    return maybe_upgrade(path, task_ref, OPERATOR_UPGRADE_REASON, client, resolver, explicit=True,
+                         operator_request={'event_id': event_id, 'request': request, 'operator': identity})
 
 
 def escalate(path, data, client=None, actor=None, resolver=resolve):
@@ -1416,6 +1684,14 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     pools = ('claude', 'agy') if pool == 'both' else (pool,)
     if any(name not in ('claude', 'agy') for name in pools):
         raise ValueError('invalid_quota_pool')
+    # Stalled attached Owners need takeover even when no quota request exists.
+    with journal.connect(path) as conn:
+        takeover_tasks = [row[0] for row in conn.execute("""SELECT task_ref FROM owner_modes
+            WHERE (owner_mode='single_neon' AND ?) OR (upgrade_reason IN (?,?) AND upgrade_state='provisioning'
+            AND NOT EXISTS (SELECT 1 FROM owner_slots s WHERE s.task_ref=owner_modes.task_ref))""",
+            (quota.agy_long_exhausted(conn), AGY_FALLBACK_REASON, OPERATOR_UPGRADE_REASON))]
+    for task_ref in takeover_tasks:
+        _ensure_quota_fallback(path, task_ref, client, resolver)
     with journal.connect(path) as conn:
         exhausted_pools = {name for name in pools if quota.exhausted_until(conn, name)}
         provisioning = [row[0] for row in conn.execute(
@@ -1433,7 +1709,10 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     results = []
     blocked_pools = set(exhausted_pools)
     for request_pool, request in requests:
-        if request_pool in blocked_pools:
+        with journal.connect(path) as conn:
+            fallback_request = (request_pool == 'agy' and request.get('slot_role', 'owner') == 'owner'
+                                and quota.agy_long_exhausted(conn))
+        if request_pool in blocked_pools and not fallback_request:
             continue
         task_ref = request["task_ref"]
         now = time.time()

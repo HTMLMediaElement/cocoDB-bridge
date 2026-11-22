@@ -41,6 +41,55 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 - `bin/cocodb-drift-check`：对当前 release 的文件清单与 SA 构建清单做周期核对；发现差异后写入 SA 全局 hold，并向配置的 Issue 报警。返回码 0 表示一致、2 表示发现漂移、1 表示检查或报警失败。
 - `python3 -m unittest discover -s tests -v`：bridge 本地测试。
 
+### Operator 接管 Neon Owner
+
+在受信本地控制平面运行 `bin/cocodb-bridge-sa owner upgrade --operator --json-file request.json`。
+此入口仅将已有 `single_neon` 升为 Claude primary 的 `dual_opus_neon`，不需要旧 Owner 签名。
+`--operator` 表示操作意图；身份来自操作系统授予的私有 journal 访问权限：journal 必须已经存在，
+目录由当前有效 UID 所有且无 group/other 权限，文件由该 UID 所有、不可被 group/other 写入，
+路径不可含符号链接，并且调用者必须能直接读写它。带 Owner/Worker 凭据或 HAPI 会话身份的调用拒绝。
+Owner/Worker 的 socket 平面不注册 `owner.upgrade`，自报 actor 标签不能获得权限。
+隔离部署中，只有拥有 Docker admin 访问权的操作员能通过 `docker exec` 进入 core 私有状态卷；
+受管会话必须继续只有 socket 访问权，不能挂载该卷或 Docker socket。同 UID 且能直接访问私有卷的进程属于此受信控制平面。
+
+```json
+{
+  "task_ref": "org/repo#59",
+  "request_id": "operator-59-upgrade-v1",
+  "reason": "Neon unavailable; continue existing Worker artifacts",
+  "to": "dual_opus_neon",
+  "handoff": {
+    "worktree": "/absolute/original/worktree",
+    "head": "original HEAD reference",
+    "dirty_refs": ["uncommitted:src/fix.py", "worker-result:operation-id"]
+  }
+}
+```
+
+`handoff` 可省略，此时沿用原 worktree；HEAD 和 dirty 引用由操作员提供，bridge 不运行 git 或重新派发 Worker。
+干净且已提交的 worktree 可传原 HEAD 和空 `dirty_refs`。
+已有 Worker 状态、结果摘要引用与 outbox payload 的快照会进入新的 Claude 业务输入，明确继续原产物、不要重做 Worker；
+身份握手完成后按原受控投递流程送达，不依赖旧 outbox 自然转送。
+Claude exhausted、owner_capacity 和并发准入仍生效，无容量返回 `quota_queued`，仅进入 Claude 队列。
+接管时立即推进 epoch fence，实际 successor epoch 可以跳号；Neon 保持静默，恢复后已有接管不回迁，新任务恢复默认路由。
+
+core 容器的调用示例（从宿主读取非秘密请求 JSON，经 stdin 输入；不把旧 Owner 凭据传入）：
+
+```bash
+docker exec -i --user 1000:1000 \
+  -e COCODB_HAPI_TOKEN_FILE=/tmp/cocodb-hapi-settings.json \
+  -e HAPI_PUBLIC_URL=http://127.0.0.1:3006 \
+  cocodb-core /opt/cocodb/bin/cocodb-bridge-sa \
+  owner upgrade --operator --json-file - < request.json
+```
+
+沿用服务既有的非秘密 `COCODB_MODEL_RESOLVER` 配置及可访问的 resolver 文件；若它仅配置在服务子进程，
+须为该 `docker exec` 同样传入配置值。命令读取 core 已有的 HAPI token adapter，不创建新秘密。
+相同 task/request ID 和相同请求重放不重复升级或派发；不同内容复用 ID 返回 `operator_request_conflict`。
+`owner_events` 中的 `operator_upgrade` 记录 OS 来源/UID、请求、前后 mode/epoch 和结果，队列 admission 或重启恢复更新同一记录。
+可用 `owner inspect --json-file inspect.json`（`{"task_ref":"org/repo#59"}`）或控制平面只读查询事件核验；
+`created` 表示会话已创建，业务输入仍遵守身份握手，`provisioning` 表示须等待既有对账。
+
 router/owner/worker 经 bridge 发评论（task-message、resign）时，引用的 Issue/PR 必须是本 Issue、其子 Issue、正文或人类评论中出现的引用，或正文明确引用本 Issue 的 PR/Issue，否则拒绝（`reply_scope_violation`；无法核实时 `reply_scope_unverified`）。
 
 隔离调用 `bin/cocodb-bridge-sa` 时，可显式设置 `HAPI_PUBLIC_URL`、`COCODB_JOURNAL`、`COCODB_JOURNAL_REGISTRY`、`COCODB_HMAC_KEY_FILE`、`COCODB_GH`、`COCODB_RESULTS_REPO`、`COCODB_PROJECT_ORG`、`COCODB_PROJECT_NUMBER`、`COCODB_CONTRACT_REF` 和 `COCODB_PROJECT_PAUSED_OPTION`；`COCODB_HAPI_TOKEN_FILE` 指向含 `cliApiToken` 的 HAPI 设置 JSON。覆盖 `COCODB_JOURNAL` 为隔离路径时，必须同时将 `COCODB_JOURNAL_REGISTRY` 设为独立的绝对路径；未设置登记变量时，生产默认路径保持不变。令牌从文件读取，不在命令行传值。
