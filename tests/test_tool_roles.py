@@ -390,12 +390,12 @@ class ToolRoleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["error_code"], "bridge_readonly")
 
-    def test_schema_12_through_15_preserves_tables_columns_and_rows(self):
+    def test_schema_12_through_17_preserves_tables_columns_and_rows(self):
         with journal.transaction(self.path) as conn:
             conn.execute("INSERT INTO circuit_breakers(scope,subject_key,task_ref) VALUES ('x','y',?)", (TASK,))
             conn.execute("INSERT INTO claude_usage_ledger VALUES ('c','m',?,'managed_owner','opus',1,2,3,4,5,1)", (TASK,))
             conn.execute("INSERT INTO agy_usage_ledger VALUES ('a','m',?,'neon',1,2,3,4,10,1)", (TASK,))
-        for version in (12, 13, 14, 15, journal.SCHEMA_VERSION):
+        for version in (12, 13, 14, 15, 16, journal.SCHEMA_VERSION):
             with self.subTest(version=version):
                 with journal.transaction(self.path) as conn:
                     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]

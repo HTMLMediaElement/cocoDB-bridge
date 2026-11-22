@@ -123,7 +123,7 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
             WHERE excluded.recorded_at>={pool}_quota_signals.recorded_at""",
             (source, pct, reset, int(bool(limited)), observed, note))
         if limited:
-            # Freeze one auditable observation; replaying HAPI history cannot recalibrate it.
+            # Cooldown repeats preserve the episode's first hit and peak usage.
             if pool == 'agy':
                 table, column = 'agy_usage_ledger', 'observed_at'
                 weighted = 'input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1'
@@ -131,9 +131,7 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
                 table, column, weighted = 'claude_usage_ledger', 'recorded_at', 'weighted_tokens'
             total = conn.execute(f'SELECT COALESCE(SUM({weighted}),0) FROM {table} WHERE {column}>? AND {column}<=?',
                                  (observed-config.window_seconds, observed)).fetchone()[0]
-            conn.execute("""INSERT OR IGNORE INTO quota_calibration_samples
-                (pool,source,observed_at,reset_at,window_weighted_tokens,note) VALUES (?,?,?,?,?,?)""",
-                (pool, source, observed, reset, total, note))
+            journal._record_calibration_sample(conn, pool, source, observed, reset, total, note)
 
 
 def record_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
@@ -148,6 +146,18 @@ def _budget(conn, pool, initial):
     calibrated = .9 * min(row[0] for row in rows) if rows else None
     return dict(initial_token_budget=initial, calibrated_token_budget=calibrated,
                 calibration_samples_count=count, token_budget=calibrated if rows else initial)
+
+
+UPWARD_BUDGET_HEADROOM = 1.5
+
+
+def _adjust_budget_upward(budget, limited, weighted_tokens):
+    calibrated = budget['calibrated_token_budget']
+    budget['budget_adjusted_upward'] = bool(not limited and calibrated is not None
+                                          and weighted_tokens > calibrated)
+    if budget['budget_adjusted_upward']:
+        budget['token_budget'] = min(weighted_tokens, calibrated * UPWARD_BUDGET_HEADROOM)
+    return budget['token_budget']
 
 
 def exhausted_until(conn, pool, now=None):
@@ -306,12 +316,12 @@ def sync_claude_usage(path, client, now=None):
 
 def _snapshot(conn, config, now):
     budget = _budget(conn, 'claude', config.token_budget)
-    effective_budget = budget['token_budget']
     until = exhausted_until(conn, 'claude', now)
     cutoff = now - config.window_seconds
     totals = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0),
         COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
         FROM claude_usage_ledger WHERE recorded_at>?''', (cutoff,)).fetchone()
+    effective_budget = _adjust_budget_upward(budget, until is not None, totals[0])
     active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
         FROM owner_slots s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
         AND i.slot_role='owner' WHERE i.runtime='claude' AND s.status IN ('ready','held','provisioning','unknown')
@@ -666,12 +676,12 @@ def sync_agy_usage(path, client, now=None):
 
 def _agy_snapshot(conn, config, now):
     budget = _budget(conn, 'agy', config.token_budget)
-    effective_budget = budget['token_budget']
     until = exhausted_until(conn, 'agy', now)
     cutoff = now - config.window_seconds
     totals = conn.execute('''SELECT COALESCE(SUM((input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1)),0),
         COALESCE(SUM(CASE WHEN task_ref IS NOT NULL THEN (input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1) ELSE 0 END),0)
         FROM agy_usage_ledger WHERE observed_at>?''', (cutoff,)).fetchone()
+    effective_budget = _adjust_budget_upward(budget, until is not None, totals[0])
     active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
         FROM (SELECT *, 'owner' AS slot_role FROM owner_slots UNION ALL SELECT *, 'secondary_owner' AS slot_role FROM secondary_owner_slots) s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
         AND i.slot_role=s.slot_role WHERE i.runtime='agy' AND s.status IN ('ready','held','provisioning','unknown')

@@ -1,4 +1,4 @@
-"""P10-f3c limit-first gates, calibration and full-pool reserves."""
+"""Limit-first gates, per-episode calibration and full-pool reserves."""
 import hashlib
 import os
 import unittest
@@ -165,6 +165,104 @@ class QuotaCalibrationTests(unittest.TestCase):
             snap = evaluate(self.path, now=self.NOW+5)
             self.assertEqual(snap['token_budget'], 2880)
             self.assertEqual(snap['calibration_samples_count'], 5)
+
+    def test_cooldown_repeats_keep_first_hit_peak_and_earliest_reset(self):
+        for pool in ('agy', 'claude'):
+            with self.subTest(pool=pool):
+                record, evaluate, _ = self.api(pool)
+                signal = quota.record_agy_signal if pool == 'agy' else quota.record_signal
+                def usage(identity, count, observed):
+                    message = fixtures.tokens(identity, count, observed)
+                    if pool == 'agy':
+                        message['content']['content']['data']['message']['model'] = 'gemini-neon'
+                    record(self.path, 'episode-'+pool, None, [message])
+
+                usage('steady', 3_250_000, self.NOW-1000)
+                usage('expiring', 360_000, self.NOW-17900)
+                signal(self.path, 'first', limited=True, recorded_at=self.NOW, reset_at=self.NOW+7200)
+                # A later sync discovers usage that rolls out during the cooldown.
+                usage('backfilled', 70_000, self.NOW-17800)
+                signal(self.path, 'peak', limited=True, recorded_at=self.NOW+50, reset_at=self.NOW+11200)
+                signal(self.path, 'decay', limited=True, recorded_at=self.NOW+300, reset_at=self.NOW+7300)
+                with journal.connect(self.path) as conn:
+                    rows = conn.execute('SELECT * FROM quota_calibration_samples WHERE pool=?', (pool,)).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['source'], 'first')
+                self.assertEqual(rows[0]['observed_at'], self.NOW)
+                self.assertEqual(rows[0]['reset_at'], self.NOW+7200)
+                self.assertEqual(rows[0]['window_weighted_tokens'], 3_680_000)
+                snap = evaluate(self.path, now=self.NOW+300)
+                self.assertEqual(snap['weighted_tokens'], 3_250_000)
+                self.assertEqual(snap['token_budget'], .9*3_680_000)
+                self.assertFalse(snap['budget_adjusted_upward'])
+
+    def test_episode_reset_tolerance_is_inclusive_and_keeps_earlier_hit(self):
+        for pool in ('agy', 'claude'):
+            signal = quota.record_agy_signal if pool == 'agy' else quota.record_signal
+            # Distinct consecutive episodes after reset must stay separate even if resets are <30m apart.
+            signal(self.path, 'ep-a', limited=True, recorded_at=self.NOW, reset_at=self.NOW+600)
+            signal(self.path, 'ep-a-jitter', limited=True, recorded_at=self.NOW+610, reset_at=self.NOW+650)
+            signal(self.path, 'ep-a-earlier', limited=True, recorded_at=self.NOW-100, reset_at=self.NOW+590)
+            signal(self.path, 'ep-b', limited=True, recorded_at=self.NOW+660, reset_at=self.NOW+1800)
+            # Out-of-order backfill closest to ep-b folds into ep-b, not ep-a.
+            signal(self.path, 'ep-b-earlier', limited=True, recorded_at=self.NOW+640, reset_at=self.NOW+1790)
+            with journal.connect(self.path) as conn:
+                rows = conn.execute('SELECT * FROM quota_calibration_samples WHERE pool=? ORDER BY observed_at', (pool,)).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]['observed_at'], self.NOW-100)
+            self.assertEqual(rows[0]['reset_at'], self.NOW+590)
+            self.assertEqual(rows[1]['observed_at'], self.NOW+640)
+            self.assertEqual(rows[1]['reset_at'], self.NOW+1790)
+
+    def test_unlimited_usage_adjusts_budget_upward_until_next_real_banner(self):
+        for pool in ('agy', 'claude'):
+            with self.subTest(pool=pool):
+                record, evaluate, _ = self.api(pool)
+                signal = quota.record_agy_signal if pool == 'agy' else quota.record_signal
+                with journal.transaction(self.path) as conn:
+                    conn.execute('''INSERT INTO quota_calibration_samples
+                        (pool,source,observed_at,reset_at,window_weighted_tokens)
+                        VALUES (?,?,?,?,?)''',
+                        (pool, 'old-episode', self.NOW-45000, self.NOW-40000, 2_800_000/.9))
+                for identity, count in (('at-budget', 2_800_000), ('headroom', 600_000)):
+                    message = fixtures.tokens(identity, count, self.NOW)
+                    if pool == 'agy':
+                        message['content']['content']['data']['message']['model'] = 'gemini-neon'
+                    record(self.path, 'headroom-'+pool, 'managed-owner', [message])
+                    snap = evaluate(self.path, now=self.NOW)
+                    self.assertEqual(snap['budget_adjusted_upward'], identity == 'headroom')
+                signal(self.path, 'warning', utilization_pct=90, recorded_at=self.NOW)
+                snap = evaluate(self.path, now=self.NOW)
+                self.assertFalse(snap['limited'])
+                self.assertEqual(snap['token_budget'], 3_400_000)
+                self.assertEqual(snap['calibrated_token_budget'], 2_800_000)
+                self.assertLessEqual(snap['utilization_pct'], 100)
+                self.assertEqual(snap['managed_owner_pct'], 100)
+                self.assertEqual(snap['per_owner_pct']['managed-owner'], 100)
+                self.assertEqual(snap['calibration_samples_count'], 1)
+                # Continued growth past headroom cap must NOT ratchet token_budget unboundedly.
+                cap_msg = fixtures.tokens('over-cap', 2_000_000, self.NOW)
+                if pool == 'agy':
+                    cap_msg['content']['content']['data']['message']['model'] = 'gemini-neon'
+                record(self.path, 'headroom-'+pool, 'managed-owner', [cap_msg])
+                capped = evaluate(self.path, now=self.NOW)
+                self.assertTrue(capped['budget_adjusted_upward'])
+                self.assertEqual(capped['token_budget'], 2_800_000 * quota.UPWARD_BUDGET_HEADROOM)
+                self.assertGreater(capped['utilization_pct'], 100)
+                # Re-sync real limit banner at 5.5M to verify downward recalibration still wins.
+                message = fixtures.tokens('limit-usage', 100_000, self.NOW+1)
+                if pool == 'agy':
+                    message['content']['content']['data']['message']['model'] = 'gemini-neon'
+                record(self.path, 'headroom-'+pool, 'managed-owner', [message])
+                signal(self.path, 'real-banner', limited=True, recorded_at=self.NOW+1, reset_at=self.NOW+3600)
+                snap = evaluate(self.path, now=self.NOW+1)
+                self.assertTrue(snap['limited'])
+                self.assertFalse(snap['budget_adjusted_upward'])
+                self.assertEqual(snap['calibration_samples_count'], 2)
+                self.assertEqual(snap['token_budget'], .9*min(2_800_000/.9, 5_500_000))
+                with journal.connect(self.path) as conn:
+                    self.assertEqual(conn.execute('SELECT window_weighted_tokens FROM quota_calibration_samples WHERE pool=? AND source=?',
+                                                  (pool, 'old-episode')).fetchone()[0], 2_800_000/.9)
 
     def test_calibration_window_excludes_boundary_and_future_usage(self):
         for pool in ('agy', 'claude'):

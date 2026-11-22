@@ -1,5 +1,6 @@
 """Isolated release deployment: no real service or production path is used."""
 import contextlib
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -12,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bridge import deploy, journal
+from bridge import deploy, journal, quota
 
 
 def git(path, *args):
@@ -553,8 +554,8 @@ else:
         with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
 
-    def test_v0_v9_v12_v13_v14_v15_to_v16_preserves_quota_and_worktree_rows(self):
-        for version in (0, 9, 12, 13, 14, 15):
+    def test_v0_v9_v12_v13_v14_v15_v16_to_v17_preserves_quota_and_worktree_rows(self):
+        for version in (0, 9, 12, 13, 14, 15, 16):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
                 database = Path(directory) / 'migration.sqlite'
                 with journal.connect(database, write=True) as conn:
@@ -727,6 +728,71 @@ else:
         after_state = {p.relative_to(self.root).as_posix(): (p.stat().st_mtime_ns, deploy._sha(p))
                        for directory in (self.journal.parent, self.sa_state) for p in directory.rglob("*") if p.is_file()}
         self.assertEqual(after_state, before_state)
+
+
+class CalibrationMigrationTests(unittest.TestCase):
+    def test_v16_production_shape_folds_22_rows_to_six_episodes(self):
+        def at(value):
+            return datetime.fromisoformat('2026-11-' + value + '+00:00').timestamp()
+
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'migration.sqlite'
+            # Thirteen Claude hits in five reset buckets, including the 4x/5x
+            # repeated buckets observed in production.
+            claude = (
+                ('20T00:10:00', '20T01:10:00', 1, 5_000_000),
+                ('20T08:10:00', '20T09:10:00', 1, 4_800_000),
+                ('20T14:10:00', '20T15:10:00', 2, 4_600_000),
+                ('20T19:10:00', '20T20:10:00', 4, 4_400_000),
+                ('21T03:10:00', '21T04:10:00', 5, 4_200_000),
+            )
+            agy_observations = ('21T05:46:18', '21T05:55:00', '21T06:05:00',
+                                '21T06:13:48', '21T06:30:00', '21T06:50:00',
+                                '21T07:10:00', '21T07:30:00', '21T07:43:51')
+            agy_tokens = (3_610_000, 3_687_434.5, 3_600_000, 3_550_000,
+                          3_500_000, 3_450_000, 3_400_000, 3_300_000, 3_250_000)
+            with journal.connect(database, write=True) as conn:
+                rows = []
+                for observed, reset, repeats, peak in claude:
+                    for index in range(repeats):
+                        rows.append(('claude', 'hapi:claude', at(observed)+index*120,
+                                     at(reset), peak-index*100_000, 'limit'))
+                for index, (observed, total) in enumerate(zip(agy_observations, agy_tokens)):
+                    reset = '21T08:16:15' if index == 3 else '21T07:48:45'
+                    rows.append(('agy', 'hapi:agy', at(observed), at(reset), total, 'limit'))
+                # Insertion order differs from observation order, as a history
+                # backfill can do; migration must explicitly sort the observations.
+                conn.executemany('''INSERT INTO quota_calibration_samples
+                    (pool,source,observed_at,reset_at,window_weighted_tokens,note)
+                    VALUES (?,?,?,?,?,?)''', reversed(rows))
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_calibration_samples').fetchone()[0], 22)
+                first_ids = {pool: conn.execute('SELECT id FROM quota_calibration_samples WHERE pool=? ORDER BY observed_at,id LIMIT 1',
+                                               (pool,)).fetchone()[0] for pool in ('claude', 'agy')}
+                conn.execute('PRAGMA user_version=16')
+            previous = None
+            for _ in range(2):
+                with journal.connect(database, write=True) as conn:
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 17)
+                    folded = [tuple(row) for row in conn.execute('SELECT * FROM quota_calibration_samples ORDER BY pool,observed_at,id')]
+                    if previous is not None:
+                        self.assertEqual(folded, previous)
+                    previous = folded
+                    self.assertEqual(dict(conn.execute('SELECT pool,COUNT(*) FROM quota_calibration_samples GROUP BY pool')),
+                                     {'claude': 5, 'agy': 1})
+                    for pool, sample_id in first_ids.items():
+                        self.assertEqual(conn.execute('SELECT id FROM quota_calibration_samples WHERE pool=? ORDER BY observed_at,id LIMIT 1',
+                                                      (pool,)).fetchone()[0], sample_id)
+                    agy = conn.execute("SELECT * FROM quota_calibration_samples WHERE pool='agy'").fetchone()
+                    self.assertEqual(agy['observed_at'], at('21T05:46:18'))
+                    self.assertEqual(agy['reset_at'], at('21T07:48:45'))
+                    self.assertEqual(agy['window_weighted_tokens'], 3_687_434.5)
+                    self.assertEqual(conn.execute('PRAGMA quick_check').fetchone()[0], 'ok')
+                for evaluate, count, budget in ((quota.evaluate_quota, 5, .9*4_200_000),
+                                                 (quota.evaluate_agy_quota, 1, .9*3_687_434.5)):
+                    snap = evaluate(database, now=at('21T09:00:00'), update_modes=False)
+                    self.assertEqual(snap['calibration_samples_count'], count)
+                    self.assertEqual(snap['calibrated_token_budget'], budget)
+                    self.assertEqual(snap['token_budget'], budget)
 
 
 if __name__ == "__main__":

@@ -361,7 +361,7 @@ class BreakerTests(unittest.TestCase):
             conn.execute("INSERT INTO claude_quota_signals VALUES ('operator',50,100,0,1,'note')")
             conn.execute("INSERT INTO agy_quota_signals VALUES ('operator',50,100,0,1,'note')")
             conn.execute("INSERT INTO owner_quota_queue VALUES (?,'{}','reason',1,NULL,'agy')", (TASK,))
-        for version in (12, 13, 14):
+        for version in (12, 13, 14, 15, 16):
             with self.subTest(version=version):
                 with journal.transaction(self.path) as conn:
                     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='circuit_breakers'")]

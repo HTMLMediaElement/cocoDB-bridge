@@ -168,7 +168,35 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
+
+
+def _record_calibration_sample(conn, pool, source, observed_at, reset_at,
+                               window_weighted_tokens, note, sample_id=None):
+    """Keep the first hit and peak usage of one exhaustion episode."""
+    episode = conn.execute("""SELECT id FROM quota_calibration_samples
+        WHERE pool=? AND reset_at IS NOT NULL
+        AND (
+            (observed_at<=? AND ? < reset_at)
+            OR (? < observed_at AND ? IS NOT NULL AND observed_at < ?)
+            OR (? IS NOT NULL AND ABS(? - reset_at)<=60 AND ABS(? - observed_at)<=18000)
+        )
+        ORDER BY ABS(observed_at - ?) ASC, id ASC LIMIT 1""",
+        (pool, observed_at, observed_at, observed_at, reset_at, reset_at,
+         reset_at, reset_at, observed_at, observed_at)).fetchone()
+    if episode is not None:
+        conn.execute("""UPDATE quota_calibration_samples SET
+            observed_at=MIN(observed_at,?),
+            window_weighted_tokens=MAX(window_weighted_tokens,?),
+            reset_at=CASE WHEN ? IS NULL THEN reset_at ELSE MIN(reset_at,?) END
+            WHERE id=?""",
+            (observed_at, window_weighted_tokens, reset_at, reset_at, episode[0]))
+    else:
+        conn.execute("""INSERT OR IGNORE INTO quota_calibration_samples
+            (id,pool,source,observed_at,reset_at,window_weighted_tokens,note)
+            VALUES (?,?,?,?,?,?,?)""",
+            (sample_id, pool, source, observed_at, reset_at, window_weighted_tokens, note))
+
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -290,6 +318,16 @@ def connect(path, write=False, writable=False):
             id INTEGER PRIMARY KEY AUTOINCREMENT, pool TEXT NOT NULL, source TEXT NOT NULL,
             observed_at REAL NOT NULL, reset_at REAL, window_weighted_tokens REAL NOT NULL,
             note TEXT, UNIQUE(pool, source, observed_at))""")
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 17:
+            # Replay chronologically through the same rule used for live banners.
+            # Explicit IDs preserve the first hit's identity and ordering on ties.
+            samples = conn.execute("""SELECT id,pool,source,observed_at,reset_at,
+                window_weighted_tokens,note FROM quota_calibration_samples
+                ORDER BY observed_at ASC,id ASC""").fetchall()
+            conn.execute("DELETE FROM quota_calibration_samples")
+            for sample_id, pool, source, observed, reset, total, note in samples:
+                _record_calibration_sample(conn, pool, source, observed, reset,
+                                           total, note, sample_id=sample_id)
         for table, definition in (
             ("agy_quota_signals", "source TEXT PRIMARY KEY, utilization_pct REAL, reset_at REAL, limited INTEGER NOT NULL DEFAULT 0, recorded_at REAL NOT NULL, note TEXT"),
             ("agy_quota_sampling", "id INTEGER PRIMARY KEY CHECK(id=1), missing_sessions INTEGER NOT NULL, sampled_at REAL NOT NULL, error TEXT"),
