@@ -799,6 +799,8 @@ def _launch_exit_detail(client, session_id):
 
 def _reconcile_launch_exit(path, task_ref, client, slot_role="owner"):
     with journal.connect(path) as conn:
+        if journal.root_held(conn, task_ref):
+            return
         slot = _slot(conn, task_ref, slot_role)
         if not slot or slot["status"] != "provisioning" or slot["current_native_session_id"] is not None or\
                 not slot["current_hapi_session_id"] or not slot["current_operation_id"]:
@@ -809,6 +811,8 @@ def _reconcile_launch_exit(path, task_ref, client, slot_role="owner"):
     if detail is None:
         return
     with journal.transaction(path) as conn:
+        if journal.root_held(conn, task_ref):
+            return
         slot = _slot(conn, task_ref, slot_role)
         if not slot or slot["owner_epoch"] != epoch or slot["status"] != "provisioning" or\
                 slot["current_native_session_id"] is not None or\
@@ -1322,6 +1326,8 @@ def reconcile_inputs(path, task_ref, client, slot_role="owner"):
     with journal.connect(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal'}
+        if journal.root_held(conn, task_ref):
+            return {'status': 'held', 'reason': 'root_held'}
         slot = _slot(conn, task_ref, slot_role)
         if not slot or not slot["current_hapi_session_id"] or _quota_exhausted(conn, slot, slot_role):
             return
@@ -1352,7 +1358,7 @@ def reconcile_inputs(path, task_ref, client, slot_role="owner"):
         if state != row["state"]:
             with journal.transaction(path) as conn:
                 current = _slot(conn, task_ref, slot_role)
-                if not current or current["owner_epoch"] != row["owner_epoch"]:
+                if journal.root_held(conn, task_ref) or not current or current["owner_epoch"] != row["owner_epoch"]:
                     continue
                 conn.execute("""UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ? IN
                     ('invoked','turn_ended') THEN COALESCE(invoked_at,?) ELSE invoked_at END,
@@ -1595,6 +1601,8 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
     """Demote Neon atomically before provisioning Opus; old signing rights end now."""
     if not operator_request:
         with journal.connect(path) as conn:
+            if journal.root_held(conn, task_ref):
+                return None
             mode = conn.execute('SELECT owner_mode FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
             if not mode or mode[0] != 'single_neon':
                 return None
@@ -1608,6 +1616,8 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
     with journal.transaction(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+        if not operator_request and journal.root_held(conn, task_ref):
+            return None
         if operator_request:
             previous = conn.execute('SELECT payload_json FROM owner_events WHERE event_id=?',
                                     (operator_request['event_id'],)).fetchone()
@@ -1630,8 +1640,7 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
             return None
         if operator_request and primary['status'] in ('stopped', 'replacing'):
             raise ValueError('owner_not_ready')
-        if reason == AGY_FALLBACK_REASON and (primary['status'] in ('stopped', 'replacing')
-                                              or journal.root_held(conn, task_ref)):
+        if reason == AGY_FALLBACK_REASON and primary['status'] in ('stopped', 'replacing'):
             return None
         turns = conn.execute("SELECT COUNT(*) FROM owner_inputs WHERE task_ref=? AND slot_role='owner' AND owner_epoch=? AND invoked_at IS NOT NULL",
                              (task_ref, primary["owner_epoch"])).fetchone()[0]
@@ -1955,6 +1964,10 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
             (quota.agy_long_exhausted(conn), AGY_FALLBACK_REASON, OPERATOR_UPGRADE_REASON))]
     held_tasks = {}
     def eligible(task_ref):
+        with journal.connect(path) as conn:
+            if journal.root_held(conn, task_ref):
+                held_tasks[task_ref] = {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
+                return False
         blocked = task_lifecycle.gate(path, task_ref)
         if blocked:
             held_tasks[task_ref] = blocked
