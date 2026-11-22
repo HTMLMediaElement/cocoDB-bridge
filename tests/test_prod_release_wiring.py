@@ -24,7 +24,7 @@ class OwnerNoticeTests(unittest.TestCase):
                      "禁止自己跑长耗时测试", "禁止自己做大范围源码或日志读取",
                      "cocodb-bridge-sa dispatch --role code --tier sol",
                      "--role worker --tier luna", "--role tool_user --tier flash",
-                     "--role crossreview_small --tier flash",
+                     "Owner 核实作者 operation：OpenAI→Flash，其他→sol",
                      "简短、结构化结论", "不贴大段代码或完整测试日志"):
             with self.subTest(text=text):
                 self.assertIn(text, notice)
@@ -45,9 +45,10 @@ class OwnerNoticeTests(unittest.TestCase):
         rules = (SOURCE / "sa-templates/AGENTS.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
         self.assertEqual(rules, (SOURCE / "sa-templates/dsh-home/AGENTS.md").read_text(encoding="utf-8"))
-        for text in ("禁止自写业务/测试代码、跑长测试、大范围读源码/日志",
-                     "codex sol（code）", "luna（worker）", "flash（tool_user）",
-                     "crossreview_small（跨族 flash）", "每回合短输出"):
+        for text in ("禁自写业务/测试、跑长测试、批量读源码/日志",
+                     "sol/code", "luna/worker", "flash/tool_user",
+                     "PR 均由 Owner 响应", "核实作者 operation 模型族",
+                     "OpenAI→Flash，其他→sol", "Router 不代派发、审阅或发布"):
             with self.subTest(text=text):
                 self.assertIn(text, rules)
 

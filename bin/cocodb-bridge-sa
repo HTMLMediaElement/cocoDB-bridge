@@ -1,6 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+if [[ ${COCODB_SA_TASK_EXECUTOR:-} == bridge_hapi_owner && -z ${COCODB_OWNER_CREDENTIAL:-} ]]; then
+    case "${1:-}" in
+        dispatch|retry|adopt|redeliver|review)
+            printf '%s\n' '{"status":"failed","error_code":"owner_required"}'
+            exit 1
+            ;;
+    esac
+fi
 case "${1:-}" in
     tool-role)
         if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
@@ -81,7 +89,7 @@ case "${1:-}" in
         action="$1"; [[ "${1:-}" == review ]] && action="${2:-review}"
         # HAPI workers are on by default; COCODB_HAPI_DISPATCH=0 turns them off.
         if [[ "${COCODB_HAPI_DISPATCH:-1}" == 0 ]]; then
-            printf 'HAPI 派发已关闭：%s 不允许启动、接管或投递执行会话；请使用 SA 自己的 DSH 执行会话。\n' "$action" >&2
+            printf 'HAPI 派发已关闭：%s 不允许启动、接管或投递执行会话；请由 Owner 保留任务并报告阻塞。\n' "$action" >&2
             exit 2
         fi
         # The Cursor backend is off by default (billing); COCODB_HAPI_CURSOR=1 re-enables it.

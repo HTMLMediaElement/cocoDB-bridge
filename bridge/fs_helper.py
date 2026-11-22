@@ -7,6 +7,8 @@ import base64
 import errno
 import hashlib
 import json
+import io
+import tarfile
 import os
 from pathlib import Path
 import re
@@ -23,7 +25,7 @@ SCHEMA = "cocodb-fs-helper/v1"
 MAX_FRAME = 4096
 MAX_GIT_FRAME = 65536
 GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref", "worktree.acquire",
-               "worktree.release", "worktree.audit", "git.bundle_export"}
+               "worktree.release", "worktree.audit", "git.bundle_export", "review.prepare", "review.read"}
 _GIT_LOCK = threading.Lock()
 
 
@@ -157,7 +159,7 @@ class ManagedGit:
         os.close(fd)
         return Path(os.path.abspath(path))
 
-    def run(self, cwd, *args, env=None, input=None, allowed=(0,)):
+    def run(self, cwd, *args, env=None, input=None, allowed=(0,), binary=False):
         try:
             location = ["-C", str(cwd)]
             if self.kind == "android_subproject" and Path(cwd) == self.repo:
@@ -182,6 +184,8 @@ class ManagedGit:
                 if needle in err:
                     raise Error(code)
             raise Error("git_failed")
+        if binary:
+            return child.stdout
         return child.stdout.decode("utf-8", errors="surrogateescape").strip() if "-z" not in args else \
             child.stdout.decode("utf-8", errors="surrogateescape")
 
@@ -345,7 +349,69 @@ class ManagedGit:
         return {"bundle_base64": base64.b64encode(payload).decode("ascii"), "head_oid": head,
                 "size_bytes": size, "sha256": hashlib.sha256(payload).hexdigest()}
 
+    def review_directory(self, review_id, create=False):
+        if not isinstance(review_id, str) or not re.fullmatch(r"[0-9a-f]{64}", review_id):
+            raise Error("invalid_request")
+        target = self.root
+        for part in (".reviews", self.repo_id, review_id):
+            target /= part
+            if create:
+                try:
+                    target.mkdir(mode=0o755)
+                except FileExistsError:
+                    pass
+            self.directory(target)
+        return target
+
+    def review(self, action, params):
+        directory = self.review_directory(params.get("review_id"), create=action == "review.prepare")
+        if action == "review.read":
+            if params.get("field") not in ("prompt", "review"):
+                raise Error("invalid_request")
+            target = directory / (params["field"] + ".md")
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return {"text": None}
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise Error("path_denied") from None
+                raise
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise Error("path_denied")
+                payload = stream.read(24000 + 1)
+            if len(payload) > 24000:
+                raise Error("request_too_large")
+            return {"text": payload.decode("utf-8")}
+        if not all(isinstance(params.get(key), str) and len(params[key].encode()) <= 24000
+                   for key in ("body", "prompt")):
+            raise Error("invalid_request")
+        self.harden(self.repo)
+        # Offline: managed push already populated this registered object database.
+        # No fetch, credentials, caller-selected revisions or output paths.
+        for name in ("base", "head"):
+            oid = self.oid(params.get(name + "_oid"))
+            self.run(self.repo, "rev-parse", "--verify", oid + "^{commit}")
+            target = directory / name
+            target.mkdir(mode=0o755)  # unique review ID, never overwrite old rounds
+            archive = self.run(self.repo, "archive", "--format=tar", oid, binary=True)
+            if len(archive) > self.max_bundle_bytes:
+                raise Error("bundle_too_large")
+            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                members = tar.getmembers()
+                if sum(item.size for item in members) > self.max_bundle_bytes or any(
+                        ".git" in Path(item.name).parts for item in members):
+                    raise Error("path_denied")
+                tar.extractall(target, members=members, filter="data")
+        for name, key in (("pr-body.md", "body"), ("prompt.md", "prompt")):
+            with (directory / name).open("x", encoding="utf-8") as stream:
+                stream.write(params[key])
+        return {"directory": str(directory)}
+
     def execute(self, action, params):
+        if action in ("review.prepare", "review.read"):
+            return self.review(action, params)
         if action == "worktree.audit":
             return self.audit()
         if action == "git.bundle_export":
@@ -511,11 +577,15 @@ def handle_request(raw, *, owner_root, dir_mode=0o750, repos_config=None):
             result = ensure_owner_dir(owner_root, params["name"], dir_mode)
         elif data["action"] in GIT_ACTIONS and isinstance(params, dict):
             allowed = {"repo_id", "worktree", "branch"} | {
+                "review.prepare": {"review_id", "base_oid", "head_oid", "body", "prompt"},
+                "review.read": {"review_id", "field"},
                 "git.status": set(), "git.commit": {"paths", "staged", "message", "old_oid"},
                 "git.update_ref": {"old_oid", "new_oid"},
                 "worktree.acquire": {"lease_id", "base_ref", "base_oid", "slot_name"},
                 "worktree.audit": set(), "git.bundle_export": {"expected_head", "base_oid", "prerequisite_oid"},
                 "worktree.release": {"allow_dirty"}}[data["action"]]
+            if data["action"].startswith("review."):
+                allowed -= {"worktree", "branch"}
             if set(params) - allowed:
                 raise Error("invalid_request")
             with _GIT_LOCK:
@@ -525,7 +595,7 @@ def handle_request(raw, *, owner_root, dir_mode=0o750, repos_config=None):
         return {"status": "ok", "result": result}
     except Error as exc:
         return {"status": "failed", "error_code": str(exc), "exit_code": 1}
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, tarfile.TarError):
         return {"status": "failed", "error_code": "request_rejected", "exit_code": 1}
 
 

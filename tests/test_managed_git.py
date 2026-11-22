@@ -487,3 +487,163 @@ class ManagedGitTests(unittest.TestCase):
         self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
         self.assertFalse(Path(lease["worktree"]).exists())
         self.assertEqual(self.git("rev-parse", "agent/socket"), progress_oid)
+
+
+class ManagedReviewTests(unittest.TestCase):
+    """Real helper Git/filesystem; transport only is replaced, never snapshots."""
+    setUp = ManagedGitTests.setUp
+    git = ManagedGitTests.git
+    helper = ManagedGitTests.helper
+    request = ManagedGitTests.request
+    acquire = ManagedGitTests.acquire
+
+    def prepare_review(self, repo="org/code", **extra):
+        from bridge import review, owner
+        pull = dict(number=7, title="Fix", state="open", merged=False, head_ref="agent/task",
+                    head_sha=self.base, base_ref="main", base_sha=self.base, body="Fix #1")
+        resolved = dict(runtime="dsh", family="deepseek", provider="deepseek",
+                        execution_target="test", effort="high")
+        with mock.patch.object(review, "pr_view", return_value=pull), \
+                mock.patch.object(owner, "resolve", return_value=resolved), \
+                mock.patch.object(daemon.owner_broker, "_machine_id", return_value="m"), \
+                mock.patch.object(review, "git", side_effect=AssertionError("core Git forbidden")), \
+                mock.patch.object(review, "snapshot", side_effect=AssertionError("core snapshot forbidden")):
+            return self.request("task.review", dict(command="prepare", repo=repo, pr=7,
+                author_operation_id="worker-op", **extra))
+
+    def author(self, remote="org/code", release=False):
+        lease = self.acquire(operation_id="worker-op")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET state='completed',resolver_evidence_json=? WHERE operation_id='worker-op'",
+                         ('{"family":"openai"}',))
+        if release:
+            self.assertEqual(self.request("worktree.release", {"lease_id": lease["lease_id"]})["status"], "ok")
+        config = json.loads(self.config.read_text())
+        if remote:
+            config["repos"]["test"]["remote_repo"] = remote
+        self.config.write_text(json.dumps(config))
+        return lease
+
+    def test_registered_crossrepo_released_lease_exports_real_snapshots(self):
+        from bridge import review
+        (self.repo / "blob").write_bytes(b"\x00\xffbinary")
+        self.git("add", "blob")
+        self.git("commit", "-m", "binary fixture")
+        self.base = self.git("rev-parse", "HEAD")
+        lease = self.author(release=True)
+        with mock.patch.object(subprocess, "run", wraps=subprocess.run) as children:
+            response = self.prepare_review()
+        self.assertEqual(response["status"], "ok", response)
+        git_calls = [call.args[0] for call in children.call_args_list if call.args[0][0] == "/usr/bin/git"]
+        self.assertTrue(git_calls)
+        for argv in git_calls:
+            for fixed in ("gc.auto=0", "maintenance.auto=false", "gc.worktreePruneExpire=never"):
+                self.assertIn(fixed, argv)
+            self.assertNotIn("prune", argv)
+            self.assertNotIn("fetch", argv)
+        prepared = response["result"]["result"]
+        self.assertEqual(prepared["record"]["task_ref"], TASK)
+        self.assertFalse(Path(lease["worktree"]).exists())
+        folder = Path(prepared["directory"])
+        self.assertEqual((folder / "base/file").read_text(), "base\n")
+        self.assertEqual((folder / "head/file").read_text(), "base\n")
+        self.assertEqual((folder / "head/blob").read_bytes(), b"\x00\xffbinary")
+        self.assertIn(str(folder), (folder / "prompt.md").read_text())
+        self.assertEqual(self.prepare_review()["result"]["result"]["directory"], str(folder))
+        # Readback must use the same registered target and task lease proof.
+        current = review.record(self.path, "org/code", 7)
+        actor = daemon.owner.require_owner(self.path, TASK, "review dispatch", credential=self.auth["credential"], session="owner")
+        with mock.patch.object(daemon, "_git_helper", side_effect=lambda a, p: self.helper(a, p)["result"]):
+            self.assertIn("跨族审阅", daemon._review_artifact(self.path, current, "prompt", actor))
+            config = json.loads(self.config.read_text())
+            config["repos"]["test"]["remote_repo"] = "org/foreign"
+            self.config.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "task_mismatch"):
+                daemon._review_artifact(self.path, current, "prompt", actor)
+            config["repos"]["test"]["remote_repo"] = "org/code"
+            self.config.write_text(json.dumps(config))
+        self.assertEqual(self.request("task.review", {"command":"status", "repo":"org/code"})["status"], "ok")
+
+    def test_foreign_unregistered_mismatched_and_path_overrides_rejected(self):
+        self.author(remote=None)
+        self.assertEqual(self.prepare_review()["status"], "failed")
+        self.author_config = json.loads(self.config.read_text())
+        self.author_config["repos"]["test"]["remote_repo"] = "org/code"
+        self.config.write_text(json.dumps(self.author_config))
+        self.assertEqual(self.prepare_review(repo="org/foreign")["status"], "failed")
+        self.assertEqual(self.request("task.review", {"command":"prepare", "repo":"org/code", "pr":7})["status"], "failed")
+        self.assertEqual(self.prepare_review(workdir=str(self.root / "escape"))["status"], "failed")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE worktree_leases SET task_ref='org/repo#99'")
+        self.assertEqual(self.prepare_review()["status"], "failed")
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE worktree_leases SET task_ref=?", (TASK,))
+            conn.execute("UPDATE operations SET task_ref='org/repo#99' WHERE operation_id='worker-op'")
+        self.assertEqual(self.prepare_review()["status"], "failed")
+
+    def test_helper_rejects_arbitrary_paths_and_symlink_artifact_root(self):
+        self.author()
+        params = dict(repo_id="test", review_id="a" * 64, base_oid=self.base,
+                      head_oid=self.base, body="body", prompt="prompt")
+        self.assertEqual(self.helper("review.prepare", dict(params, workdir=str(self.root)))["status"], "failed")
+        (self.pool / ".reviews").symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(self.helper("review.prepare", params)["status"], "failed")
+
+    def test_prepare_separate_helper_process_with_core_filesystem_writes_denied(self):
+        self.author(remote="org/repo", release=True)
+        owner_work = self.root / "owner"
+        owner_work.mkdir()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_instances SET worktree=?", (str(owner_work),))
+        def helper_process(action, params):
+            code = ("import json,sys; from bridge import fs_helper; "
+                    "print(json.dumps(fs_helper.handle_request(sys.stdin.buffer.read(), owner_root=sys.argv[1])))")
+            child = subprocess.run([sys.executable, "-c", code, str(self.root)],
+                input=json.dumps(dict(schema_version=fs_helper.SCHEMA, action=action, params=params)),
+                text=True, capture_output=True, check=True)
+            return json.loads(child.stdout)
+        self.helper = helper_process
+        # The core may update its private journal, but no artifact mkdir/write.
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("readonly core")), \
+                mock.patch.object(Path, "write_text", side_effect=PermissionError("readonly core")):
+            result = self.prepare_review(repo="org/repo")
+        self.assertEqual(result["status"], "ok", result)
+        directory = Path(result["result"]["result"]["directory"])
+        self.assertEqual((directory / "head/file").read_text(), "base\n")
+
+    def test_full_managed_state_machine_real_helper_and_registered_crossrepo(self):
+        from bridge import hapi, review, message
+        import test_review_daemon
+        self.author(release=True)
+        prepared = self.prepare_review()["result"]["result"]
+        self.requests, self.finished = [], False
+        self.transport = lambda *a, **k: test_review_daemon.ReviewDaemonTests.transport(self, *a, **k)
+        client = hapi.Client("http://hapi.internal:3006", "private-hapi-token")
+        key = self.root / "hmac.key"
+        message.init_key(key)
+        pull = dict(number=7, title="Fix", state="open", merged=False, head_ref="agent/task",
+                    head_sha=self.base, base_ref="main", base_sha=self.base, body="Fix #1",
+                    mergeable=True, mergeable_state="clean", draft=False)
+        def command(action, **extra):
+            response = self.request("task.review", dict(command=action, repo="org/code", pr=7, **extra))
+            self.assertEqual(response["status"], "ok", response)
+            self.assertEqual(response["result"]["exit_code"], 0, response)
+            return response["result"]["result"]
+        with mock.patch.object(daemon.owner_broker, "_client", return_value=client), \
+                mock.patch.object(daemon.owner_broker, "_machine_id", return_value="m"), \
+                mock.patch.object(hapi.Client, "_request", autospec=True, side_effect=self.transport), \
+                mock.patch.object(review, "announce_session", return_value={"status":"sent"}), \
+                mock.patch.object(review, "pr_view", return_value=pull), \
+                mock.patch.object(review, "find_review", return_value=None), \
+                mock.patch.object(review, "publish", return_value={"id":42}), \
+                mock.patch.object(review, "merge", return_value={"sha":"merged", "method":"squash"}), \
+                mock.patch.dict(os.environ, {"COCODB_HMAC_KEY_FILE":str(key)}):
+            first = command("dispatch", contract_revision="p9-e1")
+            self.assertEqual(first["operation_id"], command("dispatch", contract_revision="p9-e1")["operation_id"])
+            self.assertEqual(command("await", timeout=0)["status"], "timeout")
+            self.finished = True
+            Path(prepared["review_file"]).write_text("- 结论：通过\n")
+            self.assertEqual(command("await", timeout=0)["record"]["state"], "reviewed")
+            self.assertEqual(command("apply")["state"], "approved")
+            self.assertEqual(command("finish")["state"], "merged")
+        self.assertEqual(sum(path.endswith("/spawn") for _, path, _ in self.requests), 1)

@@ -33,7 +33,8 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
                 (row["task_ref"], row["work_item_id"])).fetchone() or [0])[0] for row in rows)
         live = any(conn.execute("SELECT 1 FROM operations WHERE task_ref=? AND work_item_id=? "
                 "AND state IN ('intent','spawning','spawn_unknown','delivering','delivery_unknown','running')",
-                (row["task_ref"], row["work_item_id"])).fetchone() for row in rows)
+                (row["task_ref"], row["work_item_id"])).fetchone() for row in rows
+                   if row["work_item_id"] not in ("owner", "secondary_owner"))
         result = any(conn.execute("SELECT 1 FROM operations WHERE task_ref=? AND work_item_id=? "
                 "AND state IN ('completed','failed','cancelled','spawn_failed','delivery_failed')",
                 (row["task_ref"], row["work_item_id"])).fetchone() for row in rows)
@@ -42,12 +43,32 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
         result = result or conn.execute("SELECT 1 FROM messages_out WHERE repo=? AND issue=? "
                 "AND role='owner' AND kind='brief' AND comment_id IS NOT NULL",
                 (repo, issue)).fetchone() is not None
+        managed = any(conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
+                                  (row["task_ref"],)).fetchone() for row in rows)
+        human_wait = False
+        if managed:
+            latest_result = max((conn.execute("SELECT COALESCE(MAX(updated_at),0) FROM operations "
+                "WHERE task_ref=? AND work_item_id=? AND state IN "
+                "('completed','failed','cancelled','spawn_failed','delivery_failed')",
+                (row["task_ref"], row["work_item_id"])).fetchone()[0] for row in rows
+                if row["work_item_id"] not in ("owner", "secondary_owner")), default=0)
+            brief = conn.execute("SELECT MAX(created_at) FROM messages_out WHERE repo=? AND issue=? "
+                "AND role='owner' AND kind='brief' AND comment_id IS NOT NULL", (repo, issue)).fetchone()[0]
+            human_wait = brief is not None and brief >= latest_result
+            for row in rows:
+                report = conn.execute("SELECT e.payload_json,e.created_at FROM owner_events e JOIN owner_slots s "
+                    "ON s.task_ref=e.task_ref AND s.owner_epoch=e.owner_epoch WHERE e.task_ref=? "
+                    "AND e.kind='report' ORDER BY e.seq DESC LIMIT 1", (row["task_ref"],)).fetchone()
+                if report and report["created_at"] >= latest_result:
+                    payload = json.loads(report["payload_json"])
+                    human_wait |= payload.get("state") == "waiting" and bool(payload.get("question"))
         stale = conn.execute("SELECT human_comment_id FROM stale_issues WHERE repo=? AND issue=?",
                              (repo, issue)).fetchone()
     human = [item for item in comments if (item.get("user") or {}).get("login") ==
              os.environ.get("COCODB_HUMAN", "oodavy41")]
     latest_id = max((int(item["id"]) for item in human), default=0)
-    waiting = "人类" if held or result and not live else "Worker" if live else "Owner"
+    waiting = ("人类" if held or not live and (human_wait if managed else result)
+               else "Worker" if live else "Owner")
     if stale and (latest_id > stale[0] or waiting != "人类"):
         with journal.connect(path, write=True) as conn:
             conn.execute("DELETE FROM stale_issues WHERE repo=? AND issue=?", (repo, issue))
