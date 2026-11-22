@@ -6,12 +6,14 @@ ENV PATH=/opt/cocodb-worker/stubs:/opt/cocodb-worker/bin:/usr/local/bin:/usr/bin
 # rootfs contains only a validated runtime tool closure, never a compiler chain.
 COPY rootfs/ /
 COPY worker-bin/ /opt/cocodb-worker/bin/
+COPY bridge/ /opt/cocodb-worker/bridge/
 COPY stubs/ /opt/cocodb-worker/stubs/
 RUN /sbin/ldconfig && chmod 0755 /opt/cocodb-worker/bin/* /opt/cocodb-worker/stubs/* \
     && node --version && /opt/cocodb-worker/bin/codex --version \
     && git --version && rg --version \
     && python3 -c 'import json, ssl, sqlite3, ctypes, zlib, unittest; print("python-runtime-ok")' \
     && python3 -m pytest --version \
+    && cocodb-bridge-sa tool-role --help >/dev/null \
     && test "$(find /opt/cocodb-worker/stubs -type f | wc -l)" -eq 18 \
     && for tool in gcc g++ cc c++ clang clang++ ld lld make ninja meson cmake \
        x86_64-linux-gnu-gcc x86_64-linux-gnu-g++ x86_64-linux-gnu-ld \

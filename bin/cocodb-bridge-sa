@@ -2,6 +2,15 @@
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 case "${1:-}" in
+    tool-role)
+        if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
+            printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
+            exit 1
+        fi
+        export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+        shift
+        exec python3 -m bridge.tool_roles "$@"
+        ;;
     atlassian-read|atlassian-report)
         if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
             printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}' >&2

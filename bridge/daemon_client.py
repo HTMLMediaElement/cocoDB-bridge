@@ -77,7 +77,7 @@ def _arguments(argv):
             return "owner." + argv[1], json.load(stream)
     if command in ("git", "worktree"):
         from bridge.cli import managed_arguments, parser
-        return managed_arguments(parser().parse_args(argv))
+        return managed_arguments(parser(managed_only=True).parse_args(argv))
     workers = {"dispatch", "retry", "inspect", "reconcile", "redeliver"}
     tasks = {"task-message": "message", "publish-md": "publish_md",
              "work-item": "work_item", "labels": "labels", "review": "review"}

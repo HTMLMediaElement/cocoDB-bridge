@@ -384,6 +384,9 @@ def require_caller(conn, caller, task_ref, action="dispatch"):
     """Check an already verified actor against the current root slot in this transaction."""
     if caller is None:
         raise ValueError("caller_required")
+    if caller.get("kind") == "tool":
+        from bridge import tool_roles
+        return tool_roles.require_caller(conn, caller, task_ref, action)
     if caller.get("kind") == "control":
         if action == "dispatch" and conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=? UNION ALL SELECT 1 FROM secondary_owner_slots WHERE task_ref=?",
                                                 (task_ref, task_ref)).fetchone():
@@ -597,6 +600,8 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
         # worker attempts require a current Owner; maintenance uses control actor.
         if caller is not None:
             require_caller(conn, caller, values["task_ref"])
+            if caller.get("kind") == "tool" and caller.get("tool_work_item") != values["work_item_id"]:
+                raise ValueError("tool_scope_denied")
         elif conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=? UNION ALL SELECT 1 FROM secondary_owner_slots WHERE task_ref=?",
                           (values["task_ref"], values["task_ref"])).fetchone():
             raise ValueError("caller_required")
@@ -604,6 +609,8 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
                            "('intent','spawning','spawn_unknown','delivering',"
                            "'delivery_unknown','running')", (values["slot_id"],)).fetchone()
         if row:
+            if values.get("kind") == "tool" and row["request_fingerprint"] != values["request_fingerprint"]:
+                raise ValueError("tool_request_conflict")
             if parent_operation_id or adopt:
                 raise ValueError("slot already has a live operation")
             return dict(row), False
@@ -629,8 +636,8 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
              values["machine_id"], values["local_id"], now, now,
              current_epoch(conn, values["task_ref"], values["work_item_id"]),
              values.get("kind", "worker"), caller.get("hapi_session_id") if caller and
-             caller.get("kind") == "owner" else None,
-             caller.get("owner_epoch") if caller and caller.get("kind") == "owner" else None,
+             caller.get("kind") in ("owner", "tool") else None,
+             caller.get("owner_epoch") if caller and caller.get("kind") in ("owner", "tool") else None,
              values.get("resolved_model"), values.get("requested_tier"), values.get("effort"),
              values.get("resolver_evidence_json"), values.get("permission_mode_effective"),
              values.get("spawn_request_key")))

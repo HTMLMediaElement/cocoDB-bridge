@@ -34,6 +34,9 @@ def task(data):
 
 
 def resolve(role, tier, runner=subprocess.run):
+    from bridge import tool_roles
+    if role in tool_roles.REGISTRY:
+        return tool_roles.resolve(role, tier)
     target = {"owner": "neon" if tier == "neon" else "opus_claude",
               "neon_owner": "neon", "secondary_owner": "neon", "code": "sol", "worker": "luna",
               "tool_user": "flash_amd", "crossreview_small": "flash_amd"}.get(role)

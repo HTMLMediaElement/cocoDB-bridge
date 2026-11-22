@@ -3,6 +3,7 @@ import errno
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -127,6 +128,8 @@ class SandboxTests(unittest.TestCase):
                               and triple[1:] == (str(path), str(path))]
                     self.assertEqual(mounts[-1], "--ro-bind")
                 self.assertIn(("--setenv", "GIT_OPTIONAL_LOCKS", "0"), triples)
+        if not shutil.which("bwrap"):
+            self.skipTest("real bubblewrap is not installed; mount arguments checked above")
         script = """import errno,json,subprocess,sys
 from pathlib import Path
 work=Path(sys.argv[1])
@@ -147,7 +150,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
             argv = build_argv(self.config, role, linked, self.home, self.tmp,
                               [sys.executable, "-c", script, str(linked)],
                               environ={"HOME": str(self.home)},
-                              which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                              which=lambda name: shutil.which("bwrap") if name == "bwrap" else None)
             result = subprocess.run(argv, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), [[0, 0, 0], [True, True, True], errno.EROFS])
@@ -220,6 +223,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
                     else:
                         self.assertNotIn(("--bind", path, path), triples)
 
+    @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
     def test_real_bwrap_mounts_on_tmp_copies(self):
         vault = self.prod.parent / "ObsNotes"
         vault.mkdir()
@@ -242,7 +246,7 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
         argv = build_argv(self.config, "owner", self.worktree, self.home, self.tmp,
                           [sys.executable, "-c", script],
                           environ={"HOME": str(self.home), "TARGETS": json.dumps([str(p) for p in targets])},
-                          which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+                          which=lambda name: shutil.which("bwrap") if name == "bwrap" else None)
         result = subprocess.run(argv, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [0, 0, 0, errno.EROFS, errno.EROFS, errno.EROFS])

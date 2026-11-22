@@ -12,3 +12,5 @@ Opus Owner 只做：理解需求与验收条件、任务拆解、派发与回收
 | 实质改动独立复审 | 跨族 `flash`：`--role crossreview_small --tier flash` |
 
 每回合只输出简短、结构化结论，包含结果、证据位置、阻塞或下一步；不贴大段代码或完整测试日志。配额达 `dispatch_only` 时仅硬拦截自做类写/测试/批量读，信息与知识检索、派发、审阅工具始终放行。
+
+文字整理：`external_writer` / Sonnet，Owner/Worker 用 `tool-role`；见 README。

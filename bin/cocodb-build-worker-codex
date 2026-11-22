@@ -184,6 +184,19 @@ def prepare_context(args, context, docker):
         shutil.copy2(helper, worker_bin / helper.name)
     for name in ("codex-entry", "mcp-stdio-bridge"):
         shutil.copy2(ASSETS / name, worker_bin / name)
+    # Workers call specialist tools through owner.sock, without host credentials
+    # or SQLite access. Ship the client and its stdlib modules with the image.
+    source = ASSETS.parent.parent
+    shutil.copy2(source / "bin/cocodb-bridge-sa", worker_bin / "cocodb-bridge-sa")
+    client = context / "bridge"
+    client.mkdir()
+    for name in ("__init__.py", "daemon_client.py", "cli.py", "tool_roles.py",
+                 "fs_helper.py", "message.py"):
+        shutil.copy2(source / "bridge" / name, client / name)
+    (client / "settings").mkdir()
+    shutil.copy2(source / "bridge/settings/tool-roles.json", client / "settings/tool-roles.json")
+    shutil.copytree(source / "bridge/prompts", client / "prompts",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     stubs = context / "stubs"
     stubs.mkdir()
     for name in COMPILER_STUBS:

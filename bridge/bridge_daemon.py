@@ -26,7 +26,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from bridge import cli, gate, hapi, journal, owner, owner_broker, review
+from bridge import cli, gate, hapi, journal, owner, owner_broker, review, tool_roles
 from bridge.daemon_client import SCHEMA
 
 MAX_REQUEST_BYTES = 65536
@@ -41,7 +41,9 @@ OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool
                  "worker.redeliver", *TASK_COMMANDS}
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
                   "wrapper.claim_worker", "gate.decide", "health.ping"}
-WORKER_ACTIONS = {"worker.probe"}
+TOOL_ACTIONS = {"tool.invoke", "tool.inspect"}
+WORKER_ACTIONS = {"worker.probe"} | TOOL_ACTIONS
+OWNER_ACTIONS |= TOOL_ACTIONS
 GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref"}
 MANAGED_ACTIONS = GIT_ACTIONS | {"worktree.acquire", "worktree.release", "worktree.list", "worktree.audit", "git.push"}
 OWNER_ACTIONS |= MANAGED_ACTIONS
@@ -816,6 +818,29 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
             credential = auth.get("credential") if isinstance(auth, dict) else None
             actor = _managed_auth(path, action, auth)
             value = managed_git(path, action, params, actor)
+        elif action in TOOL_ACTIONS:
+            auth = data.get("auth")
+            if not isinstance(auth, dict):
+                raise Error("invalid_auth")
+            if "operation_id" in auth:
+                owner_broker._object(auth, {"operation_id", "hapi_session_id", "credential"},
+                                     {"operation_id", "hapi_session_id", "credential"})
+                if not all(owner_broker._string(v) for v in auth.values()):
+                    raise Error("invalid_auth")
+                credential = auth["credential"]
+                actor = owner.require_worker(path, auth["operation_id"], credential=credential,
+                                             session=auth["hapi_session_id"])
+                actor["credential"] = credential
+            else:
+                owner_broker._object(auth, {"task_ref", "owner_epoch", "hapi_session_id", "credential"},
+                                     {"task_ref", "owner_epoch", "hapi_session_id", "credential"})
+                if not all(owner_broker._string(auth[k]) for k in ("task_ref", "hapi_session_id", "credential")) or type(auth["owner_epoch"]) is not int:
+                    raise Error("invalid_auth")
+                credential = auth["credential"]
+                actor = owner.require_owner(path, auth["task_ref"], "dispatch", credential=credential,
+                                            session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
+            client = client_factory() if client_factory else owner_broker._client()
+            value = tool_roles.execute(path, action, params, actor, client)
         elif action == "worker.probe":
             owner_broker._object(params, set())
             auth = owner_broker._object(data.get("auth"),
@@ -951,7 +976,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",
                 "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden"}
-        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe | MANAGED_ERRORS else "operation_failed"
+        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe | MANAGED_ERRORS | tool_roles.ERRORS else "operation_failed"
         response = {"status": "failed", "error_code": code, "exit_code": 1}
     secrets = [credential, *(os.environ.get(name) for name in
                ("HAPI_ACCESS_TOKEN", "CLI_API_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))]
