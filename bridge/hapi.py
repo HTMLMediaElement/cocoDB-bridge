@@ -487,6 +487,9 @@ def operations(path, task_ref=None, live=False):
 
 def reconcile(path, operation_id, client):
     op = journal.operation(path, operation_id)
+    with journal.connect(path) as conn:
+        if journal.root_held(conn, op['task_ref']):
+            return op
     if op["state"] == "spawn_unknown" and op["hapi_session_id"]:
         try:
             sessions = client.get("/api/sessions")
