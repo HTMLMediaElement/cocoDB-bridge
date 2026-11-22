@@ -387,6 +387,8 @@ def evaluate_quota(path, now=None, config=None, update_modes=True):
 
 def admit(conn, data, pool="claude"):
     """Called inside the same immediate transaction that reserves an Owner slot."""
+    from bridge.owner import _service_start
+    data = _service_start(conn, data, pool)
     config = AgyConfig.from_env() if pool == 'agy' else Config.from_env()
     snapshot_fn = _agy_snapshot if pool == 'agy' else _snapshot
     snapshot = snapshot_fn(conn, config, time.time())

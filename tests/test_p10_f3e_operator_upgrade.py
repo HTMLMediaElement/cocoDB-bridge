@@ -1,6 +1,7 @@
 """Private control-plane operator takeover; no model or socket service required."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -48,6 +49,8 @@ class OperatorUpgradeTests(unittest.TestCase):
             self.assertIn('input_id', config)
             config['contract_revision'] = 'p10-v1'
             conn.execute('UPDATE owner_modes SET start_json=?', (json.dumps(config),))
+            conn.execute("UPDATE operations SET request_fingerprint=? WHERE task_ref=? AND kind='owner'",
+                         (hashlib.sha256((actor['task_ref'] + '1p10-v1').encode()).hexdigest(), actor['task_ref']))
         with mock.patch.object(owner, '_start', side_effect=RuntimeError('interrupted')):
             with self.assertRaisesRegex(RuntimeError, 'interrupted'):
                 self.upgrade(request)
@@ -126,10 +129,19 @@ class OperatorUpgradeTests(unittest.TestCase):
 
     def test_pending_retry_creates_primary_once(self):
         request = self.pending_legacy_upgrade()
+        before = self.snapshot(('worktree_leases', 'worker_outbox'))
+        with journal.connect(self.path) as conn:
+            original_json = conn.execute('SELECT start_json FROM owner_modes').fetchone()[0]
         first = self.upgrade(request)
         self.assertEqual(first['status'], 'created')
         self.assertTrue(first['duplicate'])
         self.assertEqual(self.upgrade(request), first)
+        self.assert_revision(request['task_ref'], 'p10-v1')
+        # Reconciliation updates upgrade state, but never rewrites restart identity.
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT start_json FROM owner_modes').fetchone()[0], original_json)
+        for table in ('worktree_leases', 'worker_outbox'):
+            self.assertEqual(self.snapshot((table,))[table], before[table])
         self.assertEqual([s['agent'] for s in self.client.spawns], ['agy', 'claude'])
 
     def test_fresh_operator_upgrade_while_held_never_executes(self):
@@ -201,6 +213,251 @@ class OperatorUpgradeTests(unittest.TestCase):
                                             contract_revision='p10-v1',
                                             tier='neon' if number == 2 else 'opus')
                 self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'created')
+
+    def revision_input(self, number, pool):
+        return fixtures.start_input(task_ref=f'org/repo#{number}',
+            assignment_id=f'alias-{number}', input_id=f'alias-{number}',
+            source_event_id=f'alias-event-{number}', contract_revision='p10-v1',
+            owner_mode='single_neon' if pool == 'agy' else 'single_opus',
+            runtime=pool, tier='neon' if pool == 'agy' else 'opus', slot_role='owner')
+
+    def assert_revision(self, ref, revision, queued=False):
+        with journal.connect(self.path) as conn:
+            mode = conn.execute('SELECT start_json FROM owner_modes WHERE task_ref=?', (ref,)).fetchone()
+            if mode:
+                self.assertEqual(json.loads(mode[0])['contract_revision'], revision)
+            if queued:
+                row = conn.execute('SELECT start_json FROM owner_quota_queue WHERE task_ref=?', (ref,)).fetchone()
+                self.assertEqual(json.loads(row[0])['contract_revision'], revision)
+            else:
+                operations = conn.execute("SELECT owner_epoch,request_fingerprint FROM operations "
+                                          "WHERE task_ref=? AND kind='owner' AND slot_id NOT LIKE '%:secondary'", (ref,)).fetchall()
+                self.assertTrue(operations)
+                for row in operations:
+                    self.assertEqual(row['request_fingerprint'],
+                        hashlib.sha256((ref + str(row['owner_epoch']) + revision).encode()).hexdigest())
+
+    def test_new_alias_runtime_is_server_canonical_and_retry_stable(self):
+        for number, pool in ((1, 'claude'), (2, 'agy')):
+            with self.subTest(pool=pool):
+                data = self.revision_input(number, pool)
+                first = owner.start(self.path, data, self.client, self.resolver)
+                self.assertEqual(first['status'], 'created')
+                self.assert_revision(data['task_ref'], 'p9-e1')
+                before = self.snapshot(('owner_modes', 'operations', 'owner_epochs'))
+                for revision in ('p9-e1', 'p10-v1'):
+                    retry = owner.start(self.path, dict(data, contract_revision=revision), self.client, self.resolver)
+                    self.assertEqual(retry['operation_id'], first['operation_id'])
+                self.assertEqual(self.snapshot(('owner_modes', 'operations', 'owner_epochs')), before)
+        self.assertEqual(len(self.client.spawns), 2)
+
+    def test_new_alias_quota_is_server_canonical_and_retry_stable(self):
+        quota.record_signal(self.path, 'claude', limited=True, reset_at=time.time() + 1800)
+        self.exhaust(1800)
+        for number, pool in ((1, 'claude'), (2, 'agy')):
+            with self.subTest(pool=pool):
+                data = self.revision_input(number, pool)
+                self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'quota_queued')
+                self.assert_revision(data['task_ref'], 'p9-e1', queued=True)
+                before = self.snapshot(('owner_modes', 'owner_quota_queue', 'operations', 'owner_epochs'))
+                for revision in ('p9-e1', 'p10-v1'):
+                    self.assertEqual(owner.start(self.path, dict(data, contract_revision=revision), self.client, self.resolver)['status'], 'quota_queued')
+                self.assertEqual(self.snapshot(('owner_modes', 'owner_quota_queue', 'operations', 'owner_epochs')), before)
+        quota.record_signal(self.path, 'claude', 0)
+        self.recover()
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE claude_quota_signals SET reset_at=0 WHERE limited=1')
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        for number in (1, 2):
+            self.assert_revision(f'org/repo#{number}', 'p9-e1')
+        self.assertEqual(len(self.client.spawns), 2)
+
+    def test_direct_internal_start_and_quota_admission_cannot_select_revision(self):
+        for number, pool in ((1, 'claude'), (2, 'agy')):
+            data = self.revision_input(number, pool)
+            self.assertEqual(owner._start(self.path, data, self.client, self.resolver)['status'], 'created')
+            self.assert_revision(data['task_ref'], 'p9-e1')
+        quota.record_signal(self.path, 'claude', limited=True, reset_at=time.time() + 1800)
+        self.exhaust(1800)
+        for number, pool in ((3, 'claude'), (4, 'agy')):
+            data = self.revision_input(number, pool)
+            with journal.transaction(self.path) as conn:
+                self.assertEqual(quota.admit(conn, data, pool)['status'], 'quota_queued')
+            self.assert_revision(data['task_ref'], 'p9-e1', queued=True)
+            before = self.snapshot(('owner_quota_queue',))
+            with journal.transaction(self.path) as conn:
+                quota.admit(conn, dict(data, contract_revision='p9-e1'), pool)
+            self.assertEqual(self.snapshot(('owner_quota_queue',)), before)
+
+    def test_unknown_revision_rejects_before_any_intake_changes(self):
+        tables = ('owner_modes', 'owner_slots', 'owner_events', 'owner_quota_queue', 'operations', 'owner_epochs')
+        data = dict(self.revision_input(1, 'claude'), contract_revision='p10-v2')
+        before = self.snapshot(tables)
+        for intake in (owner.start, owner._start):
+            with self.assertRaisesRegex(ValueError, 'contract_revision_incompatible'):
+                intake(self.path, data, self.client, self.resolver)
+            self.assertEqual(self.snapshot(tables), before)
+        with journal.transaction(self.path) as conn:
+            with self.assertRaisesRegex(ValueError, 'contract_revision_incompatible'):
+                quota.admit(conn, data)
+        self.assertEqual(self.snapshot(tables), before)
+        self.assertEqual(self.client.spawns, [])
+
+    def assert_legacy_new_epoch(self, migration=False):
+        actor = self.actor(61, ready=True)
+        self.worker(actor)
+        artifact = self.root / 'worker-result.py'
+        artifact.write_bytes(b'completed worker result\n')
+        ref = actor['task_ref']
+        with journal.transaction(self.path) as conn:
+            config = json.loads(conn.execute('SELECT start_json FROM owner_modes').fetchone()[0])
+            config['contract_revision'] = 'p10-v1'
+            conn.execute('UPDATE owner_modes SET start_json=?', (json.dumps(config),))
+            conn.execute("UPDATE operations SET request_fingerprint=? WHERE kind='owner'",
+                         (hashlib.sha256((ref + '1p10-v1').encode()).hexdigest(),))
+        data = dict(config, runtime='claude', owner_mode='single_opus')
+        stable = ('owner_modes', 'owner_instances', 'operations', 'worktree_leases', 'worker_outbox')
+        before = self.snapshot(stable)
+        for revision in ('p9-e1', 'p10-v1'):
+            self.assertEqual(owner.start(self.path, dict(data, contract_revision=revision),
+                                         self.client, self.resolver)['status'], 'attached')
+        self.assertEqual(self.snapshot(stable), before)
+        owner.stop(self.path, dict(task_ref=ref, ticket_id=config['ticket_id'],
+            assignment_id=config['assignment_id'], scope='owner', reason='operator_replace'))
+        if migration:
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE owner_slots SET status='stopped' WHERE task_ref=?", (ref,))
+        old_operations = self.snapshot(('operations',))['operations']
+        with journal.connect(self.path) as conn:
+            old_ids = [row[0] for row in conn.execute('SELECT operation_id FROM operations')]
+        replacement = dict(data, ticket_id='ticket-next', assignment_id='assignment-next',
+                           input_id='input-next', source_event_id='event-next')
+        if migration:
+            replacement.update(migration_id='migration-next', expected_old_epoch=2)
+        result = owner.start(self.path, replacement, self.client, self.resolver)
+        self.assertEqual((result['status'], result['owner_epoch']), ('created', 3 if migration else 2))
+        with journal.connect(self.path) as conn:
+            fingerprint = conn.execute('SELECT request_fingerprint FROM operations WHERE operation_id=?',
+                                       (result['operation_id'],)).fetchone()[0]
+            self.assertEqual(fingerprint, hashlib.sha256(
+                (ref + str(result['owner_epoch']) + 'p9-e1').encode()).hexdigest())
+            self.assertEqual([tuple(conn.execute('SELECT * FROM operations WHERE operation_id=?',
+                                                 (op,)).fetchone()) for op in old_ids], old_operations)
+        for table in ('owner_modes', 'worktree_leases', 'worker_outbox'):
+            self.assertEqual(self.snapshot((table,))[table], before[table])
+        self.assertEqual(artifact.read_bytes(), b'completed worker result\n')
+        self.assertEqual([spawn['agent'] for spawn in self.client.spawns], ['claude', 'claude'])
+
+    def test_legacy_replace_new_epoch_is_canonical_without_rewriting_history(self):
+        self.assert_legacy_new_epoch()
+
+    def test_legacy_stopped_migration_new_epoch_is_canonical_without_rewriting_history(self):
+        self.assert_legacy_new_epoch(migration=True)
+
+    def test_queue_identity_uses_server_lane_and_wrong_runtime_rejects_before_writes(self):
+        quota.record_signal(self.path, 'claude', 70)
+        data = self.revision_input(61, 'claude')
+        self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'quota_queued')
+        with journal.transaction(self.path) as conn:
+            queued = json.loads(conn.execute('SELECT start_json FROM owner_quota_queue').fetchone()[0])
+            queued['contract_revision'] = 'p10-v1'
+            conn.execute('UPDATE owner_quota_queue SET start_json=?', (json.dumps(queued),))
+            unrelated = dict(queued, runtime='agy', slot_role='secondary_owner', contract_revision='p9-e1')
+            conn.execute("INSERT INTO owner_quota_queue(task_ref,start_json,reason,queued_at,pool) VALUES (?,?,?,?,'agy')",
+                         (data['task_ref'], json.dumps(unrelated), 'five_hour_limited', time.time()))
+        tables = ('owner_modes', 'owner_quota_queue', 'owner_slots', 'secondary_owner_slots',
+                  'owner_events', 'owner_instances', 'owner_epochs', 'operations', 'owner_inputs',
+                  'owner_assignments', 'worktree_leases', 'worker_outbox')
+        before = self.snapshot(tables)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(owner._service_start(conn, data)['contract_revision'], 'p10-v1')
+            # The explicit internal admission pool also cannot select the unrelated row.
+            with self.assertRaisesRegex(ValueError, 'owner_runtime_mismatch'):
+                owner._service_start(conn, dict(data, runtime='agy'), pool='agy')
+        wrong = dict(data, runtime='agy', tier='neon')
+        for intake in (owner.start, owner._start):
+            with self.assertRaisesRegex(ValueError, 'owner_runtime_mismatch'):
+                intake(self.path, wrong, self.client, self.resolver)
+            self.assertEqual(self.snapshot(tables), before)
+        with journal.transaction(self.path) as conn:
+            with self.assertRaisesRegex(ValueError, 'owner_runtime_mismatch'):
+                quota.admit(conn, wrong, 'agy')
+        # Without a mode row, the persisted primary queue still owns its lane.
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM owner_modes')
+            self.assertEqual(owner._service_start(conn, data)['contract_revision'], 'p10-v1')
+            with self.assertRaisesRegex(ValueError, 'owner_runtime_mismatch'):
+                owner._service_start(conn, wrong)
+            with self.assertRaisesRegex(ValueError, 'owner_runtime_mismatch'):
+                quota.admit(conn, wrong, 'agy')
+        self.assertEqual(self.snapshot(('owner_quota_queue',))['owner_quota_queue'], before['owner_quota_queue'])
+        self.assertEqual(self.client.spawns, [])
+
+    def test_durable_legacy_60_queue_replay_gates_and_recovery_keep_identity(self):
+        request = self.pending_legacy_upgrade()
+        ref = request['task_ref']
+        quota.record_signal(self.path, 'claude', 70)
+        first = self.upgrade(request)
+        self.assertEqual(first['status'], 'quota_queued')
+        with journal.connect(self.path) as conn:
+            queued = json.loads(conn.execute('SELECT start_json FROM owner_quota_queue').fetchone()[0])
+            self.assertEqual(queued['contract_revision'], 'p10-v1')
+            self.assertFalse(journal.root_held(conn, ref))
+            original_json = conn.execute('SELECT start_json FROM owner_modes').fetchone()[0]
+            original_fingerprints = [tuple(row) for row in conn.execute(
+                'SELECT operation_id,request_fingerprint FROM operations')]
+        tables = ('owner_modes', 'owner_quota_queue', 'owner_events', 'owner_epochs', 'owner_slots',
+                  'secondary_owner_slots', 'owner_instances', 'operations', 'worktree_leases', 'worker_outbox')
+        before = self.snapshot(tables)
+        with self.assertRaisesRegex(ValueError, 'owner_runtime_mismatch'):
+            owner.start(self.path, dict(queued, runtime='agy', tier='neon'), self.client, self.resolver)
+        self.assertEqual(self.snapshot(tables), before)
+        self.assertEqual(self.upgrade(request), first)
+        self.assertEqual(self.snapshot(tables), before)
+        # Exhausted drain must leave the actual queued #60 shape byte-identical.
+        quota.record_signal(self.path, 'claude', limited=True, reset_at=time.time() + 1800)
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual(self.snapshot(tables), before)
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE claude_quota_signals SET reset_at=0 WHERE limited=1')
+        quota.record_signal(self.path, 'claude', 0)
+        journal.set_hold(self.path, ref, 'owner', True, 1, 'park:1')
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual(self.snapshot(tables), before)
+        # Public aliases must select the private queue's revision while held.
+        for revision in ('p9-e1', 'p10-v1'):
+            retry = owner.start(self.path, dict(queued, contract_revision=revision), self.client, self.resolver)
+            self.assertEqual(retry['status'], 'quota_queued')
+        self.assertEqual(self.snapshot(tables), before)
+        journal.set_hold(self.path, ref, 'owner', False, 2, 'continue:2')
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assert_revision(ref, 'p10-v1')
+        self.assertEqual(self.upgrade(request)['status'], 'created')
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy', 'claude'])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(owner._slot(conn, ref)['owner_epoch'], 3)
+            self.assertEqual(journal.current_epoch(conn, ref, 'owner'), 2)
+            self.assertEqual(conn.execute('SELECT start_json FROM owner_modes').fetchone()[0], original_json)
+            for operation_id, fingerprint in original_fingerprints:
+                self.assertEqual(conn.execute('SELECT request_fingerprint FROM operations WHERE operation_id=?',
+                                             (operation_id,)).fetchone()[0], fingerprint)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_quota_queue').fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM owner_events WHERE kind='operator_upgrade'").fetchone()[0], 1)
+
+    def test_durable_legacy_60_closed_queue_cannot_drain(self):
+        request = self.pending_legacy_upgrade()
+        quota.record_signal(self.path, 'claude', 70)
+        self.assertEqual(self.upgrade(request)['status'], 'quota_queued')
+        task_lifecycle.observe(self.path, request['task_ref'], 'closed')
+        tables = ('owner_modes', 'owner_quota_queue', 'owner_events', 'owner_epochs', 'owner_slots',
+                  'secondary_owner_slots', 'operations', 'worktree_leases', 'worker_outbox')
+        before = self.snapshot(tables)
+        quota.record_signal(self.path, 'claude', 0)
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual(self.upgrade(request)['reason'], 'task_terminal')
+        self.assertEqual(self.snapshot(tables), before)
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy'])
 
     def test_legacy_revision_waiting_adoption_path(self):
         # Held intake used the second historical revision equality gate.
