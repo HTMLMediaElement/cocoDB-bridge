@@ -33,6 +33,7 @@ class ManagedGitTests(unittest.TestCase):
         self.git("add", "file")
         self.git("commit", "-m", "initial")
         self.base = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
         self.config = self.root / "repos.json"
         self.config.write_text(json.dumps({"worktree_root": str(self.pool), "repos": {
             "test": {"path": str(self.repo), "kind": "standard",
@@ -59,7 +60,8 @@ class ManagedGitTests(unittest.TestCase):
                           hashlib.sha256(self.worker_auth["credential"].encode()).hexdigest()))
 
     def git(self, *args, cwd=None, input=None):
-        child = subprocess.run(["git", "-C", str(cwd or self.repo), *args], input=input,
+        child = subprocess.run(["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+                               "-c", "gc.worktreePruneExpire=never", "-C", str(cwd or self.repo), *args], input=input,
                                text=True, capture_output=True, shell=False)
         self.assertEqual(child.returncode, 0, child.stderr)
         return child.stdout.strip()

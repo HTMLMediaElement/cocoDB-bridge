@@ -1728,18 +1728,21 @@ def terminal(path, data, runner=None):
                             (task_ref,)).fetchone():
             _event(conn, task_ref, journal.current_epoch(conn, task_ref, 'owner'), 'operator_terminal',
                    payload={'operator': identity, 'github_state': state})
-    return {'status': 'terminal', 'task_ref': task_ref, 'terminal_state': 'closed'}
+    from bridge.bridge_daemon import cleanup_terminal_worktrees
+    return {'status': 'terminal', 'task_ref': task_ref, 'terminal_state': 'closed',
+            'worktree_cleanup': cleanup_terminal_worktrees(path, task_ref, runner)}
 
 
 def cleanup_terminal(path, data, runner=None):
-    """Fence stale terminal Owners without modifying Worker or artifact records."""
+    """Fence terminal Owners, then recycle only their proven merged managed leases."""
     from bridge.core_admin import require_operator
     identity = require_operator(path)
     if set(data) == {'scan'} and data['scan'] is True:
         with journal.connect(path) as conn:
             refs = [row[0] for row in conn.execute('''SELECT task_ref FROM owner_slots
                 UNION SELECT task_ref FROM secondary_owner_slots
-                UNION SELECT task_ref FROM owner_quota_queue ORDER BY task_ref LIMIT 101''')]
+                UNION SELECT task_ref FROM owner_quota_queue
+                UNION SELECT task_ref FROM worktree_leases ORDER BY task_ref LIMIT 101''')]
     elif set(data) == {'task_refs'} and isinstance(data['task_refs'], list):
         refs = sorted(set(task({'task_ref': ref}) for ref in data['task_refs']))
     else:
@@ -1781,8 +1784,12 @@ def cleanup_terminal(path, data, runner=None):
             if queued or fences:
                 _event(conn, task_ref, journal.current_epoch(conn, task_ref, 'owner'), 'terminal_cleanup',
                        payload={'operator': identity, 'fences': fences, 'quota_rows_removed': queued})
-            results.append({'status': 'stopped' if queued or fences else 'already_stopped',
-                            'task_ref': task_ref, 'fences': fences, 'quota_rows_removed': queued})
+            result = {'status': 'stopped' if queued or fences else 'already_stopped',
+                      'task_ref': task_ref, 'fences': fences, 'quota_rows_removed': queued}
+        # Commit stop/fences before any filesystem call; cleanup failures never undo them.
+        from bridge.bridge_daemon import cleanup_terminal_worktrees
+        result['worktree_cleanup'] = cleanup_terminal_worktrees(path, task_ref, runner)
+        results.append(result)
     return {'status': 'ok', 'tasks': results}
 
 

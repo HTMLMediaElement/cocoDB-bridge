@@ -7,6 +7,7 @@ threaded requests never install Owner credentials in the daemon environment.
 import argparse
 import base64
 from contextlib import closing
+from functools import partial
 import hashlib
 import json
 import math
@@ -25,9 +26,9 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
-from bridge import cli, gate, hapi, journal, owner, owner_broker, review, tool_roles
+from bridge import cli, gate, hapi, journal, owner, owner_broker, review, tool_roles, task_lifecycle
 from bridge.daemon_client import SCHEMA
 
 MAX_REQUEST_BYTES = 65536
@@ -504,6 +505,7 @@ def _git_helper(action, params):
 
 
 MANAGED_ERRORS = {"pool_exhausted", "disk_space_low", "bundle_too_large", "bundle_invalid",
+    "branch_not_merged", "integration_ref_missing", "worktree_not_visible", "worktree_locked", "terminal_cleanup_failed",
     "push_remote_unconfigured", "push_failed", "push_unknown", "secondary_owner_forbidden",
     "worker_scope_denied", "lease_mismatch", "lease_inactive", "branch_denied",
     "branch_busy", "branch_mismatch", "cas_conflict", "old_oid_required_or_invalid", "invalid_new_oid",
@@ -513,6 +515,159 @@ MANAGED_ERRORS = {"pool_exhausted", "disk_space_low", "bundle_too_large", "bundl
     "operation_pending", "helper_unavailable", "helper_git_unavailable", "git_read_only",
     "git_permission_denied", "not_a_git_repository", "git_bad_object", "managed_git_failed",
     "git_failed", "invalid_request", "worktree_mismatch", "task_mismatch", "stale_owner", "owner_held"}
+
+
+def _terminal_merge_evidence(path, lease, spec, runner=None):
+    """Verify bound reviews first, then a bounded exact registry branch lookup."""
+    remote = spec.get("remote_repo")
+    if not isinstance(remote, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", remote):
+        return {}
+    from bridge import issue_tree
+    api_runner = runner or partial(subprocess.run, timeout=10)
+
+    def verified(state, expected_pr, expected_head=None):
+        if not isinstance(state, dict):
+            return {}
+        head, base = state.get('head') or {}, state.get('base') or {}
+        merged, pr_head = state.get('merge_commit_sha'), head.get('sha')
+        if (type(expected_pr) is int and expected_pr > 0 and state.get('number') == expected_pr
+                and state.get('merged') is True
+                and head.get('ref') == lease['branch']
+                and (head.get('repo') or {}).get('full_name') == remote
+                and base.get('ref') == spec.get('cleanup_base_ref', 'main')
+                and (base.get('repo') or {}).get('full_name') == remote
+                and isinstance(pr_head, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', pr_head)
+                and (expected_head is None or pr_head == expected_head)
+                and isinstance(merged, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', merged)):
+            return {'merged_oid': merged, 'pr_head': pr_head, 'pr': expected_pr}
+        return {}
+
+    with closing(journal.connect(path)) as conn:
+        records = [dict(row) for row in conn.execute('''SELECT * FROM reviews
+            WHERE task_ref=? AND repository_root=? AND repo=? AND state='merged'
+            AND reviewed_head=? ORDER BY updated_at DESC LIMIT 10''',
+            (lease['task_ref'], lease['repo'], remote, lease['new_oid']))]
+    for record in records:
+        try:
+            if record['worktree'] != lease['worktree_path']:
+                evidence = json.loads(record['resolver_evidence_json'] or '{}')
+                operation_id = evidence.get('review_author_operation_id')
+                with closing(journal.connect(path)) as conn:
+                    bound = conn.execute('''SELECT 1 FROM operations WHERE operation_id=?
+                        AND lease_id=? AND task_ref=? AND work_item_id=?''',
+                        (operation_id, lease['lease_id'], lease['task_ref'], lease['work_item_id'])).fetchone()
+                if not operation_id or operation_id != lease['operation_id'] or not bound:
+                    continue
+            state = issue_tree.api(f"repos/{remote}/pulls/{record['pr']}", runner=api_runner)
+            evidence = verified(state, record['pr'], record['reviewed_head'])
+            if evidence:
+                return evidence
+        except Exception:
+            pass  # Missing or unverifiable evidence is never permission to delete.
+    try:
+        query = urlencode({'state': 'closed', 'head': remote.split('/')[0] + ':' + lease['branch'],
+                           'base': spec.get('cleanup_base_ref', 'main'), 'per_page': 30})
+        candidates = issue_tree.api(f"repos/{remote}/pulls?{query}", runner=api_runner)
+        if not isinstance(candidates, list):
+            return {}
+        for candidate in candidates[:30]:
+            if not isinstance(candidate, dict) or not candidate.get('merged_at'):
+                continue
+            # The list endpoint does not include `merged`; verify the exact PR
+            # detail independently, including repo/ref bindings on both responses.
+            if not verified({**candidate, 'merged': True}, candidate.get('number')):
+                continue
+            state = issue_tree.api(f"repos/{remote}/pulls/{candidate['number']}", runner=api_runner)
+            evidence = verified(state, candidate['number'], candidate['head']['sha'])
+            if evidence:
+                return evidence
+    except Exception:
+        pass
+    return {}
+
+
+def cleanup_terminal_worktrees(path, task_ref, runner=None):
+    """Private operator cleanup, serialized with all managed lease mutations."""
+    from bridge.core_admin import require_operator
+    from bridge.fs_helper import repositories, validate_branch
+    identity = require_operator(path)
+    warnings, cleaned = [], []
+    with _MANAGED_LOCK:
+        with closing(journal.connect(path)) as conn:
+            if not task_lifecycle.terminal(conn, task_ref):
+                return {'cleaned': [], 'warnings': [{'reason': 'task_unverified'}]}
+            leases = [dict(row) for row in conn.execute('''SELECT * FROM worktree_leases
+                WHERE task_ref=? ORDER BY created_at DESC''', (task_ref,))]
+        for lease in leases:
+            try:
+                config = repositories()
+                spec = config['repos'].get(lease['repo_id'])
+                if not isinstance(spec, dict) or spec.get('path') != lease['repo']:
+                    raise Error('lease_mismatch')
+                validate_branch(lease['branch'], spec)
+                if lease['status'] not in ('active', 'released'):
+                    raise Error('lease_inactive')
+                with closing(journal.connect(path)) as conn:
+                    conflict = conn.execute('''SELECT 1 FROM worktree_leases WHERE lease_id!=?
+                        AND repo_id=? AND ((branch=? AND task_ref!=?) OR
+                        (worktree_path=? AND status IN ('intent','active','releasing','unknown')))
+                        LIMIT 1''', (lease['lease_id'], lease['repo_id'], lease['branch'], task_ref,
+                                     lease['worktree_path'])).fetchone()
+                if conflict:
+                    raise Error('lease_mismatch')
+                expected = os.path.join(config['worktree_root'], lease['repo_id'],
+                                        lease['slot_name'] or lease['lease_id'])
+                if lease['worktree_path'] != expected:
+                    raise Error('lease_mismatch')
+                forwarded = {'repo_id': lease['repo_id'], 'worktree': lease['worktree_path'],
+                             'branch': lease['branch'], 'released': lease['status'] == 'released',
+                             'expected_head': lease['new_oid']}
+                # First use local ancestry. Network evidence is needed only for squash.
+                try:
+                    result = _git_helper('worktree.cleanup_terminal', forwarded)
+                except Error as exc:
+                    if str(exc) != 'branch_not_merged':
+                        raise
+                    evidence = _terminal_merge_evidence(path, lease, spec, runner)
+                    if not evidence:
+                        raise
+                    result = _git_helper('worktree.cleanup_terminal', {**forwarded,
+                        'merged_oid': evidence['merged_oid'], 'pr_head': evidence['pr_head']})
+                    result['merged_pr'] = {'repo': spec['remote_repo'], 'pr': evidence['pr']}
+                changed = result.get('changed') or lease['status'] != 'released'
+                if changed:
+                    payload = {'operator': identity, 'lease_id': lease['lease_id'],
+                               'worktree': lease['worktree_path'], 'branch': lease['branch'], **result}
+                    with journal.transaction(path) as conn:
+                        conn.execute('''UPDATE worktree_leases SET status='released',
+                            released_at=COALESCE(released_at,?),updated_at=? WHERE lease_id=?''',
+                            (time.time(), time.time(), lease['lease_id']))
+                        owner._event(conn, task_ref, journal.current_epoch(conn, task_ref, 'owner'),
+                                     'terminal_worktree_cleanup', payload=payload)
+                    cleaned.append(payload)
+            except Exception as exc:
+                reason = str(exc) if str(exc) in MANAGED_ERRORS else 'terminal_cleanup_failed'
+                message = {
+                    'branch_not_merged': 'Retained: branch is not an ancestor of the registered integration branch; no trusted merged PR ancestry proof was verified.',
+                    'worktree_not_visible': 'Retained: registered checkout is invisible in the helper namespace; its registration and branch are preserved.',
+                    'integration_ref_missing': 'Retained: origin integration tracking ref is missing; verify the tracking ref before retrying cleanup-terminal.',
+                    'worktree_dirty': 'Retained: worktree has uncommitted files; save or resolve them before retrying cleanup-terminal.',
+                    'lease_mismatch': 'Retained: lease binding conflicts with the registry or another lease; inspect worktree list/audit and resolve ownership before retrying cleanup-terminal.',
+                    'branch_mismatch': 'Retained: checkout branch or released pool tip differs from the lease; inspect worktree audit and its current owner before retrying cleanup-terminal.',
+                    'cas_conflict': 'Cleanup incomplete: checkout HEAD changed during verification; inspect remaining worktree and branch state before retrying cleanup-terminal.',
+                    'worktree_mismatch': 'Retained: checkout path or repository differs from the registered lease; verify repository configuration and worktree audit before retrying cleanup-terminal.',
+                }.get(reason, 'Cleanup incomplete; preserve remaining resources, verify clean state and trusted merge evidence, then retry cleanup-terminal.')
+                warning = {'lease_id': lease['lease_id'], 'worktree': lease['worktree_path'],
+                           'branch': lease['branch'], 'reason': reason,
+                           'message': message}
+                warnings.append(warning)
+                payload = json.dumps({'operator': identity, **warning})
+                with journal.transaction(path) as conn:
+                    if not conn.execute('''SELECT 1 FROM owner_events WHERE task_ref=?
+                        AND kind='terminal_worktree_warning' AND payload_json=?''', (task_ref, payload)).fetchone():
+                        owner._event(conn, task_ref, journal.current_epoch(conn, task_ref, 'owner'),
+                                     'terminal_worktree_warning', payload=json.loads(payload))
+    return {'cleaned': cleaned, 'warnings': warnings}
 
 
 def _managed_auth(path, action, auth):
