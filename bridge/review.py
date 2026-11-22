@@ -351,8 +351,7 @@ def remove_worktree(repo_dir, path, branch=None):
         subprocess.run(["git", "worktree", "remove", "--force", str(resolved)],
                        cwd=str(repo_dir), capture_output=True, text=True, check=False)
         if not resolved.exists():
-            subprocess.run(["git", "worktree", "prune"], cwd=str(repo_dir),
-                           capture_output=True, text=True, check=False)
+            # Other executors' worktrees may be outside this process's namespace.
             return {"status": "removed", "path": str(resolved)}
     return {"status": "failed", "path": str(resolved)}
 

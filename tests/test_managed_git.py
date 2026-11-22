@@ -117,6 +117,31 @@ class ManagedGitTests(unittest.TestCase):
                              (TASK, "worker", "worker-op", "ok"))
             self.assertNotIn(self.worker_auth["credential"], str(dict(row)))
 
+    def test_all_helper_git_argv_disable_auto_gc_without_changing_config(self):
+        for key, value in {"gc.auto": "1", "maintenance.auto": "true",
+                           "gc.worktreePruneExpire": "now"}.items():
+            self.git("config", key, value)
+        config_path = self.repo / ".git/config"
+        config_before = config_path.read_bytes()
+        with mock.patch.object(fs_helper.subprocess, "run", wraps=subprocess.run) as run:
+            lease = self.acquire()
+            (Path(lease["worktree"]) / "file").write_text("changed\n")
+            committed = self.request("git.commit", self.commit_params(lease))
+            self.assertEqual(committed["status"], "ok", committed)
+            released = self.request("worktree.release", {"lease_id": lease["lease_id"]})
+            self.assertEqual(released["status"], "ok", released)
+        self.assertEqual(config_path.read_bytes(), config_before)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertTrue(any(command[-1] == "--version" for command in commands))
+        self.assertTrue(any("commit-tree" in command for command in commands))
+        self.assertTrue(any("remove" in command for command in commands))
+        for command in commands:
+            with self.subTest(argv=command):
+                for setting in ("gc.auto=0", "maintenance.auto=false",
+                                "gc.worktreePruneExpire=never"):
+                    self.assertEqual(sum(command[i:i + 2] == ["-c", setting]
+                                         for i in range(len(command) - 1)), 1)
+
     def test_main_master_and_unapproved_branch_are_hard_denied(self):
         for branch in ("main", "master", "other/task", "refs/tags/x", "agent/../main"):
             with self.subTest(branch=branch):
@@ -171,6 +196,49 @@ class ManagedGitTests(unittest.TestCase):
         self.assertEqual(resumed["head_oid"], progress_oid)
         self.assertEqual(resumed["base_oid"], progress_oid)
         self.assertEqual(resumed["previous_lease_id"], lease["lease_id"])
+
+    def test_release_preserves_external_worktree_with_invisible_gitdir(self):
+        lease = self.acquire()
+        work = Path(lease["worktree"])
+        managed_admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=work))
+        external = self.root / "external"
+        self.git("worktree", "add", "-b", "host/external", str(external), "main")
+        external_admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=external))
+        # Only the backpointer is invisible to the helper; host files still exist.
+        invisible_gitdir = self.root / "outside-helper-namespace" / "external" / ".git"
+        self.assertFalse(invisible_gitdir.exists())
+        (external_admin / "gitdir").write_text(str(invisible_gitdir) + "\n")
+        (external / "host-progress").write_text("keep host progress\n")
+        admin_files = {p.relative_to(external_admin): p.read_bytes()
+                       for p in external_admin.rglob("*") if p.is_file()}
+        host_files = {p.relative_to(external): p.read_bytes()
+                      for p in external.rglob("*") if p.is_file()}
+        params = {"lease_id": lease["lease_id"]}
+        (work / "file").write_text("dirty\n")
+        with mock.patch.object(fs_helper.subprocess, "run", wraps=subprocess.run) as run:
+            self.assertEqual(self.request("worktree.release", params)["error_code"], "worktree_dirty")
+            self.assertTrue(managed_admin.is_dir())
+            self.assertTrue(work.is_dir())
+            self.assertFalse(any("remove" in call.args[0] for call in run.call_args_list))
+            (work / "file").write_text("base\n")
+            params["request_id"] = "release-with-external"
+            released = self.request("worktree.release", params)
+            self.assertEqual(released["status"], "ok", released)
+            self.assertEqual(self.request("worktree.release", params), released)
+        self.assertFalse(work.exists())
+        self.assertFalse(managed_admin.exists())
+        self.assertTrue(released["result"]["branch_retained"])
+        self.assertEqual(self.git("rev-parse", "agent/task"), self.base)
+        self.assertTrue(external_admin.is_dir(), "release pruned an invisible host registration")
+        self.assertEqual({p.relative_to(external_admin): p.read_bytes()
+                          for p in external_admin.rglob("*") if p.is_file()}, admin_files)
+        self.assertEqual({p.relative_to(external): p.read_bytes()
+                          for p in external.rglob("*") if p.is_file()}, host_files)
+        self.assertEqual(self.git("rev-parse", "host/external"), self.base)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(sum("remove" in command for command in commands), 1)
+        self.assertFalse(any(command[i:i + 2] == ["worktree", "prune"]
+                             for command in commands for i in range(len(command) - 1)))
 
     def test_worker_scope_cannot_change_task_lease_branch_or_manage_worktrees(self):
         lease = self.acquire(operation_id="worker-op")
