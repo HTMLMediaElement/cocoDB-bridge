@@ -605,9 +605,12 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(snap['active_neon_owners'], 1)
 
     def test_agy_sampling_failure_and_pagination_signal_order(self):
+        now = 1795361290.0
+        clock = mock.patch('bridge.quota.time.time', return_value=now)
+        clock.start()
+        self.addCleanup(clock.stop)
         actor = self.actor(neon=True)
         self.agy_ordinary()
-        now = time.time()
         page1 = {'messages': [{'id': 'new', 'createdAt': now*1000,
                               'content': {'text': '429 TooManyRequests resets in 2 hours'}}],
                  'page': {'hasMore': True, 'nextBeforeAt': 1000, 'nextBeforeSeq': 1}}

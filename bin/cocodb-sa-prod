@@ -148,6 +148,14 @@ let input = ''; for await (const chunk of process.stdin) input += chunk;
 const { state, settings, rules, modelOverride, hapiOwner } = JSON.parse(input);
 const routerConfig = hapiOwner ? (await import('./upstream/dsh-superagent-prototype/src/app/router-contract.ts')).routerPrompts()
   : { communication: rules, scope: rules, delivery: rules, skills: {} };
+// Keep the deployed Router contract aligned even when an older pinned runtime
+// still describes direct reviewer or worker dispatch by SA.
+if (hapiOwner) {
+  const routing = '\\nPR、评审评论和 Worker 结果交当前主 Owner；Owner 保留作者 operation 与验收上下文，确认模型族并经 review 发起跨族审阅、回收与合并。SA Router 仅准入/关联/投递，不代 Owner 派发 Worker、发起审阅或发布成果。';
+  for (const key of ['communication', 'scope', 'delivery']) {
+    routerConfig[key] = (routerConfig[key] ?? '') + routing;
+  }
+}
 const activeText = config => JSON.stringify({ communication: config?.communication, scope: config?.scope,
   delivery: config?.delivery, skills: config?.skills,
   overrides: Object.fromEntries(Object.entries(config?.overrides ?? {}).map(([name, part]) => [name, part.text])) });

@@ -18,6 +18,7 @@ matches the PR, so the PR must be reviewed again before it can merge.
 
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,11 +27,10 @@ import uuid
 
 from bridge import hapi
 from bridge import issue_tree
-from bridge import journal, markdown
+from bridge import journal, markdown, message
 from bridge import owner
 
-# A provider/model slug wins over the git author: HAPI workers commit as the bot
-# account and only the Co-Authored-By Name <email> tells the family.
+# Execution evidence wins over legacy commit hints; the bot is a transport identity.
 OPENAI_HINTS = ("codex", "openai", "gpt", "sol")
 OPENAI_EMAIL_DOMAINS = ("openai.com",)
 COAUTHOR = re.compile(r"^Co-Authored-By:\s*(.+?)\s*<([^>]+)>\s*$", re.M)
@@ -101,6 +101,15 @@ def _check(condition, message):
         raise ValueError(message)
 
 
+def authorize(path, task_ref, action, caller=None):
+    """Recheck a daemon actor without installing request credentials in os.environ."""
+    if caller is None:
+        return owner.require_if_managed(path, task_ref, action)
+    with journal.transaction(path) as conn:
+        journal.require_caller(conn, caller, task_ref, action)
+    return caller
+
+
 def pr_view(repo, pr, runner=None):
     data = issue_tree.api(f"repos/{repo}/pulls/{pr}", runner=runner,
                           failure="GitHub pull request lookup failed")
@@ -162,10 +171,42 @@ def author_family(commits):
     return (families.pop(), evidence) if len(families) == 1 else (None, evidence)
 
 
-def recorded_author_family(path, repo, operation_id):
-    """Prefer execution evidence over commit trailers or a bot git identity."""
+def author_binding(path, repo, operation_id, caller):
+    """Prove a managed code target from the authenticated task's registered lease."""
+    from bridge.fs_helper import repositories
     op = journal.operation(path, operation_id)
-    _check(op["task_ref"].startswith(repo + "#") and op["kind"] == "worker",
+    _check(op["kind"] == "worker" and op["state"] in journal.TERMINAL_STATES,
+           "author operation must be a terminal worker")
+    _check(op["task_ref"] == caller["task_ref"], "task_mismatch")
+    with journal.connect(path) as conn:
+        row = conn.execute("SELECT * FROM worktree_leases WHERE lease_id=?",
+                           (op.get("lease_id"),)).fetchone()
+    _check(row is not None, "lease_mismatch")
+    lease = dict(row)
+    spec = repositories()["repos"].get(lease["repo_id"], {})
+    _check(lease["task_ref"] == op["task_ref"] and
+           lease["work_item_id"] == op["work_item_id"] and
+           lease.get("operation_id") == operation_id and
+           lease["status"] in ("active", "released") and
+           spec.get("path") == lease["repo"] and spec.get("remote_repo") == repo,
+           "task_mismatch")
+    return op, lease
+
+
+def artifact_identity(task_ref, work_item_id):
+    import hashlib
+    return hashlib.sha256((task_ref + "\0" + work_item_id).encode()).hexdigest()
+
+
+def artifact_directory(repo_id, review_id):
+    from bridge.fs_helper import repositories
+    return Path(repositories()["worktree_root"]) / ".reviews" / repo_id / review_id
+
+
+def recorded_author_family(path, repo, operation_id, *, caller=None):
+    """Prefer execution evidence over commit trailers or a bot git identity."""
+    op = author_binding(path, repo, operation_id, caller)[0] if caller else journal.operation(path, operation_id)
+    _check((caller is not None or op["task_ref"].startswith(repo + "#")) and op["kind"] == "worker",
            "author operation does not belong to this repository")
     _check(op["state"] in journal.TERMINAL_STATES, "author operation is still live")
     try:
@@ -173,7 +214,7 @@ def recorded_author_family(path, repo, operation_id):
     except ValueError:
         evidence = {}
     family = evidence.get("family")
-    if family not in ("openai", "claude", "deepseek"):
+    if family not in ("openai", "claude", "deepseek", "gemini", "google", "other"):
         # Legacy operations predate resolver evidence. The caller must supply
         # an explicit reviewer; no cross-family choice can be inferred.
         return None, ["operation:" + operation_id, "resolver_family:unknown"]
@@ -406,7 +447,7 @@ def records(path, repo=None):
 
 def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch="main",
             repository_root=None, reviewer=None, workdir=None, runner=None,
-            author_operation_id=None):
+            author_operation_id=None, *, caller=None, artifacts=None):
     """Verify the PR, pick the cross-family reviewer and export read-only snapshots."""
     _check(isinstance(repo, str) and REPOSITORY.fullmatch(repo), "repo must be OWNER/NAME")
     _check(isinstance(pr, int) and not isinstance(pr, bool) and pr > 0,
@@ -416,9 +457,14 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
                         (workdir, "workdir")):
         _check(not value or SAFE_DIRECTORY.fullmatch(str(value)), f"{name} must be an absolute path")
     current = pr_view(repo, pr, runner=runner)
+    if artifacts:
+        _op, author_lease = author_binding(path, repo, author_operation_id, caller)
+        _check(current["head_ref"] == author_lease["branch"], "branch_mismatch")
     if current["base_ref"] != base_branch:
         raise Blocked(f"PR 目标是 {current['base_ref']}，只审阅合并到 {base_branch} 的 PR")
     existing = record(path, repo, pr, write=True)
+    if existing:
+        authorize(path, existing["task_ref"], "review prepare", caller)
     round_number, blocked = 1, 0
     if existing:
         round_number, blocked = int(existing["round"]), int(existing["blocked"])
@@ -441,18 +487,27 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
         raise Blocked("已用满两轮阻断修改，需 Owner 决定")
     dispatch_id = uuid.uuid4().hex
     if author_operation_id:
-        family, evidence = recorded_author_family(path, repo, author_operation_id)
+        family, evidence = recorded_author_family(path, repo, author_operation_id, caller=caller)
         review_task_ref = journal.operation(path, author_operation_id)["task_ref"]
     else:
         family, evidence = author_family(pages(f"repos/{repo}/pulls/{pr}/commits", runner=runner,
                                                failure="GitHub commit list failed"))
         review_task_ref = f"{repo}#{pr}"
-    owner.require_if_managed(path, review_task_ref, "review prepare")
+    authorize(path, review_task_ref, "review prepare", caller)
     reviewer = select_reviewer(family, declared_author, reviewer)
     chosen = REVIEWERS[reviewer]
     resolved = owner.resolve(chosen["role"], chosen["tier"])
     agent = {"codex": "codex", "dsh": "dsh"}.get(resolved["runtime"])
     _check(agent is not None, "review resolver returned unsupported runtime")
+    if artifacts:
+        resolved = dict(resolved, review_author_operation_id=author_operation_id)
+    actual_family = resolved.get("family")
+    if actual_family:
+        actual_family = "openai" if actual_family == "openai" else "other"
+        _check(actual_family == chosen["family"], "review resolver family mismatch")
+    _check((agent == "codex") == (chosen["family"] == "openai"),
+           "review resolver family mismatch")
+    work_item_id = f"review:{pr}:r{round_number}:{dispatch_id}"
     root = Path(repository_root or tool_root()).resolve()
     base_dir = (Path(workdir) if workdir else
                 root / "state" / "reviews" / f"{repo.rsplit('/', 1)[-1]}-{pr}")
@@ -462,19 +517,23 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
     if existing and existing["state"] != "changes_requested":
         # A superseded or timed-out worker may still write its old directory.
         directory = directory.with_name(directory.name + "-" + dispatch_id)
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "review.md").unlink(missing_ok=True)
-    for name, ref in (("base", current["base_sha"] or current["base_ref"]),
-                      ("head", current["head_sha"])):
-        shutil.rmtree(directory / name, ignore_errors=True)
-        snapshot(root, ref, directory / name)
-    (directory / "pr-body.md").write_text(current["body"], encoding="utf-8")
     shown = {"openai": "openai 系", "other": "其他族"}.get(family, "未知族")
+    if artifacts:
+        directory = Path(artifacts("prepare", dict(current=current, work_item_id=work_item_id,
+            family=shown, reviewer=chosen)))
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "review.md").unlink(missing_ok=True)
+        for name, ref in (("base", current["base_sha"] or current["base_ref"]),
+                          ("head", current["head_sha"])):
+            shutil.rmtree(directory / name, ignore_errors=True)
+            snapshot(root, ref, directory / name)
+        (directory / "pr-body.md").write_text(current["body"], encoding="utf-8")
+        (directory / "prompt.md").write_text(build_prompt(repo, current, shown, chosen, directory), encoding="utf-8")
     prompt_file = directory / "prompt.md"
-    prompt_file.write_text(build_prompt(repo, current, shown, chosen, directory), encoding="utf-8")
     values = {"repo": repo, "pr": pr, "machine": machine, "worktree": worktree,
               "task_ref": review_task_ref,
-              "work_item_id": f"review:{pr}:r{round_number}:{dispatch_id}",
+              "work_item_id": work_item_id,
               "repository_root": str(root), "declared_author": declared_author,
               "reviewer": reviewer, "family": family or declared_family(declared_author) or "unknown",
               "author_families": json.dumps([family or declared_family(declared_author) or "unknown"]),
@@ -498,28 +557,55 @@ def prepare(path, repo, pr, worktree, machine, declared_author=None, base_branch
             "record": planned}
 
 
-def dispatch_review(path, repo, pr, client, contract_revision):
-    """Start the reviewer in a HAPI dsh session and hand it the prepared prompt."""
+def dispatch_review(path, repo, pr, client, contract_revision, *, caller=None, artifacts=None):
+    """Start the Owner-selected reviewer using the prepared execution contract."""
     current = _plan(path, repo, pr)
+    caller = authorize(path, current["task_ref"], "review dispatch", caller)
     if current["operation_id"]:
-        return {"status": "already-dispatched", "operation_id": current["operation_id"]}
+        op = review_operation(path, current)
+        return {"status": "already-dispatched", "operation_id": op["operation_id"],
+                "operation_state": op["state"], "hapi_url": op["hapi_url"],
+                "announcement": announce_session(path, current, op, caller)}
     _check(current["state"] == "planned" and bool(current["review_path"])
            and bool(current["task_ref"]) and bool(current["work_item_id"]),
            "prepare the review first")
     directory = Path(current["review_path"]).parent
     reviewer = REVIEWERS[current["reviewer"]]
-    caller = owner.require_if_managed(path, current["task_ref"], "review dispatch")
+    if os.environ.get("COCODB_HAPI_DISPATCH") == "0":
+        raise ValueError("hapi_dispatch_disabled")
+    from bridge.owner_broker import validate_prompt
+    prompt = artifacts("prompt", current) if artifacts else (directory / "prompt.md").read_text(encoding="utf-8")
+    validate_prompt(prompt)
     result = hapi.dispatch(
         path, current["task_ref"], current["work_item_id"], current["machine"], current["agent"],
         current["model"], current.get("permission_mode") or "default", str(directory),
         str(directory / "prompt.md"), contract_revision, "reviewer", client,
         session_name_override=f"[{repo.rsplit('/', 1)[-1]}#{pr}] 跨族审阅：{reviewer['label']}",
         effort=current["effort"], requested_tier=current["requested_tier"],
-        resolver_evidence=json.loads(current["resolver_evidence_json"]), caller=caller)
+        resolver_evidence=json.loads(current["resolver_evidence_json"]), caller=caller,
+        **({"prompt_text": prompt} if artifacts else {}))
     _update(path, repo, pr, operation_id=result["operation_id"],
             state="dispatch_failed" if result["state"] in journal.TERMINAL_STATES else "dispatched")
     return {"status": "dispatched", "operation_id": result["operation_id"],
-            "operation_state": result["state"], "hapi_url": result.get("hapi_url")}
+            "operation_state": result["state"], "hapi_url": result.get("hapi_url"),
+            "announcement": announce_session(path, current, result, caller)}
+
+
+def announce_session(path, current, operation, caller=None):
+    """Publish a retryable signed link; failure must never spawn a second reviewer."""
+    if not operation.get("hapi_url"):
+        return {"status": "pending"}
+    try:
+        authorize(path, current["task_ref"], "review dispatch", caller)
+        body = (f"跨族审阅会话：[打开 HAPI 会话](<{operation['hapi_url']}>)；"
+                f"审阅对象：`{current['reviewed_head']}`。由 Owner 发起并回收结论。")
+        if message.already_sent(path, current["repo"], current["pr"], "control", "discussion",
+                                body, operation["operation_id"]):
+            return {"status": "sent"}
+        return message.send(path, current["repo"], current["pr"], "control", "discussion",
+                            body, op=operation["operation_id"])
+    except Exception:
+        return {"status": "pending"}
 
 
 def review_operation(path, current):
@@ -536,14 +622,16 @@ def review_operation(path, current):
     return op
 
 
-def await_review(path, repo, pr, client, deadline, interval=10):
+def await_review(path, repo, pr, client, deadline, interval=10, *, caller=None, artifacts=None):
     """Wait for the reviewer session, then require the review file it was asked for."""
     current = _plan(path, repo, pr)
+    authorize(path, current["task_ref"], "review await", caller)
     if current["state"] in ("approved", "merged", "blocked", "changes_requested",
                             "needs_review", "dispatch_failed"):
         return current
     op = review_operation(path, current)
     waited = hapi.wait(path, current["operation_id"], client, deadline, interval)
+    authorize(path, current["task_ref"], "review await", caller)
     ok = waited["status"] == "completed" and bool(op["hapi_session_id"])
     if ok:
         op = journal.operation(path, current["operation_id"])
@@ -552,18 +640,20 @@ def await_review(path, repo, pr, client, deadline, interval=10):
                                           outcome="result_received",
                                           summary=waited.get("assistant_text"))
         ok = op["state"] == "completed"
-    pending = ok and not Path(current["review_path"]).exists()
+    pending = ok and (artifacts("review", current) is None if artifacts else not Path(current["review_path"]).exists())
     _update(path, repo, pr, last_error=("审阅会话结束但没有留下 review.md" if pending else
                                         None if ok else waited.get("last_error") or waited["status"]),
-            state="dispatched" if pending else "reviewed" if ok else "dispatch_failed")
+            state="dispatched" if pending or waited["status"] in ("timeout", "unknown")
+            else "reviewed" if ok else "dispatch_failed")
     return {"status": waited["status"], "assistant_text": waited.get("assistant_text"),
             "record": record(path, repo, pr)}
 
 
-def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
+def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, caller=None,
+                 review_text=None):
     """Publish the verdict for the recorded commit; two blocking rounds stop the flow."""
     current = _plan(path, repo, pr)
-    owner.require_if_managed(path, current["task_ref"], "review apply")
+    authorize(path, current["task_ref"], "review apply", caller)
     state = pr_view(repo, pr, runner=runner)
     if state["head_sha"] != current["reviewed_head"]:
         # The author pushed after the snapshot was taken: that review is stale.
@@ -580,7 +670,9 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
     file = Path(review_file)
     _check(file.resolve() == Path(current["review_path"]).resolve(),
            "review file must belong to this dispatch")
-    text = file.read_text(encoding="utf-8") if file.exists() else ""
+    text = review_text
+    if text is None:
+        text = file.read_text(encoding="utf-8") if file.exists() else ""
     _check(bool(text.strip()), "审阅者没有留下评审文件")
     parsed = verdict or parse_verdict(text)
     reviewer = REVIEWERS[current["reviewer"]]
@@ -592,13 +684,15 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
             f"\n\n---\n<!-- cocodb-bridge-review:{run_tag} -->\n"
             f"审阅者：{reviewer['label']}（HAPI 会话，跨族审阅）；"
             f"审阅对象：`{current['reviewed_head'][:8]}`（`{current['family']}` 族的作者）。"
-            f"评审由 cocoDB-bot 代为发布。")
+            f"评审由 cocoDB-bot 代为发布。" +
+            (f"\n审阅会话：[打开 HAPI](<{op['hapi_url']}>)" if op.get("hapi_url") else ""))
     event, outcome = {"approved": ("APPROVE", "approved"),
                       "changes_requested": ("REQUEST_CHANGES", "changes_requested")}.get(
         parsed, ("COMMENT", "needs_review"))
     # A published verdict is final for this round: adopt it instead of posting twice.
     review = find_review(repo, pr, run_tag, runner=runner)
     if review is None:
+        authorize(path, current["task_ref"], "review apply", caller)
         _update(path, repo, pr, pending_review=f"{current['round']}|{event}")
         try:
             review = publish(repo, state, body, event, runner=runner)
@@ -622,10 +716,10 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None):
 
 
 def finish(path, repo, pr, base_branch="main", methods=("squash", "merge", "rebase"),
-           runner=None):
+           runner=None, *, caller=None, recycler=None):
     """Merge the reviewed commit, then recycle exactly that branch's worktree."""
     current = _plan(path, repo, pr)
-    owner.require_if_managed(path, current["task_ref"], "review finish")
+    authorize(path, current["task_ref"], "review finish", caller)
     state = pr_view(repo, pr, runner=runner)
     if not state["merged"]:
         if state["state"] != "open":
@@ -636,14 +730,17 @@ def finish(path, repo, pr, base_branch="main", methods=("squash", "merge", "reba
             raise Blocked("PR 的提交已不同于被审阅的提交，需重新审阅")
         if state["base_ref"] != base_branch:
             raise Blocked(f"目标分支是 {state['base_ref']}，只允许合并到 {base_branch}")
+        authorize(path, current["task_ref"], "review finish", caller)
         attempt = merge(repo, state, methods, runner=runner)
         _update(path, repo, pr, merged_sha=attempt.get("sha") or state["head_sha"],
                 merge_method=attempt.get("method"), state="merged")
     else:
         _update(path, repo, pr, merged_sha=state["head_sha"], state="merged")
     repo_dir = Path(current["repository_root"] or tool_root())
-    result = remove_worktree(repo_dir, current["worktree"] or
-                             worktree_for(repo_dir, state["head_ref"]), branch=state["head_ref"])
+    authorize(path, current["task_ref"], "review finish", caller)
+    result = (recycler(current, state) if recycler else
+              remove_worktree(repo_dir, current["worktree"] or
+                              worktree_for(repo_dir, state["head_ref"]), branch=state["head_ref"]))
     updated = _update(path, repo, pr, worktree_status=result["status"],
                       last_error="合并成功但 worktree 删除失败"
                       if result["status"] == "failed" else None)
@@ -651,10 +748,12 @@ def finish(path, repo, pr, base_branch="main", methods=("squash", "merge", "reba
             "merge_method": updated["merge_method"], "worktree": result}
 
 
-def status(path, repo, runner=None):
+def status(path, repo, runner=None, *, task_ref=None):
     _check(isinstance(repo, str) and REPOSITORY.fullmatch(repo), "repo must be OWNER/NAME")
-    items = records(path, repo)
+    items = [item for item in records(path, repo) if task_ref is None or item["task_ref"] == task_ref]
     for item in items:
+        if item.get("operation_id"):
+            item["hapi_url"] = journal.operation(path, item["operation_id"])["hapi_url"]
         try:
             state = pr_view(repo, item["pr"], runner=runner)
         except Exception as exc:
@@ -669,13 +768,14 @@ def status(path, repo, runner=None):
     return {"repo": repo, "reviews": items}
 
 
-def undo(path, repo, pr, reason, runner=None):
+def undo(path, repo, pr, reason, runner=None, *, caller=None):
     """Drop this tool's plan for one PR so a fresh plan can be made.
 
     Never touches GitHub: a published review or a merged PR is final, and only a
     plan that has published nothing can be removed.
     """
     current = _plan(path, repo, pr)
+    authorize(path, current["task_ref"], "review undo", caller)
     _check(current["state"] in ("planned", "dispatched", "reviewed"),
            f"已发布评审或已合并的状态（{current['state']}）不能回退")
     _check(not current["review_comment_id"], "this plan already published a review")

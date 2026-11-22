@@ -247,8 +247,8 @@ def parser(*, managed_only=False):
     review_command = commands.add_parser("review", help="cross-family PR review and bot merge")
     actions = review_command.add_subparsers(dest="review_action", required=True)
     prepared = actions.add_parser("prepare")
-    for name in ("repo", "machine"):
-        prepared.add_argument("--" + name, required=True)
+    prepared.add_argument("--repo", required=True)
+    prepared.add_argument("--machine", help="daemon defaults to the configured or sole active machine")
     prepared.add_argument("--pr", type=int, required=True)
     prepared.add_argument("--worktree")
     prepared.add_argument("--declared-author")
@@ -383,6 +383,10 @@ def main(argv=None):
                         message, issue_tree, labels, poll, review, owner)
     args = parser().parse_args(argv)
     try:
+        if (os.environ.get("COCODB_SA_TASK_EXECUTOR") == "bridge_hapi_owner" and
+                not os.environ.get("COCODB_OWNER_CREDENTIAL") and
+                args.command in ("dispatch", "retry", "adopt", "redeliver", "review")):
+            raise ValueError("owner_required")
         if args.command in ("git", "worktree"):
             from bridge import daemon_client
             action, params = managed_arguments(args)

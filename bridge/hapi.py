@@ -319,19 +319,19 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
              client, parent_operation_id=None, session_name_override=None,
              allowed=(), caller=None, effort=None, requested_tier=None,
-             resolver_evidence=None):
+             resolver_evidence=None, prompt_text=None):
     breaker.dispatch_guard(path, task_ref, work_item_id)
     result = _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
                        permission_mode, directory, prompt_file, contract_revision, role,
                        client, parent_operation_id, session_name_override, allowed, caller,
-                       effort, requested_tier, resolver_evidence)
+                       effort, requested_tier, resolver_evidence, prompt_text)
     return breaker.dispatch_result(path, task_ref, work_item_id, result, caller)
 
 def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
              client, parent_operation_id=None, session_name_override=None,
              allowed=(), caller=None, effort=None, requested_tier=None,
-             resolver_evidence=None):
+             resolver_evidence=None, prompt_text=None):
     from bridge import tool_roles
     if role in tool_roles.REGISTRY:
         tool_roles.validate_dispatch(path, task_ref, work_item_id, role, agent, model,
@@ -345,7 +345,7 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
         # The runner resolves relative paths against its own cwd, not the caller's.
         raise ValueError("directory must be an absolute path on the HAPI machine")
     body = spawn_body(directory, agent, model, permission_mode, effort)
-    prompt = Path(prompt_file).read_text(encoding="utf-8")
+    prompt = prompt_text if prompt_text is not None else Path(prompt_file).read_text(encoding="utf-8")
     required(prompt, "prompt")
     if role in tool_roles.REGISTRY:
         prompt = tool_roles.compose_prompt(role, prompt)

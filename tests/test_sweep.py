@@ -179,7 +179,47 @@ class SweepTests(unittest.TestCase):
             journal.set_hold(self.path, "a/b#7", "issue:11", True, 1, "park")
             poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
             self.assertEqual(sync.call_args.kwargs["waiting_on"], "人类")
+
             self.assertEqual(sync.call_args.kwargs["status"], "Paused")
+
+    def test_managed_worker_result_waits_for_owner_despite_live_owner_session(self):
+        self.add(11, "one")
+        with journal.transaction(self.path) as conn:
+            conn.execute("INSERT INTO owner_slots VALUES (?,?,?,?,?,?,?,?)",
+                         ("a/b#7", 1, "owner-session", "native", "owner-op", "ready", 1, None))
+            for operation, item, state in (("owner-op", "owner", "running"),
+                                           ("worker-op", "issue:11", "completed")):
+                conn.execute("INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,attempt_no,"
+                    "state,request_fingerprint,machine_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (operation, operation, "a/b#7", item, 1, state, "x", "m", 1, 10))
+            # A previous progress brief cannot hand a later Worker result to the human.
+            conn.execute("INSERT INTO messages_out(repo,issue,seq,role,kind,op,body_sha,comment_id,created_at) "
+                         "VALUES ('a/b',7,1,'owner','brief','-','sha','1',1)")
+        with mock.patch("bridge.issue_tree.project_sync", return_value={"status": "synced"}) as sync:
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "Owner")
+            self.assertEqual(sync.call_args.kwargs["next_action"], "审阅成果")
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE operations SET state='running' WHERE operation_id='worker-op'")
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "Worker")
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE operations SET state='completed' WHERE operation_id='worker-op'")
+                conn.execute("UPDATE messages_out SET created_at=11")
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "人类")
+
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE messages_out SET created_at=1")
+                conn.execute("INSERT INTO owner_events(event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq) "
+                    "VALUES ('question','a/b#7',1,'report',?,11,1)",
+                    (json.dumps({"state": "waiting", "question": "选择发布窗口？"}),))
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "人类")
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE owner_events SET payload_json=?", (json.dumps({"state": "progress"}),))
+            poll.project_state(self.path, "a/b", 7, [], runner=self.runner)
+            self.assertEqual(sync.call_args.kwargs["waiting_on"], "Owner")
 
     def test_reverse_lookup_parent_and_child_hold(self):
         self.add(11, "one")

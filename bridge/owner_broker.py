@@ -70,18 +70,22 @@ def _private_prompt(text, notice=False):
     if not _string(text):
         raise BrokerError("invalid_prompt")
     if notice:
-        try:
-            limit = int(os.environ.get("COCODB_WORKER_PROMPT_MAX", "2500"))
-        except ValueError:
-            raise BrokerError("invalid_prompt_limit") from None
-        if limit < 1 or len(text) > limit:
-            raise BrokerError("prompt_too_large")
+        validate_prompt(text)
         text += "\n\n" + (Path(__file__).resolve().parents[1] /
                             "deploy/worker-notice.md").read_text(encoding="utf-8") + "\n"
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="cocodb-broker-",
                                      suffix=".md", delete=False) as stream:
         stream.write(text)
         return stream.name
+
+
+def validate_prompt(text):
+    try:
+        limit = int(os.environ.get("COCODB_WORKER_PROMPT_MAX", "2500"))
+    except ValueError:
+        raise BrokerError("invalid_prompt_limit") from None
+    if not _string(text) or limit < 1 or len(text) > limit:
+        raise BrokerError("prompt_too_large")
 
 
 def _owned_operation(path, operation_id, task_ref):
@@ -181,12 +185,7 @@ def _dispatch(path, auth, params, caller, client):
         raise BrokerError("invalid_work_item")
     if os.environ.get("COCODB_HAPI_DISPATCH") == "0":
         raise BrokerError("hapi_dispatch_disabled")
-    try:
-        prompt_limit = int(os.environ.get("COCODB_WORKER_PROMPT_MAX", "2500"))
-    except ValueError:
-        raise BrokerError("invalid_prompt_limit") from None
-    if not _string(params["prompt"]) or prompt_limit < 1 or len(params["prompt"]) > prompt_limit:
-        raise BrokerError("prompt_too_large")
+    validate_prompt(params["prompt"])
     if str(params.get("agent", "")).lower().startswith("cursor") and \
             os.environ.get("COCODB_HAPI_CURSOR") != "1":
         raise BrokerError("cursor_backend_disabled")

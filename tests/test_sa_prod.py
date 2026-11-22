@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -90,6 +91,51 @@ class SaProdTests(unittest.TestCase):
         (self.root / 'sa-templates/dsh-home/cordis.patch.yml').write_text('providers: {cursor: {}}')
         with self.assertRaisesRegex(ValueError, 'Cursor'):
             self.launch()
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for the production bootstrap')
+    def test_router_prompt_migration_runs_and_preserves_existing_state(self):
+        bootstrap, _ = self.launch({'COCODB_SA_TASK_EXECUTOR': 'bridge_hapi_owner'})
+        source = self.root / 'upstream/dsh-superagent-prototype/src'
+        (source / 'app').mkdir(exist_ok=True)
+        (source.parent / 'package.json').write_text('{"type":"module"}')
+        (source / 'app/store.ts').write_text('''
+import fs from 'node:fs';
+export class Store {
+  constructor(file) { this.file = file; this.data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : {}; }
+  get(key) { return this.data[key]; }
+  set(key, value) { this.data[key] = value; }
+  saveSettings(value) { this.set('settings', value); this.set('settings.revision', 1); }
+  settings() { return this.get('settings'); }
+  close() { fs.writeFileSync(this.file, JSON.stringify(this.data)); }
+}
+''')
+        (source / 'policy.ts').write_text('export const SettingsSchema = { parse: value => value };')
+        (source / 'kv.ts').write_text('''export const KV = {
+  settings: { revision: 'settings.revision' },
+  prompts: { revision: 'prompts.revision', version: n => 'prompts.' + n }
+};''')
+        (source / 'app/router-contract.ts').write_text('''export function routerPrompts() {
+  return { communication: 'Router intake', scope: 'Known followups', delivery: 'Owner receipts', skills: {} };
+}''')
+        argv = bootstrap.args[0]
+        argv[0] = shutil.which('node')
+        payload = json.loads(bootstrap.kwargs['input'])
+        state = Path(payload['state']) / 'orchestrator.sqlite'
+        state.write_text(json.dumps({'settings.revision': 1, 'settings': {
+            **payload['settings'], 'paused': True}, 'prompts.revision': 1,
+            'prompts.1': {'config': {'scope': 'SA starts reviewer directly'}},
+            'source.cursor': 99}))
+        for _ in range(2):
+            result = subprocess.run(argv, cwd=self.root, input=bootstrap.kwargs['input'],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(state.read_text())
+        self.assertEqual(data['prompts.revision'], 2)
+        self.assertEqual(data['source.cursor'], 99)
+        self.assertTrue(data['settings']['paused'])
+        for key in ('communication', 'scope', 'delivery'):
+            self.assertIn('Owner 保留作者 operation', data['prompts.2']['config'][key])
+            self.assertIn('不代 Owner 派发 Worker', data['prompts.2']['config'][key])
 
     def test_missing_or_stale_build_manifest_fails_closed(self):
         manifest = self.root / 'sa-templates/build-manifest.json'
