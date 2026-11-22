@@ -173,11 +173,11 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 def _record_calibration_sample(conn, pool, source, observed_at, reset_at,
-                               window_weighted_tokens, note, sample_id=None):
+                               window_weighted_tokens, note, sample_id=None, calibration_floor=0):
     """Keep the first hit and peak usage of one exhaustion episode."""
     episode = conn.execute("""SELECT id FROM quota_calibration_samples
         WHERE pool=? AND reset_at IS NOT NULL
@@ -193,14 +193,15 @@ def _record_calibration_sample(conn, pool, source, observed_at, reset_at,
         conn.execute("""UPDATE quota_calibration_samples SET
             observed_at=MIN(observed_at,?),
             window_weighted_tokens=MAX(window_weighted_tokens,?),
-            reset_at=CASE WHEN ? IS NULL THEN reset_at ELSE MIN(reset_at,?) END
+            reset_at=CASE WHEN ? IS NULL THEN reset_at ELSE MIN(reset_at,?) END,
+            calibration_floor=MAX(calibration_floor,?)
             WHERE id=?""",
-            (observed_at, window_weighted_tokens, reset_at, reset_at, episode[0]))
+            (observed_at, window_weighted_tokens, reset_at, reset_at, calibration_floor, episode[0]))
     else:
         conn.execute("""INSERT OR IGNORE INTO quota_calibration_samples
-            (id,pool,source,observed_at,reset_at,window_weighted_tokens,note)
-            VALUES (?,?,?,?,?,?,?)""",
-            (sample_id, pool, source, observed_at, reset_at, window_weighted_tokens, note))
+            (id,pool,source,observed_at,reset_at,window_weighted_tokens,note,calibration_floor)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (sample_id, pool, source, observed_at, reset_at, window_weighted_tokens, note, calibration_floor))
 
 
 def journal_path():
@@ -323,6 +324,17 @@ def connect(path, write=False, writable=False):
             id INTEGER PRIMARY KEY AUTOINCREMENT, pool TEXT NOT NULL, source TEXT NOT NULL,
             observed_at REAL NOT NULL, reset_at REAL, window_weighted_tokens REAL NOT NULL,
             note TEXT, UNIQUE(pool, source, observed_at))""")
+        if 'calibration_floor' not in {row[1] for row in conn.execute('PRAGMA table_info(quota_calibration_samples)')}:
+            conn.execute('ALTER TABLE quota_calibration_samples ADD COLUMN calibration_floor REAL NOT NULL DEFAULT 0')
+        conn.execute("""CREATE TABLE IF NOT EXISTS claude_no_banner_observations (
+            source TEXT NOT NULL, observed_at REAL NOT NULL, weighted_tokens REAL NOT NULL,
+            provenance TEXT NOT NULL, operator_json TEXT, imported_at REAL NOT NULL,
+            PRIMARY KEY(source,observed_at))""")
+        conn.execute('CREATE INDEX IF NOT EXISTS claude_no_banner_window ON claude_no_banner_observations(observed_at)')
+        conn.execute("""CREATE TABLE IF NOT EXISTS claude_calibration_audit (
+            source TEXT NOT NULL, observed_at REAL NOT NULL, note TEXT NOT NULL,
+            reset_at REAL, raw_weighted_tokens REAL NOT NULL, no_banner_floor REAL NOT NULL,
+            reason TEXT NOT NULL, PRIMARY KEY(source,observed_at,note))""")
         if conn.execute("PRAGMA user_version").fetchone()[0] < 17:
             # Replay chronologically through the same rule used for live banners.
             # Explicit IDs preserve the first hit's identity and ordering on ties.

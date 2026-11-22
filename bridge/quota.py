@@ -131,7 +131,35 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
                 table, column, weighted = 'claude_usage_ledger', 'recorded_at', 'weighted_tokens'
             total = conn.execute(f'SELECT COALESCE(SUM({weighted}),0) FROM {table} WHERE {column}>? AND {column}<=?',
                                  (observed-config.window_seconds, observed)).fetchone()[0]
-            journal._record_calibration_sample(conn, pool, source, observed, reset, total, note)
+            floor = 0
+            if pool == 'claude':
+                floor = _no_banner_floor(conn, observed, config.window_seconds)
+                reason = ('accounting_coverage_gap' if total < floor else
+                          'safety_factor_floored' if .9 * total < floor else 'accepted')
+                repeated = conn.execute('''SELECT 1 FROM claude_calibration_audit
+                    WHERE source=? AND note=? AND no_banner_floor=? AND reason=?
+                    AND (reason='accounting_coverage_gap' OR raw_weighted_tokens=?)
+                    AND observed_at<=? AND ?<reset_at LIMIT 1''',
+                    (source, note, floor, reason, total, observed, observed)).fetchone()
+                inserted = repeated or conn.execute('''INSERT OR IGNORE INTO claude_calibration_audit
+                    VALUES (?,?,?,?,?,?,?)''', (source, observed, note, reset, total, floor, reason)).rowcount
+                # Raw evidence and its decision are immutable, including on re-sync.
+                if not inserted or reason == 'accounting_coverage_gap':
+                    return
+                # A rejected first hit is still the start of the exhaustion
+                # episode if later coverage becomes sufficient to calibrate it.
+                first_hit = conn.execute('''SELECT source,observed_at,reset_at,note
+                    FROM claude_calibration_audit WHERE reason='accounting_coverage_gap'
+                    AND ((observed_at<=? AND ?<reset_at)
+                        OR (?<observed_at AND observed_at<?)
+                        OR (ABS(?-reset_at)<=60 AND ABS(?-observed_at)<=18000))
+                    ORDER BY observed_at LIMIT 1''',
+                    (observed, observed, observed, reset, reset, observed)).fetchone()
+                if first_hit and first_hit['observed_at'] < observed:
+                    source, observed, reset, note = (first_hit['source'], first_hit['observed_at'],
+                                                    min(reset, first_hit['reset_at']), first_hit['note'])
+            journal._record_calibration_sample(conn, pool, source, observed, reset, total, note,
+                                               calibration_floor=floor)
 
 
 def record_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
@@ -139,11 +167,54 @@ def record_signal(path, source, utilization_pct=None, reset_at=None, limited=Fal
     _record_pool_signal(path, 'claude', source, utilization_pct, reset_at, limited, recorded_at, note)
 
 
+def _no_banner_floor(conn, now, window_seconds):
+    return conn.execute('''SELECT COALESCE(MAX(weighted_tokens),0) FROM claude_no_banner_observations
+        WHERE observed_at>? AND observed_at<=?''', (now-window_seconds, now)).fetchone()[0]
+
+
+def _record_no_banner_observation(conn, source, observed_at, weighted_tokens, provenance,
+                                  imported_at, operator=None):
+    values = (weighted_tokens, provenance, json.dumps(operator, sort_keys=True) if operator else None)
+    old = conn.execute('''SELECT weighted_tokens,provenance,operator_json FROM claude_no_banner_observations
+        WHERE source=? AND observed_at=?''', (source, observed_at)).fetchone()
+    if old is not None and tuple(old) != values:
+        raise ValueError('no_banner_observation_conflict')
+    conn.execute('INSERT OR IGNORE INTO claude_no_banner_observations VALUES (?,?,?,?,?,?)',
+                 (source, observed_at, *values, imported_at))
+
+
+def import_no_banner_observation(path, data, now=None):
+    """Private operator attestation of a verified historical observation, never reconstruction."""
+    from bridge.core_admin import require_operator
+    operator = require_operator(path)
+    now = time.time() if now is None else now
+    if not isinstance(data, dict) or set(data) != {'source', 'observed_at', 'weighted_tokens', 'provenance'}:
+        raise ValueError('invalid_no_banner_observation')
+    if type(data['observed_at']) not in (int, float, str):
+        raise ValueError('invalid_no_banner_observation')
+    observed = timestamp(data['observed_at'])
+    weighted = data['weighted_tokens']
+    if (type(weighted) not in (int, float) or not math.isfinite(weighted) or not 0 < weighted <= 1e15
+            or not now-Config.from_env().window_seconds < observed <= now
+            or any(not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 2048
+                   for key in ('source', 'provenance')) or data['source'] == 'service'):
+        raise ValueError('invalid_no_banner_observation')
+    with journal.connect(path, write=True):
+        pass
+    with journal.transaction(path) as conn:
+        _record_no_banner_observation(conn, data['source'], observed, weighted, data['provenance'], now, operator)
+    return dict(status='recorded', observed_at=observed, weighted_tokens=weighted, operator=operator)
+
+
 def _budget(conn, pool, initial):
-    rows = conn.execute("""SELECT window_weighted_tokens FROM quota_calibration_samples
+    rows = conn.execute("""SELECT window_weighted_tokens,calibration_floor FROM quota_calibration_samples
         WHERE pool=? AND window_weighted_tokens>0 ORDER BY observed_at DESC,id DESC LIMIT 3""", (pool,)).fetchall()
     count = conn.execute('SELECT COUNT(*) FROM quota_calibration_samples WHERE pool=?', (pool,)).fetchone()[0]
     calibrated = .9 * min(row[0] for row in rows) if rows else None
+    if pool == 'claude' and rows:
+        # The newest accepted episode establishes the floor for this calibration;
+        # an older episode's expired evidence cannot constrain every later one.
+        calibrated = max(calibrated, rows[0][1])
     return dict(initial_token_budget=initial, calibrated_token_budget=calibrated,
                 calibration_samples_count=count, token_budget=calibrated if rows else initial)
 
@@ -151,8 +222,15 @@ def _budget(conn, pool, initial):
 UPWARD_BUDGET_HEADROOM = 1.5
 
 
-def _adjust_budget_upward(budget, limited, weighted_tokens):
+def _adjust_budget_upward(budget, limited, weighted_tokens, pool='agy'):
     calibrated = budget['calibrated_token_budget']
+    if pool == 'claude':
+        if not limited:
+            budget['token_budget'] = max(budget['initial_token_budget'],
+                                         calibrated * UPWARD_BUDGET_HEADROOM if calibrated is not None else 0)
+        budget['budget_adjusted_upward'] = bool(not limited and calibrated is not None
+                                              and budget['token_budget'] > calibrated)
+        return budget['token_budget']
     budget['budget_adjusted_upward'] = bool(not limited and calibrated is not None
                                           and weighted_tokens > calibrated)
     if budget['budget_adjusted_upward']:
@@ -174,6 +252,7 @@ def agy_long_exhausted(conn, now=None):
 
 
 def _signals(path, source, value, observed):
+    saw_banner = False
     for obj in _objects(value):
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         if isinstance(text, str):
@@ -182,10 +261,12 @@ def _signals(path, source, value, observed):
                            obj.get('type') in ('event', 'error', 'rate_limit_event', 'system') or
                            obj.get('is_error') or 'error' in obj):
                 record_signal(path, source, limited=True, recorded_at=observed, note=text)
+                saw_banner = True
             match = re.match(r'Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|five_hour(?:$|\s)', text.strip())
             if match:
                 record_signal(path, source, int(match[3]) if match[3] else None,
                               float(match[2]), match[1] == 'reached', observed, 'five_hour')
+                saw_banner |= match[1] == 'reached'
         nested = obj.get('five_hour')
         signal = nested if isinstance(nested, dict) else obj
         label = str(obj.get('rateLimitType', obj.get('rate_limit_type', obj.get('window', obj.get('type', '')))))
@@ -198,10 +279,19 @@ def _signals(path, source, value, observed):
         limited = signal.get('limited', signal.get('isLimited', status in ('rejected', 'limited', 'exceeded')))
         record_signal(path, source, pct, signal.get('reset_at', signal.get('resetsAt', signal.get('resetAt'))),
                       limited, observed, 'five_hour')
+        saw_banner |= bool(limited)
+    return saw_banner
 
 
-def record_messages(path, session_id, task_ref, messages, model='claude', signal_events=None):
+def record_messages(path, session_id, task_ref, messages, model='claude', signal_events=None, strict=False):
     found = False
+    # Queue banners before parsing usage: malformed accounting on this page
+    # must not hide a genuine provider block from the batch's signal pass.
+    if signal_events is not None:
+        for message in messages:
+            if not _is_user_message(message):
+                signal_events.append((path, 'hapi:' + session_id, message,
+                    timestamp(message.get('createdAt', message.get('timestamp')))))
     for message in messages:
         identity = message.get('uuid', message.get('id'))
         observed = timestamp(message.get('createdAt', message.get('timestamp')))
@@ -210,17 +300,23 @@ def record_messages(path, session_id, task_ref, messages, model='claude', signal
         # and must never be added to those same responses.
         for obj in candidates:
             usage = obj.get('usage', obj.get('claude_usage'))
+            if strict and usage is not None and not isinstance(usage, dict):
+                raise ValueError('session_usage_invalid')
             if not isinstance(usage, dict) or obj.get('type') == 'result':
                 continue
             if not any(key in usage for key in ('input_tokens', 'output_tokens', 'inputTokens', 'outputTokens')):
                 continue
             if not identity:
+                if strict:
+                    raise ValueError('session_usage_identity_missing')
                 continue
             values = [usage.get(key, usage.get(alias, 0)) for key, alias in (
                 ('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'),
                 ('cache_read_input_tokens', 'cache_read_tokens'),
                 ('cache_creation_input_tokens', 'cache_creation_tokens'))]
             if any(type(value) is not int or value < 0 for value in values):
+                if strict:
+                    raise ValueError('session_usage_invalid')
                 continue
             # Configured window budgets use an input-equivalent token estimate.
             weighted = values[0] + 5 * values[1] + .1 * values[2] + 1.25 * values[3]
@@ -230,14 +326,13 @@ def record_messages(path, session_id, task_ref, messages, model='claude', signal
                      obj.get('model') or model or 'claude', *values, weighted, observed))
             found = True
             break
+    if signal_events is not None:
+        return found
     for message in messages:
         if not _is_user_message(message):
             event = (path, 'hapi:' + session_id, message,
                      timestamp(message.get('createdAt', message.get('timestamp'))))
-            if signal_events is None:
-                _signals(*event)
-            else:
-                signal_events.append(event)
+            _signals(*event)
     return found
 
 
@@ -246,8 +341,10 @@ def _message_pages(client, session_id, cutoff):
     seen = set()
     while True:
         result = client.get(endpoint)
+        if not isinstance(result, dict):
+            raise ValueError('session_messages_unavailable')
         messages = result.get('messages')
-        if not isinstance(messages, list):
+        if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
             raise ValueError('session_messages_unavailable')
         yield messages
         if 'page' in result and result['page'] is not None and not isinstance(result['page'], dict):
@@ -271,6 +368,9 @@ def sync_claude_usage(path, client, now=None):
     now = time.time() if now is None else now
     missing, error = 0, None
     signal_events = []
+    gaps = []
+    observation_complete = True
+    config = Config.from_env()
     try:
         result = client.get('/api/sessions')
         sessions = result.get('sessions', []) if isinstance(result, dict) else result
@@ -280,6 +380,8 @@ def sync_claude_usage(path, client, now=None):
             managed = {row['hapi_session_id']: row['task_ref'] for row in conn.execute(
                 "SELECT hapi_session_id,task_ref FROM owner_instances WHERE runtime='claude'")}
         for session in sessions:
+            if not isinstance(session, dict) or not isinstance(session.get('metadata') or {}, dict):
+                raise ValueError('session_catalogue_invalid')
             meta = session.get('metadata') or {}
             model = str(session.get('model') or meta.get('model') or '')
             flavor = session.get('flavor', meta.get('flavor'))
@@ -290,6 +392,7 @@ def sync_claude_usage(path, client, now=None):
             sid = session.get('id', session.get('sessionId'))
             if not sid:
                 missing += 1
+                gaps.append('catalogue:session_id_missing')
                 continue
             if sid in managed and type(session.get('active')) is bool:
                 with journal.transaction(path) as conn:
@@ -301,23 +404,40 @@ def sync_claude_usage(path, client, now=None):
             signal_events.append((path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now))
             try:
                 found = False
-                for messages in _message_pages(client, sid, now - Config.from_env().window_seconds):
-                    found = record_messages(path, sid, managed.get(sid), messages, model, signal_events=signal_events) or found
+                message_count = 0
+                for messages in _message_pages(client, sid, now - config.window_seconds):
+                    message_count += len(messages)
+                    found = record_messages(path, sid, managed.get(sid), messages, model,
+                                            signal_events=signal_events, strict=True) or found
+                with journal.connect(path) as conn:
+                    ledger_ever = conn.execute('SELECT 1 FROM claude_usage_ledger WHERE hapi_session_id=? LIMIT 1', (sid,)).fetchone() is not None
+                stale_placeholder = (message_count == 0 and not ledger_ever and updated is not None
+                                     and timestamp(updated) < now - 86400)
                 # No usage in an ordinary session means the token estimate lacks coverage.
-                if not found and sid not in managed:
+                if not found and sid not in managed and not stale_placeholder:
                     missing += 1
-            except (hapi.HapiError, ValueError, KeyError, TypeError):
+                    gaps.append(sid + ':usage_missing')
+                if not found and not stale_placeholder:
+                    observation_complete = False
+            except (hapi.HapiError, ValueError, KeyError, TypeError) as exc:
                 missing += 1
+                gaps.append(sid + ':' + type(exc).__name__ + ':' + str(exc)[:160])
     except (hapi.HapiError, ValueError, KeyError, IndexError, TypeError) as exc:
         missing, error = 1, type(exc).__name__
     # Usage from every session/page must be available before freezing limit samples.
+    batch_banner = False
     for event in sorted(signal_events, key=lambda event: event[3]):
         try:
-            _signals(*event)
+            batch_banner = _signals(*event) or batch_banner
         except (ValueError, KeyError, TypeError):
             missing += 1
+    error = error or (';'.join(gaps) if gaps else None)
     with journal.transaction(path) as conn:
         conn.execute('INSERT OR REPLACE INTO claude_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
+        if not missing and not error and observation_complete and not batch_banner and exhausted_until(conn, 'claude', now) is None:
+            total = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0) FROM claude_usage_ledger
+                WHERE recorded_at>? AND recorded_at<=?''', (now-config.window_seconds, now)).fetchone()[0]
+            _record_no_banner_observation(conn, 'service', now, total, 'complete_hapi_catalogue', now)
     return evaluate_quota(path, now=now)
 
 
@@ -328,7 +448,7 @@ def _snapshot(conn, config, now):
     totals = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0),
         COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
         FROM claude_usage_ledger WHERE recorded_at>?''', (cutoff,)).fetchone()
-    effective_budget = _adjust_budget_upward(budget, until is not None, totals[0])
+    effective_budget = _adjust_budget_upward(budget, until is not None, totals[0], pool='claude')
     active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
         FROM owner_slots s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
         AND i.slot_role='owner' WHERE i.runtime='claude' AND s.status IN ('ready','held','provisioning','unknown')
@@ -370,7 +490,10 @@ def _snapshot(conn, config, now):
         window_seconds=config.window_seconds,
         **budget, per_owner_budget_pct=config.per_owner_budget_pct,
         dispatch_only_threshold_pct=config.dispatch_only_threshold_pct, queue_threshold_pct=config.queue_threshold_pct,
-        coverage_complete=not missing, sampled_at=sample['sampled_at'] if sample else None)
+        coverage_complete=not (missing or sampling_error), sampled_at=sample['sampled_at'] if sample else None,
+        no_banner_floor=_no_banner_floor(conn, now, config.window_seconds),
+        calibration_diagnostic=dict(row) if (row := conn.execute('''SELECT * FROM claude_calibration_audit
+            ORDER BY observed_at DESC LIMIT 1''').fetchone()) else None)
 
 
 def evaluate_quota(path, now=None, config=None, update_modes=True):

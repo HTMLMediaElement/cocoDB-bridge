@@ -355,7 +355,7 @@ class TerminalTasksTests(unittest.TestCase):
             conn.execute('DROP TABLE task_lifecycle')
             conn.execute('PRAGMA user_version=17')
         with journal.connect(self.path, write=True) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 18)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 19)
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM task_lifecycle').fetchone()[0], 0)
         self.assertEqual(self.snapshot(tables), before)
 

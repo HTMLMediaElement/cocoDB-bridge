@@ -43,6 +43,27 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 
 Owner 新任务及无持久待处理请求的 replace/migration 新 epoch 使用服务端固定的 `p9-e1`；请求白名单接受 `p9-e1` 和 `p10-v1`，调用方别名不改变新 admission 的身份。实际持久队列、待恢复的 operator/fallback 接管缺口及存活 epoch 重放保留原 revision；历史 mode 行本身不为后续 epoch 继承旧身份。队列 lane 由服务端状态或内部 admission pool 确定；旧记录与指纹不改写，未知 revision 在业务状态变更前拒绝。
 
+### Claude 配额诊断与已核验观测导入
+
+Claude 无实时限额 banner 时，准入预算为 `max(COCODB_CLAUDE_5H_TOKEN_BUDGET, 1.5 * calibrated)`；
+无校准时使用配置基线（默认 30M）。实耗只除以预算一次；普通 VM_dev 等非 Owner 用量仍计入统计。
+真实未过期 banner 始终阻止准入，35% 预留、Owner 并发 2、B 串行及 root hold 继续生效。
+AGY 配额策略保持原样。
+
+完整 catalogue/page 采样并处理全部 banner 后，服务才记录无 banner 的带时间实耗观测。
+新 banner 的 raw 实耗若低于此前 5h 内的最高观测，记为 `accounting_coverage_gap` 并拒绝该校准更新；
+有效样本的 0.9 安全系数及最近三样本最小值均受该 floor 约束。观测本身不直接提高旧校准或预算。
+窗口采用 `(observed_at - window_seconds, observed_at]`，未来观测无效；过期观测不参与新的校准。
+`owner quota` 的 `no_banner_floor`、`calibration_diagnostic` 与 `sampling_error` 可用于诊断；
+后者包含缺项 session ID/原因。只有成功取完消息、零消息、从无 ledger 且更新时间严格超过 24h 的占位会话免报缺项。
+
+schema 19 增加观测与不可变校准审计表及样本 floor，不回填历史观测。部署时若有仍在 5h 内的已核验历史事实，
+操作员须在私有控制面用 `bin/cocodb-bridge-sa owner quota-import-observation --operator --json-file observation.json`
+（或 `--json-file -` 从 stdin）导入，JSON 字段为 `source`、`observed_at`（epoch 秒或 ISO 时间）、
+`weighted_tokens`、`provenance`（原始核验证据引用）。此入口采用下述相同 OS 私有 journal 认证，
+不注册 Owner/Worker socket action；拒绝未来、过期、无效数值及冲突重放，保存实际 UID、journal 身份与导入时间。
+导入是操作员对历史事实的确认，不通过当前 ledger 重建历史状态。
+
 ### Operator 接管 Neon Owner
 
 在受信本地控制平面运行 `bin/cocodb-bridge-sa owner upgrade --operator --json-file request.json`。
