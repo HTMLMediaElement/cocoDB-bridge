@@ -10,6 +10,8 @@ SA 的 DSH Flash 主会话是 Router：负责新请求准入、关联已有父 I
 
 SA 使用 `bin/cocodb-bridge-sa owner <动作> --json-file <请求文件>`，动作是 `start`、`deliver`、`stop`、`inspect`。请求文件传递 `task_ref` 等身份、输入 ID 和来源；`start` 还需要 Ticket/Assignment、machine、绝对目录、`role=owner`、`tier=opus` 与 `contract_revision=p9-e1`。同一父 Issue 的后续 Ticket 附着当前 Owner，不重复 spawn。`deliver` 以 `input_id`、来源事件 ID 和内容摘要去重；`inspect` 返回当前槽位、投递回执和事件游标。
 
+`contract_revision=p10-v1` 也作为已观察到的旧行数据别名接受；它与 `p9-e1` 的必填字段及语义相同，原值保留用于请求重放和身份指纹。仅接受这两个 revision，未知值仍拒绝。升级前先验证继任者输入；同一 operator `request_id` 可恢复已降级但尚无 primary 或 Claude 队列的 provisioning 缺口。root hold 期间仅允许 quota 排队或返回 `held`，正式 continue 后重试仍通过原有容量与终态 gate。
+
 命令始终输出 JSON。退出码 `0` 表示命令正常返回，包括 `held`、`attached`、`delivered`、`detached` 等状态；`1` 表示 `failed`；`3` 表示 `unknown`、`spawn_unknown`、`provisioning` 或 journal schema 不兼容。必须读 JSON 的 `status`、`error_code` 和逐条 `input.state`，不能把退出码 `0` 或 Hub 接收当成 runtime 已读取、turn 完成或业务成功。
 
 首次业务输入前须有 HAPI session ID、可信 native session ID、当前 epoch 和环境探针通过。`owner inspect` 的就绪门禁为：
