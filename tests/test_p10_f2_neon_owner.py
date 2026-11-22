@@ -158,7 +158,9 @@ requested_tier:neon?'neon':code?'sol':'opus',resolved_id:model,execution_target:
         gh.write_text("#!" + sys.executable + "\nimport json,sys\n" +
             f"log={str(self.root / 'gh-log')!r}\n" +
             "if '--method' in sys.argv:\n payload=json.load(sys.stdin); open(log,'a').write(json.dumps(payload)+'\\n'); print(json.dumps({'id':1}))\n" +
-            "elif '--paginate' in sys.argv: print('[[]]')\nelse: print('{}')\n")
+            "elif '--paginate' in sys.argv: print('[[]]')\n"
+            "elif sys.argv[-1].startswith('repos/') and '/issues/' in sys.argv[-1]: print('{\"state\":\"open\"}')\n"
+            "else: print('{}')\n")
         gh.chmod(0o755)
         self.env["COCODB_GH"] = str(gh)
         self.stack.enter_context(mock.patch.dict(os.environ, self.env, clear=True))

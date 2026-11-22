@@ -11,6 +11,11 @@ import time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (journal_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, force_reason TEXT);
+CREATE TABLE IF NOT EXISTS task_lifecycle (
+    task_ref TEXT PRIMARY KEY, terminal_state TEXT,
+    terminal_at REAL, terminal_source TEXT,
+    github_state TEXT, verified_at REAL, verification_error TEXT
+);
 CREATE TABLE IF NOT EXISTS sa_sessions (
     hapi_base TEXT NOT NULL, tag TEXT NOT NULL, hapi_session_id TEXT NOT NULL,
     role TEXT NOT NULL, PRIMARY KEY(hapi_base, tag)
@@ -168,7 +173,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 def _record_calibration_sample(conn, pool, source, observed_at, reset_at,

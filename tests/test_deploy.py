@@ -534,6 +534,37 @@ else:
         with sqlite3.connect(self.backup_root / "new/journal.sqlite") as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
 
+    def test_schema17_to18_terminal_lifecycle_deploy_preview_and_backup(self):
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute('DROP TABLE task_lifecycle')
+            conn.execute('PRAGMA user_version=17')
+        self.manifest['schema']['journal'] = {'from': 17, 'to': 18, 'allowed': [[17, 18]]}
+        checked = []
+        def check(kind, database, target, source):
+            if kind == 'journal':
+                with sqlite3.connect(database) as conn:
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 18)
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM task_lifecycle').fetchone()[0], 0)
+                    self.assertEqual(conn.execute('SELECT owner_epoch FROM owner_epochs').fetchone()[0], 2)
+                checked.append(kind)
+        restart = self.service.restart
+        def migrated_restart():
+            if self.current.resolve().name == 'new':
+                with journal.connect(self.journal, write=True):
+                    pass
+            restart()
+        manager = deploy.Deployer(self.manifest, release_root=self.release_root,
+                                  current=self.current, journal_path=self.journal,
+                                  sa_state=self.sa_state, backup_root=self.backup_root,
+                                  service=self.service, migration_check=check,
+                                  sa_install_command=self.fake_install, sa_build_command=self.fake_build)
+        with mock.patch.object(self.service, 'restart', side_effect=migrated_restart):
+            self.assertEqual(manager.apply('old')['phase'], 'committed')
+        self.assertEqual(checked, ['journal'])
+        with sqlite3.connect(self.backup_root / 'new/journal.sqlite') as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 17)
+            self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
+
     def test_old_journal_to_nine_plan_is_forward_migration(self):
         with sqlite3.connect(self.journal) as conn:
             for table in ("owner_slots", "owner_instances", "owner_assignments",
@@ -772,7 +803,7 @@ class CalibrationMigrationTests(unittest.TestCase):
             previous = None
             for _ in range(2):
                 with journal.connect(database, write=True) as conn:
-                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 17)
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], journal.SCHEMA_VERSION)
                     folded = [tuple(row) for row in conn.execute('SELECT * FROM quota_calibration_samples ORDER BY pool,observed_at,id')]
                     if previous is not None:
                         self.assertEqual(folded, previous)

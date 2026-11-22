@@ -62,10 +62,11 @@ def parser(*, managed_only=False):
     for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim", "escalate", "report"):
         command = owner_actions.add_parser(action)
         command.add_argument("--json-file", required=True)
-    upgrade = owner_actions.add_parser('upgrade', help='private control-plane operator takeover')
-    upgrade.add_argument('--operator', action='store_true', required=True,
-                         help='explicit intent; identity comes from private journal OS access')
-    upgrade.add_argument('--json-file', required=True, help='request JSON path, or - for stdin')
+    for action in ('upgrade', 'terminal', 'cleanup-terminal'):
+        command = owner_actions.add_parser(action, help='private control-plane operator action')
+        command.add_argument('--operator', action='store_true', required=True,
+                             help='explicit intent; identity comes from private journal OS access')
+        command.add_argument('--json-file', required=True, help='request JSON path, or - for stdin')
     quota_command = owner_actions.add_parser("quota")
     quota_command.add_argument("--pool", choices=("claude", "agy", "both"), default="both")
     quota_command.add_argument("--sync", action="store_true")
@@ -402,10 +403,10 @@ def main(argv=None):
                               owner.quota_status(path, hapi.Client() if args.sync else None, pool=args.pool))
                     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
                     return 0
-                if args.owner_action == 'upgrade':
+                if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal'):
                     from bridge.core_admin import require_operator
                     require_operator(journal.journal_path())  # before any schema writes
-                data = json.loads(sys.stdin.read() if args.owner_action == 'upgrade' and args.json_file == '-'
+                data = json.loads(sys.stdin.read() if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal') and args.json_file == '-'
                                   else Path(args.json_file).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("owner JSON must be object")
