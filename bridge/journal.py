@@ -439,7 +439,7 @@ def require_caller(conn, caller, task_ref, action="dispatch"):
     if not slot or slot["owner_epoch"] != caller.get("owner_epoch") or \
             slot["current_hapi_session_id"] != caller.get("hapi_session_id"):
         raise ValueError("stale_owner")
-    instance = conn.execute("SELECT credential_hash,role FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?",
+    instance = conn.execute("SELECT credential_hash,role,runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?",
                             (task_ref, slot["owner_epoch"], role)).fetchone()
     credential = caller.get("credential")
     if not instance or instance["role"] != role or not credential or not instance["credential_hash"] or \
@@ -451,6 +451,9 @@ def require_caller(conn, caller, task_ref, action="dispatch"):
         raise ValueError("owner_not_ready")
     if root_held(conn, task_ref) and action not in ("inspect", "result"):
         raise ValueError("owner_held")
+    from bridge import owner
+    if instance['runtime'] == 'agy' and owner._quota_exhausted(conn, slot, role):
+        raise ValueError('owner_held')
     return slot
 
 

@@ -83,7 +83,7 @@ class QuotaCalibrationTests(unittest.TestCase):
                 'content': {'type': 'message', 'message': self.AGY_BANNER if pool == 'agy' else "You've hit your limit"}}])
             self.assertFalse(evaluate(self.path, now=self.NOW)['limited'])
 
-    def test_exhaustion_zero_hapi_calls_and_recovery_for_both_pools(self):
+    def test_short_agy_or_claude_exhaustion_zero_hapi_calls_and_recovery(self):
         with mock.patch('time.time', return_value=self.NOW) as clock:
             for pool, number in (('claude', 1), ('agy', 11)):
                 with self.subTest(pool=pool):
@@ -93,7 +93,7 @@ class QuotaCalibrationTests(unittest.TestCase):
                     actor = self.actor(number, neon=pool == 'agy', ready=True)
                     sid = actor['hapi_session_id']
                     record(self.path, 'live-'+pool, None, [{'id': 'limit', 'createdAt': self.NOW*1000,
-                        'content': {'type': 'message', 'message': self.AGY_BANNER if pool == 'agy' else '5-hour limit reached; resets in 2h2m27s'}}])
+                        'content': {'type': 'message', 'message': '⚠ Individual quota reached. Resets in 30m.' if pool == 'agy' else '5-hour limit reached; resets in 2h2m27s'}}])
                     data = {'task_ref': actor['task_ref'], 'ticket_id': f't-{number}', 'assignment_id': f'a-{number}',
                         'inputs': [{'input_id': 'later-'+pool, 'source': 'control', 'source_event_id': 'later-'+pool,
                             'text': 'continue', 'payload_sha256': hashlib.sha256(b'continue').hexdigest()}]}
