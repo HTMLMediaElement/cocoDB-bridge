@@ -544,6 +544,39 @@ class ReviewFlowTests(unittest.TestCase):
         planned = self.prepare()
         self.assertEqual((Path(planned["directory"]) / "head/asset.bin").read_bytes(), blob)
 
+    def test_remove_preserves_external_worktree_with_invisible_gitdir(self):
+        target = self.root / "executor"
+        self.git("worktree", "add", "-b", "agent/x", str(target), "main")
+        target_admin = Path((target / ".git").read_text().strip().removeprefix("gitdir: "))
+        external = self.root / "external"
+        self.git("worktree", "add", "-b", "host/external", str(external), "main")
+        external_admin = Path((external / ".git").read_text().strip().removeprefix("gitdir: "))
+        # Model an unmounted host backpointer without removing any host files.
+        invisible_gitdir = self.root / "outside-helper-namespace" / "external" / ".git"
+        self.assertFalse(invisible_gitdir.exists())
+        (external_admin / "gitdir").write_text(str(invisible_gitdir) + "\n")
+        (external / "host-progress").write_text("keep host progress\n")
+        admin_files = {p.relative_to(external_admin): p.read_bytes()
+                       for p in external_admin.rglob("*") if p.is_file()}
+        host_files = {p.relative_to(external): p.read_bytes()
+                      for p in external.rglob("*") if p.is_file()}
+        with mock.patch.object(review.subprocess, "run", wraps=subprocess.run) as run:
+            result = review.remove_worktree(self.repo, str(target), branch="agent/x")
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(target.exists())
+        self.assertFalse(target_admin.exists())
+        self.assertEqual(self.git("rev-parse", "agent/x"), self.head_sha)
+        self.assertTrue(external_admin.is_dir(), "removal pruned an invisible host registration")
+        self.assertEqual({p.relative_to(external_admin): p.read_bytes()
+                          for p in external_admin.rglob("*") if p.is_file()}, admin_files)
+        self.assertEqual({p.relative_to(external): p.read_bytes()
+                          for p in external.rglob("*") if p.is_file()}, host_files)
+        self.assertEqual(self.git("rev-parse", "host/external"), self.head_sha)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(sum("remove" in command for command in commands), 1)
+        self.assertFalse(any(command[i:i + 2] == ["worktree", "prune"]
+                             for command in commands for i in range(len(command) - 1)))
+
     def test_worktree_removal_requires_the_same_branch(self):
         other = self.root / "other"
         self.git("worktree", "add", "-q", "-b", "agent/other", str(other), "main")

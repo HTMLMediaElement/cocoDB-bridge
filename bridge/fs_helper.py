@@ -132,6 +132,7 @@ class ManagedGit:
             "filter.lfs.smudge": "", "filter.lfs.required": "false",
             "commit.gpgsign": "false", "safe.directory": "*",
             "submodule.recurse": "false",
+            "gc.auto": "0", "maintenance.auto": "false", "gc.worktreePruneExpire": "never",
         }.items():
             self.flags.extend(("-c", key + "=" + value))
         # A whitelist also discards inherited GIT_*, loader and credential envs.
@@ -141,7 +142,7 @@ class ManagedGit:
                     "GIT_ALLOW_PROTOCOL": "file", "GIT_ATTR_NOSYSTEM": "1",
                     "GIT_OPTIONAL_LOCKS": "0", "TMPDIR": tempfile.gettempdir()}
         try:
-            probe = subprocess.run([self.git, "--version"], capture_output=True, env=self.env,
+            probe = subprocess.run([self.git, *self.flags, "--version"], capture_output=True, env=self.env,
                                    shell=False, timeout=10)
             if probe.returncode != 0:
                 raise Error("helper_git_unavailable")
@@ -438,7 +439,7 @@ class ManagedGit:
                 retained = self.run(self.repo, "rev-parse", "refs/heads/" + branch)
                 return {**status, "branch_retained": retained == status["head_oid"], "released": True}
             self.run(self.repo, "worktree", "remove", *(["--force"] if params.get("allow_dirty") else []), str(path))
-            self.run(self.repo, "worktree", "prune")
+            # Host worktrees may be invisible here; only remove this lease's registration.
             retained = self.run(self.repo, "rev-parse", "refs/heads/" + branch)
             return {**status, "branch_retained": retained == status["head_oid"], "released": True}
         raise Error("invalid_action_or_params")
