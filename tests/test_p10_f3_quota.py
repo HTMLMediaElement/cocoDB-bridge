@@ -169,7 +169,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(snapshot['utilization_pct'], 70)
         self.assertEqual(snapshot['managed_owner_pct'], 25)
         self.assertEqual(snapshot['main_reserve_pct'], 35)
-        self.assertEqual(snapshot['owner_capacity_remaining_pct'], 40)
+        self.assertEqual(snapshot['owner_capacity_remaining_pct'], 0)
         self.assertEqual(snapshot['dispatch_only'], ['org/repo#1'])
         self.assertEqual(snapshot['estimation_mode'], 'all_claude_sessions')
         quota.sync_claude_usage(self.path, self.client)
@@ -417,13 +417,11 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(secondary['dispatch_only'])
         self.assertNotEqual(secondary['status'], 'quota_queued')
 
-    def test_start_at_70_marks_dispatch_only_immediately(self):
+    def test_start_at_70_is_queued_by_full_pool_reserve(self):
         self.ordinary(700)
         result = self.start()
-        self.assertEqual(result['status'], 'created')
-        self.assertTrue(result['dispatch_only'])
-        with journal.connect(self.path) as conn:
-            self.assertEqual(conn.execute('SELECT dispatch_only FROM owner_quota_modes').fetchone()[0], 1)
+        self.assertEqual((result['status'], result['reason']), ('quota_queued', 'main_reserve'))
+        self.assertEqual(result['quota']['owner_capacity_remaining_pct'], 0)
 
     def test_neon_upgrade_also_samples_full_claude_pool_before_admission(self):
         self.start(neon=True)

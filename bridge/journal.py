@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 def journal_path():
     value = os.environ.get("COCODB_JOURNAL")
@@ -286,6 +286,10 @@ def connect(path, write=False, writable=False):
         for statement in quota_schema.split(";"):
             if statement.strip():
                 conn.execute(statement)
+        conn.execute("""CREATE TABLE IF NOT EXISTS quota_calibration_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pool TEXT NOT NULL, source TEXT NOT NULL,
+            observed_at REAL NOT NULL, reset_at REAL, window_weighted_tokens REAL NOT NULL,
+            note TEXT, UNIQUE(pool, source, observed_at))""")
         for table, definition in (
             ("agy_quota_signals", "source TEXT PRIMARY KEY, utilization_pct REAL, reset_at REAL, limited INTEGER NOT NULL DEFAULT 0, recorded_at REAL NOT NULL, note TEXT"),
             ("agy_quota_sampling", "id INTEGER PRIMARY KEY CHECK(id=1), missing_sessions INTEGER NOT NULL, sampled_at REAL NOT NULL, error TEXT"),

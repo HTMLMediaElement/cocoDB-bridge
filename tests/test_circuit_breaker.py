@@ -336,7 +336,7 @@ class BreakerTests(unittest.TestCase):
             with self.subTest(raises=raises):
                 with journal.transaction(self.path) as conn:
                     conn.execute("UPDATE owner_quota_queue SET draining_at=NULL")
-                with mock.patch.object(owner, "quota_status", return_value={}), \
+                with mock.patch.object(owner, "quota_status", return_value={"exhausted": False}), \
                      mock.patch.object(owner_hook.quota, "evaluate_quota", return_value={}), \
                      mock.patch.object(owner_hook.quota, "evaluate_agy_quota", return_value={}), \
                      mock.patch.object(owner, "start", side_effect=RuntimeError("offline") if raises else None,
@@ -370,7 +370,7 @@ class BreakerTests(unittest.TestCase):
                     conn.execute(f"PRAGMA user_version={version}")
                 for _ in range(2):
                     with journal.connect(self.path, write=True) as conn:
-                        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
+                        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
                         for table, rows in before.items():
                             self.assertEqual([tuple(r) for r in conn.execute(f'SELECT * FROM {table}')], rows)
                         self.assertIsNotNone(conn.execute("SELECT name FROM sqlite_master WHERE name='circuit_breakers_task'").fetchone())

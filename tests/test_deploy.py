@@ -553,8 +553,8 @@ else:
         with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
 
-    def test_v12_v13_v14_to_v15_preserves_quota_and_worktree_rows(self):
-        for version in (12, 13, 14):
+    def test_v0_v9_v12_v13_v14_v15_to_v16_preserves_quota_and_worktree_rows(self):
+        for version in (0, 9, 12, 13, 14, 15):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
                 database = Path(directory) / 'migration.sqlite'
                 with journal.connect(database, write=True) as conn:
@@ -579,6 +579,7 @@ else:
                     before = {table: ([r[1] for r in conn.execute(f'PRAGMA table_info({table})')],
                                       [tuple(r) for r in conn.execute(f'SELECT * FROM {table}')]) for table in tables}
                     conn.execute('DROP TABLE circuit_breakers')
+                    conn.execute('DROP TABLE quota_calibration_samples')
                     conn.execute(f'PRAGMA user_version={version}')
                 for _ in range(2):
                     with journal.connect(database, write=True) as conn:
@@ -587,6 +588,7 @@ else:
                             self.assertEqual([tuple(r) for r in conn.execute(f"SELECT {','.join(columns)} FROM {table}")], rows, table)
                         self.assertEqual(conn.execute('SELECT pool FROM owner_quota_queue').fetchone()[0], 'claude')
                         self.assertEqual(conn.execute('SELECT pool FROM owner_quota_modes').fetchone()[0], 'claude')
+                        self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_calibration_samples').fetchone()[0], 0)
                         self.assertEqual(conn.execute('PRAGMA quick_check').fetchone()[0], 'ok')
 
     def test_journal_downgrade_is_rejected(self):
