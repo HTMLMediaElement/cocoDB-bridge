@@ -10,7 +10,7 @@ import time
 from unittest import mock
 import unittest
 
-from bridge import bridge_daemon, cli, core_admin, daemon_client, journal, owner, quota
+from bridge import bridge_daemon, cli, core_admin, daemon_client, hapi, journal, owner, quota, task_lifecycle
 import test_p10_f3e_owner_fallback as fixtures
 
 
@@ -32,6 +32,187 @@ class OperatorUpgradeTests(unittest.TestCase):
 
     def upgrade(self, data=None):
         return owner.upgrade(self.path, data or self.request(), self.client, self.resolver)
+
+    def snapshot(self, tables):
+        with journal.connect(self.path) as conn:
+            return {table: [tuple(row) for row in conn.execute(f'SELECT * FROM {table}')]
+                    for table in tables}
+
+    def pending_legacy_upgrade(self):
+        actor = self.actor(60, neon=True, ready=True)
+        worker = self.worker(actor)
+        journal.finish_operation(self.path, worker, 'result_received', 'completed fix', ['evidence:fix'])
+        request = self.request(task_ref=actor['task_ref'], request_id='p10-f3e-60-takeover-v1')
+        with journal.transaction(self.path) as conn:
+            config = json.loads(conn.execute('SELECT start_json FROM owner_modes').fetchone()[0])
+            self.assertIn('input_id', config)
+            config['contract_revision'] = 'p10-v1'
+            conn.execute('UPDATE owner_modes SET start_json=?', (json.dumps(config),))
+        with mock.patch.object(owner, '_start', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                self.upgrade(request)
+        with journal.connect(self.path) as conn:
+            mode = conn.execute('SELECT * FROM owner_modes').fetchone()
+            self.assertEqual((mode['owner_mode'], mode['upgraded'], mode['upgrade_reason'],
+                              mode['upgrade_state']), ('dual_opus_neon', 1, 'operator_upgrade', 'provisioning'))
+            self.assertEqual(owner._slot(conn, actor['task_ref'], 'secondary_owner')['owner_epoch'], 1)
+            self.assertIsNone(owner._slot(conn, actor['task_ref']))
+            self.assertEqual(journal.current_epoch(conn, actor['task_ref'], 'owner'), 2)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_quota_queue').fetchone()[0], 0)
+            audit = json.loads(conn.execute("SELECT payload_json FROM owner_events WHERE kind='operator_upgrade'").fetchone()[0])
+            self.assertEqual(audit['outcome'], 'provisioning')
+        return request
+
+    def test_legacy_pending_gap_held_admits_once_then_continues_through_quota(self):
+        request = self.pending_legacy_upgrade()
+        ref = request['task_ref']
+        journal.set_hold(self.path, ref, 'owner', True, 1, 'park:1')
+        quota.record_signal(self.path, 'claude', 70)
+        tables = ('secondary_owner_slots', 'owner_instances', 'owner_epochs', 'owner_assignments', 'owner_inputs',
+                  'operations', 'worktree_leases', 'worker_outbox')
+        before = self.snapshot(tables)
+        with mock.patch.object(self.client, 'post', wraps=self.client.post) as post, \
+                mock.patch.object(self.client, 'post_with_raw', wraps=self.client.post_with_raw) as spawn:
+            first = self.upgrade(request)
+            self.assertEqual(first['status'], 'quota_queued')
+            self.assertEqual(first['reason'], 'main_reserve')
+            self.assertEqual(first['quota']['owner_capacity_remaining_pct'], 0)
+            self.assertTrue(first['duplicate'])
+            queued = self.snapshot(('owner_quota_queue', 'owner_events', 'owner_modes'))
+            self.assertEqual(self.upgrade(request), first)
+            owner.drain_quota_queue(self.path, self.client, self.resolver)
+            self.assertEqual(self.snapshot(tables), before)
+            self.assertEqual(self.snapshot(('owner_quota_queue', 'owner_events', 'owner_modes')), queued)
+            post.assert_not_called()
+            spawn.assert_not_called()
+        journal.set_hold(self.path, ref, 'owner', False, 2, 'continue:2')
+        self.assertEqual(self.upgrade(request), first)
+        self.assertEqual(self.snapshot(tables), before)
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy'])
+        quota.record_signal(self.path, 'claude', 0)
+        owner.drain_quota_queue(self.path, self.client, self.resolver)
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy', 'claude'])
+        self.assertEqual(self.upgrade(request)['status'], 'created')
+        with journal.connect(self.path) as conn:
+            for kind in ('operator_upgrade', 'owner_upgraded'):
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_events WHERE kind=?', (kind,)).fetchone()[0], 1)
+            self.assertEqual(json.loads(conn.execute('SELECT start_json FROM owner_modes').fetchone()[0])['contract_revision'], 'p10-v1')
+
+    def test_legacy_pending_held_without_queue_retries_after_continue(self):
+        request = self.pending_legacy_upgrade()
+        ref = request['task_ref']
+        journal.set_hold(self.path, ref, 'owner', True, 1, 'park:1')
+        with mock.patch.object(self.client, 'post', wraps=self.client.post) as post, \
+                mock.patch.object(self.client, 'post_with_raw', wraps=self.client.post_with_raw) as spawn:
+            result = self.upgrade(request)
+            self.assertEqual((result['status'], result['reason']), ('held', 'root_held'))
+            self.assertEqual(self.upgrade(request), result)
+            post.assert_not_called()
+            spawn.assert_not_called()
+        journal.set_hold(self.path, ref, 'owner', False, 2, 'continue:2')
+        quota.record_signal(self.path, 'claude', 70)
+        self.assertEqual(self.upgrade(request)['reason'], 'main_reserve')
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy'])
+
+    def test_pending_retry_creates_primary_and_unknown_spawn_stays_occupied(self):
+        request = self.pending_legacy_upgrade()
+        with mock.patch.object(self.client, 'post_with_raw', side_effect=hapi.HapiError('disconnect', unknown=True)) as spawn:
+            first = self.upgrade(request)
+            self.assertEqual(first['status'], 'spawn_unknown')
+            self.assertEqual(self.upgrade(request), first)
+            spawn.assert_called_once()
+        with journal.connect(self.path) as conn:
+            self.assertEqual(owner._slot(conn, request['task_ref'])['status'], 'unknown')
+
+    def test_pending_retry_creates_primary_once(self):
+        request = self.pending_legacy_upgrade()
+        first = self.upgrade(request)
+        self.assertEqual(first['status'], 'created')
+        self.assertTrue(first['duplicate'])
+        self.assertEqual(self.upgrade(request), first)
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy', 'claude'])
+
+    def test_fresh_operator_upgrade_while_held_never_executes(self):
+        actor = self.actor(neon=True, ready=True)
+        journal.set_hold(self.path, actor['task_ref'], 'owner', True, 1, 'park:1')
+        with mock.patch.object(self.client, 'post', wraps=self.client.post) as post, \
+                mock.patch.object(self.client, 'post_with_raw', wraps=self.client.post_with_raw) as spawn:
+            self.assertEqual(self.upgrade()['reason'], 'root_held')
+            self.assertEqual(self.upgrade()['reason'], 'root_held')
+            post.assert_not_called()
+            spawn.assert_not_called()
+        journal.set_hold(self.path, actor['task_ref'], 'owner', False, 2, 'continue:2')
+        self.assertEqual(self.upgrade()['status'], 'created')
+
+    def test_pending_legacy_gap_terminal_or_unverified_cannot_resume(self):
+        request = self.pending_legacy_upgrade()
+        tables = ('owner_modes', 'owner_slots', 'secondary_owner_slots', 'owner_events',
+                  'owner_quota_queue', 'operations', 'worktree_leases', 'worker_outbox')
+        before = self.snapshot(tables)
+        task_lifecycle.observe(self.path, request['task_ref'], 'unknown')
+        with mock.patch('bridge.issue_tree.api', return_value={'state': 'unknown'}):
+            self.assertEqual(self.upgrade(request)['reason'], 'github_unverified')
+        self.assertEqual(self.snapshot(tables), before)
+        task_lifecycle.observe(self.path, request['task_ref'], 'closed')
+        before = self.snapshot(tables)
+        with mock.patch.object(self.client, 'post', wraps=self.client.post) as post, \
+                mock.patch.object(self.client, 'post_with_raw', wraps=self.client.post_with_raw) as spawn:
+            self.assertEqual(self.upgrade(request)['reason'], 'task_terminal')
+            owner.drain_quota_queue(self.path, self.client, self.resolver)
+            post.assert_not_called()
+            spawn.assert_not_called()
+        self.assertEqual(self.snapshot(tables), before)
+
+    def test_invalid_successor_rejects_before_demotion_or_config_write(self):
+        self.actor(neon=True, ready=True)
+        tables = ('owner_modes', 'owner_slots', 'secondary_owner_slots', 'owner_events',
+                  'owner_instances', 'owner_assignments', 'owner_inputs', 'owner_quota_queue', 'operations')
+        with journal.connect(self.path) as conn:
+            original = json.loads(conn.execute('SELECT start_json FROM owner_modes').fetchone()[0])
+            fence = journal.current_epoch(conn, 'org/repo#1', 'owner')
+        invalid = [('contract_revision', 'p10-v2', 'contract_revision_incompatible'),
+                   ('input_id', None, 'input_id is required'),
+                   ('assignment_id', None, 'assignment_id is required'),
+                   ('machine_id', '', 'machine_id is required'),
+                   ('facts_ref', [1], 'facts_ref must be string array')]
+        for name, value, error in invalid:
+            with self.subTest(name=name):
+                config = dict(original)
+                if value is None:
+                    config.pop(name)
+                else:
+                    config[name] = value
+                with journal.transaction(self.path) as conn:
+                    conn.execute('UPDATE owner_modes SET start_json=?', (json.dumps(config),))
+                before = self.snapshot(tables)
+                with mock.patch.object(owner, '_start') as start:
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.upgrade()
+                    start.assert_not_called()
+                self.assertEqual(self.snapshot(tables), before)
+                with journal.connect(self.path) as conn:
+                    self.assertEqual(journal.current_epoch(conn, 'org/repo#1', 'owner'), fence)
+
+    def test_legacy_revision_starts_both_runtimes(self):
+        for number, mode in ((1, 'single_opus'), (2, 'single_neon')):
+            with self.subTest(mode=mode):
+                data = fixtures.start_input(task_ref=f'org/repo#{number}', owner_mode=mode,
+                                            assignment_id=f'alias-{number}', input_id=f'alias-{number}',
+                                            contract_revision='p10-v1',
+                                            tier='neon' if number == 2 else 'opus')
+                self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'created')
+
+    def test_legacy_revision_waiting_adoption_path(self):
+        # Held intake used the second historical revision equality gate.
+        request = self.pending_legacy_upgrade()
+        journal.set_hold(self.path, request['task_ref'], 'owner', True, 1, 'park:1')
+        data = fixtures.start_input(task_ref=request['task_ref'], assignment_id='a-new', input_id='i-new',
+                                    source_event_id='event-new', owner_mode='dual_opus_neon', contract_revision='p10-v1')
+        self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'held')
+        before = self.snapshot(('owner_modes', 'owner_events', 'owner_assignments', 'owner_inputs'))
+        with self.assertRaisesRegex(ValueError, 'contract_revision_incompatible'):
+            owner.start(self.path, dict(data, contract_revision='unknown'), self.client, self.resolver)
+        self.assertEqual(self.snapshot(('owner_modes', 'owner_events', 'owner_assignments', 'owner_inputs')), before)
 
     def test_private_os_identity_not_payload_or_flag(self):
         self.actor(neon=True, ready=True)
