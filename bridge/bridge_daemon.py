@@ -9,6 +9,7 @@ import base64
 from contextlib import closing
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -177,12 +178,8 @@ def _scope(path, action, args, auth):
             else:
                 target = f"{args.repo}#{args.pr}"
         elif args.review_action == "status":
-            # The legacy status command lists all reviews in a repo. Refuse it
-            # unless all rows belong to this authenticated task.
-            with closing(journal.connect(path)) as conn:
-                targets = conn.execute("SELECT task_ref FROM reviews WHERE repo=?", (args.repo,)).fetchall()
-            if args.repo != auth["task_ref"].rsplit("#", 1)[0] or any(
-                    row[0] != auth["task_ref"] for row in targets):
+            # The daemon filters the legacy repository-wide listing to this Owner.
+            if args.repo != auth["task_ref"].rsplit("#", 1)[0]:
                 raise Error("task_mismatch")
             target = auth["task_ref"]
         else:
@@ -221,6 +218,114 @@ def _task_request(action, params):
         else:
             raise Error("invalid_request")
     return {"argv": argv, "files": files}
+
+
+def _review_roots(path, auth):
+    with closing(journal.connect(path)) as conn:
+        instance = conn.execute("SELECT worktree FROM owner_instances WHERE hapi_session_id=?",
+                                (auth["hapi_session_id"],)).fetchone()
+        leases = [dict(row) for row in conn.execute(
+            "SELECT * FROM worktree_leases WHERE task_ref=?", (auth["task_ref"],))]
+    writable = [Path(instance[0]).resolve()] if instance and instance[0] else []
+    writable += [Path(row["worktree_path"]).resolve() for row in leases if row["status"] == "active"]
+    return writable, leases
+
+
+def _review_path(value, roots):
+    target = Path(value)
+    if not target.is_absolute():
+        raise Error("path_denied")
+    target = target.resolve()
+    if ".git" in target.parts or not any(target == root or root in target.parents for root in roots):
+        raise Error("path_denied")
+    return str(target)
+
+
+def _review_paths(path, args, auth):
+    """Keep snapshot reads and writes within this task's persisted directories."""
+    writable, leases = _review_roots(path, auth)
+    author = journal.operation(path, args.author_operation_id) if args.author_operation_id else None
+    author_lease = next((row for row in leases if author and row["lease_id"] == author.get("lease_id")), None)
+    readable = writable + [Path(row["repo"]).resolve() for row in leases]
+
+    if not writable:
+        raise Error("worktree_mismatch")
+    args.repository_root = _review_path(args.repository_root or
+        (author_lease["worktree_path"] if author_lease and author_lease["status"] == "active"
+         else author_lease["repo"] if author_lease else None) or writable[0], readable)
+    args.workdir = _review_path(args.workdir or writable[0] / "reviews" /
+                           f"{args.repo.replace('/', '-')}-{args.pr}", writable)
+    if args.worktree:
+        args.worktree = _review_path(args.worktree, writable)
+    elif author_lease and author_lease["status"] == "active":
+        args.worktree = author_lease["worktree_path"]
+
+
+def _review_recycle(path, current, state, actor):
+    with closing(journal.connect(path)) as conn:
+        leases = [dict(row) for row in conn.execute(
+            "SELECT * FROM worktree_leases WHERE task_ref=? AND branch=? ORDER BY created_at DESC",
+            (actor["task_ref"], state["head_ref"]))]
+    if current["worktree"]:
+        leases = [row for row in leases if Path(row["worktree_path"]).resolve() ==
+                  Path(current["worktree"]).resolve()]
+    if not leases:
+        return {"status": "skipped", "reason": "no task lease for the reviewed branch"}
+    lease = leases[0]
+    if lease["status"] == "released":
+        return {"status": "removed", "path": lease["worktree_path"]}
+    try:
+        result = managed_git(path, "worktree.release", {"lease_id": lease["lease_id"]}, actor)
+        return {"status": "removed", "path": lease["worktree_path"], "receipt": result}
+    except Exception:
+        return {"status": "failed", "path": lease["worktree_path"]}
+
+
+def _review_task(path, args, files, auth, actor, client):
+    # Only apply accepts an uploaded file. Its content is input, never a path in core.
+    expected = {"--review-file"} if args.review_action == "apply" and args.review_file else set()
+    if set(files) != expected or any(not isinstance(value, str) for value in files.values()):
+        raise Error("invalid_request")
+    action = args.review_action
+    if action in ("dispatch", "await", "apply"):
+        current = review.record(path, args.repo, args.pr)
+        writable, _leases = _review_roots(path, auth)
+        _review_path(current["review_path"], writable)
+        _review_path(Path(current["review_path"]).parent / "prompt.md", writable)
+    if action == "prepare":
+        _review_paths(path, args, auth)
+        args.machine = owner_broker._machine_id(client, args.machine)
+        value = review.prepare(path, args.repo, args.pr, args.worktree, args.machine,
+            args.declared_author, args.base_branch, args.repository_root, args.reviewer,
+            args.workdir, author_operation_id=args.author_operation_id, caller=actor)
+    elif action == "dispatch":
+        current = review.record(path, args.repo, args.pr)
+        if not current["operation_id"]:
+            owner_broker._machine_id(client, current["machine"])
+        value = review.dispatch_review(path, args.repo, args.pr, client,
+                                       args.contract_revision, caller=actor)
+    elif action == "await":
+        if not math.isfinite(args.timeout) or not math.isfinite(args.interval) or args.timeout < 0 or args.interval < 0:
+            raise Error("invalid_request")
+        # A bounded poll fits the socket deadline; timeout leaves the review resumable.
+        client.timeout = min(client.timeout, 5)
+        value = review.await_review(path, args.repo, args.pr, client,
+            time.time() + min(args.timeout, 30), min(args.interval, 5), caller=actor)
+    elif action == "apply":
+        current = review.record(path, args.repo, args.pr)
+        value = review.apply_review(path, args.repo, args.pr, current["review_path"],
+            {"pending": None}.get(args.verdict, args.verdict), caller=actor,
+            review_text=files.get("--review-file"))
+    elif action == "finish":
+        value = review.finish(path, args.repo, args.pr, args.base_branch,
+            tuple(args.method or ("squash", "merge", "rebase")), caller=actor,
+            recycler=lambda current, state: _review_recycle(path, current, state, actor))
+    elif action == "status":
+        value = review.status(path, args.repo, task_ref=auth["task_ref"])
+    else:
+        value = review.undo(path, args.repo, args.pr, args.reason, caller=actor)
+    return {"stdout": json.dumps(value, ensure_ascii=False) + "\n", "stderr": "",
+            "exit_code": 0, "result": value}
 
 
 def _task(path, action, params, auth):
@@ -952,6 +1057,19 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
             elif action == "task.session_link":
                 owner_broker._object(params, set())
                 value = {"authorized": True}
+            elif action == "task.review":
+                uploaded = _task_request(action, params)
+                requested = _upload_args(uploaded)
+                if requested.command != "review":
+                    raise Error("invalid_request")
+                _scope(path, action, requested, auth)
+                if requested.review_action in ("prepare", "dispatch", "await"):
+                    client = client_factory() if client_factory else owner_broker._client()
+                try:
+                    value = _review_task(path, requested, uploaded["files"], auth, actor, client)
+                except review.Blocked as exc:
+                    value = {"stdout": "", "stderr": f"cocodb-bridge: 跨族审阅受阻：{exc}\n",
+                             "exit_code": 4, "result": None}
             elif action == "task.pr_merge":
                 raise Error("invalid_request")
             elif action.startswith("worker."):

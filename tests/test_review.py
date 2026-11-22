@@ -255,8 +255,10 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(args[6], "yolo")
         self.assertEqual(args[8], str(self.work / "prompt.md"))
         self.assertEqual(review.record(self.path, "o/r", 7)["state"], "dispatched")
-        self.assertEqual(review.dispatch_review(self.path, "o/r", 7, client, "rev-1")["status"],
-                         "already-dispatched")
+        with mock.patch("bridge.review.review_operation", return_value={
+                "operation_id": "op-1", "state": "running", "hapi_url": "u"}):
+            self.assertEqual(review.dispatch_review(self.path, "o/r", 7, client, "rev-1")["status"],
+                             "already-dispatched")
 
     def test_await_requires_review_file_before_apply(self):
         self.prepare()
@@ -525,11 +527,14 @@ class ReviewFlowTests(unittest.TestCase):
                 file.write_text("- 结论：通过\n")
                 with mock.patch("bridge.review.hapi.wait", return_value={"status": status}):
                     result = review.await_review(self.path, "o/r", 7, mock.Mock(), 0)
-                self.assertEqual(result["record"]["state"], "dispatch_failed")
+                expected = "dispatch_failed" if status == "ended" else "dispatched"
+                self.assertEqual(result["record"]["state"], expected)
                 with self.assertRaises(ValueError):
                     review.apply_review(self.path, "o/r", 7, file, runner=self.runner)
-                self.assertEqual(review.await_review(self.path, "o/r", 7, mock.Mock(), 0)["state"],
-                                 "dispatch_failed")
+                if status == "ended":
+                    self.assertEqual(review.await_review(self.path, "o/r", 7, mock.Mock(), 0)["state"],
+                                     "dispatch_failed")
+                review._update(self.path, "o/r", 7, state="dispatch_failed")
                 fresh = self.prepare()
                 self.assertEqual(fresh["round"], 1)
                 self.assertNotEqual(fresh["review_file"], str(file))

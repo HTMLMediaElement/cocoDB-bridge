@@ -35,7 +35,7 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 
 - `bin/cocodb-bridge-sa owner start|deliver|stop|inspect --json-file <请求文件>`：SA 与 bridge 的 Owner JSON v1 接口。请求和回执字段见 [WORKFLOW.md](WORKFLOW.md)；不要把凭据放入请求文件。
 - `bin/cocodb-bridge-sa operations --task <父 Issue>`：查看 Worker 与 Owner operation；`owner inspect` 查看当前槽位、输入回执和事件。
-- `bin/cocodb-bridge-sa review prepare|dispatch|await|apply|finish`：跨族 PR 审阅、确认合并后回收工作树。仍需审阅或修复的工作树保留。
+- `bin/cocodb-bridge-sa review prepare|dispatch|await|apply|finish`：由当前主 Owner 发起跨族 PR 审阅、回收结果并确认合并后回收工作树。仍需审阅或修复的工作树保留。
 - `bin/cocodb-bridge-sa labels plan|apply|inherit`：Issue 标签的只读计划、按映射批量附加和单个子 Issue 的继承修复，见下文「Issue 标签规范」。
 - `bin/cocodb-deploy plan|apply|status|rollback`：受控发布的单一入口。发布、备份、兼容检查、切换与恢复由该工具编排。
 - `bin/cocodb-drift-check`：对当前 release 的文件清单与 SA 构建清单做周期核对；发现差异后写入 SA 全局 hold，并向配置的 Issue 报警。返回码 0 表示一致、2 表示发现漂移、1 表示检查或报警失败。
@@ -43,7 +43,9 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 
 router/owner/worker 经 bridge 发评论（task-message、resign）时，引用的 Issue/PR 必须是本 Issue、其子 Issue、正文或人类评论中出现的引用，或正文明确引用本 Issue 的 PR/Issue，否则拒绝（`reply_scope_violation`；无法核实时 `reply_scope_unverified`）。
 
-隔离调用 `bin/cocodb-bridge-sa` 时，可显式设置 `HAPI_PUBLIC_URL`、`COCODB_JOURNAL`、`COCODB_JOURNAL_REGISTRY`、`COCODB_HMAC_KEY_FILE`、`COCODB_GH`、`COCODB_RESULTS_REPO`、`COCODB_PROJECT_ORG`、`COCODB_PROJECT_NUMBER`、`COCODB_CONTRACT_REF` 和 `COCODB_PROJECT_PAUSED_OPTION`；`COCODB_HAPI_TOKEN_FILE` 指向含 `cliApiToken` 的 HAPI 设置 JSON。覆盖 `COCODB_JOURNAL` 为隔离路径时，必须同时将 `COCODB_JOURNAL_REGISTRY` 设为独立的绝对路径；未设置登记变量时，生产默认路径保持不变。令牌从文件读取，不在命令行传值。
+双容器 Owner 的 review 全链路经 `owner.sock`，无需宿主 HAPI 凭据；作者 operation、共享快照目录、上传正文、30 秒可续轮询和租约回收见 [WORKFLOW.md §4](WORKFLOW.md#4-pr-审阅与工作树)。SA Router 的生产 Owner 模式拒绝直接派发 Worker 或 reviewer；PR 后续和修复交接由 Owner 保留原 Worker 上下文处理。
+
+宿主操作员隔离调用 `bin/cocodb-bridge-sa` 时，可显式设置 `HAPI_PUBLIC_URL`、`COCODB_JOURNAL`、`COCODB_JOURNAL_REGISTRY`、`COCODB_HMAC_KEY_FILE`、`COCODB_GH`、`COCODB_RESULTS_REPO`、`COCODB_PROJECT_ORG`、`COCODB_PROJECT_NUMBER`、`COCODB_CONTRACT_REF` 和 `COCODB_PROJECT_PAUSED_OPTION`；`COCODB_HAPI_TOKEN_FILE` 指向含 `cliApiToken` 的 HAPI 设置 JSON。覆盖 `COCODB_JOURNAL` 为隔离路径时，必须同时将 `COCODB_JOURNAL_REGISTRY` 设为独立的绝对路径；未设置登记变量时，生产默认路径保持不变。令牌从文件读取，不在命令行传值。
 
 会话的只读挂载旨在防误操作，不能作为同宿主 UID 的强安全边界。用量状态只监控和报告，不对任务限流。发布到远端的 Markdown 成果还须确认本地 AGENTSDB/qmd 可读取，远端推送成功本身不能证明本地检索已同步。
 
