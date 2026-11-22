@@ -140,6 +140,13 @@ def _assign(conn, data, epoch, state="authorized"):
                      (ticket_id, assignment_id, data["task_ref"], epoch, state, data.get("slot_role", "owner")))
 
 
+def _quota_exhausted(conn, slot, slot_role='owner'):
+    from bridge import quota
+    instance = conn.execute('SELECT runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                            (slot['task_ref'], slot['owner_epoch'], slot_role)).fetchone()
+    return bool(instance and instance[0] in ('agy', 'claude') and quota.exhausted_until(conn, instance[0]))
+
+
 def _deliver_one(path, row, slot, client):
     slot_role = row.get("slot_role", "owner")
     if row["state"] in ("invoked", "turn_ended", "failed"):
@@ -148,7 +155,7 @@ def _deliver_one(path, row, slot, client):
         return _receipt(row)
     with journal.transaction(path) as conn:
         current = _slot(conn, row["task_ref"], slot_role)
-        if not current or current["owner_epoch"] != row["owner_epoch"] or journal.root_held(conn, row["task_ref"]):
+        if not current or current["owner_epoch"] != row["owner_epoch"] or journal.root_held(conn, row["task_ref"]) or _quota_exhausted(conn, current, slot_role):
             return _receipt(row)
     endpoint = hapi.session_path(slot["current_hapi_session_id"])
     lookup = {"local_id": row["local_id"], "hapi_session_id": slot["current_hapi_session_id"]}
@@ -212,10 +219,13 @@ def _start_slot(path, data, client=None, resolver=resolve):
     client = client or hapi.Client()
     digest = hashlib.sha256(text.encode()).hexdigest()
     from bridge import quota
-    if data["runtime"] == "claude":
-        quota.sync_claude_usage(path, client)
-    elif data["runtime"] == "agy":
-        quota.sync_agy_usage(path, client)
+    with journal.connect(path) as conn:
+        exhausted = quota.exhausted_until(conn, data['runtime'])
+    if not exhausted:
+        if data["runtime"] == "claude":
+            quota.sync_claude_usage(path, client)
+        elif data["runtime"] == "agy":
+            quota.sync_agy_usage(path, client)
     with journal.transaction(path) as conn:
         old = _slot(conn, task_ref, slot_role)
         if old and migration_id:
@@ -233,7 +243,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
         if old and old["status"] not in ("stopped", "replacing"):
             epoch = old["owner_epoch"]
             _assign(conn, data, epoch)
-            held = journal.root_held(conn, task_ref) or old["status"] == "held"
+            held = journal.root_held(conn, task_ref) or old["status"] == "held" or _quota_exhausted(conn, old, slot_role)
             row = _input(conn, task_ref, epoch, ticket_id, assignment_id,
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
                           "text": text, "payload_sha256": digest}, held, slot_role)
@@ -430,7 +440,7 @@ def deliver(path, data, client=None):
         if not slot:
             return {"status": "unrelated", "owner_epoch": None, "receipts": []}
         _assign(conn, data, slot["owner_epoch"])
-        held = journal.root_held(conn, task_ref) or slot["status"] == "held"
+        held = journal.root_held(conn, task_ref) or slot["status"] == "held" or _quota_exhausted(conn, slot, slot_role)
         rows = [_input(conn, task_ref, slot["owner_epoch"], ticket_id, assignment_id, item, held, slot_role)
                 for item in items]
         slot = dict(slot)
@@ -735,7 +745,7 @@ def flush_worker(path, operation_id, client=None):
                 writer.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?",
                                (operation_id,))
             return {"status": "stale_evidence", "local_id": row["local_id"]}
-        if journal.root_held(conn, row["task_ref"]) or slot["status"] != "ready":
+        if journal.root_held(conn, row["task_ref"]) or slot["status"] != "ready" or _quota_exhausted(conn, slot, slot_role):
             return {"status": "held", "local_id": row["local_id"]}
     client = client or hapi.Client()
     endpoint = hapi.session_path(row["target_hapi_session_id"])
@@ -1400,17 +1410,25 @@ def quota_status(path, client=None, pool="both"):
 def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     from bridge import quota
     client = client or hapi.Client()
+    pools = ('claude', 'agy') if pool == 'both' else (pool,)
+    if any(name not in ('claude', 'agy') for name in pools):
+        raise ValueError('invalid_quota_pool')
     with journal.connect(path) as conn:
+        exhausted_pools = {name for name in pools if quota.exhausted_until(conn, name)}
         provisioning = [row[0] for row in conn.execute(
-            "SELECT task_ref FROM owner_slots WHERE status='provisioning'")]
+            "SELECT task_ref FROM owner_slots WHERE status='provisioning'")
+            if not _quota_exhausted(conn, _slot(conn, row[0]))]
     for task_ref in provisioning:
         _reconcile_launch_exit(path, task_ref, client)
-    quota_status(path, client, pool)
+    for name in pools:
+        if name not in exhausted_pools:
+            if quota_status(path, client, name)['exhausted']:
+                exhausted_pools.add(name)
     with journal.connect(path) as conn:
         requests = [(row['pool'], json.loads(row['start_json'])) for row in conn.execute(
             "SELECT pool,start_json FROM owner_quota_queue WHERE (?='both' OR pool=?) ORDER BY queued_at,task_ref", (pool, pool))]
     results = []
-    blocked_pools = set()
+    blocked_pools = set(exhausted_pools)
     for request_pool, request in requests:
         if request_pool in blocked_pools:
             continue

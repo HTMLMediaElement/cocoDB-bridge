@@ -15,7 +15,7 @@ from bridge import gate, hapi, journal
 @dataclass(frozen=True)
 class Config:
     window_seconds: float = 18000
-    token_budget: float = 1_000_000
+    token_budget: float = 30_000_000
     main_reserve_pct: float = 35
     max_concurrent_opus_owners: int = 2
     per_owner_budget_pct: float = 30
@@ -41,7 +41,7 @@ class Config:
 @dataclass(frozen=True)
 class AgyConfig:
     window_seconds: float = 18000
-    token_budget: float = 20_000_000
+    token_budget: float = 2_800_000
     looper_reserve_pct: float = 35
     max_concurrent_neon_owners: int = 2
     per_owner_budget_pct: float = 30
@@ -94,22 +94,78 @@ def _objects(value):
             yield from _objects(child)
 
 
-def record_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
-                  recorded_at=None, note='five_hour'):
+def _reset_at(value, observed, window_seconds, text=''):
+    if value is not None:
+        try:
+            return timestamp(value)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    duration = re.search(r'resets?\s+in\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)', text, re.I)
+    if duration:
+        intervals = re.findall(r'(\d+(?:\.\d+)?)\s*([hms])', duration[1], re.I)
+        return observed + sum(float(count) * {'h': 3600, 'm': 60, 's': 1}[unit.lower()] for count, unit in intervals)
+    return observed + window_seconds
+
+
+def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, recorded_at, note):
+    config = AgyConfig.from_env() if pool == 'agy' else Config.from_env()
+    observed = timestamp(recorded_at)
     pct = None if utilization_pct is None else float(utilization_pct)
     if pct is not None and not 0 <= pct <= 100:
-        raise ValueError('invalid_claude_quota_signal')
+        raise ValueError('invalid_' + pool + '_quota_signal')
+    reset = (_reset_at(reset_at, observed, config.window_seconds, note) if limited else
+             timestamp(reset_at) if reset_at is not None else None)
+    conflict = 'source' if pool == 'agy' else 'source,recorded_at,note'
     with journal.transaction(path) as conn:
-        conn.execute('INSERT OR REPLACE INTO claude_quota_signals VALUES (?,?,?,?,?,?)',
-            (source, pct, timestamp(reset_at) if reset_at is not None else None,
-             int(bool(limited)), timestamp(recorded_at), note))
+        conn.execute(f"""INSERT INTO {pool}_quota_signals VALUES (?,?,?,?,?,?)
+            ON CONFLICT({conflict}) DO UPDATE SET utilization_pct=excluded.utilization_pct, reset_at=excluded.reset_at,
+            limited=excluded.limited, recorded_at=excluded.recorded_at, note=excluded.note
+            WHERE excluded.recorded_at>={pool}_quota_signals.recorded_at""",
+            (source, pct, reset, int(bool(limited)), observed, note))
+        if limited:
+            # Freeze one auditable observation; replaying HAPI history cannot recalibrate it.
+            if pool == 'agy':
+                table, column = 'agy_usage_ledger', 'observed_at'
+                weighted = 'input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1'
+            else:
+                table, column, weighted = 'claude_usage_ledger', 'recorded_at', 'weighted_tokens'
+            total = conn.execute(f'SELECT COALESCE(SUM({weighted}),0) FROM {table} WHERE {column}>? AND {column}<=?',
+                                 (observed-config.window_seconds, observed)).fetchone()[0]
+            conn.execute("""INSERT OR IGNORE INTO quota_calibration_samples
+                (pool,source,observed_at,reset_at,window_weighted_tokens,note) VALUES (?,?,?,?,?,?)""",
+                (pool, source, observed, reset, total, note))
+
+
+def record_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
+                  recorded_at=None, note='five_hour'):
+    _record_pool_signal(path, 'claude', source, utilization_pct, reset_at, limited, recorded_at, note)
+
+
+def _budget(conn, pool, initial):
+    rows = conn.execute("""SELECT window_weighted_tokens FROM quota_calibration_samples
+        WHERE pool=? AND window_weighted_tokens>0 ORDER BY observed_at DESC,id DESC LIMIT 3""", (pool,)).fetchall()
+    count = conn.execute('SELECT COUNT(*) FROM quota_calibration_samples WHERE pool=?', (pool,)).fetchone()[0]
+    calibrated = .9 * min(row[0] for row in rows) if rows else None
+    return dict(initial_token_budget=initial, calibrated_token_budget=calibrated,
+                calibration_samples_count=count, token_budget=calibrated if rows else initial)
+
+
+def exhausted_until(conn, pool, now=None):
+    now = time.time() if now is None else now
+    return conn.execute(f'SELECT MAX(reset_at) FROM {pool}_quota_signals WHERE limited=1 AND reset_at>?',
+                        (now,)).fetchone()[0]
 
 
 def _signals(path, source, value, observed):
     for obj in _objects(value):
-        text = obj.get('text', obj.get('message', ''))
+        text = obj.get('text', obj.get('message', obj.get('error', '')))
         if isinstance(text, str):
-            match = re.search(r'Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|five_hour(?:$|\s)', text)
+            banner = _CLAUDE_LIMIT_TEXT_RE.search(text)
+            if banner and (_CLAUDE_BANNER_RE.match(text.strip()) or
+                           obj.get('type') in ('event', 'error', 'rate_limit_event', 'system') or
+                           obj.get('is_error') or 'error' in obj):
+                record_signal(path, source, limited=True, recorded_at=observed, note=text)
+            match = re.match(r'Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|five_hour(?:$|\s)', text.strip())
             if match:
                 record_signal(path, source, int(match[3]) if match[3] else None,
                               float(match[2]), match[1] == 'reached', observed, 'five_hour')
@@ -127,12 +183,11 @@ def _signals(path, source, value, observed):
                       limited, observed, 'five_hour')
 
 
-def record_messages(path, session_id, task_ref, messages, model='claude'):
+def record_messages(path, session_id, task_ref, messages, model='claude', signal_events=None):
     found = False
     for message in messages:
         identity = message.get('uuid', message.get('id'))
         observed = timestamp(message.get('createdAt', message.get('timestamp')))
-        _signals(path, 'hapi:' + session_id, message, observed)
         candidates = list(_objects(message.get('content', message)))
         # Assistant usage is per response; result usage is cumulative for a query
         # and must never be added to those same responses.
@@ -158,6 +213,14 @@ def record_messages(path, session_id, task_ref, messages, model='claude'):
                      obj.get('model') or model or 'claude', *values, weighted, observed))
             found = True
             break
+    for message in messages:
+        if not _is_user_message(message):
+            event = (path, 'hapi:' + session_id, message,
+                     timestamp(message.get('createdAt', message.get('timestamp'))))
+            if signal_events is None:
+                _signals(*event)
+            else:
+                signal_events.append(event)
     return found
 
 
@@ -190,6 +253,7 @@ def sync_claude_usage(path, client, now=None):
     """Sample the full HAPI catalogue, including ordinary unbound Claude sessions."""
     now = time.time() if now is None else now
     missing, error = 0, None
+    signal_events = []
     try:
         result = client.get('/api/sessions')
         sessions = result.get('sessions', []) if isinstance(result, dict) else result
@@ -217,11 +281,11 @@ def sync_claude_usage(path, client, now=None):
             updated = session.get('updatedAt')
             if session.get('active') is False and updated is not None and timestamp(updated) < now - Config.from_env().window_seconds:
                 continue
-            _signals(path, 'hapi:' + sid, session, now)
+            signal_events.append((path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now))
             try:
                 found = False
                 for messages in _message_pages(client, sid, now - Config.from_env().window_seconds):
-                    found = record_messages(path, sid, managed.get(sid), messages, model) or found
+                    found = record_messages(path, sid, managed.get(sid), messages, model, signal_events=signal_events) or found
                 # No usage in an ordinary session means the token estimate lacks coverage.
                 if not found and sid not in managed:
                     missing += 1
@@ -229,12 +293,21 @@ def sync_claude_usage(path, client, now=None):
                 missing += 1
     except (hapi.HapiError, ValueError, KeyError, IndexError, TypeError) as exc:
         missing, error = 1, type(exc).__name__
+    # Usage from every session/page must be available before freezing limit samples.
+    for event in sorted(signal_events, key=lambda event: event[3]):
+        try:
+            _signals(*event)
+        except (ValueError, KeyError, TypeError):
+            missing += 1
     with journal.transaction(path) as conn:
         conn.execute('INSERT OR REPLACE INTO claude_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
     return evaluate_quota(path, now=now)
 
 
 def _snapshot(conn, config, now):
+    budget = _budget(conn, 'claude', config.token_budget)
+    effective_budget = budget['token_budget']
+    until = exhausted_until(conn, 'claude', now)
     cutoff = now - config.window_seconds
     totals = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0),
         COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
@@ -246,16 +319,16 @@ def _snapshot(conn, config, now):
         AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
         AND o.state='spawn_failed')''', (now-config.window_seconds,))]
-    per_owner = {row[0]: row[1] / config.token_budget * 100 for row in conn.execute(
+    per_owner = {row[0]: row[1] / effective_budget * 100 for row in conn.execute(
         '''SELECT task_ref,SUM(weighted_tokens) FROM claude_usage_ledger
         WHERE recorded_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
-    tokens_pct = totals[0] / config.token_budget * 100
+    tokens_pct = totals[0] / effective_budget * 100
     signals = [dict(row) for row in conn.execute('''SELECT * FROM claude_quota_signals
-        WHERE recorded_at>? AND (reset_at IS NULL OR reset_at>?)
+        WHERE (recorded_at>? OR limited=1) AND (reset_at IS NULL OR reset_at>?)
         ORDER BY recorded_at''', (cutoff, now))]
     # A later signal from the same source supersedes its previous observation.
     latest = {row['source']: row for row in signals}
-    signal_pct = max((100 if row['limited'] else row['utilization_pct'] or 0 for row in latest.values()), default=0)
+    signal_pct = 100 if until is not None else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)
     sample = conn.execute('SELECT * FROM claude_quota_sampling WHERE id=1').fetchone()
     missing = sample['missing_sessions'] if sample else 0
     sampling_error = sample['error'] if sample else None
@@ -268,16 +341,17 @@ def _snapshot(conn, config, now):
     dispatch = [row['task_ref'] for row in active if conservative_degrade
                 or utilization >= config.dispatch_only_threshold_pct
                 or per_owner.get(row['task_ref'], 0) >= config.per_owner_budget_pct]
-    managed_pct = totals[1] / config.token_budget * 100
+    managed_pct = totals[1] / effective_budget * 100
     queued = [dict(row) for row in conn.execute("SELECT task_ref,reason,queued_at FROM owner_quota_queue WHERE pool='claude' ORDER BY queued_at")]
     return dict(utilization_pct=round(utilization, 3), token_utilization_pct=round(tokens_pct, 3),
         weighted_tokens=totals[0], managed_owner_pct=managed_pct, main_reserve_pct=config.main_reserve_pct,
-        owner_capacity_remaining_pct=max(0, 100-config.main_reserve_pct-managed_pct),
+        owner_capacity_remaining_pct=max(0, 100-config.main_reserve_pct-max(managed_pct, utilization)),
         active_opus_owners=len(active), max_concurrent_opus_owners=config.max_concurrent_opus_owners,
         per_owner_pct=per_owner, dispatch_only=dispatch, quota_queued=len(queued), queue=queued,
         estimation_mode=mode, missing_sessions=missing, sampling_error=sample['error'] if sample else None,
-        limited=any(row['limited'] for row in latest.values()), window_seconds=config.window_seconds,
-        token_budget=config.token_budget, per_owner_budget_pct=config.per_owner_budget_pct,
+        limited=until is not None, exhausted=until is not None, exhausted_until=until,
+        window_seconds=config.window_seconds,
+        **budget, per_owner_budget_pct=config.per_owner_budget_pct,
         dispatch_only_threshold_pct=config.dispatch_only_threshold_pct, queue_threshold_pct=config.queue_threshold_pct,
         coverage_complete=not missing, sampled_at=sample['sampled_at'] if sample else None)
 
@@ -452,16 +526,7 @@ def tool_decision(path, actor, payload):
 
 def record_agy_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
                       recorded_at=None, note='five_hour'):
-    pct = None if utilization_pct is None else float(utilization_pct)
-    if pct is not None and not 0 <= pct <= 100:
-        raise ValueError('invalid_agy_quota_signal')
-    with journal.transaction(path) as conn:
-        conn.execute("""INSERT INTO agy_quota_signals VALUES (?,?,?,?,?,?)
-            ON CONFLICT(source) DO UPDATE SET utilization_pct=excluded.utilization_pct, reset_at=excluded.reset_at,
-            limited=excluded.limited, recorded_at=excluded.recorded_at, note=excluded.note
-            WHERE excluded.recorded_at>=agy_quota_signals.recorded_at""",
-                     (source, pct, timestamp(reset_at) if reset_at is not None else None,
-                      int(bool(limited)), timestamp(recorded_at), note))
+    _record_pool_signal(path, 'agy', source, utilization_pct, reset_at, limited, recorded_at, note)
 
 
 def _is_user_message(message):
@@ -480,6 +545,9 @@ def _is_user_message(message):
     )
 
 
+_CLAUDE_LIMIT_TEXT_RE = re.compile(r"5[- ]hour limit reached|you['’]ve hit your limit", re.I)
+_CLAUDE_BANNER_RE = re.compile(r"^(?:⚠\ufe0f?\s*)?(?:5[- ]hour limit reached|you['’]ve hit your limit)\b", re.I)
+_AGY_BANNER_RE = re.compile(r'^⚠\ufe0f?\s*(?:(?:Individual\s+)?quota\s+reached|usage\s+limit\s+reached)\b', re.I)
 _AGY_PROSE_TYPES = frozenset({'reasoning', 'tool-call', 'tool-call-result', 'message', 'thinking', 'text', 'round-summary'})
 _AGY_LIMIT_TEXT_RE = re.compile(
     r'quota\s*(?:exhausted|exceeded|limit|reached)|rate[ _-]?limit|resets?\s+in\s+\d'
@@ -500,25 +568,20 @@ def _agy_signals(path, source, value, observed):
         reset = signal.get('reset_at', signal.get('resetsAt', signal.get('resetAt')))
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         text = text if isinstance(text, str) else ''
-        scan_text = obj.get('type') not in _AGY_PROSE_TYPES or bool(obj.get('is_error')) or 'error' in obj
+        scan_text = (obj.get('type') not in _AGY_PROSE_TYPES or bool(obj.get('is_error'))
+                     or 'error' in obj or _AGY_BANNER_RE.match(text.strip()))
         match = _AGY_LIMIT_TEXT_RE.search(text) if (scan_text and text) else None
         if match or obj.get('status') == 429 or obj.get('code') in (429, '429', 'TooManyRequests', 'RESOURCE_EXHAUSTED'):
             limited = True
-            duration = re.search(r'resets? in\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)', text, re.I)
-            if reset is None and duration:
-                intervals = re.findall(r'(\d+(?:\.\d+)?)\s*([hms])', duration[1], re.I)
-                reset = observed + sum(float(count) * {'h': 3600, 'm': 60, 's': 1}[unit.lower()] for count, unit in intervals)
         if pct is not None or limited or reset is not None or 'limited' in signal or 'isLimited' in signal:
             record_agy_signal(path, source, pct, reset, limited, observed, text or 'five_hour')
 
 
-def record_agy_messages(path, session_id, task_ref, messages, model='gemini-neon'):
+def record_agy_messages(path, session_id, task_ref, messages, model='gemini-neon', signal_events=None):
     found = False
     for message in messages:
         identity = message.get('uuid', message.get('id'))
         observed = timestamp(message.get('createdAt', message.get('timestamp')))
-        if not _is_user_message(message):
-            _agy_signals(path, 'hapi:' + session_id, message, observed)
         for obj in _objects(message.get('content', message)):
             usage = obj.get('agy_usage', obj.get('usage'))
             if not identity or not isinstance(usage, dict) or obj.get('type') == 'result':
@@ -537,6 +600,14 @@ def record_agy_messages(path, session_id, task_ref, messages, model='gemini-neon
                                      *values, observed_at=observed)
             found = True
             break
+    for message in messages:
+        if not _is_user_message(message):
+            event = (path, 'hapi:' + session_id, message,
+                     timestamp(message.get('createdAt', message.get('timestamp'))))
+            if signal_events is None:
+                _agy_signals(*event)
+            else:
+                signal_events.append(event)
     return found
 
 
@@ -544,6 +615,7 @@ def sync_agy_usage(path, client, now=None):
     """Sample the full HAPI catalogue, including ordinary unbound agy sessions."""
     now = time.time() if now is None else now
     missing, error = 0, None
+    signal_events = []
     try:
         result = client.get('/api/sessions')
         sessions = result.get('sessions', []) if isinstance(result, dict) else result
@@ -569,11 +641,11 @@ def sync_agy_usage(path, client, now=None):
             updated = session.get('updatedAt')
             if session.get('active') is False and updated is not None and timestamp(updated) < now - AgyConfig.from_env().window_seconds:
                 continue
-            _agy_signals(path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now)
+            signal_events.append((path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now))
             try:
                 found = False
                 for messages in _message_pages(client, sid, now - AgyConfig.from_env().window_seconds):
-                    found = record_agy_messages(path, sid, managed.get(sid), messages, model) or found
+                    found = record_agy_messages(path, sid, managed.get(sid), messages, model, signal_events=signal_events) or found
                 # No usage in an ordinary session means the token estimate lacks coverage.
                 if not found and sid not in managed:
                     missing += 1
@@ -581,12 +653,21 @@ def sync_agy_usage(path, client, now=None):
                 missing += 1
     except (hapi.HapiError, ValueError, KeyError, IndexError, TypeError) as exc:
         missing, error = 1, type(exc).__name__
+    # Usage from every session/page must be available before freezing limit samples.
+    for event in sorted(signal_events, key=lambda event: event[3]):
+        try:
+            _agy_signals(*event)
+        except (ValueError, KeyError, TypeError):
+            missing += 1
     with journal.transaction(path) as conn:
         conn.execute('INSERT OR REPLACE INTO agy_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
     return evaluate_agy_quota(path, now=now)
 
 
 def _agy_snapshot(conn, config, now):
+    budget = _budget(conn, 'agy', config.token_budget)
+    effective_budget = budget['token_budget']
+    until = exhausted_until(conn, 'agy', now)
     cutoff = now - config.window_seconds
     totals = conn.execute('''SELECT COALESCE(SUM((input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1)),0),
         COALESCE(SUM(CASE WHEN task_ref IS NOT NULL THEN (input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1) ELSE 0 END),0)
@@ -598,16 +679,16 @@ def _agy_snapshot(conn, config, now):
         AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
         AND o.state='spawn_failed')''', (now-config.window_seconds,))]
-    per_owner = {row[0]: row[1] / config.token_budget * 100 for row in conn.execute(
+    per_owner = {row[0]: row[1] / effective_budget * 100 for row in conn.execute(
         '''SELECT task_ref,SUM((input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1)) FROM agy_usage_ledger
         WHERE observed_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
-    tokens_pct = totals[0] / config.token_budget * 100
+    tokens_pct = totals[0] / effective_budget * 100
     signals = [dict(row) for row in conn.execute('''SELECT * FROM agy_quota_signals
-        WHERE recorded_at>? AND (reset_at IS NULL OR reset_at>?)
+        WHERE (recorded_at>? OR limited=1) AND (reset_at IS NULL OR reset_at>?)
         ORDER BY recorded_at''', (cutoff, now))]
     # A later signal from the same source supersedes its previous observation.
     latest = {row['source']: row for row in signals}
-    signal_pct = max((100 if row['limited'] else row['utilization_pct'] or 0 for row in latest.values()), default=0)
+    signal_pct = 100 if until is not None else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)
     sample = conn.execute('SELECT * FROM agy_quota_sampling WHERE id=1').fetchone()
     missing = sample['missing_sessions'] if sample else 0
     sampling_error = sample['error'] if sample else None
@@ -620,16 +701,17 @@ def _agy_snapshot(conn, config, now):
     dispatch = [row['task_ref'] for row in active if conservative_degrade
                 or utilization >= config.dispatch_only_threshold_pct
                 or per_owner.get(row['task_ref'], 0) >= config.per_owner_budget_pct]
-    managed_pct = totals[1] / config.token_budget * 100
+    managed_pct = totals[1] / effective_budget * 100
     queued = [dict(row) for row in conn.execute("SELECT task_ref,reason,queued_at FROM owner_quota_queue WHERE pool='agy' ORDER BY queued_at")]
     return dict(utilization_pct=round(utilization, 3), token_utilization_pct=round(tokens_pct, 3),
         weighted_tokens=totals[0], managed_owner_pct=managed_pct, looper_reserve_pct=config.looper_reserve_pct,
-        owner_capacity_remaining_pct=max(0, 100-config.looper_reserve_pct-managed_pct),
+        owner_capacity_remaining_pct=max(0, 100-config.looper_reserve_pct-max(managed_pct, utilization)),
         active_neon_owners=len(active), max_concurrent_neon_owners=config.max_concurrent_neon_owners,
         per_owner_pct=per_owner, dispatch_only=dispatch, quota_queued=len(queued), queue=queued,
         estimation_mode=mode, missing_sessions=missing, sampling_error=sample['error'] if sample else None,
-        limited=any(row['limited'] for row in latest.values()), window_seconds=config.window_seconds,
-        token_budget=config.token_budget, per_owner_budget_pct=config.per_owner_budget_pct,
+        limited=until is not None, exhausted=until is not None, exhausted_until=until,
+        window_seconds=config.window_seconds,
+        **budget, per_owner_budget_pct=config.per_owner_budget_pct,
         dispatch_only_threshold_pct=config.dispatch_only_threshold_pct, queue_threshold_pct=config.queue_threshold_pct,
         coverage_complete=not missing, sampled_at=sample['sampled_at'] if sample else None)
 
