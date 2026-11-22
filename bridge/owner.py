@@ -17,9 +17,57 @@ from bridge import hapi, journal, task_lifecycle
 TASK = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*$")
 SOURCES = {"github", "hapi", "worker", "control"}
 RESOLVER = "/home/cclt/ObsNotes/cc_notes/AGENTS/scripts/model-resolver.mjs"
-# p10-v1 is an observed legacy row alias with the same fields and semantics.
-# Preserve the supplied revision in persisted requests and identity fingerprints.
-CONTRACT_REVISIONS = frozenset({'p9-e1', 'p10-v1'})
+OWNER_CONTRACT_REVISION = 'p9-e1'
+# Public aliases are compatible inputs, not a choice of server identity.
+CONTRACT_REVISIONS = frozenset({OWNER_CONTRACT_REVISION, 'p10-v1'})
+
+
+def _service_start(conn, data, pool=None):
+    """Choose identity from the private journal, or the server's new-admission revision."""
+    # Quota's internal admission probes may omit the revision; public start
+    # and direct runtime start separately require the complete start contract.
+    incoming = data.get('contract_revision', OWNER_CONTRACT_REVISION)
+    if not isinstance(incoming, str) or incoming not in CONTRACT_REVISIONS:
+        raise ValueError('contract_revision_incompatible')
+    task_ref = data['task_ref']
+    role = data.get('slot_role', 'secondary_owner' if data.get('role') == 'secondary_owner' else 'owner')
+    mode = conn.execute('SELECT * FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+    slot = _slot(conn, task_ref, role)
+    expected_pool = None
+    if mode:
+        expected_pool = 'agy' if mode['owner_mode'] == 'single_neon' or role == 'secondary_owner' else 'claude'
+    elif slot and slot['status'] not in ('stopped', 'replacing'):
+        instance = conn.execute('SELECT runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                                (task_ref, slot['owner_epoch'], role)).fetchone()
+        expected_pool = instance[0] if instance else None
+    if expected_pool is None:
+        queued_pools = [row['pool'] for row in conn.execute(
+            'SELECT pool,start_json FROM owner_quota_queue WHERE task_ref=?', (task_ref,))
+            if json.loads(row['start_json']).get('slot_role', 'owner') == role]
+        if len(queued_pools) > 1:
+            raise ValueError('owner_runtime_mismatch')
+        expected_pool = queued_pools[0] if queued_pools else None
+    if pool is not None and expected_pool is not None and pool != expected_pool:
+        raise ValueError('owner_runtime_mismatch')
+    pool = expected_pool or pool or ('agy' if data.get('runtime') == 'agy' else 'claude')
+    if data.get('runtime', pool) != pool:
+        raise ValueError('owner_runtime_mismatch')
+    persisted = conn.execute('SELECT start_json FROM owner_quota_queue WHERE task_ref=? AND pool=?',
+                             (task_ref, pool)).fetchone()
+    if persisted and json.loads(persisted[0]).get('slot_role', 'owner') != role:
+        persisted = None
+    live = slot and slot['status'] not in ('stopped', 'replacing')
+    pending = (role == 'owner' and not slot and mode and _fallback_mode(conn, task_ref)
+               and mode['upgrade_state'] in ('provisioning', 'quota_queued')
+               and _slot(conn, task_ref, 'secondary_owner'))
+    # A mode row outlives its slot. It preserves replay/restart identity, but
+    # does not grant a later replacement or migration the old revision.
+    if not persisted and mode and (live or pending):
+        persisted = (mode['start_json'],)
+    revision = field(json.loads(persisted[0]), 'contract_revision') if persisted else OWNER_CONTRACT_REVISION
+    if revision not in CONTRACT_REVISIONS:
+        raise ValueError('contract_revision_incompatible')
+    return dict(data, contract_revision=revision)
 
 
 def field(data, name):
@@ -322,6 +370,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
     digest = hashlib.sha256(text.encode()).hexdigest()
     from bridge import quota
     with journal.connect(path) as conn:
+        data = _service_start(conn, data)
         exhausted = quota.exhausted_until(conn, data['runtime'])
     if not exhausted:
         if data["runtime"] == "claude":
@@ -329,6 +378,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
         elif data["runtime"] == "agy":
             quota.sync_agy_usage(path, client)
     with journal.transaction(path) as conn:
+        data = _service_start(conn, data)
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
         old = _slot(conn, task_ref, slot_role)
@@ -1361,6 +1411,11 @@ def start(path, data, client=None, resolver=resolve):
     with journal.connect(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+        mode = conn.execute('SELECT owner_mode FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+        if mode and data.get('owner_mode', mode[0]) == mode[0]:
+            # Validate the existing lane before fallback reconciliation writes.
+            # An original single_neon request may still route to sticky Claude.
+            _service_start(conn, data)
         automatic_fallback = role == 'owner' and (quota.agy_long_exhausted(conn) or _fallback_mode(conn, task_ref))
     if automatic_fallback:
         blocked = task_lifecycle.gate(path, task_ref)
@@ -1413,6 +1468,7 @@ def start(path, data, client=None, resolver=resolve):
             if instance and instance[0] != expected_runtime:
                 raise ValueError("owner_runtime_mismatch")
         data.update(slot_role=role, owner_mode=mode, runtime=expected_runtime, tier=expected_tier, role=role)
+        data = _service_start(conn, data)
         # Persist only restart inputs, never any credential or arbitrary request keys.
         config = {key: data[key] for key in ("task_ref", "ticket_id", "assignment_id", "source_event_id",
             "machine_id", "directory", "contract_revision", "input_id", "text", "facts_ref") if key in data}

@@ -41,6 +41,8 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 - `bin/cocodb-drift-check`：对当前 release 的文件清单与 SA 构建清单做周期核对；发现差异后写入 SA 全局 hold，并向配置的 Issue 报警。返回码 0 表示一致、2 表示发现漂移、1 表示检查或报警失败。
 - `python3 -m unittest discover -s tests -v`：bridge 本地测试。
 
+Owner 新任务及无持久待处理请求的 replace/migration 新 epoch 使用服务端固定的 `p9-e1`；请求白名单接受 `p9-e1` 和 `p10-v1`，调用方别名不改变新 admission 的身份。实际持久队列、待恢复的 operator/fallback 接管缺口及存活 epoch 重放保留原 revision；历史 mode 行本身不为后续 epoch 继承旧身份。队列 lane 由服务端状态或内部 admission pool 确定；旧记录与指纹不改写，未知 revision 在业务状态变更前拒绝。
+
 ### Operator 接管 Neon Owner
 
 在受信本地控制平面运行 `bin/cocodb-bridge-sa owner upgrade --operator --json-file request.json`。
