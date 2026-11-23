@@ -274,6 +274,17 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
     return results
 
 def sweep(path, runner=None):
+    from bridge import sweep as recovery
+    recovery_output = []
+    operations, plans = [], {}
+    try:
+        operations = recovery.selected_operations(path)
+    except Exception as exc:
+        recovery_output.append({'rule': 'completion', 'stage': 'selected_operations', 'error': str(exc)})
+    try:
+        plans = recovery.candidates(path, runner, recovery_output)
+    except Exception as exc:
+        recovery_output.append({'rule': 'review', 'stage': 'candidates', 'error': str(exc)})
     with journal.connect(path, write=True) as conn:
         rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
         pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
@@ -284,13 +295,20 @@ def sweep(path, runner=None):
     refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
     refs.update((row["repo"], row["issue"]) for row in pending)
     refs.update((row["repo"], row["issue"]) for row in briefs)
+    try:
+        refs.update((ref.rsplit('#', 1)[0], int(ref.rsplit('#', 1)[1]))
+                    for ref in recovery.task_refs(path, operations, plans))
+    except Exception as exc:
+        recovery_output.append({'rule': 'review', 'stage': 'task_refs', 'error': str(exc)})
     output = []
+    closed = set()
     for repo, issue in sorted(refs):
         try:
             state = issue_tree.api(f"repos/{repo}/issues/{issue}", runner=runner)
             task_lifecycle.observe(path, issue_tree.task_ref(repo, issue),
                                    state.get('state') if isinstance(state, dict) else None)
             if isinstance(state, dict) and state.get("state") == "closed":
+                closed.add(f'{repo}#{issue}')
                 with journal.connect(path, write=True) as conn:
                     conn.execute("DELETE FROM project_pending WHERE repo=? AND issue=?", (repo, issue))
                 output.append({"repo": repo, "issue": issue, "status": "closed"})
@@ -304,6 +322,9 @@ def sweep(path, runner=None):
                 entry["error"] = failure["error"]
             output.append(entry)
         except Exception as exc:
+            closed.add(f'{repo}#{issue}')
             task_lifecycle.observe(path, issue_tree.task_ref(repo, issue), None)
             output.append({"repo": repo, "issue": issue, "error": str(exc)})
+    output.extend(recovery_output)
+    output.extend(recovery.run(path, runner=runner, closed=closed, operations=operations, plans=plans))
     return output

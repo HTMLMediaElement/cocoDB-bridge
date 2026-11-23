@@ -121,6 +121,8 @@ def pr_view(repo, pr, runner=None):
     state.update(number=int(data["number"]), merged=bool(data.get("merged")),
                  draft=bool(data.get("draft")), mergeable=data.get("mergeable"),
                  head_ref=head.get("ref") or "", head_sha=head.get("sha") or "",
+                 head_repo=(head.get("repo") or {}).get("full_name") or "",
+                 base_repo=(base.get("repo") or {}).get("full_name") or "",
                  base_ref=base.get("ref") or "", base_sha=base.get("sha") or "",
                  author=(data.get("user") or {}).get("login") or "")
     return state
@@ -171,9 +173,17 @@ def author_family(commits):
     return (families.pop(), evidence) if len(families) == 1 else (None, evidence)
 
 
+def lease_repository(lease):
+    """Resolve a lease through the service's repository registry."""
+    from bridge.fs_helper import repositories
+    spec = repositories()["repos"].get(lease["repo_id"], {})
+    _check(spec.get("path") == lease["repo"] and
+           REPOSITORY.fullmatch(spec.get("remote_repo") or ""), "task_mismatch")
+    return spec["remote_repo"]
+
+
 def author_binding(path, repo, operation_id, caller):
     """Prove a managed code target from the authenticated task's registered lease."""
-    from bridge.fs_helper import repositories
     op = journal.operation(path, operation_id)
     _check(op["kind"] == "worker" and op["state"] in journal.TERMINAL_STATES,
            "author operation must be a terminal worker")
@@ -183,12 +193,11 @@ def author_binding(path, repo, operation_id, caller):
                            (op.get("lease_id"),)).fetchone()
     _check(row is not None, "lease_mismatch")
     lease = dict(row)
-    spec = repositories()["repos"].get(lease["repo_id"], {})
     _check(lease["task_ref"] == op["task_ref"] and
            lease["work_item_id"] == op["work_item_id"] and
            lease.get("operation_id") == operation_id and
            lease["status"] in ("active", "released") and
-           spec.get("path") == lease["repo"] and spec.get("remote_repo") == repo,
+           lease_repository(lease) == repo,
            "task_mismatch")
     return op, lease
 

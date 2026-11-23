@@ -599,29 +599,57 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
             evidence_refs=?, finished_at=?, updated_at=?, last_error=? WHERE operation_id=?""",
             (state, outcome, digest, refs, now, now,
              f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
+        completed = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
         if row["kind"] == "worker":
-            slot = conn.execute(f"SELECT * FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
-                                (row["task_ref"],)).fetchone()
-            current = bool(slot and row["caller_owner_epoch"] is not None and
-                           row["caller_owner_epoch"] == slot["owner_epoch"] and
-                           row["caller_hapi_session_id"] == slot["current_hapi_session_id"])
-            out_state = "pending" if current else "stale_evidence"
-            conn.execute("""INSERT OR IGNORE INTO worker_outbox
-                (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json,slot_role)
-                VALUES (?,?,?,?,?,?,?,?)""", (operation_id, row["task_ref"],
-                row["caller_owner_epoch"], slot["current_hapi_session_id"] if current else None,
-                "cocodb-worker-" + operation_id, out_state,
-                json.dumps({"operation_id": operation_id, "state": state,
-                            "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False), row["caller_slot_role"]))
-            conn.execute("""INSERT OR IGNORE INTO owner_events
-                (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at,seq)
-                VALUES (?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""", ("worker:" + operation_id, row["task_ref"],
-                row["caller_owner_epoch"] or 0, "worker_result", None, None,
-                json.dumps({"operation_id": operation_id, "state": state,
-                            "outbox_state": out_state, "summary_sha256": digest,
-                            "evidence_refs": list(evidence_refs)}, ensure_ascii=False), now))
+            _queue_worker_result(conn, completed, summary, evidence_refs)
         return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
                                  (operation_id,)).fetchone())
+
+def _queue_worker_result(conn, row, summary, evidence_refs):
+    """Keep the original caller epoch and local ID when repairing a missing outbox."""
+    operation_id = row["operation_id"]
+    slot = conn.execute(f"SELECT * FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
+                        (row["task_ref"],)).fetchone()
+    current = bool(slot and row["caller_owner_epoch"] is not None and
+                   row["caller_owner_epoch"] == slot["owner_epoch"] and
+                   row["caller_hapi_session_id"] == slot["current_hapi_session_id"])
+    out_state = "pending" if current else "stale_evidence"
+    conn.execute("""INSERT OR IGNORE INTO worker_outbox
+        (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json,slot_role)
+        VALUES (?,?,?,?,?,?,?,?)""", (operation_id, row["task_ref"],
+        row["caller_owner_epoch"], slot["current_hapi_session_id"] if current else None,
+        "cocodb-worker-" + operation_id, out_state,
+        json.dumps({"operation_id": operation_id, "state": row["state"],
+                    "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False), row["caller_slot_role"]))
+    conn.execute("""INSERT OR IGNORE INTO owner_events
+        (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at,seq)
+        VALUES (?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""", ("worker:" + operation_id, row["task_ref"],
+        row["caller_owner_epoch"] or 0, "worker_result", None, None,
+        json.dumps({"operation_id": operation_id, "state": row["state"],
+                    "outbox_state": out_state, "summary_sha256": row["result_summary_sha"],
+                    "evidence_refs": list(evidence_refs)}, ensure_ascii=False), time.time()))
+
+
+def recover_completed(path, operation_id, summary=None):
+    """Reconcile a terminal worker only with a confirmed native result, never reopen it."""
+    with transaction(path) as conn:
+        row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+        if row is None or row["kind"] != "worker" or row["state"] != "completed":
+            raise ValueError("completed worker required")
+        if summary and row["outcome"] != "result_received":
+            conn.execute("""UPDATE operations SET outcome='result_received',result_summary_sha=?,
+                updated_at=? WHERE operation_id=?""",
+                (hashlib.sha256(summary.encode()).hexdigest(), time.time(), operation_id))
+            row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+            conn.execute("""UPDATE worker_outbox SET payload_json=? WHERE operation_id=?
+                AND state IN ('pending','failed')""",
+                (json.dumps({"operation_id": operation_id, "state": row["state"],
+                             "summary": summary, "evidence_refs": json.loads(row["evidence_refs"] or "[]")},
+                            ensure_ascii=False), operation_id))
+        _queue_worker_result(conn, row, summary, json.loads(row["evidence_refs"] or "[]"))
+        return dict(row)
+
+
 def pending_inputs(path, task_ref, work_item_id):
     with connect(path, write=True) as conn:
         hold = conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",

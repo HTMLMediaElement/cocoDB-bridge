@@ -1236,6 +1236,31 @@ def ingest(path, task_ref, source, source_event_id, text, client=None):
     return {"status": receipt["state"], "receipt": receipt}
 
 
+def sweep_wake(path, task_ref, event_id, text, client, slot_role="owner"):
+    """Persist a control input once, then reconcile with its original local ID."""
+    with journal.transaction(path) as conn:
+        slot = _slot(conn, task_ref, slot_role)
+        if (task_lifecycle.terminal(conn, task_ref) or not slot or
+                slot["status"] != "ready" or journal.root_held(conn, task_ref)):
+            return {"status": "held"}
+        # A PR/head identity stays unique even if its task association changes.
+        row = conn.execute("SELECT * FROM owner_inputs WHERE source='control' AND source_event_id=?",
+                           (event_id,)).fetchone()
+        if row:
+            if (row["task_ref"], row["owner_epoch"], row["slot_role"]) != (
+                    task_ref, slot["owner_epoch"], slot_role):
+                return {"status": "duplicate"}
+            row = dict(row)
+        else:
+            row = _input(conn, task_ref, slot["owner_epoch"], None, None,
+                {"input_id": event_id, "source": "control", "source_event_id": event_id,
+                 "text": text, "payload_sha256": hashlib.sha256(text.encode()).hexdigest()}, False,
+                slot_role)
+        slot = dict(slot)
+    receipt = _deliver_one(path, row, slot, client or hapi.Client())
+    return {"status": receipt["state"], "receipt": receipt}
+
+
 def require_if_managed(path, task_ref, action):
     with journal.connect(path, write=True) as conn:
         managed = _slot(conn, task_ref) is not None or _slot(conn, task_ref, "secondary_owner") is not None
