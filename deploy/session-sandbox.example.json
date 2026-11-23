@@ -44,7 +44,8 @@
       "/home/<user>/.dsh",
       "~/.cache",
       "~/.mcporter",
-      "~/.npm"
+      "~/.npm",
+      "~/.local/share/deepseek-harness-cli"
     ],
     "agy_owner": [
       "~/.gemini/antigravity-cli/bin",

@@ -276,8 +276,15 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
 def sweep(path, runner=None):
     from bridge import sweep as recovery
     recovery_output = []
-    operations = recovery.selected_operations(path)
-    plans = recovery.candidates(path, runner, recovery_output)
+    operations, plans = [], {}
+    try:
+        operations = recovery.selected_operations(path)
+    except Exception as exc:
+        recovery_output.append({'rule': 'completion', 'stage': 'selected_operations', 'error': str(exc)})
+    try:
+        plans = recovery.candidates(path, runner, recovery_output)
+    except Exception as exc:
+        recovery_output.append({'rule': 'review', 'stage': 'candidates', 'error': str(exc)})
     with journal.connect(path, write=True) as conn:
         rows = conn.execute("SELECT task_ref,issue_number FROM work_items WHERE issue_number IS NOT NULL").fetchall()
         pending = conn.execute("SELECT repo,issue FROM project_pending").fetchall()
@@ -288,8 +295,11 @@ def sweep(path, runner=None):
     refs.update((row["task_ref"].rsplit("#", 1)[0], row["issue_number"]) for row in rows)
     refs.update((row["repo"], row["issue"]) for row in pending)
     refs.update((row["repo"], row["issue"]) for row in briefs)
-    refs.update((ref.rsplit('#', 1)[0], int(ref.rsplit('#', 1)[1]))
-                for ref in recovery.task_refs(path, operations, plans))
+    try:
+        refs.update((ref.rsplit('#', 1)[0], int(ref.rsplit('#', 1)[1]))
+                    for ref in recovery.task_refs(path, operations, plans))
+    except Exception as exc:
+        recovery_output.append({'rule': 'review', 'stage': 'task_refs', 'error': str(exc)})
     output = []
     closed = set()
     for repo, issue in sorted(refs):

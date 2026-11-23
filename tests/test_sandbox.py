@@ -190,6 +190,19 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
         self.assertFalse(absent.exists())
 
     def test_example_dsh_atlassian_state_is_writable_only_for_dsh(self):
+        self.check_example_dsh_paths((".mcporter", ".npm"))
+
+    def test_example_dsh_harness_state_is_writable_only_for_dsh(self):
+        example = Path(__file__).resolve().parents[1] / "deploy/session-sandbox.example.json"
+        config = json.loads(example.read_text())
+        state = "~/.local/share/deepseek-harness-cli"
+        self.assertIn(state, config["writable_paths"]["dsh_worker"])
+        for role, paths in config["writable_paths"].items():
+            if role != "dsh_worker":
+                self.assertNotIn(state, paths)
+        self.check_example_dsh_paths((".local/share/deepseek-harness-cli",))
+
+    def check_example_dsh_paths(self, names):
         example = Path(__file__).resolve().parents[1] / "deploy/session-sandbox.example.json"
         config = json.loads(example.read_text())
         # Relocate the example's host paths into temporary copies, retaining its
@@ -212,16 +225,29 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_text("host tool")
         self.config.write_text(json.dumps(config))
-        for role in ("dsh_worker", "codex_worker"):
-            argv = self.build(role=role, environ={"HOME": str(self.home)})
+        native_home = root / "native-home"
+        native_home.mkdir()
+        for role in ("dsh_worker", "codex_worker", "owner", "agy_owner", "sa_native"):
+            argv = build_argv(self.config, role, self.worktree, native_home, self.tmp, ["/bin/true"],
+                              environ={"HOME": str(self.home)}, which=lambda name: sys.executable)
             triples = list(zip(argv, argv[1:], argv[2:]))
-            for name in (".mcporter", ".npm"):
+            pairs = list(zip(argv, argv[1:]))
+            for protected in config["protected_ro"]:
+                self.assertIn(("--ro-bind", protected, protected), triples)
+                self.assertNotIn(("--bind", protected, protected), triples)
+            for hidden in config["hidden"]:
+                self.assertIn(("--tmpfs", hidden), pairs)
+                if hidden not in config["writable_exceptions"].get(role, []):
+                    self.assertNotIn(("--bind", hidden, hidden), triples)
+            for name in names:
                 path = str(self.home / name)
                 with self.subTest(role=role, name=name):
                     if role == "dsh_worker":
                         self.assertIn(("--bind", path, path), triples)
                     else:
                         self.assertNotIn(("--bind", path, path), triples)
+                        writable = [Path(triple[1]) for triple in triples if triple[0] == "--bind"]
+                        self.assertFalse(any(Path(path).is_relative_to(mount) for mount in writable))
 
     @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
     def test_real_bwrap_mounts_on_tmp_copies(self):

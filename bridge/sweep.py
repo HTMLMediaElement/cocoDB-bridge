@@ -6,13 +6,15 @@ import re
 
 from bridge import hapi, journal, message, owner, review, task_lifecycle
 
-PR_LINK = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)(?=$|[/#?\s])")
+PR_LINK = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 
 
 def links(value):
     """Only explicit journal evidence is an association; Issue prose is not."""
     if isinstance(value, str):
-        yield from ((repo, int(number)) for repo, number in PR_LINK.findall(value))
+        match = PR_LINK.fullmatch(value)
+        if match:
+            yield match[1], int(match[2])
     elif isinstance(value, dict):
         for item in value.values():
             yield from links(item)
@@ -86,66 +88,129 @@ def available(path, task_ref, work_item, slot_role, client, event_id, operation_
     return True
 
 
+def author_lineages(operations):
+    """Join worker attempts only within the same task and work item."""
+    by_id = {op['operation_id']: op for op in operations}
+    roots = {ident: ident for ident in by_id}
+
+    def root(ident):
+        while roots[ident] != ident:
+            roots[ident] = roots[roots[ident]]
+            ident = roots[ident]
+        return ident
+
+    leases = {}
+    for op in operations:
+        ident = op['operation_id']
+        scope = op['task_ref'], op['work_item_id']
+        parent = by_id.get(op.get('parent_operation_id'))
+        if parent and (parent['task_ref'], parent['work_item_id']) == scope:
+            roots[root(ident)] = root(parent['operation_id'])
+        if op.get('lease_id'):
+            key = (*scope, op['lease_id'])
+            previous = leases.setdefault(key, ident)
+            roots[root(ident)] = root(previous)
+    return {ident: root(ident) for ident in by_id}
+
+
 def candidates(path, runner, output):
     """Use recorded plans/evidence and exact managed branch associations."""
-    found = {}
+    found, authors = {}, {}
     with journal.connect(path) as conn:
         plans = [dict(row) for row in conn.execute("SELECT * FROM reviews")]
         operations = [dict(row) for row in conn.execute("SELECT * FROM operations WHERE kind='worker'")]
-        items = [dict(row) for row in conn.execute("SELECT * FROM work_items")]
         leases = [dict(row) for row in conn.execute("SELECT * FROM worktree_leases WHERE actor_kind='worker'")]
     excluded = {(row['repo'], row['pr']) for row in plans if row['state'] in ('merged', 'closed')}
     plans = [row for row in plans if (row['repo'], row['pr']) not in excluded]
+    valid_plans = []
     for plan in plans:
-        plan['author_operation_id'] = json.loads(plan.get('resolver_evidence_json') or '{}').get('review_author_operation_id')
+        try:
+            resolver = json.loads(plan.get('resolver_evidence_json') or '{}')
+            if not isinstance(resolver, dict):
+                raise ValueError('invalid review resolver evidence')
+            ident = resolver.get('review_author_operation_id')
+            if ident is not None and (not isinstance(ident, str) or not ident):
+                raise ValueError('invalid review author operation')
+            plan['author_operation_id'] = ident
+            valid_plans.append(plan)
+        except (ValueError, TypeError) as exc:
+            output.append({'rule': 'review', 'repo': plan['repo'], 'pr': plan['pr'], 'error': str(exc)})
+            excluded.add((plan['repo'], plan['pr']))
+    plans = valid_plans
     by_id = {row["operation_id"]: row for row in operations}
+    lineages = author_lineages(operations)
     for op in operations:
         try:
             for repo, pr in links(evidence(op["evidence_refs"])):
-                if op["task_ref"].startswith(repo + "#"):
-                    found[repo, pr] = {"task_ref": op["task_ref"], "author_operation_id": op["operation_id"]}
+                authors.setdefault((repo, pr), set()).add(op['operation_id'])
         except (ValueError, TypeError):
             output.append({"rule": "review", "operation_id": op["operation_id"], "error": "invalid evidence_refs"})
-    for item in items:
+    registered = {}
+    for lease in leases:
         try:
-            for repo, pr in links(evidence(item["evidence_refs"])):
-                if item["task_ref"].startswith(repo + "#"):
-                    found.setdefault((repo, pr), {"task_ref": item["task_ref"]})
-        except (ValueError, TypeError):
+            repo = review.lease_repository(lease)
+            op, bound = review.author_binding(path, repo, lease['operation_id'],
+                                              {'task_ref': lease['task_ref']})
+            if bound['lease_id'] == lease['lease_id']:
+                registered.setdefault(repo, []).append((op, lease))
+        except Exception as exc:
+            output.append({'rule': 'review', 'repo': lease['repo'], 'error': str(exc)})
             continue
-    for repo in sorted({row["repo"] for row in leases}):
+    for repo, bindings in sorted(registered.items()):
         try:
             pulls = review.pages(f"repos/{repo}/pulls?state=open&per_page=100", runner=runner)
             for pr in pulls:
                 head = pr.get("head") or {}
-                if (head.get("repo") or {}).get("full_name") != repo:
+                if ((head.get("repo") or {}).get("full_name") != repo or
+                        ((pr.get('base') or {}).get('repo') or {}).get('full_name') != repo):
                     continue
-                matches = [row for row in leases if row["repo"] == repo and row["branch"] == head.get("ref")]
-                authors = {row["operation_id"] for row in matches if row["operation_id"] in by_id}
-                if len(authors) == 1:
-                    op = by_id[authors.pop()]
-                    if op["task_ref"].startswith(repo + "#"):
-                        found[repo, pr["number"]] = {"task_ref": op["task_ref"],
-                                                    "author_operation_id": op["operation_id"]}
+                for op, lease in bindings:
+                    if lease['branch'] == head.get('ref'):
+                        authors.setdefault((repo, pr['number']), set()).add(op['operation_id'])
         except Exception as exc:
             output.append({"rule": "review", "repo": repo, "error": str(exc)})
     for plan in plans:
         key = plan["repo"], plan["pr"]
-        combined = dict(found.get(key, {}))
-        combined.update({key: value for key, value in plan.items() if value is not None})
-        found[key] = combined
+        found[key] = plan
+        if plan.get('author_operation_id'):
+            authors.setdefault(key, set()).add(plan['author_operation_id'])
     reviewer_ids = {plan["operation_id"] for plan in plans if plan["operation_id"]}
-    for plan in found.values():
-        if plan.get("author_operation_id"):
-            continue
-        authors = [op for op in operations if op["task_ref"] == plan.get("task_ref")
-                   and op["operation_id"] not in reviewer_ids
-                   and not op["work_item_id"].startswith('review:')]
+    for key, plan in found.items():
         # Legacy plans did not retain the author ID. Recover an unambiguous
         # association only; the Owner decides when several workers contributed.
-        if len(authors) == 1:
-            plan["author_operation_id"] = authors[0]["operation_id"]
-    return {key: value for key, value in found.items() if key not in excluded}
+        if not authors.get(key) and (plan.get('task_ref') or '').startswith(key[0] + '#'):
+            legacy = [op for op in operations if op['task_ref'] == plan['task_ref']
+                      and op['operation_id'] not in reviewer_ids
+                      and not op['work_item_id'].startswith('review:')]
+            authors[key] = {op['operation_id'] for op in legacy}
+    bound_authors = {}
+    for repo, bindings in registered.items():
+        for op, _ in bindings:
+            bound_authors.setdefault((repo, lineages[op['operation_id']]), []).append(op)
+    for key, identities in authors.items():
+        families = {lineages.get(ident, ident) for ident in identities}
+        if len(families) != 1:
+            found.pop(key, None)
+            continue
+        bound = bound_authors.get((key[0], next(iter(families))), [])
+        if bound:
+            # A retry rebinds the lease. Use the current terminal author accepted
+            # by review prepare, even when the plan still records an old attempt.
+            ident = max(bound, key=lambda op: (op['attempt_no'], op['created_at'],
+                                               op['operation_id']))['operation_id']
+        elif len(identities) == 1:
+            ident = next(iter(identities))
+        else:
+            found.pop(key, None)
+            continue
+        op = by_id.get(ident)
+        plan = found.get(key, {})
+        if not op or plan.get('task_ref', op['task_ref']) != op['task_ref']:
+            found.pop(key, None)
+            continue
+        found[key] = dict(plan, task_ref=op['task_ref'], author_operation_id=ident)
+    return {key: value for key, value in found.items()
+            if key not in excluded and value.get('author_operation_id')}
 
 
 def reviews(path, client, runner, closed, plans=None):
@@ -154,7 +219,7 @@ def reviews(path, client, runner, closed, plans=None):
         entry = {"rule": "review", "repo": repo, "pr": pr}
         try:
             task_ref = plan.get("task_ref")
-            if not task_ref or not task_ref.startswith(repo + "#") or task_ref in closed:
+            if not task_ref or not owner.TASK.fullmatch(task_ref) or task_ref in closed:
                 continue
             if task_lifecycle.gate(path, task_ref, runner=runner):
                 continue
@@ -169,6 +234,8 @@ def reviews(path, client, runner, closed, plans=None):
                     continue
             current = review.pr_view(repo, pr, runner=runner)
             if current["state"] != "open" or current["draft"] or not current["head_sha"]:
+                continue
+            if current['base_repo'] != repo or current['head_repo'] != repo:
                 continue
             head = current["head_sha"]
             event_id = f"sweep:review:{repo}:{pr}:{head}"

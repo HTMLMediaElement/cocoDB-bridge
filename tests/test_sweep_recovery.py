@@ -58,8 +58,11 @@ class RecoveryTests(unittest.TestCase):
         elif '/pulls?' in endpoint:
             result = [self.pulls]
         elif '/pulls/' in endpoint:
+            repo = endpoint.split('/pulls/', 1)[0].removeprefix('repos/')
             result = {'number': int(endpoint.rsplit('/', 1)[1]), 'state': 'open',
-                      'head': {'sha': self.head, 'ref': 'agent/fix'}, 'base': {'ref': 'main'}}
+                      'head': {'sha': self.head, 'ref': 'agent/fix',
+                               'repo': {'full_name': getattr(self, 'head_repo', repo)}},
+                      'base': {'ref': 'main', 'repo': {'full_name': repo}}}
         elif endpoint.endswith('/comments'):
             result = [[]]
         elif '/issues/' in endpoint:
@@ -74,7 +77,8 @@ class RecoveryTests(unittest.TestCase):
                          "(task_ref,owner_epoch,current_hapi_session_id,current_native_session_id,status,updated_at) "
                          "VALUES (?,1,?,?,'ready',1)", (task, task + role, 'native'))
 
-    def operation(self, ident='code', task='a/b#7', outcome='result_received', state='completed', role='owner', refs=()):
+    def operation(self, ident='code', task='a/b#7', outcome='result_received', state='completed', role='owner', refs=(),
+                  work_item=None, attempt_no=1, parent=None, lease_id=None):
         with journal.connect(self.path, write=True) as conn:
             conn.execute("""INSERT INTO operations
                 (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,machine_id,
@@ -83,6 +87,8 @@ class RecoveryTests(unittest.TestCase):
                 VALUES (?,?,?,?,1,?,'fp','machine',1,1,'worker',?,1,?,?,?,?,'worker-session','sol')""",
                 (ident, ident, task, 'item:' + ident, state, outcome, task + role, role,
                  json.dumps({'family': 'openai', 'runtime': 'codex'}), json.dumps(list(refs))))
+            conn.execute("UPDATE operations SET work_item_id=?,attempt_no=?,parent_operation_id=?,lease_id=? "
+                         "WHERE operation_id=?", (work_item or 'item:' + ident, attempt_no, parent, lease_id, ident))
         if state == 'completed' and outcome == 'result_received':
             journal.recover_completed(self.path, ident)
             with journal.connect(self.path, write=True) as conn:
@@ -97,6 +103,22 @@ class RecoveryTests(unittest.TestCase):
 
     def run_sweep(self):
         return sweep.run(self.path, runner=self.runner, client=self.client)
+
+    def lease(self, task='a/b#7', repo='a/b', stored_repo=None):
+        root = Path(self.temp.name)
+        config = root / 'repos.json'
+        config.write_text(json.dumps({'repos': {'repo': {'path': str(root / 'repository'),
+                                                       'remote_repo': repo}}}))
+        env = mock.patch.dict(os.environ, {'COCODB_REPOS_CONFIG': str(config)})
+        env.start()
+        self.addCleanup(env.stop)
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("UPDATE operations SET lease_id='lease' WHERE operation_id='code'")
+            conn.execute("""INSERT INTO worktree_leases
+                (lease_id,repo_id,repo,worktree_path,branch,task_ref,work_item_id,operation_id,
+                 actor_kind,owner_epoch,status,created_at,updated_at)
+                VALUES ('lease','repo',?,'/work','agent/fix',?,'item:code','code','worker',1,'active',1,1)""",
+                (stored_repo or str(root / 'repository'), task))
 
     def rows(self, table):
         with journal.connect(self.path) as conn:
@@ -195,9 +217,11 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.client.messages), 1)
         self.assertEqual(self.rows('owner_inputs')[0]['source'], 'control')
 
-    def test_only_explicit_same_repository_evidence_is_adopted(self):
+    def test_only_exact_worker_pr_evidence_is_adopted(self):
         self.slot()
-        self.operation(refs=['https://github.com/a/b/pull/23', 'https://github.com/external/business/pull/1'])
+        self.operation(refs=['https://github.com/a/b/pull/23',
+                             'https://github.com/external/business/issues/1',
+                             'See https://github.com/external/business/pull/1'])
         self.run_sweep()
         self.assertEqual(len(self.client.messages), 1)
         self.assertTrue(all('external' not in endpoint for endpoint in self.calls))
@@ -206,17 +230,245 @@ class RecoveryTests(unittest.TestCase):
     def test_managed_branch_association_excludes_unrelated_and_fork_prs(self):
         self.slot()
         self.operation()
-        with journal.connect(self.path, write=True) as conn:
-            conn.execute("""INSERT INTO worktree_leases
-                (lease_id,repo_id,repo,worktree_path,branch,task_ref,work_item_id,operation_id,
-                 actor_kind,owner_epoch,status,created_at,updated_at)
-                VALUES ('lease','repo','a/b','/work','agent/fix','a/b#7','item:code','code','worker',1,'active',1,1)""")
-        self.pulls = [{'number': pr, 'head': {'ref': branch, 'repo': {'full_name': repo}}}
+        self.lease()
+        self.pulls = [{'number': pr, 'head': {'ref': branch, 'repo': {'full_name': repo}},
+                       'base': {'repo': {'full_name': 'a/b'}}}
                       for pr, branch, repo in [(23, 'agent/fix', 'a/b'), (24, 'other', 'a/b'),
                                                 (25, 'agent/fix', 'fork/b')]]
         result = self.run_sweep()
         self.assertEqual([row['pr'] for row in result], [23])
         self.assertEqual(len(self.client.messages), 1)
+
+    def test_cross_repository_operation_evidence_wakes_author_owner(self):
+        task = 'HTMLMediaElement/cocoDB#59'
+        self.slot(task)
+        self.operation(task=task, refs=['https://github.com/HTMLMediaElement/cocoDB-bridge/pull/63'])
+        result = self.run_sweep()
+        self.assertEqual([(row['repo'], row['pr']) for row in result],
+                         [('HTMLMediaElement/cocoDB-bridge', 63)])
+        payload = json.loads(self.rows('owner_inputs')[0]['text'].split('\n', 1)[1])
+        self.assertEqual(payload['author_operation_id'], 'code')
+        self.assertEqual(payload['author_operation']['task_ref'], task)
+
+    def check_cross_repository_lease(self, stored_repo=None):
+        task, repo = 'HTMLMediaElement/cocoDB#59', 'HTMLMediaElement/cocoDB-bridge'
+        self.slot(task)
+        self.operation(task=task)
+        self.lease(task, repo, stored_repo)
+        self.pulls = [{'number': 63, 'head': {'ref': 'agent/fix', 'repo': {'full_name': repo}},
+                       'base': {'repo': {'full_name': repo}}}]
+        result = self.run_sweep()
+        self.assertEqual([(row['repo'], row['pr']) for row in result], [(repo, 63)])
+        payload = json.loads(self.rows('owner_inputs')[0]['text'].split('\n', 1)[1])
+        self.assertEqual(payload['author_operation_id'], 'code')
+        self.assertEqual(payload['author_operation']['task_ref'], task)
+        self.assertIn(f'repos/{repo}/pulls?state=open&per_page=100', self.calls)
+
+    def test_cross_repository_managed_lease_wakes_author_owner(self):
+        self.check_cross_repository_lease()
+
+    def test_cross_repository_lease_repo_id_is_rejected(self):
+        self.operation()
+        self.lease(repo='HTMLMediaElement/cocoDB-bridge', stored_repo='repo')
+        output = []
+        self.assertEqual(sweep.candidates(self.path, self.runner, output), {})
+        self.assertEqual(output[0]['error'], 'task_mismatch')
+        self.assertEqual(self.calls, [])
+        with self.assertRaisesRegex(ValueError, 'task_mismatch'):
+            review.author_binding(self.path, 'HTMLMediaElement/cocoDB-bridge', 'code', {'task_ref': 'a/b#7'})
+
+    def test_author_binding_requires_valid_matching_registered_remote(self):
+        self.operation()
+        self.lease()
+        config = Path(self.temp.name) / 'repos.json'
+        spec = json.loads(config.read_text())
+        for remote in (None, 'invalid', 'a/b/extra', 'other/repo'):
+            with self.subTest(remote=remote):
+                spec['repos']['repo']['remote_repo'] = remote
+                config.write_text(json.dumps(spec))
+                with self.assertRaisesRegex(ValueError, 'task_mismatch'):
+                    review.author_binding(self.path, 'a/b', 'code', {'task_ref': 'a/b#7'})
+
+    def check_retry_author(self, shared_lease=True, parent_chain=True, branch_evidence=True):
+        task, repo = 'HTMLMediaElement/cocoDB#59', 'HTMLMediaElement/cocoDB-bridge'
+        self.slot(task)
+        self.operation(task=task, refs=[f'https://github.com/{repo}/pull/63'])
+        self.lease(task, repo)
+        self.operation('attempt2', task=task, work_item='item:code', attempt_no=2,
+                       parent='code' if parent_chain else None,
+                       lease_id='lease' if shared_lease else None)
+        self.operation('attempt3', task=task, work_item='item:code', attempt_no=3,
+                       parent='attempt2' if parent_chain else None, lease_id='lease')
+        with journal.connect(self.path, write=True) as conn:
+            if not shared_lease:
+                conn.execute("UPDATE operations SET lease_id=NULL WHERE operation_id='code'")
+            conn.execute("UPDATE worktree_leases SET operation_id='attempt3'")
+        self.plan(task=task, repo=repo, pr=63)
+        if branch_evidence:
+            self.pulls = [{'number': 63, 'head': {'ref': 'agent/fix', 'repo': {'full_name': repo}},
+                           'base': {'repo': {'full_name': repo}}}]
+        result = self.run_sweep()
+        self.assertEqual([(row['repo'], row['pr']) for row in result], [(repo, 63)])
+        self.assertEqual(len(self.client.messages), 1)
+        payload = json.loads(self.rows('owner_inputs')[0]['text'].split('\n', 1)[1])
+        self.assertEqual(payload['author_operation_id'], 'attempt3')
+        self.assertEqual(payload['review']['author_operation_id'], 'attempt3')
+        self.assertEqual(payload['author_operation']['operation_id'], 'attempt3')
+        author, _ = review.author_binding(self.path, repo, payload['author_operation_id'], {'task_ref': task})
+        self.assertEqual(author['attempt_no'], 3)
+
+    def test_recorded_attempt1_and_bound_attempt3_wake_current_author(self):
+        self.check_retry_author()
+
+    def test_same_lease_attempts_without_parent_links_share_author(self):
+        self.check_retry_author(parent_chain=False)
+
+    def test_parent_chain_without_shared_lease_uses_current_author(self):
+        self.check_retry_author(shared_lease=False)
+
+    def test_recorded_attempt_is_updated_without_branch_evidence(self):
+        self.check_retry_author(branch_evidence=False)
+
+    def test_same_task_different_work_item_authors_remain_ambiguous(self):
+        self.slot()
+        self.operation()
+        self.lease()
+        self.operation('other', refs=['https://github.com/a/b/pull/23'], parent='code', lease_id='lease')
+        self.plan()
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_same_task_and_work_item_without_lineage_remains_ambiguous(self):
+        self.slot()
+        self.operation()
+        self.lease()
+        self.operation('other', work_item='item:code', refs=['https://github.com/a/b/pull/23'])
+        self.plan()
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_different_task_authors_with_shared_lease_and_parent_remain_ambiguous(self):
+        self.slot()
+        self.operation()
+        self.lease()
+        self.operation('other', task='a/other#59', work_item='item:code', parent='code', lease_id='lease',
+                       refs=['https://github.com/a/b/pull/23'])
+        self.plan()
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_cross_repository_recorded_plan_wakes_author_owner(self):
+        task = 'HTMLMediaElement/cocoDB#59'
+        self.slot(task)
+        self.operation(task=task)
+        self.plan(task=task, repo='HTMLMediaElement/cocoDB-bridge', pr=63)
+        self.run_sweep()
+        payload = json.loads(self.rows('owner_inputs')[0]['text'].split('\n', 1)[1])
+        self.assertEqual(payload['author_operation_id'], 'code')
+        self.assertEqual(payload['author_operation']['task_ref'], task)
+
+    def test_unrelated_evidence_and_issue_body_do_not_associate_pr(self):
+        self.slot()
+        self.operation(refs=['https://github.com/a/other/pull/23',
+                             'https://github.com/a/b/issues/23'])
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO work_items (task_ref,work_item_id,logical_key,issue_number,title,created_at,evidence_refs) "
+                         "VALUES ('a/b#7','item:code','code',7,'Code',1,?)",
+                         (json.dumps(['https://github.com/a/b/pull/23']),))
+        self.assertEqual(set(sweep.candidates(self.path, self.runner, [])), {('a/other', 23)})
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("UPDATE operations SET evidence_refs='[]'")
+        with mock.patch('bridge.task_lifecycle.issue_tree.api', return_value={
+                'state': 'open', 'body': 'https://github.com/a/b/pull/23'}) as api, \
+             mock.patch('bridge.poll.poll_commands', return_value=[]):
+            result = poll.sweep(self.path, runner=self.runner)
+        api.assert_called_once_with('repos/a/b/issues/7', runner=self.runner)
+        self.assertFalse(any(row.get('rule') == 'review' for row in result))
+        self.assertNotIn('repos/a/b/pulls/23', self.calls)
+        self.assertEqual(self.client.messages, [])
+
+    def test_multiple_author_evidence_is_ambiguous_even_with_recorded_plan(self):
+        self.slot()
+        refs = ['https://github.com/a/b/pull/23']
+        self.operation(refs=refs)
+        self.operation('other', refs=refs)
+        self.plan()
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_lease_and_operation_evidence_do_not_overwrite_ambiguous_authors(self):
+        self.slot()
+        self.operation()
+        self.lease()
+        self.operation('other', task='a/other#59', refs=['https://github.com/a/b/pull/23'])
+        self.pulls = [{'number': 23, 'head': {'ref': 'agent/fix', 'repo': {'full_name': 'a/b'}},
+                       'base': {'repo': {'full_name': 'a/b'}}}]
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_fork_head_is_rejected_for_explicit_evidence_and_recorded_plan(self):
+        self.slot()
+        self.operation(refs=['https://github.com/a/b/pull/23'])
+        self.plan()
+        self.head_repo = 'fork/b'
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_invalid_review_row_does_not_block_valid_review_completion_or_issue_refresh(self):
+        self.slot()
+        self.operation(outcome='finished_no_report')
+        self.plan()
+        self.plan(pr=24)
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("UPDATE reviews SET resolver_evidence_json='broken' WHERE pr=23")
+            conn.execute("INSERT INTO work_items (task_ref,work_item_id,logical_key,issue_number,title,created_at) "
+                         "VALUES ('a/b#7','item:code','code',7,'Code',1)")
+        with mock.patch('bridge.poll.poll_commands', return_value=[]) as refresh, \
+             mock.patch('bridge.sweep.hapi.Client', return_value=self.client), \
+             mock.patch('bridge.hapi.inspect', return_value={'completed': False}):
+            result = poll.sweep(self.path, runner=self.runner)
+        refresh.assert_called_once_with(self.path, 'a/b', 7, runner=self.runner)
+        errors = [row for row in result if 'error' in row]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual({key: errors[0][key] for key in ('rule', 'repo', 'pr')},
+                         {'rule': 'review', 'repo': 'a/b', 'pr': 23})
+        self.assertTrue(any(row.get('rule') == 'completion' for row in result))
+        self.assertTrue(any(row.get('rule') == 'review' and row.get('pr') == 24 for row in result))
+
+    def test_recovery_discovery_failures_do_not_block_issue_refresh_or_other_rules(self):
+        self.slot()
+        self.operation(outcome='finished_no_report')
+        self.plan()
+        with journal.connect(self.path, write=True) as conn:
+            conn.execute("INSERT INTO work_items (task_ref,work_item_id,logical_key,issue_number,title,created_at) "
+                         "VALUES ('a/b#7','item:code','code',7,'Code',1)")
+        for stage in ('selected_operations', 'candidates', 'task_refs'):
+            with self.subTest(stage=stage), \
+                 mock.patch('bridge.sweep.' + stage, side_effect=RuntimeError(stage)), \
+                 mock.patch('bridge.poll.poll_commands', return_value=[]) as refresh, \
+                 mock.patch('bridge.sweep.completion', return_value={'rule': 'completion'}) as complete, \
+                 mock.patch('bridge.sweep.reviews', return_value=[{'rule': 'review'}]) as reviews:
+                result = poll.sweep(self.path, runner=self.runner)
+                refresh.assert_called_once()
+                self.assertTrue(any(row.get('stage') == stage and row.get('error') == stage for row in result))
+                reviews.assert_called_once()
+                if stage != 'selected_operations':
+                    complete.assert_called_once()
+
+    def test_invalid_review_resolver_shapes_are_isolated_per_row(self):
+        self.operation()
+        self.plan()
+        self.plan(pr=24)
+        for value in ('null', '[]', '{"review_author_operation_id": []}'):
+            with self.subTest(value=value):
+                with journal.connect(self.path, write=True) as conn:
+                    conn.execute('UPDATE reviews SET resolver_evidence_json=? WHERE pr=23', (value,))
+                output = []
+                plans = sweep.candidates(self.path, self.runner, output)
+                self.assertEqual(set(plans), {('a/b', 24)})
+                self.assertEqual(len(output), 1)
+                self.assertEqual((output[0]['rule'], output[0]['repo'], output[0]['pr']), ('review', 'a/b', 23))
+                self.assertIn('error', output[0])
 
     def test_review_failure_does_not_block_other_pr(self):
         self.slot()
