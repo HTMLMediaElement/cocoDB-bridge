@@ -1,0 +1,6 @@
+{
+  "schema": {
+    "journal": {"from": 20, "to": 21, "allowed": [[20, 21]]},
+    "sa": {"from": 11, "to": 11, "allowed": [[11, 11]]}
+  }
+}

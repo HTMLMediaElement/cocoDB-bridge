@@ -506,6 +506,22 @@ else:
             self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
             self.assertGreater(conn.execute("SELECT owner_epoch FROM owner_epochs WHERE task_ref='wal'").fetchone()[0], 1)
 
+    def test_missing_manifest_schema_uses_release_schema_for_preflight(self):
+        del self.manifest["schema"]
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("PRAGMA user_version=20")
+        with self.assertRaisesRegex(deploy.DeployError, "journal forward migration checker is required"):
+            self.deployer().plan("old")
+
+        manager = self.deployer(migration_check=mock.Mock())
+        schema_file = Path(__file__).resolve().parents[1] / "deploy/release-schema.json"
+        self.assertEqual(manager.manifest["schema"], json.loads(schema_file.read_text(encoding="utf-8"))["schema"])
+        self.assertEqual(manager.plan("old")["schema"], {"journal": 20, "sa": 11})
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("PRAGMA user_version=19")
+        with self.assertRaisesRegex(deploy.DeployError, r"incompatible journal schema edge: \[19, 21\]"):
+            manager.plan("old")
+
     def test_forward_schema_requires_and_uses_isolated_preview(self):
         with sqlite3.connect(self.journal) as conn:
             conn.execute("PRAGMA user_version=8")
@@ -570,6 +586,7 @@ else:
         with sqlite3.connect(self.journal) as conn:
             for table in ("owner_slots", "owner_instances", "owner_assignments",
                           "owner_inputs", "owner_events", "owner_modes",
+                          "owner_admission_intents", "owner_control_events",
                           "owner_quota_queue", "owner_quota_modes", "owner_tool_turns"):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
             conn.execute("PRAGMA user_version=0")

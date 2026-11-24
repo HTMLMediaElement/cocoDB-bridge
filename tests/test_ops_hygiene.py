@@ -101,8 +101,8 @@ class OpsHygieneTests(unittest.TestCase):
         self.assertEqual(self.run_cli('backfill-finished-at')['count'], 0)
         self.assertEqual(len(self.audits('backfill_terminal_finished_at')), 1)
         with journal.connect(self.path) as conn:
-            self.assertEqual(journal.SCHEMA_VERSION, 20)
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 20)
+            self.assertEqual(journal.SCHEMA_VERSION, 21)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], journal.SCHEMA_VERSION)
             self.assertEqual(list(conn.execute('SELECT name,sql FROM sqlite_master ORDER BY name')), self.schema)
 
     def test_backfill_audit_failure_rolls_back_and_dry_run_is_read_only(self):
@@ -314,9 +314,12 @@ class OpsHygieneTests(unittest.TestCase):
                 journal.update_operation(self.path, runtime, 'custom_terminal')
                 self.assertEqual(evaluator(self.path, update_modes=False)[key], 0)
         self.assertIn('TERMINAL_STATES', source_inspect.getsource(journal._update_operation))
-        for function in (quota._snapshot, quota._agy_snapshot):
-            source = source_inspect.getsource(function)
-            self.assertIn('journal.TERMINAL_STATES', source)
+        source = source_inspect.getsource(quota.active_owner_slots)
+        self.assertIn('journal.TERMINAL_STATES', source)
+        self.assertNotIn("o.state='spawn_failed'", source)
+        for snapshot in (quota._snapshot, quota._agy_snapshot):
+            source = source_inspect.getsource(snapshot)
+            self.assertIn('active_owner_slots(', source)
             self.assertNotIn("o.state='spawn_failed'", source)
 
 

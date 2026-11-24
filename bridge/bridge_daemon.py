@@ -64,6 +64,8 @@ def _env(path, auth=None):
     # The core's configured probe is trusted and must survive removal of Owner env.
     if os.environ.get("COCODB_OWNER_PROBE_COMMAND"):
         env["COCODB_OWNER_PROBE_COMMAND"] = os.environ["COCODB_OWNER_PROBE_COMMAND"]
+    if "COCODB_OWNER_WAKE_SOCK" in os.environ:
+        env["COCODB_OWNER_WAKE_SOCK"] = os.environ["COCODB_OWNER_WAKE_SOCK"]
     env["COCODB_JOURNAL"] = str(path)
     if auth:
         env.update(COCODB_OWNER_TASK_REF=auth["task_ref"], COCODB_OWNER_EPOCH=str(auth["owner_epoch"]),

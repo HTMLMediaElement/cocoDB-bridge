@@ -59,7 +59,8 @@ def parser(*, managed_only=False):
     from bridge import journal, message, labels
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
     owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
-    for action in ("start", "deliver", "stop", "inspect", "bind-native", "claim", "escalate", "report"):
+    for action in ("start", "deliver", "stop", "inspect", "events", "snapshot",
+                   "bind-native", "claim", "escalate", "report"):
         command = owner_actions.add_parser(action)
         command.add_argument("--json-file", required=True)
     for action in ('upgrade', 'terminal', 'cleanup-terminal'):
@@ -457,11 +458,18 @@ def main(argv=None):
                 if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal'):
                     from bridge.core_admin import require_operator
                     require_operator(journal.journal_path())  # before any schema writes
-                data = json.loads(sys.stdin.read() if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal') and args.json_file == '-'
+                read_only = args.owner_action in ('events', 'snapshot')
+                if read_only and (os.environ.get('COCODB_OWNER_CREDENTIAL') or os.environ.get('COCODB_WORKER_CREDENTIAL')):
+                    raise ValueError('operator_context_required')
+                data = json.loads(sys.stdin.read() if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal', 'events', 'snapshot') and args.json_file == '-'
                                   else Path(args.json_file).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("owner JSON must be object")
-                # Every Owner action, including inspect, needs the current journal schema.
+                if read_only:
+                    result = getattr(owner, args.owner_action)(journal.journal_path(), data)
+                    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+                    return 0
+                # Legacy inspect and the mutation commands also initialize old journals.
                 try:
                     with journal.connect(journal.journal_path(), write=True):
                         pass

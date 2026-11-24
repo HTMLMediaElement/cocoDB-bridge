@@ -851,4 +851,4 @@ class SchemaTests(unittest.TestCase):
             review._update(path, 'a/b', 23, resolver_evidence_json=json.dumps({'review_author_operation_id': 'code'}))
             record = review.record(path, 'a/b', 23)
             self.assertEqual(json.loads(record['resolver_evidence_json'])['review_author_operation_id'], 'code')
-            self.assertEqual(journal.SCHEMA_VERSION, 20)
+            self.assertEqual(journal.SCHEMA_VERSION, 21)

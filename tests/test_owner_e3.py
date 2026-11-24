@@ -777,17 +777,17 @@ class OwnerContractTests(unittest.TestCase):
         self.assertEqual(attention["payload"]["askedBy"], "owner")
 
     def test_hold_preserves_input_and_blocks_send(self):
+        started = self.start()
+        self._bind_ready_owner(started, "native-1")
         journal.set_hold(self.path, TASK, "owner", True, 1, "park:1")
         first = self.start()
         self.assertEqual(first["status"], "held")
-        self.assertEqual(first["input"]["state"], "held")
+        self.assertEqual(first["input"], started["input"])
         result = owner.deliver(self.path, {"task_ref": TASK, "ticket_id": "ticket-1",
             "assignment_id": "assignment-1", "inputs": [delivered_input()]}, self.client)
         self.assertEqual(result["status"], "held")
         self.assertEqual(result["receipts"][0]["state"], "held")
         self.assertEqual(len(self.client.messages), 1)  # bootstrap only; no task input
-        with journal.transaction(self.path) as conn:
-            conn.execute("UPDATE owner_slots SET current_native_session_id='native-1'")
         journal.set_hold(self.path, TASK, "owner", False, 2, "continue:2")
         resumed = owner.resume(self.path, TASK, self.client)
         self.assertEqual([r["state"] for r in resumed["receipts"]], ["queued", "queued"])

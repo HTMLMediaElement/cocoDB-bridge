@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+export COCODB_OWNER_WAKE_SOCK="${COCODB_OWNER_WAKE_SOCK-$(dirname -- "${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}")/owner-wake.sock}"
 if [[ ${COCODB_SA_TASK_EXECUTOR:-} == bridge_hapi_owner && -z ${COCODB_OWNER_CREDENTIAL:-} ]]; then
     case "${1:-}" in
         dispatch|retry|adopt|redeliver|review)
@@ -8,6 +9,9 @@ if [[ ${COCODB_SA_TASK_EXECUTOR:-} == bridge_hapi_owner && -z ${COCODB_OWNER_CRE
             exit 1
             ;;
     esac
+fi
+if [[ ${1:-} == owner && ( ${2:-} == events || ${2:-} == snapshot ) ]]; then
+    exec "$ROOT/bin/cocodb-bridge-prod" "$@"
 fi
 case "${1:-}" in
     tool-role)

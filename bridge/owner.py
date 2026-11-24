@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import subprocess
 import time
 import urllib.parse
 import uuid
+from datetime import datetime, timezone
 
 from bridge import hapi, journal, task_lifecycle
 
@@ -20,6 +22,79 @@ RESOLVER = "/home/cclt/ObsNotes/cc_notes/AGENTS/scripts/model-resolver.mjs"
 OWNER_CONTRACT_REVISION = 'p9-e1'
 # Public aliases are compatible inputs, not a choice of server identity.
 CONTRACT_REVISIONS = frozenset({OWNER_CONTRACT_REVISION, 'p10-v1'})
+ADMISSION_LEASE_SECONDS = 120
+ADMISSION_KEY = "(task_ref,slot_role,ticket_id,assignment_id,input_id)=(?,?,?,?,?)"
+
+
+def _admission_key(data):
+    data = dict(data)
+    return (data['task_ref'], data.get('slot_role', 'owner'), data.get('ticket_id'),
+            data.get('assignment_id'), data.get('input_id'))
+
+
+def _admission_config(data):
+    keys = ('task_ref', 'ticket_id', 'assignment_id', 'source_event_id', 'machine_id', 'directory',
+            'contract_revision', 'input_id', 'text', 'facts_ref', 'owner_mode', 'slot_role', 'role',
+            'tier', 'runtime', 'migration_id', 'expected_old_epoch', 'legacy_assignments')
+    config = {key: data[key] for key in keys if key in data}
+    if 'legacy_assignments' in config:
+        if not isinstance(config['legacy_assignments'], list) or any(
+                not isinstance(item, dict) for item in config['legacy_assignments']):
+            raise ValueError('invalid legacy assignment')
+        config['legacy_assignments'] = [{key: field(item, key) for key in ('ticket_id', 'assignment_id')}
+                                        for item in config['legacy_assignments']]
+    return config
+
+
+def _queued_request(conn, task_ref, role):
+    return next((row for row in conn.execute(
+        'SELECT * FROM owner_quota_queue WHERE task_ref=? ORDER BY queued_at', (task_ref,))
+        if json.loads(row['start_json']).get('slot_role', 'owner') == role), None)
+
+
+def _admission_intent(conn, data):
+    key = _admission_key(data)
+    config = _admission_config(data)
+    # Effective routing and revision aliases may change during an authorized takeover.
+    content = {name: value for name, value in config.items()
+               if name not in ('owner_mode', 'runtime', 'role', 'tier', 'contract_revision')}
+    content.setdefault('slot_role', key[1])
+    content.setdefault('facts_ref', [])
+    content.setdefault('legacy_assignments', [])
+    digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    old = conn.execute('SELECT * FROM owner_admission_intents WHERE ' + ADMISSION_KEY, key).fetchone()
+    mode = data.get('owner_mode') or ('single_neon' if data['runtime'] == 'agy' else 'single_opus')
+    pool, now = data['runtime'], time.time()
+    if old:
+        if old['request_sha256'] != digest:
+            raise ValueError('quota_queue_request_conflict')
+        if old['state'] != 'cancelled' and (old['mode'], old['pool']) != (mode, pool):
+            conn.execute('''UPDATE owner_admission_intents SET mode=?,pool=?,start_json=?,state='pending',
+                            reason=NULL,lease_until=NULL,operation_id=NULL,claim_version=claim_version+1,
+                            updated_at=? WHERE ''' + ADMISSION_KEY,
+                         (mode, pool, json.dumps(config, ensure_ascii=False), now, *key))
+        else:
+            return old
+    else:
+        queued = _queued_request(conn, key[0], key[1])
+        queued_at = queued['queued_at'] if queued and _admission_key(json.loads(queued['start_json'])) == key else now
+        conn.execute('''INSERT INTO owner_admission_intents
+            (task_ref,slot_role,ticket_id,assignment_id,input_id,request_sha256,start_json,
+             mode,pool,state,queued_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)''',
+            (*key, digest, json.dumps(config, ensure_ascii=False), mode, pool, queued_at, now))
+    return conn.execute('SELECT * FROM owner_admission_intents WHERE ' + ADMISSION_KEY, key).fetchone()
+
+
+def _set_admission_state(conn, intent, state, *, reason=None, lease=None, operation_id=None):
+    version = intent['claim_version'] + 1
+    updated = conn.execute('''UPDATE owner_admission_intents SET state=?,reason=?,lease_until=?,
+        operation_id=COALESCE(?,operation_id),claim_version=?,updated_at=?
+        WHERE claim_version=? AND ''' + ADMISSION_KEY,
+        (state, reason, lease, operation_id, version, time.time(), intent['claim_version'],
+         *_admission_key(intent))).rowcount
+    if not updated:
+        raise ValueError('stale_admission_claim')
+    return version
 
 
 def _service_start(conn, data, pool=None):
@@ -342,7 +417,7 @@ def _deliver_one(path, row, slot, client):
 AGY_ACP_READY_SECONDS = 25
 
 
-def _start_slot(path, data, client=None, resolver=resolve):
+def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
     _validate_start_fields(data)
     slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
@@ -371,8 +446,9 @@ def _start_slot(path, data, client=None, resolver=resolve):
     from bridge import quota
     with journal.connect(path) as conn:
         data = _service_start(conn, data)
+        held = journal.root_held(conn, task_ref)
         exhausted = quota.exhausted_until(conn, data['runtime'])
-    if not exhausted:
+    if not exhausted and not held:
         if data["runtime"] == "claude":
             quota.sync_claude_usage(path, client)
         elif data["runtime"] == "agy":
@@ -381,6 +457,14 @@ def _start_slot(path, data, client=None, resolver=resolve):
         data = _service_start(conn, data)
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+        mode = conn.execute('SELECT owner_mode FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+        if mode and data.get('owner_mode', mode[0]) != mode[0]:
+            raise ValueError('owner_mode_conflict')
+        admission_data = data
+        intent = _admission_intent(conn, admission_data)
+        if intent['state'] == 'cancelled':
+            return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
+        held = journal.root_held(conn, task_ref)
         old = _slot(conn, task_ref, slot_role)
         requested_assignment = assignment_id
         replacement = None
@@ -406,6 +490,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
             if current_migration and current_migration[0] != migration_id:
                 raise ValueError("migration_id_conflict")
         if old and old["status"] == "stopped" and not data.get("migration_id"):
+            _set_admission_state(conn, intent, 'held', reason='explicit_replace_required')
             return {"status": "failed", "owner_epoch": old["owner_epoch"],
                     "hapi_session_id": old["current_hapi_session_id"],
                     "native_session_id": old["current_native_session_id"],
@@ -421,10 +506,35 @@ def _start_slot(path, data, client=None, resolver=resolve):
                           "text": text, "payload_sha256": digest}, held, slot_role)
             slot = dict(old)
             attached = True
+            operation = conn.execute('SELECT state FROM operations WHERE operation_id=?',
+                                     (slot['current_operation_id'],)).fetchone()
+            if operation and operation[0] == 'intent' and intent['operation_id'] == slot['current_operation_id']:
+                if held:
+                    _set_admission_state(conn, intent, 'held', reason='root_held')
+                elif intent['lease_until'] is None or intent['lease_until'] <= time.time():
+                    claim = _set_admission_state(conn, intent, 'reserved', lease=time.time()+ADMISSION_LEASE_SECONDS)
+                    attached = False
+            else:
+                _set_admission_state(conn, intent, 'held' if held else 'reserved',
+                                     reason='root_held' if held else None, operation_id=slot['current_operation_id'])
+                queued = _queued_request(conn, task_ref, slot_role)
+                if queued and _admission_key(json.loads(queued['start_json'])) == _admission_key(intent):
+                    conn.execute('DELETE FROM owner_quota_queue WHERE pool=? AND task_ref=?', (queued['pool'], task_ref))
         else:
-            if data["runtime"] == "agy" or (data["runtime"] == "claude" and slot_role == "owner"):
-                queued = (quota.admit_agy if data["runtime"] == "agy" else quota.admit)(conn, data)
+            queued = _queued_request(conn, task_ref, slot_role)
+            if held:
+                _set_admission_state(conn, intent, 'held', reason='root_held')
                 if queued:
+                    return {'status': 'quota_queued', 'reason': queued['reason'], 'task_ref': task_ref}
+                return {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
+            if (queued and (queued['pool'], queued['draining_at']) != drain_claim and
+                    queued['draining_at'] is not None and queued['draining_at'] > time.time()-ADMISSION_LEASE_SECONDS):
+                _set_admission_state(conn, intent, 'quota_queued', reason=queued['reason'])
+                return {'status': 'quota_queued', 'reason': queued['reason'], 'task_ref': task_ref}
+            if data["runtime"] == "agy" or (data["runtime"] == "claude" and slot_role == "owner"):
+                queued = (quota.admit_agy if data["runtime"] == "agy" else quota.admit)(conn, admission_data)
+                if queued:
+                    _set_admission_state(conn, intent, 'quota_queued', reason=queued['reason'])
                     return queued
             epoch = (max(old["owner_epoch"], journal.current_epoch(conn, task_ref, slot_role) + 1)
                      if old and old["status"] == "replacing" else
@@ -438,7 +548,6 @@ def _start_slot(path, data, client=None, resolver=resolve):
                 conn.execute("UPDATE owner_instances SET superseded_by_epoch=? WHERE task_ref=? AND superseded_by_epoch=? AND slot_role=?",
                              (epoch, task_ref, old["owner_epoch"], slot_role))
             conn.execute("DELETE FROM circuit_breakers WHERE task_ref=?", (task_ref,))
-            held = journal.root_held(conn, task_ref)
             operation_id = str(uuid.uuid4())
             conn.execute(f"""INSERT INTO {journal.slot_table(slot_role)} VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(task_ref) DO UPDATE SET owner_epoch=excluded.owner_epoch,
@@ -483,6 +592,8 @@ def _start_slot(path, data, client=None, resolver=resolve):
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
                           "text": text, "payload_sha256": digest}, held, slot_role)
             slot = dict(_slot(conn, task_ref, slot_role))
+            claim = _set_admission_state(conn, intent, 'reserved', lease=time.time()+ADMISSION_LEASE_SECONDS,
+                                         operation_id=operation_id)
             attached = False
     if attached:
         receipt = _deliver_one(path, row, slot, client)
@@ -498,6 +609,7 @@ def _start_slot(path, data, client=None, resolver=resolve):
                 "state": receipt["state"]},
                 "error_code": operation[0] if slot["status"] == "unknown" and operation else None}
     # Resolver failure is deterministic; no HAPI spawn has happened yet.
+    sent = False
     try:
         tier, runtime = data["tier"], data["runtime"]
         model = resolver(slot_role, tier)
@@ -510,14 +622,26 @@ def _start_slot(path, data, client=None, resolver=resolve):
         with journal.transaction(path) as conn:
             if task_lifecycle.terminal(conn, task_ref):
                 return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+            intent = conn.execute('SELECT * FROM owner_admission_intents WHERE ' + ADMISSION_KEY,
+                                  _admission_key(admission_data)).fetchone()
+            if journal.root_held(conn, task_ref):
+                if intent['claim_version'] == claim:
+                    _set_admission_state(conn, intent, 'held', reason='root_held')
+                return {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
+            if intent['claim_version'] != claim or not intent['lease_until'] or intent['lease_until'] <= time.time():
+                return {'status': 'provisioning', 'owner_epoch': epoch, 'task_ref': task_ref}
             current = _slot(conn, task_ref, slot_role)
-            if not current or current['owner_epoch'] != epoch or current['status'] == 'stopped':
+            if (not current or current['owner_epoch'] != epoch or current['status'] in ('stopped', 'replacing')
+                    or current['current_operation_id'] != slot['current_operation_id']):
                 raise ValueError('stale_owner')
-            conn.execute("""UPDATE operations SET state='spawning',resolved_model=?,requested_tier=?,
+            sent = conn.execute("""UPDATE operations SET state='spawning',resolved_model=?,requested_tier=?,
                 effort=?,resolver_evidence_json=?,permission_mode_effective=?,updated_at=?
-                WHERE operation_id=?""", (model["execution_target"], tier, model.get("effort"),
+                WHERE operation_id=? AND state='intent'""", (model["execution_target"], tier, model.get("effort"),
                 json.dumps(model, ensure_ascii=False), permission, time.time(),
-                slot["current_operation_id"]))
+                slot["current_operation_id"])).rowcount
+            if not sent:
+                return {'status': 'provisioning', 'owner_epoch': epoch, 'task_ref': task_ref}
+            claim = _set_admission_state(conn, intent, 'reserved')
         result, _ = client.post_with_raw("/api/machines/" + urllib.parse.quote(machine, safe="") + "/spawn", body)
         if result.get("type") != "success" or not result.get("sessionId"):
             raise ValueError("spawn_response_invalid")
@@ -535,6 +659,15 @@ def _start_slot(path, data, client=None, resolver=resolve):
              "model_resolver_tier_mismatch", "owner resolver runtime mismatch")) else None
     if result is None:
         with journal.transaction(path) as conn:
+            intent = conn.execute('SELECT * FROM owner_admission_intents WHERE ' + ADMISSION_KEY,
+                                  _admission_key(admission_data)).fetchone()
+            current = _slot(conn, task_ref, slot_role)
+            if task_lifecycle.terminal(conn, task_ref):
+                return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+            if not current or current['owner_epoch'] != epoch or (not sent and intent['claim_version'] != claim):
+                return {'status': 'provisioning', 'owner_epoch': epoch, 'task_ref': task_ref}
+            if status != 'spawn_unknown':
+                _owner_exited(conn, current, slot_role, 'spawn_failed')
             conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status=?,updated_at=? WHERE task_ref=? AND owner_epoch=?",
                          ("unknown" if status == "spawn_unknown" else "stopped", time.time(), task_ref, epoch))
             journal._update_operation(conn, slot["current_operation_id"],
@@ -607,8 +740,8 @@ def _start_slot(path, data, client=None, resolver=resolve):
 
 
 
-def _start(path, data, client=None, resolver=resolve):
-    result = _start_slot(path, data, client, resolver)
+def _start(path, data, client=None, resolver=resolve, *, drain_claim=None):
+    result = _start_slot(path, data, client, resolver, drain_claim=drain_claim)
     local_id = result.get('input', {}).get('local_id')
     if local_id:
         with journal.connect(path) as conn:
@@ -695,6 +828,8 @@ def bind_native(path, data):
             raise ValueError("stale_owner")
     journal.bind(path, native, task_ref, slot_role, "managed", data["owner_epoch"])
     with journal.transaction(path) as conn:
+        if task_lifecycle.terminal(conn, task_ref):
+            raise ValueError('task_terminal')
         slot = _slot(conn, task_ref, slot_role)
         if not slot or slot["current_hapi_session_id"] != session:
             raise ValueError("stale_owner")
@@ -709,6 +844,9 @@ def bind_native(path, data):
         conn.execute("UPDATE operations SET state='running',native_session_id=?,updated_at=? WHERE operation_id=?",
                      (native, time.time(), slot["current_operation_id"]))
         _event(conn, task_ref, slot["owner_epoch"], "accepted", payload={"native_session_id": native})
+        if not slot['current_native_session_id']:
+            journal.owner_control_event(conn, 'task', 'owner_ready', task_ref=task_ref,
+                                        pool=instance[0] if instance else None, owner_epoch=slot['owner_epoch'])
         if slot_role == "owner":
             conn.execute("UPDATE owner_modes SET upgrade_state='ready' WHERE task_ref=? AND upgraded=1", (task_ref,))
     return {"status": "ready", "owner_epoch": slot["owner_epoch"]}
@@ -729,6 +867,30 @@ def probe_environment():
         return result.returncode == 0
     except (ValueError, OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _owner_exited(conn, slot, role, reason):
+    from bridge import quota
+    if not slot or slot['status'] in ('stopped', 'replacing'):
+        return
+    task_ref, epoch = slot['task_ref'], slot['owner_epoch']
+    instance = conn.execute('SELECT runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                            (task_ref, epoch, role)).fetchone()
+    pool = instance[0] if instance else None
+    journal.owner_control_event(conn, 'task', 'owner_exited', task_ref=task_ref, pool=pool,
+                                owner_epoch=epoch, reason=reason)
+    if pool in ('claude', 'agy'):
+        config = quota.Config.from_env() if pool == 'claude' else quota.AgyConfig.from_env()
+        if any(row['task_ref'] == task_ref and row['slot_role'] == role
+               for row in quota.active_owner_slots(conn, pool, time.time(), config.window_seconds)):
+            journal.owner_control_event(conn, 'pool', 'capacity_available', pool=pool, reason=reason)
+
+
+def _cancel_admission(conn, task_ref, slot_role, scope, ticket_id, assignment_id):
+    return conn.execute("""UPDATE owner_admission_intents SET state='cancelled',lease_until=NULL,
+        claim_version=claim_version+1,updated_at=? WHERE task_ref=? AND slot_role=?
+        AND (?='owner' OR (ticket_id=? AND assignment_id=?)) AND state!='cancelled'""",
+        (time.time(), task_ref, slot_role, scope, ticket_id, assignment_id)).rowcount
 
 
 def stop(path, data, runner=subprocess.run):
@@ -757,17 +919,28 @@ def stop(path, data, runner=subprocess.run):
             config = json.loads(queued['start_json'])
             if scope == "owner" or (config.get("ticket_id"), config.get("assignment_id")) == (ticket_id, assignment_id):
                 conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=? AND pool=?", (task_ref, queued['pool']))
+                _cancel_admission(conn, task_ref, slot_role, scope, ticket_id, assignment_id)
+                if scope == 'owner':
+                    journal.owner_control_event(conn, 'task', 'owner_exited', task_ref=task_ref, reason=reason)
                 return {"status": "stopped", "owner_epoch": None, "hapi_session_id": None}
         if slot_role == 'owner' and scope == 'owner':
             conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=?", (task_ref,))
         slot = _slot(conn, task_ref, slot_role)
         if not slot:
+            cancelled = _cancel_admission(conn, task_ref, slot_role, scope, ticket_id, assignment_id)
+            if cancelled:
+                if scope == 'owner':
+                    journal.owner_control_event(conn, 'task', 'owner_exited', task_ref=task_ref, reason=reason)
+                return {"status": "stopped", "owner_epoch": None, "hapi_session_id": None}
             return {"status": "already_gone", "owner_epoch": None, "hapi_session_id": None}
         conn.execute("UPDATE owner_assignments SET state='ended' WHERE task_ref=? AND ticket_id=? AND assignment_id=?",
                      (task_ref, ticket_id, assignment_id))
+        if scope == 'assignment':
+            _cancel_admission(conn, task_ref, slot_role, scope, ticket_id, assignment_id)
         status = "detached"
         next_epoch = slot["owner_epoch"]
         if scope == "owner" and reason in ("operator_replace", "shutdown"):
+            _owner_exited(conn, slot, slot_role, reason)
             if slot_role == "owner":
                 secondary = _invalidate_secondary(conn, task_ref)
             next_epoch = max(journal.current_epoch(conn, task_ref, slot_role), slot["owner_epoch"]) + 1
@@ -875,10 +1048,116 @@ def _reconcile_launch_exit(path, task_ref, client, slot_role="owner"):
                 slot["current_hapi_session_id"] != session or slot["current_operation_id"] != operation_id:
             return
         now = time.time()
+        _owner_exited(conn, slot, slot_role, 'owner_process_exited')
         conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status='unknown',updated_at=? WHERE task_ref=?", (now, task_ref))
         journal._update_operation(conn, operation_id, "spawn_failed", last_error="owner_process_exited")
         _event(conn, task_ref, epoch, "failed", payload={"error_code": "owner_process_exited",
                                                     "detail": detail})
+
+
+def _require_control_schema(conn):
+    if conn.execute('PRAGMA user_version').fetchone()[0] < 21:
+        raise ValueError('schema_incompatible')
+
+
+def events(path, data):
+    if data.keys() - {'after_seq', 'limit'}:
+        raise ValueError('invalid_owner_events_request')
+    after_seq, limit = data.get('after_seq', 0), data.get('limit', 100)
+    if type(after_seq) is not int or not 0 <= after_seq <= 2**63-1:
+        raise ValueError('invalid_after_seq')
+    if type(limit) is not int or limit < 1:
+        raise ValueError('invalid_limit')
+    limit = min(limit, 1000)
+    with journal.connect(path) as conn:
+        conn.execute('BEGIN')
+        _require_control_schema(conn)
+        high_water = conn.execute('SELECT COALESCE(MAX(seq),0) FROM owner_control_events').fetchone()[0]
+        page = [dict(row) for row in conn.execute(
+            'SELECT * FROM owner_control_events WHERE seq>? ORDER BY seq LIMIT ?', (after_seq, limit+1))]
+    next_seq = page[limit-1]['seq'] if len(page) > limit else max(after_seq, high_water)
+    return dict(status='ok', events=page[:limit], next_seq=next_seq, high_water_seq=high_water)
+
+
+def _authenticated_slot(slot, instance):
+    return bool(instance and slot['current_hapi_session_id'] and slot['current_native_session_id'] and
+                instance['hapi_session_id'] == slot['current_hapi_session_id'] and
+                instance['native_session_id'] == slot['current_native_session_id'] and
+                instance['credential_hash'] and instance['environment_probe_passed'])
+
+
+def snapshot(path, data):
+    from bridge import quota
+    task_ref = task(data)
+    with journal.connect(path) as conn:
+        conn.execute('BEGIN')
+        _require_control_schema(conn)
+        slot = _slot(conn, task_ref)
+        instance = conn.execute("""SELECT * FROM owner_instances
+            WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'""",
+            (task_ref, slot['owner_epoch'])).fetchone() if slot else None
+        hold = conn.execute("SELECT held,control_seq FROM holds WHERE task_ref=? AND work_item_id='owner'",
+                            (task_ref,)).fetchone()
+        lifecycle = conn.execute('SELECT terminal_state FROM task_lifecycle WHERE task_ref=?',
+                                 (task_ref,)).fetchone()
+        terminal = lifecycle[0] if lifecycle and lifecycle[0] in task_lifecycle.TERMINAL_STATES else None
+        queued = _queued_request(conn, task_ref, 'owner')
+        intent = conn.execute("""SELECT * FROM owner_admission_intents WHERE task_ref=?
+            AND slot_role='owner' AND state!='cancelled' ORDER BY queued_at,input_id LIMIT 1""", (task_ref,)).fetchone()
+        mode = conn.execute('SELECT owner_mode FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+        pool = (instance['runtime'] if instance else queued['pool'] if queued else intent['pool'] if intent else
+                ('agy' if mode[0] == 'single_neon' else 'claude') if mode else None)
+        now = time.time()
+        active = False
+        if slot and pool in ('claude', 'agy') and not terminal:
+            config = quota.Config.from_env() if pool == 'claude' else quota.AgyConfig.from_env()
+            active = any(row['task_ref'] == task_ref and row['slot_role'] == 'owner'
+                         for row in quota.active_owner_slots(conn, pool, now, config.window_seconds))
+        held = bool(hold and hold['held'] or slot and slot['status'] == 'held')
+        reason, due = None, None
+        if terminal:
+            status, reason = 'terminal', 'task_terminal'
+        elif held:
+            status, reason = 'held', 'root_held' if hold and hold['held'] else 'owner_held'
+        elif active:
+            status = ('unknown' if slot['status'] == 'unknown' else
+                      'current' if slot['status'] == 'ready' and _authenticated_slot(slot, instance)
+                      else 'provisioning')
+            if status == 'provisioning' and intent and intent['operation_id'] == slot['current_operation_id']:
+                due = intent['lease_until']
+        elif queued or intent and intent['state'] == 'quota_queued':
+            status, reason = 'quota_queued', queued['reason'] if queued else intent['reason']
+            if pool == 'claude' and reason in ('seven_day_limited', 'seven_day_threshold'):
+                due = quota._weekly_snapshot(conn, quota.Config.from_env(), now)['reset_at']
+            elif pool in ('claude', 'agy') and reason == 'five_hour_limited':
+                due = quota.exhausted_until(conn, pool, now)
+        else:
+            status = 'unknown' if slot else 'absent'
+        result = dict(status=status, control_seq=hold['control_seq'] if hold else 0, pool=pool, reason=reason,
+                      retry_after_seconds=max(0, math.ceil(due-now)) if due is not None else None,
+                      next_due_at=datetime.fromtimestamp(due, timezone.utc).isoformat() if due is not None else None,
+                      has_active_slot=active, has_admission_intent=bool(intent or queued), held=held,
+                      terminal_state=terminal)
+        epoch = slot['owner_epoch'] if slot else journal.current_epoch(conn, task_ref, 'owner')
+        if epoch:
+            result['owner_epoch'] = epoch
+        return result
+
+
+def _inspect_control_events(conn, task_ref, cursor=None):
+    if conn.execute('PRAGMA user_version').fetchone()[0] < 21:
+        return []
+    control = conn.execute('''SELECT seq FROM owner_control_events WHERE event_id=?
+        AND (task_ref=? OR scope='pool')''', (cursor, task_ref)).fetchone() if cursor else None
+    return [dict(row, payload={}) for row in conn.execute('''SELECT * FROM owner_control_events
+        WHERE seq>? AND (task_ref=? OR (scope='pool' AND pool IN (
+            SELECT pool FROM owner_admission_intents WHERE task_ref=?
+            UNION SELECT pool FROM owner_quota_queue WHERE task_ref=?
+            UNION SELECT runtime FROM owner_instances WHERE task_ref=?
+            UNION SELECT CASE owner_mode WHEN 'single_neon' THEN 'agy' ELSE 'claude' END
+                FROM owner_modes WHERE task_ref=?
+            UNION SELECT 'agy' FROM owner_modes WHERE task_ref=? AND owner_mode='dual_opus_neon')))
+        ORDER BY seq''', (control[0] if control else 0, task_ref, *(task_ref,)*5))]
 
 
 def inspect(path, data, client=None):
@@ -898,16 +1177,17 @@ def inspect(path, data, client=None):
     quota_snapshot = quota_status(path, client)
     if slot_role == 'owner':
         _ensure_quota_fallback(path, task_ref, client)
+    cursor = data.get("since_event_id")
     with journal.connect(path) as conn:
-        queued = next((row for row in conn.execute("SELECT reason,start_json,pool FROM owner_quota_queue WHERE task_ref=?", (task_ref,))
-                       if json.loads(row['start_json']).get('slot_role', 'owner') == slot_role), None)
+        queued = _queued_request(conn, task_ref, slot_role)
+        root_held = journal.root_held(conn, task_ref)
         secondary_suppressed = _fallback_mode(conn, task_ref) or bool(quota.exhausted_until(conn, 'agy'))
-    if queued:
-        result = {"status": "quota_queued", "reason": queued[0], "quota": quota_snapshot,
-                  "owner": None, "deliveries": [], "events": []}
-        if secondary_suppressed:
-            result['secondary_status'] = _secondary_wait()
-        return result
+        if queued and not root_held:
+            result = {"status": "quota_queued", "reason": queued['reason'], "quota": quota_snapshot,
+                      "owner": None, "deliveries": [], "events": _inspect_control_events(conn, task_ref, cursor)}
+            if secondary_suppressed:
+                result['secondary_status'] = _secondary_wait()
+            return result
     if client is not None:
         _reconcile_launch_exit(path, task_ref, client, slot_role)
         reconcile_inputs(path, task_ref, client, slot_role)
@@ -928,7 +1208,6 @@ def inspect(path, data, client=None):
         for operation_id in pending_worker:
             flush_worker(path, operation_id, client)
     quota_snapshot = quota_status(path)
-    cursor = data.get("since_event_id")
     with journal.connect(path) as conn:
         try:
             slot = _slot(conn, task_ref, slot_role)
@@ -937,7 +1216,8 @@ def inspect(path, data, client=None):
                 raise ValueError("schema_incompatible") from exc
             raise
         if not slot:
-            return {"status": "absent", "owner": None, "deliveries": [], "events": []}
+            return {"status": "held" if journal.root_held(conn, task_ref) else "absent",
+                    "owner": None, "deliveries": [], "events": _inspect_control_events(conn, task_ref, cursor)}
         held = journal.root_held(conn, task_ref) or slot["status"] == "held"
         cursor_seq = 0
         if cursor:
@@ -962,15 +1242,14 @@ def inspect(path, data, client=None):
             event["payload"] = json.loads(event.pop("payload_json"))
         instance = conn.execute(f"""SELECT * FROM owner_instances
             WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'""", (task_ref, slot["owner_epoch"])).fetchone()
-        authenticated = bool(instance and slot["current_hapi_session_id"] and
-            slot["current_native_session_id"] and instance["hapi_session_id"] == slot["current_hapi_session_id"] and
-            instance["native_session_id"] == slot["current_native_session_id"] and
-            instance["credential_hash"] and instance["environment_probe_passed"])
+        authenticated = _authenticated_slot(slot, instance)
         status = ("held" if held else "unknown" if slot["status"] in ("unknown", "stopped", "replacing")
                   else "provisioning" if slot["status"] != "ready" or not authenticated
                   else "unknown" if client is None else "current")
         result = {"status": status, "owner": dict(slot), "deliveries": deliveries, "events": events,
                   "quota": quota_snapshot, "dispatch_only": bool(instance and task_ref in (quota_snapshot["agy"] if instance["runtime"] == "agy" else quota_snapshot)["dispatch_only"])}
+        if held:
+            events.extend(_inspect_control_events(conn, task_ref, cursor))
         mode = conn.execute("SELECT owner_mode,upgraded,upgrade_reason,receipt_text,upgrade_state FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
         if mode and mode["owner_mode"] != "single_opus":
             result.update(dict(mode))
@@ -1460,6 +1739,7 @@ def _invalidate_secondary(conn, task_ref):
     secondary = _slot(conn, task_ref, "secondary_owner")
     if not secondary:
         return None
+    _owner_exited(conn, secondary, 'secondary_owner', 'secondary_invalidated')
     epoch = secondary["owner_epoch"] + 1
     _advance_epoch(conn, task_ref, "secondary_owner", epoch)
     conn.execute("UPDATE secondary_owner_slots SET owner_epoch=?,status='replacing',updated_at=? WHERE task_ref=?",
@@ -1483,7 +1763,7 @@ def _stop_session(session, runner=subprocess.run):
             pass  # The durable epoch fence is authoritative even if stop is unknown.
 
 
-def start(path, data, client=None, resolver=resolve):
+def start(path, data, client=None, resolver=resolve, *, drain_claim=None):
     from bridge.owner_routing import OWNER_MODES, select_owner_mode
     from bridge import quota
     data = dict(data)
@@ -1553,6 +1833,9 @@ def start(path, data, client=None, resolver=resolve):
                 (task_ref, current_slot["owner_epoch"], role)).fetchone()
             if instance and instance[0] != expected_runtime:
                 raise ValueError("owner_runtime_mismatch")
+        elif data.get('expected_old_epoch') is not None and data['expected_old_epoch'] != (
+                current_slot['owner_epoch'] if current_slot else 0):
+            raise ValueError('migration_epoch_conflict')
         data.update(slot_role=role, owner_mode=mode, runtime=expected_runtime, tier=expected_tier, role=role)
         data = _service_start(conn, data)
         # Persist only restart inputs, never any credential or arbitrary request keys.
@@ -1564,8 +1847,13 @@ def start(path, data, client=None, resolver=resolve):
             if fallback:
                 conn.execute('UPDATE owner_modes SET upgraded=1,upgrade_reason=? WHERE task_ref=?',
                              (AGY_FALLBACK_REASON, task_ref))
+        intent = _admission_intent(conn, data)
+        if intent['state'] == 'cancelled':
+            return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
         if role == 'secondary_owner' and (fallback or quota.exhausted_until(conn, 'agy')):
-            return _secondary_wait('sticky_claude_owner' if fallback else 'agy_exhausted')
+            reason = 'sticky_claude_owner' if fallback else 'agy_exhausted'
+            _set_admission_state(conn, intent, 'held', reason=reason)
+            return _secondary_wait(reason)
         queued = conn.execute("SELECT reason,start_json FROM owner_quota_queue WHERE task_ref=? AND pool='claude'", (task_ref,)).fetchone()
         held = journal.root_held(conn, task_ref)
         secondary = _slot(conn, task_ref, 'secondary_owner')
@@ -1584,6 +1872,7 @@ def start(path, data, client=None, resolver=resolve):
             row = _input(conn, task_ref, secondary['owner_epoch'], data['ticket_id'], data['assignment_id'],
                          dict(data, text=text, source='control', payload_sha256=hashlib.sha256(text.encode()).hexdigest()),
                          True, 'secondary_owner')
+            _set_admission_state(conn, intent, 'held', reason='root_held' if held else queued['reason'])
             return dict(status='quota_queued' if queued else 'held',
                         reason=queued[0] if queued else 'root_held', owner_mode=mode, input=_receipt(row),
                         secondary_owner=_secondary_wait('sticky_claude_owner'))
@@ -1592,9 +1881,11 @@ def start(path, data, client=None, resolver=resolve):
             # while parked, even if quota has recovered since it was queued.
             if any(data.get(key) != value for key, value in takeover.items()):
                 raise ValueError('quota_queue_request_conflict')
+            _set_admission_state(conn, intent, 'held', reason='root_held')
             return dict(status='quota_queued' if queued else 'held',
                         reason=queued['reason'] if queued else 'root_held', owner_mode=mode)
-    result = _start(path, data, client, resolver)
+    result = (_start(path, data, client, resolver, drain_claim=drain_claim) if drain_claim
+              else _start(path, data, client, resolver))
     if result.get('reason') == 'task_terminal':
         return result
     if role == 'owner' and mode == 'single_neon':
@@ -2084,11 +2375,24 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         if eligible(task_ref):
             _reconcile_launch_exit(path, task_ref, client)
     with journal.connect(path) as conn:
-        requests = [(row['pool'], json.loads(row['start_json'])) for row in conn.execute(
-            "SELECT pool,start_json FROM owner_quota_queue WHERE (?='both' OR pool=?) ORDER BY queued_at,task_ref", (pool, pool))]
+        now = time.time()
+        pending = conn.execute("""SELECT pool,start_json,queued_at,task_ref,0 AS priority FROM owner_quota_queue
+            WHERE (?='both' OR pool=?) AND (draining_at IS NULL OR draining_at<=?)
+            UNION ALL SELECT i.pool,i.start_json,i.queued_at,i.task_ref,1 FROM owner_admission_intents i
+            WHERE (?='both' OR i.pool=?) AND (i.lease_until IS NULL OR i.lease_until<=?)
+            AND (i.reason IS NULL OR i.reason NOT IN ('sticky_claude_owner','explicit_replace_required'))
+            AND (i.state IN ('pending','quota_queued','held') OR (i.state='reserved' AND EXISTS (
+                SELECT 1 FROM operations o WHERE o.operation_id=i.operation_id AND o.state='intent')))
+            AND NOT EXISTS (SELECT 1 FROM owner_quota_queue q WHERE q.task_ref=i.task_ref AND q.pool=i.pool)
+            ORDER BY queued_at,priority,task_ref""",
+            (pool, pool, now-ADMISSION_LEASE_SECONDS, pool, pool, now))
+        requests = {}
+        for row in pending:
+            request = json.loads(row['start_json'])
+            requests.setdefault(_admission_key(request), (row['pool'], request, row['priority'] == 0))
     results = []
     blocked_pools = set(exhausted_pools)
-    for request_pool, request in requests:
+    for request_pool, request, queue_head in requests.values():
         with journal.connect(path) as conn:
             fallback_request = (request_pool == 'agy' and request.get('slot_role', 'owner') == 'owner'
                                 and quota.agy_long_exhausted(conn))
@@ -2097,24 +2401,29 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         task_ref = request["task_ref"]
         if not eligible(task_ref):
             continue
-        now = time.time()
-        with journal.transaction(path) as conn:
-            if task_lifecycle.terminal(conn, task_ref) or journal.root_held(conn, task_ref):
-                continue
-            claimed = conn.execute(
-                "UPDATE owner_quota_queue SET draining_at=? WHERE task_ref=? AND pool=? "
-                "AND (draining_at IS NULL OR draining_at<?)",
-                (now, task_ref, request_pool, now - 120)).rowcount
-            if not claimed:
-                continue
-        try:
-            result = start(path, request, client, resolver)
-        except Exception:
-            # Retain the claim for the same bounded retry interval as failed starts.
-            raise
-        if result["status"] == "quota_queued":
+        if queue_head:
+            now = time.time()
             with journal.transaction(path) as conn:
-                conn.execute("UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=? AND pool=?", (task_ref, request_pool))
+                if task_lifecycle.terminal(conn, task_ref) or journal.root_held(conn, task_ref):
+                    continue
+                queued = conn.execute('SELECT * FROM owner_quota_queue WHERE task_ref=? AND pool=?',
+                                      (task_ref, request_pool)).fetchone()
+                if not queued or json.loads(queued['start_json']) != request:
+                    continue
+                claimed = conn.execute("""UPDATE owner_quota_queue SET draining_at=? WHERE task_ref=? AND pool=?
+                    AND (draining_at IS NULL OR draining_at<=?)""",
+                    (now, task_ref, request_pool, now-ADMISSION_LEASE_SECONDS)).rowcount
+                if not claimed:
+                    continue
+                if all(_admission_key(request)) and request.get('runtime') == request_pool:
+                    _admission_intent(conn, request)
+            result = start(path, request, client, resolver, drain_claim=(request_pool, now))
+            if result['status'] in ('quota_queued', 'held'):
+                with journal.transaction(path) as conn:
+                    conn.execute('UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=? AND pool=? AND draining_at=?',
+                                 (task_ref, request_pool, now))
+        else:
+            result = start(path, request, client, resolver)
         if result.get('reason') in ('task_terminal', 'github_unverified'):
             held_tasks[task_ref] = dict(result, task_ref=task_ref)
             continue

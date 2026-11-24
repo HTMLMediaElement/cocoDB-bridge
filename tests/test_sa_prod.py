@@ -87,6 +87,37 @@ class SaProdTests(unittest.TestCase):
         self.assertTrue(json.loads(bootstrap.kwargs['input'])['modelOverride'])
         self.assertEqual(execute.args[2]['COCODB_HAPI_DISPATCH'], '1')
 
+    def test_owner_wake_socket_matches_both_bridge_wrappers(self):
+        project = Path(__file__).resolve().parents[1]
+        commands = self.root / 'bin'
+        commands.mkdir()
+        wrappers = {'cocodb-bridge-prod': ('owner', 'events'),
+                    'cocodb-bridge-sa': ('owner', 'quota-recover')}
+        for name in wrappers:
+            shutil.copy2(project / 'bin' / name, commands / name)
+        bridge = commands / 'cocodb-bridge'
+        bridge.write_text('#!/bin/bash\nprintf "%s\\n" "$COCODB_OWNER_WAKE_SOCK"\n', encoding='utf-8')
+        bridge.chmod(0o700)
+        operator_check = commands / 'python3'
+        operator_check.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        operator_check.chmod(0o700)
+
+        key = 'COCODB_OWNER_WAKE_SOCK'
+        custom_journal = self.root / 'custom/journal.sqlite'
+        cases = (({}, '/home/cclt/soft/cocodb-bridge/state/owner-wake.sock'),
+                 ({'COCODB_JOURNAL': str(custom_journal)}, str(custom_journal.with_name('owner-wake.sock'))),
+                 ({key: str(self.root / 'override.sock')}, str(self.root / 'override.sock')),
+                 ({key: ''}, ''))
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                _, execute = self.launch(overrides)
+                self.assertEqual(execute.args[2][key], expected)
+                for name, args in wrappers.items():
+                    result = subprocess.run([str(commands / name), *args],
+                                            env={'PATH': f'{commands}:/usr/bin:/bin', **overrides},
+                                            capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout.rstrip('\n'), expected, name)
+
     def test_cursor_definitions_fail_closed(self):
         (self.root / 'sa-templates/dsh-home/cordis.patch.yml').write_text('providers: {cursor: {}}')
         with self.assertRaisesRegex(ValueError, 'Cursor'):

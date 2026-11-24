@@ -1,13 +1,17 @@
 """SQLite journal and a conservative managed-session recovery index."""
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
+import socket
 import time
+import uuid
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (journal_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, force_reason TEXT);
@@ -67,6 +71,24 @@ CREATE TABLE IF NOT EXISTS owner_events (
     kind TEXT NOT NULL, input_id TEXT, assignment_id TEXT,
     payload_json TEXT NOT NULL, created_at REAL NOT NULL, seq INTEGER
 );
+CREATE TABLE IF NOT EXISTS owner_admission_intents (
+    task_ref TEXT NOT NULL, slot_role TEXT NOT NULL, ticket_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL, input_id TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL, start_json TEXT NOT NULL,
+    mode TEXT NOT NULL, pool TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
+    operation_id TEXT,
+    queued_at REAL NOT NULL, lease_until REAL, claim_version INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(task_ref, slot_role, ticket_id, assignment_id, input_id)
+);
+CREATE TABLE IF NOT EXISTS owner_control_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('task','pool','assignment')), kind TEXT NOT NULL,
+    task_ref TEXT, pool TEXT, assignment_id TEXT, input_id TEXT,
+    owner_epoch INTEGER, control_seq INTEGER, reason TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS owner_control_events_task ON owner_control_events(task_ref,seq);
+CREATE INDEX IF NOT EXISTS owner_control_events_pool ON owner_control_events(pool,seq);
 CREATE TABLE IF NOT EXISTS worker_outbox (
     operation_id TEXT PRIMARY KEY, task_ref TEXT NOT NULL,
     owner_epoch INTEGER, target_hapi_session_id TEXT, local_id TEXT UNIQUE,
@@ -186,7 +208,11 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
+
+
+class _WriteConnection(sqlite3.Connection):
+    owner_wake_pending = False
 
 
 def _record_calibration_sample(conn, pool, source, observed_at, reset_at,
@@ -231,7 +257,7 @@ def was_managed(path, session_id):
 
 def connect(path, write=False, writable=False):
     if write:
-        conn = sqlite3.connect(str(path), timeout=10)
+        conn = sqlite3.connect(str(path), timeout=10, factory=_WriteConnection)
         conn.execute("PRAGMA busy_timeout = 10000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
@@ -409,6 +435,39 @@ def transaction(path):
     with connect(path, write=True) as conn:
         conn.execute("BEGIN IMMEDIATE")
         yield conn
+    if getattr(conn, "owner_wake_pending", False):
+        _wake_owner(path)
+
+
+def owner_control_event(conn, scope, kind, *, task_ref=None, pool=None, assignment_id=None,
+                        input_id=None, owner_epoch=None, control_seq=None, reason=None, event_id=None):
+    inserted = conn.execute("""INSERT INTO owner_control_events
+        (event_id,scope,kind,task_ref,pool,assignment_id,input_id,owner_epoch,control_seq,reason,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING""",
+        (event_id or uuid.uuid4().hex, scope, kind, task_ref, pool, assignment_id,
+         input_id, owner_epoch, control_seq, reason, datetime.now(timezone.utc).isoformat())).rowcount
+    if inserted and isinstance(conn, _WriteConnection):
+        conn.owner_wake_pending = True
+
+
+def _wake_owner(path):
+    # In-process producers such as the core daemon share the launchers' default.
+    address = os.environ.get("COCODB_OWNER_WAKE_SOCK", str(Path(path).with_name("owner-wake.sock")))
+    if not address:
+        return
+    hint = b'{"kind":"owner_events"}\n'
+    for transport in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        try:
+            with socket.socket(socket.AF_UNIX, transport) as client:
+                client.setblocking(False)
+                client.connect(address)
+                client.sendall(hint)
+            logging.getLogger(__name__).debug("Sent owner_events wake hint via %s", transport.name)
+            return
+        except OSError:
+            pass
+
+
 def current_epoch(conn, task_ref, work_item_id):
     """Owner epoch high-water mark of a work item (0 when never bound).
 
@@ -558,6 +617,10 @@ def set_hold(path, task_ref, work_item_id, held, control_seq, source_event_id):
             (task_ref, work_item_id, int(held), control_seq, time.time(), source_event_id))
         conn.execute("INSERT INTO control_events VALUES (?,?,?)",
                      (task_ref, work_item_id, source_event_id))
+        # Only the root Owner work item emits Owner control events for holds.
+        if work_item_id == "owner":
+            owner_control_event(conn, "task", "hold_set" if held else "hold_released",
+                                task_ref=task_ref, control_seq=control_seq)
         if not held:
             conn.execute("DELETE FROM circuit_breakers WHERE task_ref=?", (task_ref,))
     return True

@@ -352,7 +352,24 @@ def _sqlite_version(path: Path, *, kind: str | None = None, isolated: bool = Fal
                     version = marker
             if version == 0 and any(name.startswith("owner_") and name != "owner_epochs" for name in tables):
                 raise DeployError("unversioned owner journal schema")
+            if version >= 21 and not {"owner_admission_intents", "owner_control_events"} <= tables:
+                raise DeployError("incomplete v21 owner journal schema")
         return version
+
+
+def check_migration(kind: str, database: Path, target: int, source: Path) -> None:
+    """Verify the reviewed source's migration on the isolated deployment copy."""
+    if kind not in ("journal", "sa") or not source.is_dir():
+        raise DeployError("invalid migration checker arguments")
+    actual = _sqlite_version(database, kind=kind)
+    if kind == "journal" and actual == 20 and target == 21:
+        if not (source / "bridge/journal.py").is_file():
+            raise DeployError("reviewed bridge journal source is missing")
+        subprocess.run([sys.executable, "-B", "-E", "-c",
+                        "import sys; from bridge import journal; journal.connect(sys.argv[1], write=True).close()",
+                        str(database.resolve())], cwd=source, check=True)
+    if _sqlite_version(database, kind=kind) != target:
+        raise DeployError(f"unsupported {kind} migration edge: [{actual}, {target}]")
 
 
 def _sqlite_backup(source: Path, target: Path) -> None:
@@ -495,6 +512,10 @@ class Deployer:
                  sa_install_command=None, sa_build_command=None, bridge_remote="origin",
                  bridge_branch="main", min_approvals=1, gh_runner=None,
                  allow_unmerged_for_test=False):
+        if "schema" not in manifest:
+            schema_file = Path(__file__).resolve().parents[1] / "deploy/release-schema.json"
+            schema = json.loads(schema_file.read_text(encoding="utf-8"))["schema"]
+            manifest = {**manifest, "schema": schema}
         self.manifest = manifest
         self.release_root = release_root.absolute()
         self.current = current.absolute()
@@ -760,17 +781,19 @@ class Deployer:
                 receipt["phase"] = "backup"
                 receipt["backup_complete"] = True
                 _atomic_json(self.receipt_path, receipt)
-                self._validate_schema(self.backup / "journal.sqlite", self.backup / "sa-state/orchestrator.sqlite")
+                versions = self._validate_schema(self.backup / "journal.sqlite", self.backup / "sa-state/orchestrator.sqlite")
                 # Exercise the bridge's additive migration against the isolated backup.
                 with tempfile.TemporaryDirectory(dir=self.backup) as check_dir:
                     check_db = Path(check_dir) / "journal.sqlite"
                     _sqlite_backup(self.backup / "journal.sqlite", check_db)
-                    with journal.connect(check_db, write=True):
-                        pass
+                    journal_target = self.manifest["schema"]["journal"]["to"]
+                    if (versions["journal"], journal_target) != (20, 21):
+                        with journal.connect(check_db, write=True):
+                            pass
                     if self.migration_check:
-                        self.migration_check("journal", check_db, self.manifest["schema"]["journal"]["to"],
+                        self.migration_check("journal", check_db, journal_target,
                                              Path(self.manifest["bridge"]["source"]))
-                    if _sqlite_version(check_db, kind="journal") != self.manifest["schema"]["journal"]["to"]:
+                    if _sqlite_version(check_db, kind="journal") != journal_target:
                         raise DeployError("journal migration preview did not reach target")
                     sa_check = Path(check_dir) / "orchestrator.sqlite"
                     _sqlite_backup(self.backup / "sa-state/orchestrator.sqlite", sa_check)

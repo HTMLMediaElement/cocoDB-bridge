@@ -1,0 +1,29 @@
+#!/usr/bin/env python3.12
+"""Implementation of cocodb-deploy --migration-checker for isolated databases."""
+import argparse
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bridge.deploy import DeployError, check_migration
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("journal", "sa"))
+    parser.add_argument("db", type=Path)
+    parser.add_argument("target", type=int)
+    parser.add_argument("source", type=Path)
+    args = parser.parse_args()
+    try:
+        check_migration(args.kind, args.db, args.target, args.source)
+    except (DeployError, OSError, sqlite3.Error, subprocess.CalledProcessError) as exc:
+        print(f"cocodb-migration-checker: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
