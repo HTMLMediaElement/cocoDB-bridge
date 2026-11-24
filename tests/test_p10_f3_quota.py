@@ -939,9 +939,11 @@ class IncrementalRecoveryTests(unittest.TestCase):
                 with journal.connect(self.path) as conn:
                     rows = conn.execute('SELECT * FROM quota_recoveries WHERE pool=?', (pool,)).fetchall()
                     self.assertEqual(len(rows), 1)
-                    self.assertEqual(rows[0]['request_id'], f'hapi_success:{pool}:real-call:reply')
+                    request_id = (f'hapi_success:claude:five_hour:real-call:reply' if pool == 'claude'
+                                  else f'hapi_success:{pool}:real-call:reply')
+                    self.assertEqual(rows[0]['request_id'], request_id)
                     self.assertEqual((rows[0]['window'], rows[0]['source'], rows[0]['confirmed_at']),
-                                     ('all', 'hapi_success', self.NOW-1))
+                                     ('five_hour' if pool == 'claude' else 'all', 'hapi_success', self.NOW-1))
                     self.assertIsNone(rows[0]['operator_json'])
                     self.assertEqual([tuple(row) for row in conn.execute('SELECT * FROM quota_calibration_samples')], history)
                     self.assertEqual([tuple(row) for row in conn.execute('SELECT * FROM claude_calibration_audit')], audit)
