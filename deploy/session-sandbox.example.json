@@ -76,6 +76,8 @@
     "codex_worker": "/usr/local/bin/codex",
     "dsh_worker": "/usr/local/bin/dsh"
   },
+  "_comment_role_path_prepend": "Optional existing absolute read-only directories per role, outside hidden, host_tools, temporary paths and worktrees. Owners automatically get the installed bridge bin first; COCODB_BRIDGE_BIN overrides optional owner_bridge_bin. No PATH entry is required in pass_env.",
+  "role_path_prepend": {},
   "_comment_owner_identity": "Owner identity is passed by sandbox.py directly, not driven by role_pass_env configuration.",
   "role_pass_env": {
     "codex_worker": [

@@ -256,9 +256,9 @@ def reviews(path, client, runner, closed, plans=None):
                        "author_operation_id": author_id, "declared_author": plan.get("declared_author"),
                        "author_operation": author}
             text = ("请由当前主 Owner 沿用作者 operation 与 declared_author 发起或推进跨族审阅。"
-                    "使用 bin/cocodb-bridge-sa review prepare --repo <repo> --pr <pr> "
+                    "使用 cocodb-bridge-sa review prepare --repo <repo> --pr <pr> "
                     "--author-operation-id <author_operation_id> --declared-author <declared_author>；"
-                    "随后 review dispatch --repo <repo> --pr <pr> --contract-revision p9-e1，"
+                    "随后 cocodb-bridge-sa review dispatch --repo <repo> --pr <pr> --contract-revision p9-e1，"
                     "按已有计划继续 await/apply/finish。身份与当前 head：\n") + json.dumps(payload, ensure_ascii=False, sort_keys=True)
             entry.update(owner.sweep_wake(path, task_ref, event_id, text, client or hapi.Client(), role))
             output.append(entry)

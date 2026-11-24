@@ -14,6 +14,8 @@ from unittest import mock
 from bridge.sandbox import (SandboxError, build_argv, claim_worker_environment, managed_worker_session,
                             worker_argv)
 
+BRIDGE_BIN = Path(__file__).resolve().parents[1] / "bin"
+
 
 class SandboxTests(unittest.TestCase):
     def setUp(self):
@@ -83,7 +85,8 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn(("--setenv", "HOME", str(self.home)), triples)
                 self.assertNotIn(("--bind", str(self.home), str(self.home)), triples)
                 self.assertIn(("--setenv", "USER", "tester"), triples)
-                self.assertIn(("--setenv", "PATH", "/usr/bin:/bin"), triples)
+                expected_path = str(BRIDGE_BIN) + ":/usr/bin:/bin" if role == "owner" else "/usr/bin:/bin"
+                self.assertIn(("--setenv", "PATH", expected_path), triples)
                 self.assertIn(("--setenv", "CLAUDE_CODE_OAUTH_TOKEN", "token"), triples)
                 self.assertNotIn("CLAUDE_HOST_TOOLS_SOCKET", argv)
         argv = self.build(role="owner", environ=env)
@@ -98,6 +101,121 @@ class SandboxTests(unittest.TestCase):
                    ["/bin/true"], environ=env,
                    which=lambda name: sys.executable if name == "bwrap" else None)
         self.assertFalse(unused_home.exists())
+
+    def test_owner_paths_are_injected_once_independently_of_pass_env(self):
+        config = json.loads(self.config.read_text())
+        for pass_path in (False, True):
+            config["pass_env"] = ["PATH"] if pass_path else []
+            self.config.write_text(json.dumps(config))
+            for path in (None, f"/usr/bin:{BRIDGE_BIN}:/bin:{BRIDGE_BIN}:/usr/bin"):
+                env = {"HOME": str(self.home)}
+                if path is not None:
+                    env["PATH"] = path
+                for role in ("owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"):
+                    with self.subTest(pass_path=pass_path, path=path, role=role):
+                        argv = self.build(role=role, environ=env)
+                        paths = [value.split(os.pathsep) for flag, name, value in zip(argv, argv[1:], argv[2:])
+                                 if flag == "--setenv" and name == "PATH"]
+                        self.assertEqual(len(paths), 1)
+                        if role in ("owner", "agy_owner"):
+                            self.assertEqual(paths[0][0], str(BRIDGE_BIN))
+                            self.assertEqual(paths[0].count(str(BRIDGE_BIN)), 1)
+                            self.assertEqual(len(paths[0]), len(set(paths[0])))
+                        else:
+                            self.assertNotIn(str(BRIDGE_BIN), paths[0])
+                        self.assertIn("/usr/bin", paths[0])
+                        self.assertIn("/bin", paths[0])
+
+    def test_role_path_prepend_and_bridge_bin_override(self):
+        self.real_config(role_path_prepend={"owner": ["/usr/local/bin", "/usr/local/bin"],
+                                           "agy_owner": ["/usr/bin"], "codex_worker": ["/usr/bin"]})
+        env = {"HOME": str(self.home), "PATH": "/bin:/usr/local/bin:/usr/bin"}
+        separate_bin = ["/bin"] if Path("/bin").resolve() != Path("/usr/bin").resolve() else []
+        for role, expected in (("owner", [str(BRIDGE_BIN), "/usr/local/bin", "/bin", "/usr/bin"]),
+                               ("agy_owner", [str(BRIDGE_BIN), "/usr/bin", *separate_bin, "/usr/local/bin"]),
+                               ("codex_worker", ["/usr/bin", *separate_bin])):
+            with self.subTest(role=role):
+                argv = self.build(role=role, environ=env)
+                self.assertEqual(argv[argv.index("PATH") + 1].split(os.pathsep), expected)
+        self.real_config(role_path_prepend={}, owner_bridge_bin="/usr/local/bin", pass_env=["COCODB_BRIDGE_BIN"])
+        argv = self.build(environ=env)
+        self.assertEqual(argv[argv.index("PATH") + 1].split(":")[0], "/usr/local/bin")
+        argv = self.build(environ={**env, "COCODB_BRIDGE_BIN": str(BRIDGE_BIN)})
+        self.assertEqual(argv[argv.index("PATH") + 1].split(":")[0], str(BRIDGE_BIN))
+        self.assertNotIn("COCODB_BRIDGE_BIN", argv)
+
+    def test_path_prepend_rejects_unsafe_locations_and_types(self):
+        original = json.loads(self.config.read_text())
+        for changes, candidate in (({"hidden": ["/usr/local/bin"]}, "/usr/local/bin"),
+                                   ({"host_tools": [str(self.tool), "/usr/local/bin"]}, "/usr/local/bin"),
+                                   ({"hidden": [str(Path("/bin").resolve())]}, "/bin"),
+                                   ({"allowed_worktree_roots": ["/usr/local"]}, "/usr/local/bin"),
+                                   ({}, str(self.worktree)), ({}, str(self.tmp)), ({}, "/tmp"),
+                                   ({}, "bin"), ({}, "/usr/local/bin:/usr/bin"), ({}, 7)):
+            for field in ("role_path_prepend", "owner_bridge_bin", "COCODB_BRIDGE_BIN"):
+                with self.subTest(candidate=candidate, field=field):
+                    config = {**original, **changes}
+                    env = {"HOME": str(self.home)}
+                    if field == "role_path_prepend":
+                        config[field] = {"owner": [candidate]}
+                    elif field == "owner_bridge_bin":
+                        config[field] = candidate
+                    elif isinstance(candidate, str):
+                        env[field] = candidate
+                    else:
+                        continue
+                    self.config.write_text(json.dumps(config))
+                    with self.assertRaises(SandboxError):
+                        self.build(environ=env)
+        for value in ([], {"unknown": []}, {"owner": "/usr/local/bin"}):
+            self.config.write_text(json.dumps({**original, "role_path_prepend": value}))
+            with self.assertRaisesRegex(SandboxError, "role_path_prepend"):
+                self.build()
+        for field in ("writable_paths", "writable_exceptions"):
+            self.config.write_text(json.dumps({**original, field: {"owner": [str(BRIDGE_BIN)]}}))
+            with self.assertRaisesRegex(SandboxError, "PATH prepend overlaps"):
+                self.build()
+
+    def test_inherited_host_tools_are_removed_from_path_without_unmasking(self):
+        config = json.loads(self.config.read_text())
+        config["host_tools"].append("/usr/local/bin")
+        self.config.write_text(json.dumps(config))
+        env = {"HOME": str(self.home), "PATH": f"{self.tool.parent}:/usr/local/bin:/usr/bin:/bin"}
+        for role in ("owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"):
+            with self.subTest(role=role):
+                argv = self.build(role=role, environ=env)
+                path = argv[argv.index("PATH") + 1].split(os.pathsep)
+                self.assertNotIn("/usr/local/bin", path)
+                self.assertNotIn(str(self.tool.parent), path)
+                self.assertIn("/usr/bin", path)
+                self.assertIn(("--tmpfs", "/usr/local/bin"), list(zip(argv, argv[1:])))
+
+    def test_owner_writable_probe_paths_are_derived_from_effective_mounts(self):
+        cache = self.home / ".cache"
+        cache.mkdir()
+        settings = self.home / "settings.json"
+        settings.touch()
+        git = self.worktree / ".git"
+        git.mkdir()
+        agents = self.worktree / ".agents"
+        agents.mkdir()
+        (agents / "hooks.json").write_text("{}")
+        paths = [str(path) for path in (cache, settings, git, agents)]
+        key = "COCODB_OWNER_WRITABLE_PATHS"
+        self.real_config(writable_paths={role: paths for role in ("owner", "agy_owner")}, pass_env=[key])
+        env = {"HOME": str(self.home), key: '["/untrusted-path"]'}
+        for role in ("owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"):
+            with self.subTest(role=role):
+                argv = self.build(role=role, environ=env)
+                values = [json.loads(value) for flag, name, value in zip(argv, argv[1:], argv[2:])
+                          if flag == "--setenv" and name == key]
+                if role in ("owner", "agy_owner"):
+                    expected = [str(path) for path in (self.worktree, self.tmp, cache, settings)]
+                    if role == "owner":
+                        expected.append(str(agents))
+                    self.assertEqual(values, [expected])
+                else:
+                    self.assertEqual(values, [])
 
     def test_managed_git_metadata_is_readonly_after_legacy_writable_mounts(self):
         repo = self.prod / "repo"
@@ -248,6 +366,21 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
                         self.assertNotIn(("--bind", path, path), triples)
                         writable = [Path(triple[1]) for triple in triples if triple[0] == "--bind"]
                         self.assertFalse(any(Path(path).is_relative_to(mount) for mount in writable))
+
+    @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
+    def test_real_bwrap_owner_bridge_bin_resolves_and_is_readonly(self):
+        script = ("import json, os, shutil\n"
+                  "path = shutil.which('cocodb-bridge-sa')\n"
+                  "print(json.dumps([path, bool(os.statvfs(path).f_flag & os.ST_RDONLY), os.getuid()]))\n")
+        for role in ("owner", "agy_owner"):
+            with self.subTest(role=role):
+                argv = build_argv(self.config, role, self.worktree, self.home, self.tmp,
+                                  [sys.executable, "-c", script], environ={"HOME": str(self.home)},
+                                  which=lambda name: shutil.which("bwrap") if name == "bwrap" else None)
+                result = subprocess.run(argv, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout),
+                                 [str(BRIDGE_BIN / "cocodb-bridge-sa"), True, os.getuid()])
 
     @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
     def test_real_bwrap_mounts_on_tmp_copies(self):

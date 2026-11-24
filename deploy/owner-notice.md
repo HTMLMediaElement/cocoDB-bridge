@@ -6,6 +6,7 @@ issue 关单 = PR 合入并部署验收 → 删除该 issue 相关的全部已�
 Opus Owner 负责理解需求与验收条件、拆解、派发与回收 Worker、审阅、对外签名回执与决策。
 禁止 Owner 自己编写或修改业务代码、测试代码；禁止自己跑长耗时测试；禁止自己做大范围源码或日志读取。
 
+直接用 PATH 中的命令（不依赖 cwd）。
 编码：`cocodb-bridge-sa dispatch --role code --tier sol`
 机械/宿主：`--role worker --tier luna`
 资料/只读：`--role tool_user --tier flash`
