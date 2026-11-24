@@ -868,8 +868,26 @@ class IncrementalRecoveryTests(unittest.TestCase):
             body['usage'] = {'input_tokens': 0, 'output_tokens': output}
         return {'id': identity, 'createdAt': (self.NOW-1 if at is None else at)*1000, 'content': body}
 
-    def session(self, pool, messages, sid='real-call'):
+    def session(self, pool, messages, sid='real-call', *, managed='owner', runtime=None):
+        """Recovery fixtures are managed Owners unless explicitly testing untrusted sessions."""
         self.client.sessions[sid] = {'metadata': {'flavor': pool}, 'messages': messages}
+        with journal.transaction(self.path) as conn:
+            if managed in ('owner', 'secondary_owner'):
+                conn.execute('''INSERT OR REPLACE INTO owner_instances
+                    (task_ref,owner_epoch,hapi_session_id,operation_id,started_at,slot_role,runtime)
+                    VALUES (?,1,?,?,?,?,?)''',
+                    ('fixture:'+sid, sid, 'fixture:'+sid, self.NOW-20, managed, runtime or pool))
+            elif managed == 'worker':
+                conn.execute('''INSERT OR REPLACE INTO operations
+                    (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,
+                     machine_id,hapi_session_id,created_at,updated_at)
+                    VALUES (?,?,?,'worker',1,'running','fixture','machine',?,?,?)''',
+                    ('fixture:'+sid, 'fixture:'+sid, 'fixture:'+sid, sid, self.NOW-20, self.NOW-20))
+            elif managed == 'probe':
+                conn.execute('INSERT OR REPLACE INTO quota_probe_state VALUES (?,?,?,?,?)',
+                             (runtime or pool, self.NOW-20, 'probe_failed', sid, None))
+            elif managed is not None:
+                raise ValueError('invalid fixture session kind')
 
     def probe_client(self, messages=None, failure=None):
         client = mock.Mock()
@@ -883,6 +901,93 @@ class IncrementalRecoveryTests(unittest.TestCase):
     def probe(self, pool, client, **kwargs):
         return quota.probe_exhausted_pool(self.path, pool, client, machine_id='machine /1',
             directory='/work/probe', now=self.NOW, timeout_seconds=2, sleep_fn=lambda _: None, **kwargs)
+
+    def test_unmanaged_success_keeps_exhaustion_but_ingests_usage_and_limits(self):
+        for pool in ('agy', 'claude'):
+            with self.subTest(pool=pool):
+                self.limit(pool)
+                sid = 'unmanaged-'+pool
+                banner = {'id': 'limit', 'createdAt': (self.NOW-5)*1000,
+                          'content': {'type': 'error', 'status': 429}}
+                self.session(pool, [banner, self.reply(pool)], sid=sid, managed=None)
+                self.assertTrue(self.sync(pool)['exhausted'])
+                with journal.connect(self.path) as conn:
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
+                    session_column = 'session_id' if pool == 'agy' else 'hapi_session_id'
+                    row = conn.execute(f'SELECT output_tokens FROM {pool}_usage_ledger WHERE {session_column}=?',
+                                       (sid,)).fetchone()
+                    self.assertEqual(row[0], 1)
+                    signal = conn.execute(f'SELECT limited,recorded_at FROM {pool}_quota_signals WHERE source=?',
+                                          ('hapi:'+sid,)).fetchone()
+                    self.assertEqual(tuple(signal), (1, self.NOW-5))
+                # An agy reply without usage must also fail the recovery identity check.
+                self.client.sessions[sid]['messages'] = [self.reply(pool, identity='text-only', usage=False)]
+                self.assertTrue(self.sync(pool)['exhausted'])
+                with journal.connect(self.path) as conn:
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
+
+    def test_managed_owner_secondary_worker_and_recorded_probe_success_recover(self):
+        for pool in ('agy', 'claude'):
+            for managed in ('owner', 'secondary_owner', 'worker', 'probe'):
+                with self.subTest(pool=pool, managed=managed):
+                    self.client.sessions.clear()
+                    with journal.transaction(self.path) as conn:
+                        conn.execute('DELETE FROM quota_recoveries')
+                    self.limit(pool)
+                    sid = pool+'-'+managed
+                    self.session(pool, [self.reply(pool)], sid=sid, managed=managed)
+                    self.assertFalse(self.sync(pool)['exhausted'])
+                    with journal.connect(self.path) as conn:
+                        rows = conn.execute('SELECT pool,source,request_json FROM quota_recoveries').fetchall()
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual(tuple(rows[0])[:2], (pool, 'hapi_success'))
+                        self.assertEqual(json.loads(rows[0]['request_json'])['session_id'], sid)
+                        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 20)
+
+    def test_owner_runtime_and_probe_pool_cannot_authorize_other_pool_recovery(self):
+        for pool, other in (('agy', 'claude'), ('claude', 'agy')):
+            for managed in ('owner', 'secondary_owner', 'probe'):
+                with self.subTest(pool=pool, managed=managed):
+                    self.client.sessions.clear()
+                    self.limit(pool)
+                    sid = pool+'-wrong-'+managed
+                    self.session(pool, [self.reply(pool)], sid=sid, managed=managed, runtime=other)
+                    self.assertTrue(self.sync(pool)['exhausted'])
+                    with journal.connect(self.path) as conn:
+                        self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
+
+    def test_probe_sa_fallback_explicit_environment_and_argument_precedence(self):
+        fallback = {'COCODB_SA_HAPI_MACHINE_ID': 'sa-machine', 'COCODB_SA_OWNER_DIRECTORY': '/work/sa'}
+        overrides = {'COCODB_QUOTA_PROBE_MACHINE_ID': 'probe-machine', 'COCODB_QUOTA_PROBE_DIR': '/work/probe'}
+        cases = [
+            (fallback, {}, ('sa-machine', '/work/sa')),
+            ({**fallback, **overrides}, {}, ('probe-machine', '/work/probe')),
+            ({**fallback, 'COCODB_QUOTA_PROBE_MACHINE_ID': 'probe-machine'}, {}, ('probe-machine', '/work/sa')),
+            ({**fallback, 'COCODB_QUOTA_PROBE_DIR': '/work/probe'}, {}, ('sa-machine', '/work/probe')),
+            ({**fallback, **overrides}, {'machine_id': 'arg-machine', 'directory': '/work/arg'},
+             ('arg-machine', '/work/arg')),
+            ({}, {}, None),
+            ({'COCODB_SA_HAPI_MACHINE_ID': 'sa-machine'}, {}, None),
+            ({'COCODB_SA_OWNER_DIRECTORY': '/work/sa'}, {}, None),
+        ]
+        for pool in ('agy', 'claude'):
+            for env, args, expected in cases:
+                with self.subTest(pool=pool, env=env, args=args):
+                    with journal.transaction(self.path) as conn:
+                        conn.execute('DELETE FROM quota_recoveries')
+                    self.limit(pool)
+                    client = self.probe_client([self.reply(pool, usage=False)])
+                    with mock.patch.dict(os.environ, {**self.env, **env}, clear=True):
+                        result = quota.probe_exhausted_pool(self.path, pool, client, now=self.NOW,
+                                                           force=True, **args)
+                    if expected is None:
+                        self.assertEqual(result['status'], 'skipped_unconfigured')
+                        self.assertEqual(client.mock_calls, [])
+                    else:
+                        self.assertEqual(result['status'], 'recovered')
+                        endpoint, body = client.post_with_raw.call_args.args
+                        self.assertEqual(endpoint, '/api/machines/'+expected[0]+'/spawn')
+                        self.assertEqual(body['directory'], expected[1])
 
     def test_recovery_pool_and_window_isolation_all_coverage_and_conflicts(self):
         for pool in ('agy', 'claude'):

@@ -354,8 +354,10 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
         state = conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone()
     if not force and state and now-state['last_probe_at'] < interval:
         return dict(status='cooldown', pool=pool, quota=snapshot)
-    machine_id = machine_id or os.environ.get('COCODB_QUOTA_PROBE_MACHINE_ID')
-    directory = directory or os.environ.get('COCODB_QUOTA_PROBE_DIR')
+    machine_id = (machine_id or os.environ.get('COCODB_QUOTA_PROBE_MACHINE_ID')
+                  or os.environ.get('COCODB_SA_HAPI_MACHINE_ID'))
+    directory = (directory or os.environ.get('COCODB_QUOTA_PROBE_DIR')
+                 or os.environ.get('COCODB_SA_OWNER_DIRECTORY'))
     if not machine_id or not directory:
         return dict(status='skipped_unconfigured', pool=pool, quota=snapshot)
     sid, status, error = None, 'probe_failed', None
@@ -500,6 +502,14 @@ def _recover_hapi_success(path, pool, signal_events, complete_sessions, now):
         limits = [row for row in _active_signals(conn, pool, now, window='all') if row['limited']]
         if not limits:
             return False
+        # All sessions still supply usage and limit signals; only managed calls
+        # and probes recorded for this pool can attest to recovery.
+        eligible_sessions = {row[0] for row in conn.execute('''
+            SELECT hapi_session_id FROM owner_instances
+                WHERE hapi_session_id IS NOT NULL AND runtime=?
+            UNION SELECT hapi_session_id FROM operations WHERE hapi_session_id IS NOT NULL
+            UNION SELECT last_session_id FROM quota_probe_state
+                WHERE pool=? AND last_session_id IS NOT NULL''', (pool, pool))}
         windows = ('five_hour', 'seven_day') if pool == 'claude' else ('all',)
         latest_by_window = {}
         for win in windows:
@@ -530,7 +540,7 @@ def _recover_hapi_success(path, pool, signal_events, complete_sessions, now):
                 WHERE recorded_at>? AND recorded_at<=? AND output_tokens>0''', (latest, now+60))
         candidates = list(rows) + replies
         candidates = [(sid, mid, at) for sid, mid, at in candidates
-                      if sid in complete_sessions and (sid, mid) in observed_messages
+                      if sid in eligible_sessions and sid in complete_sessions and (sid, mid) in observed_messages
                       and latest < at <= now+60 and failures.get(sid, -1) < at]
         recovered = False
         for win, latest_win in latest_by_window.items():

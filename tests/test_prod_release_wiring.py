@@ -41,6 +41,7 @@ class OwnerNoticeTests(unittest.TestCase):
 
     def test_owner_notice_is_packaged_and_router_rules_agree(self):
         dockerfile = (SOURCE / "deploy/containers/Dockerfile.cocodb-core").read_text()
+        self.assertIn("COCODB_QUOTA_PROBE_ENABLED=1", dockerfile)
         self.assertIn("COPY deploy/owner-notice.md /opt/cocodb/deploy/owner-notice.md", dockerfile)
         rules = (SOURCE / "sa-templates/AGENTS.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
