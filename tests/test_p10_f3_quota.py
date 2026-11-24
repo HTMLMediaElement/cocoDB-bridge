@@ -597,7 +597,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(snap['active_neon_owners'], 1)
         self.agy_ordinary(150, 'ordinary-agy')
         result = self.start(2, neon=True)
-        self.assertEqual((result['status'], result['reason']), ('quota_queued', 'pool_threshold'))
+        self.assertEqual((result['status'], result['reason']), ('quota_queued', 'concurrency_cap'))
         with journal.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT pool FROM owner_quota_queue").fetchone()[0], 'agy')
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM agy_usage_ledger').fetchone()[0], 2)
@@ -632,7 +632,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(drained['quota']['agy']['active_neon_owners'], 2)
 
     def test_agy_secondary_queue_and_pool_independent_drain(self):
-        quota.record_agy_signal(self.path, 'operator', 90)
+        journal.record_agy_usage(self.path, 'managed-old', 'quota', 'old-task', 'gemini-neon', 850)
         data = start_input(owner_mode='dual_opus_neon')
         result = owner.start(self.path, data, self.client, self.resolver)
         self.assertEqual(result['status'], 'created')
@@ -642,7 +642,8 @@ class QuotaTests(unittest.TestCase):
         quota.record_signal(self.path, 'operator', 0)
         drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
         self.assertIn('org/repo#2', [r['task_ref'] for r in drained['promoted'] if r['status'] == 'created'])
-        quota.record_agy_signal(self.path, 'operator', 0)
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM agy_usage_ledger')
         drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
         self.assertEqual(drained['quota']['agy']['quota_queued'], 0)
         self.assertEqual(quota.evaluate_agy_quota(self.path)['active_neon_owners'], 1)
@@ -705,6 +706,7 @@ class QuotaTests(unittest.TestCase):
             self.assertAlmostEqual(conn.execute("SELECT reset_at FROM agy_quota_signals WHERE source='hapi:looper'").fetchone()[0], now+7200)
         with journal.transaction(self.path) as conn:
             conn.execute('DELETE FROM agy_quota_signals')
+        self.client.sessions['looper']['messages'] = [{'id': 'reply', 'role': 'assistant', 'content': 'answer'}]
         snap = quota.sync_agy_usage(self.path, self.client)
         self.assertFalse(snap['coverage_complete'])
         self.assertIn(actor['task_ref'], snap['dispatch_only'])
@@ -753,7 +755,7 @@ class QuotaTests(unittest.TestCase):
             self.assertIsNone(self.tool(actor, 'mcp__qmd__search'))
 
     def test_agy_secondary_queued_stop_does_not_hide_or_stop_primary(self):
-        quota.record_agy_signal(self.path, 'operator', 90)
+        journal.record_agy_usage(self.path, 'managed-old', 'quota', 'old-task', 'gemini-neon', 850)
         data = start_input(owner_mode='dual_opus_neon')
         result = owner.start(self.path, data, self.client, self.resolver)
         task_ref = data['task_ref']
@@ -815,7 +817,7 @@ class QuotaTests(unittest.TestCase):
 
     def test_same_dual_task_can_queue_both_pools(self):
         quota.record_signal(self.path, 'operator', 95)
-        quota.record_agy_signal(self.path, 'operator', 95)
+        journal.record_agy_usage(self.path, 'managed-old', 'quota', 'old-task', 'gemini-neon', 850)
         data = start_input(owner_mode='dual_opus_neon')
         self.assertEqual(owner.start(self.path, data, self.client, self.resolver)['status'], 'quota_queued')
         secondary = dict(data, slot_role='secondary_owner', role='secondary_owner', tier='neon', runtime='agy',
@@ -825,7 +827,8 @@ class QuotaTests(unittest.TestCase):
         with journal.connect(self.path) as conn:
             self.assertEqual({row[0] for row in conn.execute('SELECT pool FROM owner_quota_queue')}, {'claude', 'agy'})
         quota.record_signal(self.path, 'operator', 0)
-        quota.record_agy_signal(self.path, 'operator', 0)
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM agy_usage_ledger')
         drained = owner.drain_quota_queue(self.path, self.client, self.resolver)
         self.assertEqual(drained['quota']['quota_queued'], 0)
         self.assertEqual(drained['quota']['agy']['quota_queued'], 0)
