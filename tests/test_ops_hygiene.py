@@ -145,7 +145,8 @@ class OpsHygieneTests(unittest.TestCase):
                 result = self.converge()
                 self.assertIn(before['operation_id'], [row['operation_id'] for row in result['skipped_held']])
                 for detail in result['skipped_held']:
-                    self.assertEqual(set(detail), {'operation_id', 'task_ref', 'work_item_id', 'slot_id', 'age_seconds'})
+                    self.assertEqual(set(detail), {'operation_id', 'task_ref', 'work_item_id', 'slot_id', 'age_seconds', 'stage'})
+                    self.assertEqual(detail['stage'], 'initial')
                 self.assert_unchanged(before)
                 with journal.transaction(self.path) as conn:
                     with self.assertRaises(sqlite3.IntegrityError):
@@ -158,22 +159,45 @@ class OpsHygieneTests(unittest.TestCase):
         self.client.get.assert_not_called()
         self.assertEqual(self.audits('delivering_timeout'), [])
 
-    def test_absent_inactive_and_missing_session_converge_with_audit(self):
-        for confirmation in ('absent', 'inactive', 'no_session'):
+    def test_absent_and_inactive_converge_with_audit(self):
+        for count, confirmation in enumerate(('absent', 'inactive'), start=1):
             with self.subTest(confirmation=confirmation):
-                self.op(confirmation, sid=None if confirmation == 'no_session' else 'session')
+                self.op(confirmation)
                 self.client.get.side_effect = (hapi.HapiError('HTTP 404', code='hapi_session_not_found')
                                                if confirmation == 'absent' else None)
                 result = self.converge()
                 audit = result['converged'][0]
                 self.assertEqual((audit['state'], audit['confirmation']), ('unknown', confirmation))
                 row = journal.operation(self.path, confirmation)
+                self.assertEqual(row['state'], 'unknown')
                 self.assertEqual(row['finished_at'], 2000)
-                self.assertIn('delivering timeout', row['last_error'])
-                self.assertIsNone(row['worker_credential_hash'])
-        self.assertEqual(len(self.audits('delivering_timeout')), 3)
+                self.assertEqual(row['last_error'], 'delivering timeout: HAPI confirmed ' + confirmation)
+                self.assertTrue(all(row[key] is None for key in (
+                    'worker_credential_hash', 'worker_credential_issued_at', 'worker_process_marker')))
+                self.assertEqual(len(self.audits('delivering_timeout')), count)
+        self.assertEqual(len(self.audits('delivering_timeout')), 2)
         self.assertEqual(self.converge()['converged'], [])
-        self.assertEqual(len(self.audits('delivering_timeout')), 3)
+        self.assertEqual(len(self.audits('delivering_timeout')), 2)
+
+    def test_missing_session_keeps_every_operation_field_and_slot_occupied(self):
+        for sid in (None, ''):
+            with self.subTest(sid=sid):
+                before = self.op('missing-' + str(sid), sid=sid)
+                with mock.patch('bridge.journal.transaction', side_effect=AssertionError('write attempted')):
+                    result = self.converge()
+                self.assertEqual(result['converged'], [])
+                self.assertIn(dict(operation_id=before['operation_id'], task_ref=before['task_ref'],
+                                   work_item_id=before['work_item_id'], slot_id=before['slot_id'],
+                                   age_seconds=1999, error_code='no_session'), result['skipped_error'])
+                self.assert_unchanged(before)
+                with journal.transaction(self.path) as conn:
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operations.slot_id'):
+                        conn.execute('''INSERT INTO operations
+                            (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,
+                             machine_id,created_at,updated_at) VALUES ('blocked',?,'repo#1','new',1,'intent','f','m',1,1)''',
+                            (before['slot_id'],))
+                self.assertEqual(self.client.mock_calls, [])
+                self.assertEqual(self.audits('delivering_timeout'), [])
 
     def test_inactive_with_complete_assistant_result_uses_result_received_and_outbox(self):
         self.op()
@@ -238,6 +262,9 @@ class OpsHygieneTests(unittest.TestCase):
                 elif change == 'progress':
                     journal.update_operation(self.path, ident, 'running')
                 else:
+                    with journal.transaction(self.path) as conn:
+                        conn.execute('UPDATE operations SET slot_id=? WHERE operation_id=?',
+                                     ('raced-' + ident, ident))
                     self.hold('owner' if change == 'root_hold' else ident)
                 return {'session': {'active': False, 'thinking': False}}
             self.client.get.side_effect = race
@@ -246,6 +273,10 @@ class OpsHygieneTests(unittest.TestCase):
             self.assertEqual(receipt['converged'], [])
             key = 'skipped_held' if 'hold' in change else 'skipped_changed'
             self.assertEqual(len(receipt[key]), 1)
+            if 'hold' in change:
+                self.assertEqual(receipt['skipped_held'][0]['stage'], 'final')
+                self.assertEqual(receipt['skipped_held'][0]['slot_id'], 'raced-' + ident)
+                self.assertEqual(receipt['skipped_held'][0]['age_seconds'], 1999)
             with journal.transaction(self.path) as conn:
                 conn.execute('DELETE FROM holds')
                 conn.execute('DELETE FROM operations')

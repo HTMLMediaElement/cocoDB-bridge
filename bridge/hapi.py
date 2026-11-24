@@ -519,34 +519,36 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, now=None):
         with journal.connect(path) as conn:
             held = _delivery_held(conn, op)
         if held:
-            receipt["skipped_held"].append(detail)
+            receipt["skipped_held"].append(dict(detail, stage="initial"))
             continue
-        result, confirmation = {}, "no_session"
-        if op["hapi_session_id"]:
-            try:
+        if not op["hapi_session_id"]:
+            receipt["skipped_error"].append(dict(detail, error_code="no_session"))
+            continue
+        result = {}
+        try:
+            body = client.get(session_path(op["hapi_session_id"]))
+            session = body.get("session", body) if isinstance(body, dict) else {}
+            if not isinstance(session, dict) or session.get("active") is not False:
+                receipt["skipped_active"].append(detail)
+                continue
+            confirmation = "inactive"
+            if op["kind"] == "worker":
+                result = inspect(path, op["operation_id"], client)
+                # inspect reads messages; confirm the session has not become active again.
                 body = client.get(session_path(op["hapi_session_id"]))
                 session = body.get("session", body) if isinstance(body, dict) else {}
                 if not isinstance(session, dict) or session.get("active") is not False:
                     receipt["skipped_active"].append(detail)
                     continue
-                confirmation = "inactive"
-                if op["kind"] == "worker":
-                    result = inspect(path, op["operation_id"], client)
-                    # inspect reads messages; confirm the session has not become active again.
-                    body = client.get(session_path(op["hapi_session_id"]))
-                    session = body.get("session", body) if isinstance(body, dict) else {}
-                    if not isinstance(session, dict) or session.get("active") is not False:
-                        receipt["skipped_active"].append(detail)
-                        continue
-            except HapiError as exc:
-                if exc.code == "hapi_session_not_found":
-                    confirmation, result = "absent", {}
-                else:
-                    receipt["skipped_error"].append(dict(detail, error_code=error_code(exc)))
-                    continue
-            except (OSError, TimeoutError, ConnectionError) as exc:
-                receipt["skipped_error"].append(dict(detail, error_code=type(exc).__name__))
+        except HapiError as exc:
+            if exc.code == "hapi_session_not_found":
+                confirmation, result = "absent", {}
+            else:
+                receipt["skipped_error"].append(dict(detail, error_code=error_code(exc)))
                 continue
+        except (OSError, TimeoutError, ConnectionError) as exc:
+            receipt["skipped_error"].append(dict(detail, error_code=type(exc).__name__))
+            continue
         with journal.transaction(path) as conn:
             current = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                                    (op["operation_id"],)).fetchone()
@@ -556,10 +558,12 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, now=None):
                 receipt["skipped_changed"].append(detail)
                 continue
             if _delivery_held(conn, current):
-                receipt["skipped_held"].append(detail)
+                current_detail = {key: current[key] for key in
+                                  ("operation_id", "task_ref", "work_item_id", "slot_id")}
+                current_detail["age_seconds"] = now - current["updated_at"]
+                receipt["skipped_held"].append(dict(current_detail, stage="final"))
                 continue
-            reason = "delivering timeout: " + ("no HAPI session ID to query" if confirmation == "no_session"
-                                               else "HAPI confirmed " + confirmation)
+            reason = "delivering timeout: HAPI confirmed " + confirmation
             if (confirmation == "inactive" and result.get("completed") is True and
                     result.get("assistant_text") and current["kind"] == "worker"):
                 finished = journal._finish_operation(conn, op["operation_id"], "result_received",
@@ -567,6 +571,7 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, now=None):
                 state = finished["state"]
             else:
                 state = "unknown"
+                # Match journal.mark_unknown by recording finished_at for unknown.
                 conn.execute("""UPDATE operations SET state='unknown',finished_at=COALESCE(finished_at,?),
                     updated_at=?,last_error=?,worker_credential_hash=NULL,worker_credential_issued_at=NULL,
                     worker_process_marker=NULL WHERE operation_id=?""",
