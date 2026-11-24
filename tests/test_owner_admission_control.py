@@ -247,7 +247,11 @@ class OwnerAdmissionControlTests(unittest.TestCase):
         self.assertFalse(result['limited'])
         self.assertFalse(result['seven_day']['limited'])
         quota.sync_claude_usage(self.path, self.client, now=future+1)
-        self.assertEqual(self.kinds().count('quota_recovered'), 1)
+        recoveries = [(row['kind'], row['reason'],
+                       json.loads(row['event_id'].removeprefix('quota-refresh:claude:'))[0])
+                      for row in owner.events(self.path, {})['events'] if row['kind'] == 'quota_recovered']
+        self.assertEqual(recoveries, [('quota_recovered', 'provider_reset', 'five_hour'),
+                                      ('quota_recovered', 'provider_reset', 'seven_day')])
 
     def test_fresh_weekly_sample_wakes_when_threshold_clears(self):
         now = time.time()

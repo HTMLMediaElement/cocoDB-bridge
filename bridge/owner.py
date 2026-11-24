@@ -448,10 +448,13 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
         data = _service_start(conn, data)
         held = journal.root_held(conn, task_ref)
         exhausted = quota.exhausted_until(conn, data['runtime'])
-    if not exhausted and not held:
+    if not held:
         if data["runtime"] == "claude":
-            quota.sync_claude_usage(path, client)
-        elif data["runtime"] == "agy":
+            if exhausted:
+                quota.sync_claude_rate_limits(path)
+            else:
+                quota.sync_claude_usage(path, client)
+        elif data["runtime"] == "agy" and not exhausted:
             quota.sync_agy_usage(path, client)
     with journal.transaction(path) as conn:
         data = _service_start(conn, data)
@@ -2340,13 +2343,12 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         snapshot = quota_status(path, client, name)
         with journal.connect(path) as conn:
             hard_exhausted = quota.exhausted_until(conn, name, window='all') is not None
-        if snapshot['exhausted'] or hard_exhausted:
-            exhausted_pools.add(name)
-            if os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1':
-                if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
-                    exhausted_pools.discard(name)
-                    snapshot = quota._evaluate_pool(path, name, time.time())
-        if snapshot.get('seven_day', {}).get('blocked'):
+        if (snapshot['exhausted'] or hard_exhausted) and os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1':
+            if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
+                snapshot = quota._evaluate_pool(path, name, time.time())
+                with journal.connect(path) as conn:
+                    hard_exhausted = quota.exhausted_until(conn, name, window='all') is not None
+        if hard_exhausted or snapshot['exhausted'] or snapshot.get('seven_day', {}).get('blocked'):
             exhausted_pools.add(name)
     # Stalled attached Owners need takeover even when no quota request exists.
     with journal.connect(path) as conn:

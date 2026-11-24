@@ -7,10 +7,18 @@ import math
 import os
 import re
 import shlex
+import sqlite3
 import time
 import urllib.parse
 
 from bridge import gate, hapi, journal
+
+
+CLAUDE_WINDOWS = ('five_hour', 'seven_day')
+CLAUDE_STATUSLINE_SOURCE = 'claude-statusline'
+_CLAUDE_SNAPSHOT_FUTURE_SKEW_SECONDS = 5.0
+_CLAUDE_RECENT_RESET_SECONDS = 1800.0
+_CLAUDE_REFRESH_EVENT_PREFIX = 'quota-refresh:claude:'
 
 
 @dataclass(frozen=True)
@@ -25,6 +33,7 @@ class Config:
     weekly_dispatch_only_threshold_pct: float = 70.0
     weekly_queue_threshold_pct: float = 85.0
     weekly_window_seconds: float = 604800.0
+    signal_ttl_seconds: float = 1800.0
 
     @classmethod
     def from_env(cls):
@@ -34,7 +43,9 @@ class Config:
             value = os.environ.get(key)
             values[name] = type(field.default)(value) if value is not None else field.default
         config = cls(**values)
-        if not all(math.isfinite(getattr(config, key)) for key in values) or config.window_seconds <= 0 or config.weekly_window_seconds <= 0 or config.token_budget <= 0 or config.max_concurrent_opus_owners < 1:
+        if (not all(math.isfinite(getattr(config, key)) for key in values)
+                or min(config.window_seconds, config.weekly_window_seconds, config.signal_ttl_seconds,
+                       config.token_budget) <= 0 or config.max_concurrent_opus_owners < 1):
             raise ValueError('invalid_claude_quota_config')
         if any(not 0 <= getattr(config, key) <= 100 for key in (
                 'main_reserve_pct', 'per_owner_budget_pct', 'dispatch_only_threshold_pct', 'queue_threshold_pct',
@@ -129,13 +140,14 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
     reset = (_reset_at(reset_at, observed, seconds, note) if limited else
              timestamp(reset_at) if reset_at is not None else None)
     conflict = 'source' if pool == 'agy' else 'source,recorded_at,note'
+    preserve_limit = 'AND (limited=0 OR excluded.limited=1)' if pool == 'claude' else ''
     with journal.transaction(path) as conn:
-        if pool == 'claude' and source.startswith('hapi-catalogue:') and limited and reset_at is None:
-            previous = conn.execute('''SELECT limited,utilization_pct FROM claude_quota_signals
+        if pool == 'claude' and source.startswith('hapi-catalogue:'):
+            previous = conn.execute('''SELECT limited,utilization_pct,reset_at FROM claude_quota_signals
                 WHERE source=? AND note=? ORDER BY recorded_at DESC LIMIT 1''', (source, note)).fetchone()
-            if previous and previous['limited'] and previous['utilization_pct'] == pct:
-                # The catalogue may retain the same banner while its session timestamp moves.
-                # New transcript evidence or an explicit provider reset still updates the window.
+            if (previous and previous['limited'] == bool(limited) and previous['utilization_pct'] == pct
+                    and (previous['reset_at'] == reset or limited and reset_at is None)):
+                # Catalogue activity time can advance while the provider sample stays the same.
                 return
         if pool == 'agy' and not limited:
             previous = conn.execute('SELECT * FROM agy_quota_signals WHERE source=?', (source,)).fetchone()
@@ -145,7 +157,7 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
         conn.execute(f"""INSERT INTO {pool}_quota_signals VALUES (?,?,?,?,?,?)
             ON CONFLICT({conflict}) DO UPDATE SET utilization_pct=excluded.utilization_pct, reset_at=excluded.reset_at,
             limited=excluded.limited, recorded_at=excluded.recorded_at, note=excluded.note
-            WHERE excluded.recorded_at>={pool}_quota_signals.recorded_at""",
+            WHERE excluded.recorded_at>={pool}_quota_signals.recorded_at {preserve_limit}""",
             (source, pct, reset, int(bool(limited)), observed, note))
         if limited and note != 'seven_day':
             # Cooldown repeats preserve the episode's first hit and peak usage.
@@ -190,6 +202,64 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
 def record_signal(path, source, utilization_pct=None, reset_at=None, limited=False,
                   recorded_at=None, note='five_hour'):
     _record_pool_signal(path, 'claude', source, utilization_pct, reset_at, limited, recorded_at, note)
+
+
+def _read_claude_rate_limits(config, now):
+    path = os.environ.get('COCODB_CLAUDE_RATE_LIMITS_FILE')
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding='utf-8') as stream:
+            raw = stream.read(16_385)
+        if len(raw) > 16_384:
+            return []
+        data = json.loads(raw)
+        if not isinstance(data, dict) or type(data.get('updated_at')) not in (int, float, str):
+            return []
+        observed = timestamp(data['updated_at'])
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return []
+    # The host statusline clock can be slightly ahead of the sampling clock.
+    if not now-config.signal_ttl_seconds < observed <= now + _CLAUDE_SNAPSHOT_FUTURE_SKEW_SECONDS:
+        return []
+    readings = []
+    for window in CLAUDE_WINDOWS:
+        reading = data.get(window)
+        if not isinstance(reading, dict):
+            continue
+        used = reading.get('used_percentage', reading.get('utilization'))
+        reset = reading.get('resets_at', reading.get('resetsAt'))
+        if type(used) not in (int, float, str) or type(reset) not in (int, float, str):
+            continue
+        try:
+            used, reset = float(used), timestamp(reset)
+        except (ValueError, OverflowError):
+            continue
+        if 'used_percentage' not in reading and 0 < used <= 1:
+            used *= 100
+        if 0 <= used <= 100 and reset > now:
+            readings.append((window, observed, used, reset))
+    return readings
+
+
+def _record_claude_rate_limits(conn, readings):
+    for window, observed, used, reset in readings:
+        # Keep the observation timestamp from the host and ignore replayed or older files.
+        conn.execute('''INSERT OR IGNORE INTO claude_quota_signals (source,utilization_pct,reset_at,limited,recorded_at,note)
+            SELECT ?,?,?,0,?,? WHERE NOT EXISTS (SELECT 1 FROM claude_quota_signals
+                WHERE source=? AND note=? AND recorded_at>=?)''',
+            (CLAUDE_STATUSLINE_SOURCE, used, reset, observed, window, CLAUDE_STATUSLINE_SOURCE, window, observed))
+
+
+def sync_claude_rate_limits(path, now=None):
+    """Refresh the optional statusline data without querying HAPI."""
+    config, now = Config.from_env(), timestamp(now)
+    readings = _read_claude_rate_limits(config, now)
+    if readings:
+        with journal.transaction(path) as conn:
+            _record_claude_rate_limits(conn, readings)
+            _publish_claude_refresh(conn, config, now, (window for window, *_ in readings),
+                                    _claude_recovery_cutoffs(conn))
 
 
 def _no_banner_floor(conn, now, window_seconds):
@@ -288,26 +358,85 @@ def _recovered_at(conn, pool, window='five_hour', *, operator_only=False):
     return cutoff
 
 
+def _claude_recovery_cutoffs(conn):
+    """Load both windows' attested and operator cutoffs in one query."""
+    try:
+        rows = conn.execute("""WITH windows(name) AS (VALUES (?),(?))
+            SELECT name, COALESCE(MAX(confirmed_at),-1),
+                COALESCE(MAX(CASE WHEN source='operator' THEN confirmed_at END),-1)
+            FROM windows LEFT JOIN quota_recoveries ON pool='claude' AND window IN (name,'all')
+            GROUP BY name""", CLAUDE_WINDOWS)
+        return {window: (attested, operator) for window, attested, operator in rows}
+    except sqlite3.OperationalError as exc:
+        if str(exc) != 'no such table: quota_recoveries':
+            raise
+        return dict.fromkeys(CLAUDE_WINDOWS, (-1, -1))
+
+
+def _claude_queue_threshold(config, window):
+    return config.weekly_queue_threshold_pct if window == 'seven_day' else config.queue_threshold_pct
+
+
+def _claude_window_signals(conn, config, now, window, window_seconds=None, *, recent_resets=False,
+                           recovery_cutoffs=None):
+    weekly = int(window == 'seven_day')
+    if recovery_cutoffs is None:
+        recovery_cutoffs = _claude_recovery_cutoffs(conn)
+    recovered, operator = recovery_cutoffs[window]
+    utilization_ttl = min(config.signal_ttl_seconds, window_seconds or (
+        config.weekly_window_seconds if weekly else config.window_seconds))
+    # Attestation can consider recently reset limits. Active limits expire at the provider reset.
+    reset_after = now-_CLAUDE_RECENT_RESET_SECONDS if recent_resets else now
+    # Validated snapshots supersede older utilization evidence even after the
+    # snapshot itself ages out. Hard limits need a later low reading or a reset.
+    statusline_at = conn.execute('''SELECT COALESCE(MAX(recorded_at),-1) FROM claude_quota_signals
+        WHERE source=? AND note=?''', (CLAUDE_STATUSLINE_SOURCE, window)).fetchone()[0]
+    return [dict(row) for row in conn.execute('''SELECT s.* FROM claude_quota_signals s
+        WHERE (s.note IS 'seven_day')=? AND (
+            (s.limited=1 AND s.recorded_at>? AND s.reset_at>? AND NOT EXISTS (
+                SELECT 1 FROM claude_quota_signals trusted
+                WHERE trusted.source=? AND trusted.note=? AND trusted.recorded_at>s.recorded_at
+                AND (trusted.utilization_pct<? OR trusted.reset_at>s.reset_at)))
+            OR (s.limited=0 AND s.recorded_at>? AND (s.reset_at IS NULL OR s.reset_at>?)
+                AND (s.source=? OR s.recorded_at>?) AND NOT EXISTS (
+                    SELECT 1 FROM claude_quota_signals newer
+                    WHERE newer.source=s.source AND newer.recorded_at>s.recorded_at
+                    AND newer.limited=0 AND newer.utilization_pct IS NOT NULL
+                    AND (newer.note IS 'seven_day')=?)))
+        ORDER BY s.recorded_at''',
+        (weekly, recovered, reset_after,
+         CLAUDE_STATUSLINE_SOURCE, window, _claude_queue_threshold(config, window),
+         max(operator, now-utilization_ttl), now, CLAUDE_STATUSLINE_SOURCE, statusline_at, weekly))]
+
+
 def _active_signals(conn, pool, now, window_seconds=None, window='five_hour'):
     _validate_pool_window(pool, window)
-    config = AgyConfig.from_env() if pool == 'agy' else Config.from_env()
-    windows = ('five_hour', 'seven_day') if window == 'all' else (window,)
+    windows = CLAUDE_WINDOWS if window == 'all' else (window,)
+    if pool == 'claude':
+        config = Config.from_env()
+        cutoffs = _claude_recovery_cutoffs(conn)
+        return [row for name in windows
+                for row in _claude_window_signals(conn, config, now, name, window_seconds, recovery_cutoffs=cutoffs)]
+    config = AgyConfig.from_env()
     cutoffs = {name: (_recovered_at(conn, pool, name),
                       _recovered_at(conn, pool, name, operator_only=True)) for name in windows}
     rows = conn.execute(f"""SELECT * FROM {pool}_quota_signals
         WHERE reset_at IS NULL OR reset_at>? ORDER BY recorded_at""", (now,))
     return [dict(row) for row in rows
             if (name := ('seven_day' if row['note'] == 'seven_day' else 'five_hour')) in cutoffs
-            and (row['recorded_at'] > now - (window_seconds or (
-                config.weekly_window_seconds if pool == 'claude' and name == 'seven_day' else config.window_seconds))
+            and (row['recorded_at'] > now - (window_seconds or config.window_seconds)
                 or (row['limited'] or name == 'seven_day') and row['reset_at'] is not None)
             and row['recorded_at'] > cutoffs[name][0 if row['limited'] else 1]]
 
 
+def _hard_limit_until(signals, now):
+    return max((row['reset_at'] for row in signals
+                if row['limited'] and row['reset_at'] is not None and row['reset_at'] > now), default=None)
+
+
 def exhausted_until(conn, pool, now=None, window='five_hour'):
     now = time.time() if now is None else now
-    return max((row['reset_at'] for row in _active_signals(conn, pool, now, window=window)
-                if row['limited'] and row['reset_at'] is not None and row['reset_at'] > now), default=None)
+    return _hard_limit_until(_active_signals(conn, pool, now, window=window), now)
 
 
 def _write_recovery(conn, pool, window, source, confirmed_at, data, operator=None):
@@ -321,36 +450,65 @@ def _write_recovery(conn, pool, window, source, confirmed_at, data, operator=Non
                      (data['request_id'], pool, window, source, confirmed_at, request,
                       json.dumps(operator, sort_keys=True) if operator else None,
                       json.dumps(signals, sort_keys=True)))
+        # The request row deduplicates attested recoveries in this transaction.
         journal.owner_control_event(conn, 'pool', 'quota_recovered', pool=pool, reason=source)
     return old
 
 
-def _publish_quota_refresh(conn, pool, now, previous_weekly=None):
+def _claude_refresh_event_id(window, episode):
+    return _CLAUDE_REFRESH_EVENT_PREFIX + json.dumps(
+        (window, episode['source'], episode['recorded_at'], episode['note']), separators=(',', ':'))
+
+
+def _publish_claude_refresh(conn, config, now, windows, recovery_cutoffs):
+    # v21 reserves quota_recoveries for explicit attestations. Each refresh
+    # closes the window's observed blocking episode in the durable event stream.
+    refreshed = dict(conn.execute('''WITH refreshes(episode) AS (
+        SELECT substr(event_id,?) FROM owner_control_events
+        WHERE event_id GLOB ? AND kind='quota_recovered' AND reason IN ('signal_refresh','provider_reset')
+    )
+    SELECT json_extract(episode,'$[0]'), COALESCE(MAX(json_extract(episode,'$[2]')),-1)
+    FROM refreshes WHERE json_valid(episode) GROUP BY 1''',
+        (len(_CLAUDE_REFRESH_EVENT_PREFIX)+1, _CLAUDE_REFRESH_EVENT_PREFIX+'*')))
+    for window in windows:
+        threshold = _claude_queue_threshold(config, window)
+        blocked = [row for row in _claude_window_signals(conn, config, now, window, recovery_cutoffs=recovery_cutoffs)
+                   if row['limited'] or (row['utilization_pct'] is not None and row['utilization_pct'] >= threshold)]
+        # A new statusline window may replace an old block and itself be above threshold.
+        successor = blocked[0] if len(blocked) == 1 and blocked[0]['source'] == CLAUDE_STATUSLINE_SOURCE else None
+        if blocked and successor is None:
+            continue
+        recovered, operator = recovery_cutoffs[window]
+        closed_at = refreshed.get(window, -1)
+        episode = conn.execute('''SELECT * FROM claude_quota_signals WHERE (note IS 'seven_day')=? AND
+            ((limited=1 AND recorded_at>?) OR (limited=0 AND recorded_at>? AND utilization_pct>=?))
+            AND (? IS NULL OR (recorded_at<? AND reset_at<?))
+            ORDER BY recorded_at DESC, limited DESC, source, note LIMIT 1''',
+            (int(window == 'seven_day'), max(recovered, closed_at), max(operator, closed_at), threshold,
+             successor['reset_at'] if successor else None, successor['recorded_at'] if successor else None,
+             successor['reset_at'] if successor else None)).fetchone()
+        if episode is None:
+            continue
+        reset = episode['reset_at']
+        reason = 'provider_reset' if successor or (reset is not None and reset <= now) else 'signal_refresh'
+        journal.owner_control_event(conn, 'pool', 'quota_recovered', pool='claude', reason=reason,
+                                    event_id=_claude_refresh_event_id(window, episode))
+
+
+def _publish_agy_reset(conn, now):
     """Publish a refreshed availability edge once per observed quota episode."""
-    config = Config.from_env() if pool == 'claude' else AgyConfig.from_env()
-    if (exhausted_until(conn, pool, now, window='all') is not None or
-            pool == 'claude' and _weekly_snapshot(conn, config, now)['blocked']):
+    if exhausted_until(conn, 'agy', now, window='all') is not None:
         return
-    windows = [('five_hour', config.window_seconds, 101)]
-    if pool == 'claude':
-        windows.append(('seven_day', config.weekly_window_seconds, config.weekly_queue_threshold_pct))
-    episodes = []
-    for window, seconds, threshold in windows:
-        recovered_at = _recovered_at(conn, pool, window)
-        reset = conn.execute(f"""SELECT MAX(COALESCE(reset_at,recorded_at+?))
-            FROM {pool}_quota_signals WHERE (note IS 'seven_day')=? AND recorded_at>?
-            AND (limited=1 OR utilization_pct>=?)
-            AND COALESCE(reset_at,recorded_at+?)<=?""",
-            (seconds, int(window == 'seven_day'), recovered_at, threshold, seconds, now)).fetchone()[0]
-        if (window == 'seven_day' and previous_weekly and previous_weekly['blocked']
-                and not previous_weekly['limited']):
-            refreshed = previous_weekly['reset_at'] or previous_weekly['recorded_at'] + seconds
-            reset = refreshed if reset is None else max(reset, refreshed)
-        if reset is not None:
-            episodes.append((window, reset, recovered_at))
-    if episodes:
-        event_id = f'quota-reset:{pool}:' + json.dumps(episodes, separators=(',', ':'))
-        journal.owner_control_event(conn, 'pool', 'quota_recovered', pool=pool, reason='provider_reset',
+    seconds = AgyConfig.from_env().window_seconds
+    recovered_at = _recovered_at(conn, 'agy')
+    reset = conn.execute("""SELECT MAX(COALESCE(reset_at,recorded_at+?))
+        FROM agy_quota_signals WHERE note IS NOT 'seven_day' AND recorded_at>?
+        AND limited=1 AND COALESCE(reset_at,recorded_at+?)<=?""",
+        (seconds, recovered_at, seconds, now)).fetchone()[0]
+    if reset is not None:
+        episodes = [('five_hour', reset, recovered_at)]
+        event_id = 'quota-reset:agy:' + json.dumps(episodes, separators=(',', ':'))
+        journal.owner_control_event(conn, 'pool', 'quota_recovered', pool='agy', reason='provider_reset',
                                     event_id=event_id)
 
 
@@ -388,6 +546,7 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
     """Confirm recovery using a disposable HAPI session, outside Owner lifecycle state."""
     _validate_pool_window(pool, 'all')
     now = timestamp(now)
+    probe_at = now
     snapshot = _evaluate_pool(path, pool, now)
     with journal.connect(path) as conn:
         exhausted = exhausted_until(conn, pool, now, window='all') is not None
@@ -445,15 +604,27 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
                 break
             if any(_message_failed(pool, row) for row in events):
                 raise ValueError('probe_response_error')
-            if any(_assistant_reply(pool, row) for row in events):
+            replies = [row for row in events if _assistant_reply(pool, row)]
+            if replies:
+                if pool == 'claude':
+                    # A reply can arrive after another worker records a limit during the probe.
+                    reply_times = (timestamp(row.get('createdAt', row.get('timestamp')), now) for row in replies)
+                    probe_at = max((at for at in reply_times if now < at <= now+timeout+60), default=now)
                 with journal.transaction(path) as conn:
                     recovered = False
-                    for win in (('five_hour', 'seven_day') if pool == 'claude' else ('all',)):
-                        limits = [row for row in _active_signals(conn, pool, now, window=win) if row['limited']]
-                        if pool == 'claude' and (not limits or now <= max(row['recorded_at'] for row in limits)):
-                            continue
+                    windows = CLAUDE_WINDOWS if pool == 'claude' else ('all',)
+                    if pool == 'claude':
+                        config = Config.from_env()
+                        cutoffs = _claude_recovery_cutoffs(conn)
+                    for win in windows:
+                        if pool == 'claude':
+                            signals = _claude_window_signals(
+                                conn, config, probe_at, win, recent_resets=True, recovery_cutoffs=cutoffs)
+                            latest_hit = max((row['recorded_at'] for row in signals if row['limited']), default=None)
+                            if latest_hit is None or latest_hit >= probe_at:
+                                continue
                         request_id = f'hapi_probe:claude:{win}:{sid}' if pool == 'claude' else f'hapi_probe:{pool}:{sid}'
-                        _write_recovery(conn, pool, win, 'hapi_probe', now,
+                        _write_recovery(conn, pool, win, 'hapi_probe', probe_at,
                                         dict(request_id=request_id, session_id=sid))
                         recovered = True
                 status = 'recovered' if recovered else 'still_exhausted'
@@ -476,7 +647,7 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
             conn.execute('INSERT OR REPLACE INTO quota_probe_state VALUES (?,?,?,?,?)',
                          (pool, now, status, sid, error))
     return dict(status=status, pool=pool, session_id=sid, error_code=error,
-                quota=_evaluate_pool(path, pool, now))
+                quota=_evaluate_pool(path, pool, probe_at))
 
 
 def _message_limited(pool, message):
@@ -544,63 +715,73 @@ def _assistant_reply(pool, message):
     return walk(message)
 
 
-def _recover_hapi_success(path, pool, signal_events, complete_sessions, now):
-    with journal.transaction(path) as conn:
+def _recover_hapi_success(conn, pool, signal_events, complete_sessions, now, host_sessions=(),
+                          *, claude_config=None, claude_cutoffs=None):
+    limits_by_window = {}
+    if pool == 'claude':
+        config = claude_config or Config.from_env()
+        if claude_cutoffs is None:
+            claude_cutoffs = _claude_recovery_cutoffs(conn)
+        for window in CLAUDE_WINDOWS:
+            limits = [row for row in _claude_window_signals(
+                conn, config, now, window, recent_resets=True, recovery_cutoffs=claude_cutoffs) if row['limited']]
+            if limits:
+                latest_hit = max(row['recorded_at'] for row in limits)
+                reset = max(row['reset_at'] for row in limits)
+                limits_by_window[window] = (latest_hit, reset if reset <= now else -1)
+    else:
         limits = [row for row in _active_signals(conn, pool, now, window='all') if row['limited']]
-        if not limits:
-            return False
-        # All sessions still supply usage and limit signals; only managed calls
-        # and probes recorded for this pool can attest to recovery.
-        eligible_sessions = {row[0] for row in conn.execute('''
-            SELECT hapi_session_id FROM owner_instances
-                WHERE hapi_session_id IS NOT NULL AND runtime=?
-            UNION SELECT hapi_session_id FROM operations WHERE hapi_session_id IS NOT NULL
-            UNION SELECT last_session_id FROM quota_probe_state
-                WHERE pool=? AND last_session_id IS NOT NULL''', (pool, pool))}
-        windows = ('five_hour', 'seven_day') if pool == 'claude' else ('all',)
-        latest_by_window = {}
-        for win in windows:
-            window_limits = [row for row in limits if win == 'all' or
-                             ('seven_day' if row['note'] == 'seven_day' else 'five_hour') == win]
-            if window_limits:
-                latest_by_window[win] = max(row['recorded_at'] for row in window_limits)
-        latest = min(latest_by_window.values())
-        failures = {}
-        replies = []
-        observed_messages = set()
-        for _, source, message, observed in signal_events:
-            sid = source.removeprefix('hapi:')
-            identity = message.get('uuid', message.get('id'))
-            if identity and message.get('createdAt', message.get('timestamp')) is not None:
-                observed_messages.add((sid, str(identity)))
-            if _message_failed(pool, message):
-                failures[sid] = max(failures.get(sid, -1), observed)
-            if (pool == 'agy' and message.get('createdAt', message.get('timestamp')) is not None
-                    and _assistant_reply(pool, message)):
-                if identity:
-                    replies.append((sid, str(identity), observed))
-        if pool == 'agy':
-            rows = conn.execute('''SELECT session_id,msg_uuid,observed_at FROM agy_usage_ledger
-                WHERE observed_at>? AND observed_at<=? AND (output_tokens>0 OR thinking_tokens>0)''', (latest, now+60))
-        else:
-            rows = conn.execute('''SELECT hapi_session_id,message_id,recorded_at FROM claude_usage_ledger
-                WHERE recorded_at>? AND recorded_at<=? AND output_tokens>0''', (latest, now+60))
-        candidates = list(rows) + replies
-        candidates = [(sid, mid, at) for sid, mid, at in candidates
-                      if sid in eligible_sessions and sid in complete_sessions and (sid, mid) in observed_messages
-                      and latest < at <= now+60 and failures.get(sid, -1) < at]
-        recovered = False
-        for win, latest_win in latest_by_window.items():
-            window_candidates = [row for row in candidates if row[2] > latest_win]
-            if not window_candidates:
-                continue
-            sid, mid, at = min(window_candidates, key=lambda row: (row[2], row[0], row[1]))
-            request_id = (f'hapi_success:claude:{win}:{sid}:{mid}' if pool == 'claude'
-                          else f'hapi_success:{pool}:{sid}:{mid}')
-            data = dict(request_id=request_id, session_id=sid, msg_id=mid)
-            _write_recovery(conn, pool, win, 'hapi_success', at, data)
-            recovered = True
-        return recovered
+        if limits:
+            limits_by_window['all'] = (max(row['recorded_at'] for row in limits), -1)
+    if not limits_by_window:
+        return False
+    managed = {row[0] for row in conn.execute('''
+        SELECT hapi_session_id FROM owner_instances
+            WHERE hapi_session_id IS NOT NULL AND runtime=?
+        UNION SELECT hapi_session_id FROM operations WHERE hapi_session_id IS NOT NULL
+        UNION SELECT last_session_id FROM quota_probe_state
+            WHERE pool=? AND last_session_id IS NOT NULL''', (pool, pool))}
+    latest = min(hit for hit, _ in limits_by_window.values())
+    failures = {}
+    replies = []
+    observed_messages = set()
+    for _, source, message, observed in signal_events:
+        sid = source.removeprefix('hapi:')
+        identity = message.get('uuid', message.get('id'))
+        if _message_failed(pool, message):
+            failures[sid] = max(failures.get(sid, -1), observed)
+        if not identity or message.get('createdAt', message.get('timestamp')) is None:
+            continue
+        if sid in managed or (sid in host_sessions and _assistant_reply(pool, message)):
+            observed_messages.add((sid, str(identity)))
+        if pool == 'agy' and _assistant_reply(pool, message):
+            replies.append((sid, str(identity), observed))
+    if pool == 'agy':
+        rows = conn.execute('''SELECT session_id,msg_uuid,observed_at FROM agy_usage_ledger
+            WHERE observed_at>? AND observed_at<=? AND (output_tokens>0 OR thinking_tokens>0)''', (latest, now+60))
+    else:
+        rows = conn.execute('''SELECT hapi_session_id,message_id,recorded_at FROM claude_usage_ledger
+            WHERE recorded_at>? AND recorded_at<=? AND output_tokens>0''', (latest, now+60))
+    candidates = [(sid, mid, at) for sid, mid, at in list(rows) + replies
+                  if sid in complete_sessions and (sid, mid) in observed_messages
+                  and latest < at <= now+60 and failures.get(sid, -1) < at]
+    recovered = False
+    for win, (latest_hit, reset) in limits_by_window.items():
+        candidate = min((row for row in candidates if row[2] > latest_hit and row[2] >= reset),
+                        key=lambda row: (row[2], row[0], row[1]), default=None)
+        if candidate is None:
+            continue
+        sid, mid, at = candidate
+        request_id = (f'hapi_success:claude:{win}:{sid}:{mid}' if pool == 'claude'
+                      else f'hapi_success:{pool}:{sid}:{mid}')
+        data = dict(request_id=request_id, session_id=sid, msg_id=mid)
+        old = _write_recovery(conn, pool, win, 'hapi_success', at, data)
+        if pool == 'claude':
+            # Reuse the transaction's cutoffs when publishing subsequent refreshes.
+            attested, operator = claude_cutoffs[win]
+            claude_cutoffs[win] = (max(attested, old['confirmed_at'] if old else at), operator)
+        recovered = True
+    return recovered
 
 
 def agy_long_exhausted(conn, now=None):
@@ -782,11 +963,12 @@ def sync_claude_usage(path, client, now=None):
     missing, error = 0, None
     signal_events = []
     complete_sessions = set()
+    host_sessions = set()
+    known_machines = {os.environ.get('COCODB_SA_HAPI_MACHINE_ID'),
+                      os.environ.get('COCODB_QUOTA_PROBE_MACHINE_ID')} - {None, ''}
     gaps = []
     observation_complete = True
     config = Config.from_env()
-    with journal.connect(path) as conn:
-        previous_weekly = _weekly_snapshot(conn, config, now)
     try:
         result = client.get('/api/sessions')
         sessions = result.get('sessions', []) if isinstance(result, dict) else result
@@ -810,13 +992,18 @@ def sync_claude_usage(path, client, now=None):
                 missing += 1
                 gaps.append('catalogue:session_id_missing')
                 continue
+            machine = meta.get('machineId')
+            if flavor == 'claude' and isinstance(machine, str) and machine in known_machines:
+                host_sessions.add(sid)
             if sid in managed and type(session.get('active')) is bool:
                 _record_owner_activity(path, 'claude', sid, session['active'], now)
             updated = session.get('updatedAt')
             if session.get('active') is False and updated is not None and timestamp(updated) < now - Config.from_env().window_seconds:
                 continue
-            signal_events.append((path, 'hapi-catalogue:' + sid, {k: v for k, v in session.items() if k != 'messages'},
-                                  timestamp(updated if updated is not None else session.get('createdAt'), now)))
+            catalogue_at = updated if updated is not None else session.get('createdAt')
+            if catalogue_at is not None:
+                signal_events.append((path, 'hapi-catalogue:' + sid, {k: v for k, v in session.items() if k != 'messages'},
+                                      timestamp(catalogue_at)))
             try:
                 found = False
                 message_count = 0
@@ -850,26 +1037,32 @@ def sync_claude_usage(path, client, now=None):
             missing += 1
             signals_checked = False
             complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
-    recovered = _recover_hapi_success(path, 'claude', signal_events, complete_sessions, now)
     error = error or (';'.join(gaps) if gaps else None)
+    readings = _read_claude_rate_limits(config, now)
     with journal.transaction(path) as conn:
-        if signals_checked and not recovered:
-            _publish_quota_refresh(conn, 'claude', now, previous_weekly)
+        _record_claude_rate_limits(conn, readings)
+        cutoffs = _claude_recovery_cutoffs(conn)
+        recovered = _recover_hapi_success(conn, 'claude', signal_events, complete_sessions, now, host_sessions,
+                                          claude_config=config, claude_cutoffs=cutoffs)
+        if signals_checked or readings:
+            windows = CLAUDE_WINDOWS if signals_checked else (window for window, *_ in readings)
+            _publish_claude_refresh(conn, config, now, windows, cutoffs)
         conn.execute('INSERT OR REPLACE INTO claude_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
         if (not recovered and not missing and not error and observation_complete and not batch_banner
-                and exhausted_until(conn, 'claude', now) is None
-                and not _active_signals(conn, 'claude', now, config.weekly_window_seconds, window='seven_day')):
+                and not any(row['limited'] for row in _claude_window_signals(
+                    conn, config, now, 'five_hour', recovery_cutoffs=cutoffs))
+                and not _claude_window_signals(conn, config, now, 'seven_day', recovery_cutoffs=cutoffs)):
             total = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0) FROM claude_usage_ledger
                 WHERE recorded_at>? AND recorded_at<=?''', (now-config.window_seconds, now)).fetchone()[0]
             _record_no_banner_observation(conn, 'service', now, total, 'complete_hapi_catalogue', now)
     return evaluate_quota(path, now=now)
 
 
-def _weekly_snapshot(conn, config, now):
-    signals = _active_signals(conn, 'claude', now, config.weekly_window_seconds, window='seven_day')
+def _weekly_snapshot(conn, config, now, recovery_cutoffs=None):
+    signals = _claude_window_signals(conn, config, now, 'seven_day', recovery_cutoffs=recovery_cutoffs)
     latest = {row['source']: row for row in signals}
     limits = [row for row in signals if row['limited']]
-    until = max((row['reset_at'] for row in limits if row['reset_at'] is not None), default=None)
+    until = _hard_limit_until(limits, now)
     evidence = max(limits or list(latest.values()),
                    key=lambda row: (row['utilization_pct'] or 0, row['recorded_at']), default=None)
     pct = 100 if limits else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)
@@ -921,7 +1114,9 @@ def _record_owner_activity(path, pool, session_id, active, now):
 
 def _snapshot(conn, config, now):
     budget = _budget(conn, 'claude', config.token_budget)
-    until = exhausted_until(conn, 'claude', now)
+    cutoffs = _claude_recovery_cutoffs(conn)
+    signals = _claude_window_signals(conn, config, now, 'five_hour', recovery_cutoffs=cutoffs)
+    until = _hard_limit_until(signals, now)
     cutoff = now - config.window_seconds
     totals = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0),
         COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
@@ -932,20 +1127,20 @@ def _snapshot(conn, config, now):
         '''SELECT task_ref,SUM(weighted_tokens) FROM claude_usage_ledger
         WHERE recorded_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
     tokens_pct = totals[0] / effective_budget * 100
-    signals = _active_signals(conn, 'claude', now, config.window_seconds)
     # A later signal from the same source supersedes its previous observation.
     latest = {row['source']: row for row in signals}
     signal_pct = 100 if until is not None else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)
     sample = conn.execute('SELECT * FROM claude_quota_sampling WHERE id=1').fetchone()
     missing = sample['missing_sessions'] if sample else 0
     sampling_error = sample['error'] if sample else None
-    mode = ('five_hour_signal_fallback' if missing and signal_pct else
+    has_signal = bool(signal_pct or CLAUDE_STATUSLINE_SOURCE in latest)
+    mode = ('five_hour_signal_fallback' if (missing or sampling_error) and has_signal else
             'mixed_signal_and_tokens' if signal_pct > tokens_pct else 'all_claude_sessions')
     utilization = max(tokens_pct, signal_pct)
     # Fail conservatively into dispatch_only when sampling failed or missed ordinary sessions
     # without a five_hour fallback signal; info/knowledge/dispatch/review tools remain open.
-    conservative_degrade = bool((missing or sampling_error) and not signal_pct)
-    weekly = _weekly_snapshot(conn, config, now)
+    conservative_degrade = bool((missing or sampling_error) and not has_signal)
+    weekly = _weekly_snapshot(conn, config, now, cutoffs)
     dispatch = [row['task_ref'] for row in active if conservative_degrade
                 or utilization >= config.dispatch_only_threshold_pct
                 or weekly['dispatch_only']
@@ -1326,10 +1521,10 @@ def sync_agy_usage(path, client, now=None):
         except (ValueError, KeyError, TypeError):
             error = 'signal_parse_failed'
             complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
-    recovered = _recover_hapi_success(path, 'agy', signal_events, complete_sessions, now)
     with journal.transaction(path) as conn:
+        recovered = _recover_hapi_success(conn, 'agy', signal_events, complete_sessions, now)
         if not error and not recovered:
-            _publish_quota_refresh(conn, 'agy', now)
+            _publish_agy_reset(conn, now)
         conn.execute('INSERT OR REPLACE INTO agy_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
     return evaluate_agy_quota(path, now=now)
 

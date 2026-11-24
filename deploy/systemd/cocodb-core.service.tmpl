@@ -8,7 +8,9 @@ StartLimitIntervalSec=180
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/docker run --rm --name cocodb-core --user 1000:1000 --group-add 0 --network=host --read-only --cap-drop ALL --security-opt no-new-privileges:true --env COCODB_SA_OWNER_DIRECTORY=@OWNER_ROOT@ --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --mount type=volume,src=cocodb-core-state,dst=/var/lib/cocodb --mount type=volume,src=cocodb-core-secrets,dst=/var/lib/cocodb-secrets --mount type=volume,src=cocodb-helper-sock,dst=/run/cocodb-helper,readonly --mount type=bind,src=@SOCKET_ROOT@/owner,dst=/run/cocodb/owner --mount type=bind,src=@SOCKET_ROOT@/runner,dst=/run/cocodb/runner --mount type=bind,src=@OWNER_ROOT@,dst=@OWNER_ROOT@ @CORE_IMAGE@
+ExecStartPre=/usr/bin/mkdir -p -m 0755 /home/cclt/.config/cocodb-bridge/claude-usage
+# Mount the directory so atomic statusline updates are visible to the container.
+ExecStart=/usr/bin/docker run --rm --name cocodb-core --user 1000:1000 --group-add 0 --network=host --read-only --cap-drop ALL --security-opt no-new-privileges:true --env COCODB_SA_OWNER_DIRECTORY=@OWNER_ROOT@ --env COCODB_CLAUDE_RATE_LIMITS_FILE=/etc/cocodb/claude-usage/claude-rate-limits.json --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --mount type=volume,src=cocodb-core-state,dst=/var/lib/cocodb --mount type=volume,src=cocodb-core-secrets,dst=/var/lib/cocodb-secrets --mount type=volume,src=cocodb-helper-sock,dst=/run/cocodb-helper,readonly --mount type=bind,src=/home/cclt/.config/cocodb-bridge/claude-usage,dst=/etc/cocodb/claude-usage,readonly --mount type=bind,src=@SOCKET_ROOT@/owner,dst=/run/cocodb/owner --mount type=bind,src=@SOCKET_ROOT@/runner,dst=/run/cocodb/runner --mount type=bind,src=@OWNER_ROOT@,dst=@OWNER_ROOT@ @CORE_IMAGE@
 ExecStop=/usr/bin/docker stop --time 30 cocodb-core
 Restart=on-failure
 RestartSec=5
