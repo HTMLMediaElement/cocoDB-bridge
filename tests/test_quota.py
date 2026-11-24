@@ -26,7 +26,7 @@ class QuotaCalibrationTests(unittest.TestCase):
     def test_defaults_and_environment_overrides(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(quota.Config.from_env().token_budget, 30_000_000)
-            self.assertEqual(quota.AgyConfig.from_env().token_budget, 2_800_000)
+            self.assertEqual(quota.AgyConfig.from_env().token_budget, 17_000_000)
             self.assertEqual(quota.AgyConfig.from_env().max_concurrent_neon_owners, 2)
         for pool in ('agy', 'claude'):
             _, evaluate, _ = self.api(pool)
@@ -275,10 +275,10 @@ class QuotaCalibrationTests(unittest.TestCase):
                     usage['content']['content']['data']['message']['model'] = 'gemini-neon'
                 record(self.path, 'bounds', None, [usage])
             signal(self.path, 'bounds', {'five_hour': {'limited': True}}, self.NOW)
-            self.assertEqual(evaluate(self.path, now=self.NOW)['token_budget'], 900)
+            self.assertEqual(evaluate(self.path, now=self.NOW)['token_budget'], 1000 if pool == 'agy' else 900)
             signal(self.path, 'zero', {'five_hour': {'limited': True}}, self.NOW+40000)
             snap = evaluate(self.path, now=self.NOW+40000)
-            self.assertEqual(snap['token_budget'], 900)
+            self.assertEqual(snap['token_budget'], 1000 if pool == 'agy' else 900)
             self.assertEqual(snap['calibration_samples_count'], 2)
 
     def test_full_catalogue_calibration_includes_usage_from_later_sessions(self):
@@ -292,7 +292,7 @@ class QuotaCalibrationTests(unittest.TestCase):
             sync = quota.sync_agy_usage if pool == 'agy' else quota.sync_claude_usage
             for _ in range(2):
                 snap = sync(self.path, self.client, now=self.NOW)
-            self.assertEqual(snap['token_budget'], 900)
+            self.assertEqual(snap['token_budget'], 1000 if pool == 'agy' else 900)
             self.assertEqual(snap['calibration_samples_count'], 1)
 
     def test_reserve_counts_full_pool_and_caps_managed_when_unmanaged_missing(self):
@@ -314,8 +314,11 @@ class QuotaCalibrationTests(unittest.TestCase):
                         snap = evaluate(self.path, now=self.NOW)
                         self.assertEqual(snap['utilization_pct'], 65)
                         self.assertEqual(snap['managed_owner_pct'], 65 if missing else 40)
-                        self.assertEqual(snap['owner_capacity_remaining_pct'], 0)
+                        self.assertEqual(snap['owner_capacity_remaining_pct'], 25 if pool == 'agy' and not missing else 0)
                         with journal.transaction(self.path) as conn:
                             result = quota.admit(conn, {'task_ref': 'reserve-'+pool, 'owner_mode': 'single_'+('neon' if pool == 'agy' else 'opus')}, pool)
-                            self.assertEqual(result['reason'], 'looper_reserve' if pool == 'agy' else 'main_reserve')
+                            if pool == 'agy' and not missing:
+                                self.assertIsNone(result)
+                            else:
+                                self.assertEqual(result['reason'], 'looper_reserve' if pool == 'agy' else 'main_reserve')
                             conn.execute('DELETE FROM owner_quota_queue')

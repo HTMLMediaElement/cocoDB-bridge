@@ -1,7 +1,7 @@
 """Independent rolling Claude and agy quota accounting and Owner admission."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -43,10 +43,17 @@ class Config:
         return config
 
 
+# p10-agy-capacity-audit/REPORT.md §1.2: real banner samples 3,687,434.5
+# and 13,303,379.6 undercount the account window. The accompanying ledger
+# estimate puts 100% near 19M: 19M * 0.9 = 17.1M, rounded down to 17M.
+AGY_TOKEN_BUDGET_FLOOR = 17_000_000
+AGY_BUDGET_FLOOR_BASIS = 'p10-agy-capacity-audit/REPORT.md §1.2; ledger full-scale ~19M * 0.9, rounded down to 17M'
+
+
 @dataclass(frozen=True)
 class AgyConfig:
     window_seconds: float = 18000
-    token_budget: float = 2_800_000
+    token_budget: float = AGY_TOKEN_BUDGET_FLOOR
     looper_reserve_pct: float = 35
     max_concurrent_neon_owners: int = 2
     per_owner_budget_pct: float = 30
@@ -226,6 +233,9 @@ def _budget(conn, pool, initial):
         # The newest accepted episode establishes the floor for this calibration;
         # an older episode's expired evidence cannot constrain every later one.
         calibrated = max(calibrated, rows[0][1])
+    elif pool == 'agy' and rows:
+        # The configured baseline is also the floor; explicit overrides remain supported.
+        calibrated = max(calibrated, initial)
     return dict(initial_token_budget=initial, calibrated_token_budget=calibrated,
                 calibration_samples_count=count, token_budget=calibrated if rows else initial)
 
@@ -344,7 +354,7 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
     snapshot = _evaluate_pool(path, pool, now)
     with journal.connect(path) as conn:
         exhausted = exhausted_until(conn, pool, now, window='all') is not None
-    if not exhausted:
+    if not exhausted and not (pool == 'agy' and snapshot['probe_failed']):
         return dict(status='not_exhausted', pool=pool, quota=snapshot)
     try:
         interval = float(os.environ.get('COCODB_QUOTA_PROBE_INTERVAL_SECONDS', '1800'))
@@ -907,12 +917,14 @@ def admit(conn, data, pool="claude"):
     snapshot_fn = _agy_snapshot if pool == 'agy' else _snapshot
     snapshot = snapshot_fn(conn, config, time.time())
     active_key = 'active_neon_owners' if pool == 'agy' else 'active_opus_owners'
-    concurrency = config.max_concurrent_neon_owners if pool == 'agy' else config.max_concurrent_opus_owners
+    concurrency = snapshot['effective_max_concurrent_neon_owners'] if pool == 'agy' else config.max_concurrent_opus_owners
+    admission_pct = snapshot['managed_owner_pct'] if pool == 'agy' else snapshot['utilization_pct']
     weekly = snapshot.get('seven_day', {})
     reason = ('seven_day_limited' if weekly.get('limited') else
               'seven_day_threshold' if weekly.get('blocked') else
               'five_hour_limited' if snapshot['limited'] else
-              'pool_threshold' if snapshot['utilization_pct'] >= config.queue_threshold_pct else
+              'probe_failed' if pool == 'agy' and snapshot['probe_failed'] else
+              'pool_threshold' if admission_pct >= config.queue_threshold_pct else
               'concurrency_cap' if snapshot[active_key] >= concurrency else
               ('looper_reserve' if pool == 'agy' else 'main_reserve') if snapshot['owner_capacity_remaining_pct'] <= 0 else None)
     keys = ('task_ref','ticket_id','assignment_id','source_event_id','machine_id','directory',
@@ -1150,6 +1162,30 @@ def record_agy_messages(path, session_id, task_ref, messages, model='gemini-neon
     return found
 
 
+def _agy_session_updated_at(value):
+    """HAPI seconds, milliseconds or ISO dates; unknown dates cannot prune usage."""
+    try:
+        if isinstance(value, str):
+            value = value.strip()
+            try:
+                value = float(value)
+            except ValueError:
+                parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
+        if type(value) not in (int, float):
+            return None
+        return timestamp(value)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _agy_has_assistant_turn(messages):
+    return any(not _is_user_message(message) and any(
+        obj.get('role') in ('assistant', 'agent') or obj.get('type') == 'assistant'
+        or isinstance(obj.get('agy_usage', obj.get('usage')), dict)
+        for obj in _objects(message)) for message in messages)
+
+
 def sync_agy_usage(path, client, now=None):
     """Sample the full HAPI catalogue, including ordinary unbound agy sessions."""
     now = time.time() if now is None else now
@@ -1172,34 +1208,37 @@ def sync_agy_usage(path, client, now=None):
                 continue
             sid = session.get('id', session.get('sessionId'))
             if not sid:
-                missing += 1
+                error = 'session_id_missing'
                 continue
             if sid in managed and type(session.get('active')) is bool:
                 with journal.transaction(path) as conn:
                     conn.execute('INSERT OR REPLACE INTO agy_session_activity VALUES (?,?,?)',
                                  (sid, int(session['active']), now))
-            updated = session.get('updatedAt')
-            if session.get('active') is False and updated is not None and timestamp(updated) < now - AgyConfig.from_env().window_seconds:
+            updated = _agy_session_updated_at(session.get('updatedAt'))
+            if session.get('active') is False and updated is not None and updated < now - AgyConfig.from_env().window_seconds:
                 continue
             signal_events.append((path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now))
+            found, saw_assistant = False, False
             try:
-                found = False
                 for messages in _message_pages(client, sid, now - AgyConfig.from_env().window_seconds):
+                    saw_assistant = _agy_has_assistant_turn(messages) or saw_assistant
                     found = record_agy_messages(path, sid, managed.get(sid), messages, model, signal_events=signal_events) or found
                 complete_sessions.add(sid)
-                # No usage in an ordinary session means the token estimate lacks coverage.
-                if not found and sid not in managed:
+                # Empty/user-only sessions have consumed no assistant tokens.
+                if saw_assistant and not found and sid not in managed:
                     missing += 1
-            except (hapi.HapiError, ValueError, KeyError, TypeError):
-                missing += 1
+            except (hapi.HapiError, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+                if saw_assistant and sid not in managed:
+                    missing += 1
+                error = type(exc).__name__
     except (hapi.HapiError, ValueError, KeyError, IndexError, TypeError) as exc:
-        missing, error = 1, type(exc).__name__
+        error = type(exc).__name__
     # Usage from every session/page must be available before freezing limit samples.
     for event in sorted(signal_events, key=lambda event: event[3]):
         try:
             _agy_signals(*event)
         except (ValueError, KeyError, TypeError):
-            missing += 1
+            error = 'signal_parse_failed'
             complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
     _recover_hapi_success(path, 'agy', signal_events, complete_sessions, now)
     with journal.transaction(path) as conn:
@@ -1246,19 +1285,32 @@ def _agy_snapshot(conn, config, now):
                 or utilization >= config.dispatch_only_threshold_pct
                 or per_owner.get(row['task_ref'], 0) >= config.per_owner_budget_pct]
     managed_pct = totals[1] / effective_budget * 100
+    # Account-wide pressure lowers throughput but always leaves one Owner slot.
+    concurrency_degraded = utilization >= 85
+    effective_concurrency = 1 if concurrency_degraded else config.max_concurrent_neon_owners
+    probe = conn.execute("SELECT * FROM quota_probe_state WHERE pool='agy'").fetchone()
+    probe_failed = bool(probe and probe['last_outcome'] == 'probe_failed'
+                        and cutoff < probe['last_probe_at'] <= now
+                        and probe['last_probe_at'] > _recovered_at(conn, 'agy'))
     queued = [dict(row) for row in conn.execute("SELECT task_ref,reason,queued_at FROM owner_quota_queue WHERE pool='agy' ORDER BY queued_at")]
     return dict(utilization_pct=round(utilization, 3), token_utilization_pct=round(tokens_pct, 3),
+        pool_utilization_pct=round(utilization, 3), admission_utilization_pct=managed_pct,
         weighted_tokens=totals[0], managed_owner_pct=managed_pct, looper_reserve_pct=config.looper_reserve_pct,
-        owner_capacity_remaining_pct=max(0, 100-config.looper_reserve_pct-max(managed_pct, utilization)),
+        owner_capacity_remaining_pct=max(0, 100-config.looper_reserve_pct-managed_pct),
         active_neon_owners=0 if until is not None else len(active),
         max_concurrent_neon_owners=config.max_concurrent_neon_owners,
+        effective_max_concurrent_neon_owners=effective_concurrency,
+        concurrency_degraded=concurrency_degraded,
+        concurrency_degradation_reason='pool_utilization_gte_85' if concurrency_degraded else None,
+        probe_failed=probe_failed, probe_error=probe['last_error'] if probe_failed else None,
+        budget_floor=config.token_budget, budget_floor_basis=AGY_BUDGET_FLOOR_BASIS,
         per_owner_pct=per_owner, dispatch_only=dispatch, quota_queued=len(queued), queue=queued,
         estimation_mode=mode, missing_sessions=missing, sampling_error=sample['error'] if sample else None,
-        limited=until is not None, exhausted=until is not None, exhausted_until=until,
+        limited=until is not None, exhausted=until is not None or probe_failed, exhausted_until=until,
         window_seconds=config.window_seconds,
         **budget, per_owner_budget_pct=config.per_owner_budget_pct,
         dispatch_only_threshold_pct=config.dispatch_only_threshold_pct, queue_threshold_pct=config.queue_threshold_pct,
-        coverage_complete=not missing, sampled_at=sample['sampled_at'] if sample else None)
+        coverage_complete=not (missing or sampling_error), sampled_at=sample['sampled_at'] if sample else None)
 
 
 

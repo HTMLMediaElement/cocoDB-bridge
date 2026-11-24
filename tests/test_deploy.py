@@ -820,7 +820,7 @@ class CalibrationMigrationTests(unittest.TestCase):
                     self.assertEqual(agy['window_weighted_tokens'], 3_687_434.5)
                     self.assertEqual(conn.execute('PRAGMA quick_check').fetchone()[0], 'ok')
                 for evaluate, count, budget in ((quota.evaluate_quota, 5, .9*4_200_000),
-                                                 (quota.evaluate_agy_quota, 1, .9*3_687_434.5)):
+                                                 (quota.evaluate_agy_quota, 1, max(quota.AgyConfig.from_env().token_budget, .9*3_687_434.5))):
                     snap = evaluate(database, now=at('21T09:00:00'), update_modes=False)
                     self.assertEqual(snap['calibration_samples_count'], count)
                     self.assertEqual(snap['calibrated_token_budget'], budget)
