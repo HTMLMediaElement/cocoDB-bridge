@@ -564,8 +564,9 @@ def _claude_signal_objects(value, window=None):
         label = next((value[key] for key in ('rateLimitType', 'rate_limit_type', 'window', 'type')
                       if value.get(key) in ('five_hour', 'seven_day')), None)
         nested = [key for key in ('five_hour', 'seven_day') if isinstance(value.get(key), dict)]
-        window = label or (nested[0] if len(nested) == 1 else window)
-        yield value, window
+        window = label or window
+        # A nested window can label this envelope, but not its unknown siblings.
+        yield value, label or (nested[0] if len(nested) == 1 else window)
         for key, child in value.items():
             if isinstance(child, (dict, list, str)):
                 yield from _claude_signal_objects(child, key if key in ('five_hour', 'seven_day') else window)
@@ -579,7 +580,7 @@ def _signals(path, source, value, observed):
     for obj, window in _claude_signal_objects(value):
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         # Weekly text has its own parser; it never passes through the 5h parser.
-        weekly = re.match(r'Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|seven_day(?:$|\s)',
+        weekly = re.match(r'(?:⚠\ufe0f?\s*)?Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|seven_day(?:$|\s)',
                           text.strip()) if isinstance(text, str) else None
         if weekly:
             record_signal(path, source, int(weekly[3]) if weekly[3] else None,
@@ -615,9 +616,17 @@ def _signals(path, source, value, observed):
         if not any(key in signal for key in ('utilization_pct', 'utilization', 'utilizationPct',
                                               'limited', 'isLimited', 'blocked', 'status', 'code')):
             continue
-        pct = signal.get('utilization_pct', signal.get('utilization', signal.get('utilizationPct')))
-        if pct is not None and float(pct) <= 1 and 'utilization_pct' not in signal and 'utilizationPct' not in signal:
-            pct = float(pct) * 100
+        pct = signal.get('utilization_pct', signal.get('utilizationPct', signal.get('utilization')))
+        if pct is not None and 'utilization_pct' not in signal and 'utilizationPct' not in signal:
+            if label == 'seven_day':
+                # Exactly 1 is ambiguous (1% or a full ratio); trust only strict fractions.
+                numeric_pct = float(pct)
+                if numeric_pct == 1:
+                    pct = None
+                elif 0 < numeric_pct < 1:
+                    pct = numeric_pct * 100
+            elif float(pct) <= 1:
+                pct = float(pct) * 100
         status = signal.get('status', '')
         limited = signal.get('limited', signal.get('isLimited', bool(signal.get('blocked')) or
                              status in ('rejected', 'limited', 'exceeded', 'reached', 'blocked', 429, '429') or
@@ -806,6 +815,7 @@ def _weekly_snapshot(conn, config, now):
                 reset_at=until if limits else evidence['reset_at'] if evidence else None,
                 dispatch_only_threshold_pct=config.weekly_dispatch_only_threshold_pct,
                 queue_threshold_pct=config.weekly_queue_threshold_pct,
+                dispatch_only=bool(limits) or pct >= config.weekly_dispatch_only_threshold_pct,
                 blocked=bool(limits) or pct >= config.weekly_queue_threshold_pct,
                 source=evidence['source'] if evidence else None,
                 recorded_at=evidence['recorded_at'] if evidence else None)
@@ -846,7 +856,7 @@ def _snapshot(conn, config, now):
     weekly = _weekly_snapshot(conn, config, now)
     dispatch = [row['task_ref'] for row in active if conservative_degrade
                 or utilization >= config.dispatch_only_threshold_pct
-                or weekly['utilization_pct'] >= config.weekly_dispatch_only_threshold_pct or weekly['limited']
+                or weekly['dispatch_only']
                 or per_owner.get(row['task_ref'], 0) >= config.per_owner_budget_pct]
     managed_pct = totals[1] / effective_budget * 100
     queued = [dict(row) for row in conn.execute("SELECT task_ref,reason,queued_at FROM owner_quota_queue WHERE pool='claude' ORDER BY queued_at")]
@@ -857,7 +867,7 @@ def _snapshot(conn, config, now):
         per_owner_pct=per_owner, dispatch_only=dispatch, quota_queued=len(queued), queue=queued,
         estimation_mode=mode, missing_sessions=missing, sampling_error=sample['error'] if sample else None,
         limited=until is not None, exhausted=until is not None, exhausted_until=until,
-        window_seconds=config.window_seconds, seven_day=weekly,
+        window_seconds=config.window_seconds, seven_day=weekly, weekly_dispatch_only=weekly['dispatch_only'],
         **budget, per_owner_budget_pct=config.per_owner_budget_pct,
         dispatch_only_threshold_pct=config.dispatch_only_threshold_pct, queue_threshold_pct=config.queue_threshold_pct,
         coverage_complete=not (missing or sampling_error), sampled_at=sample['sampled_at'] if sample else None,

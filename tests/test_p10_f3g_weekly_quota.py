@@ -22,10 +22,10 @@ class WeeklyQuotaTests(unittest.TestCase):
     probe = fixtures.IncrementalRecoveryTests.probe
 
     def setUp(self):
-        fixtures.QuotaTests.setUp(self)
         clock = mock.patch('time.time', return_value=self.NOW)
         clock.start()
         self.addCleanup(clock.stop)
+        fixtures.QuotaTests.setUp(self)
 
     def weekly(self, pct=85, limited=False, at=None, reset=None, source='weekly'):
         quota.record_signal(self.path, source, pct, reset, limited,
@@ -46,12 +46,14 @@ class WeeklyQuotaTests(unittest.TestCase):
         for index, (text, pct, limited) in enumerate((
                 ('Claude AI usage limit warning|1795716000|76|seven_day', 76, False),
                 ('Claude AI usage limit reached|1795716000|100|seven_day', 100, True),
-                ('Claude AI usage limit reached|1795716000|seven_day', None, True))):
+                ('Claude AI usage limit reached|1795716000|seven_day', None, True),
+                ('⚠ Claude AI usage limit warning|1795716000|76|seven_day', 76, False),
+                ('⚠️ Claude AI usage limit reached|1795716000|100|seven_day', 100, True))):
             quota._signals(self.path, 'raw-source-' + str(index), {'text': text}, 1795715000)
             row = self.rows('claude_quota_signals')[-1]
             self.assertEqual((row['source'], row['note'], row['reset_at'], row['utilization_pct'], row['limited']),
                              ('raw-source-' + str(index), 'seven_day', 1795716000, pct, limited))
-        self.assertEqual(len(self.rows('claude_quota_signals')), 3)
+        self.assertEqual(len(self.rows('claude_quota_signals')), 5)
         self.assert_no_calibration()
 
     def test_structured_windows_keep_nested_labels_and_percentages(self):
@@ -65,9 +67,49 @@ class WeeklyQuotaTests(unittest.TestCase):
         rows = self.rows('claude_quota_signals')
         self.assertEqual(len(rows), len(cases))
         self.assertTrue(all(row['note'] == 'seven_day' and row['reset_at'] == self.NOW+100 for row in rows))
-        self.assertEqual([row['utilization_pct'] for row in rows], [76]*5 + [100, 100])
+        self.assertEqual([row['utilization_pct'] for row in rows], [76]*5 + [None, 100])
         self.assertEqual([row['limited'] for row in rows], [0]*5 + [1, 1])
         self.assert_no_calibration()
+
+    def test_structured_weekly_utilization_unit_boundaries(self):
+        cases = [({'seven_day': {'utilization': 1}}, None, False),
+                 ({'seven_day': {'utilization': .76}}, 76, False),
+                 ({'seven_day': {'utilization': 1, 'limited': True}}, None, True),
+                 ({'window': 'seven_day', 'utilizationPct': .76}, .76, False),
+                 ({'seven_day': {'utilization_pct': .76}}, .76, False),
+                 ({'seven_day': {'utilization_pct': 1}}, 1, False),
+                 ({'seven_day': {'utilizationPct': 1}}, 1, False),
+                 ({'seven_day': {'utilization': .99, 'utilizationPct': .76}}, .76, False)]
+        for value, pct, limited in cases:
+            with self.subTest(value=value):
+                with journal.transaction(self.path) as conn:
+                    conn.execute('DELETE FROM claude_quota_signals')
+                quota._signals(self.path, 'boundary', value, self.NOW)
+                row, = self.rows('claude_quota_signals')
+                self.assertEqual(row['utilization_pct'], pct)
+                self.assertEqual(row['limited'], limited)
+                weekly = self.snapshot()['seven_day']
+                self.assertEqual(weekly['utilization_pct'], 100 if limited else pct or 0)
+                self.assertIs(weekly['blocked'], limited)
+
+    def test_bare_five_hour_utilization_one_keeps_existing_ratio_rule(self):
+        quota._signals(self.path, 'five-hour', {'five_hour': {'utilization': 1}}, self.NOW)
+        row, = self.rows('claude_quota_signals')
+        self.assertEqual((row['note'], row['utilization_pct']), ('five_hour', 100))
+        self.assertEqual(self.snapshot()['utilization_pct'], 100)
+
+    def test_unknown_sibling_does_not_inherit_known_window(self):
+        for window in ('five_hour', 'seven_day'):
+            with self.subTest(window=window):
+                with journal.transaction(self.path) as conn:
+                    conn.execute('DELETE FROM claude_quota_signals')
+                quota._signals(self.path, 'siblings', {window: {'utilization_pct': 50},
+                    'monthly': {'utilization_pct': 95}}, self.NOW)
+                row, = self.rows('claude_quota_signals')
+                self.assertEqual((row['note'], row['utilization_pct']), (window, 50))
+                snap = self.snapshot()
+                self.assertEqual(snap['utilization_pct'], 50 if window == 'five_hour' else 0)
+                self.assertEqual(snap['seven_day']['utilization_pct'], 50 if window == 'seven_day' else 0)
 
     def test_mixed_structured_windows_and_weekly_hard_limit_do_not_calibrate(self):
         quota.record_messages(self.path, 'main', None, [fixtures.tokens('usage', 100)])
@@ -136,6 +178,38 @@ class WeeklyQuotaTests(unittest.TestCase):
             self.weekly(76, at=self.NOW+4)
             self.assertEqual(self.snapshot()['dispatch_only'], [])
 
+    def test_weekly_warning_dispatch_only_visible_without_active_owners(self):
+        self.weekly(76)
+        snap = self.snapshot()
+        self.assertEqual(snap['active_opus_owners'], 0)
+        self.assertIs(snap['seven_day']['dispatch_only'], True)
+        self.assertIs(snap['weekly_dispatch_only'], True)
+        self.assertIs(snap['seven_day']['blocked'], False)
+        self.assertEqual(snap['dispatch_only'], [])
+        with journal.transaction(self.path) as conn:
+            self.assertIsNone(quota.admit(conn, {'task_ref': 'org/repo#1', 'owner_mode': 'single_opus'}))
+
+    def test_weekly_below_dispatch_threshold_without_active_owners(self):
+        self.weekly(69)
+        snap = self.snapshot()
+        self.assertEqual(snap['active_opus_owners'], 0)
+        self.assertIs(snap['seven_day']['dispatch_only'], False)
+        self.assertIs(snap['weekly_dispatch_only'], False)
+        self.assertIs(snap['seven_day']['blocked'], False)
+        self.assertEqual(snap['dispatch_only'], [])
+
+    def test_weekly_limited_dispatch_only_visible_without_active_owners(self):
+        self.weekly(None, limited=True)
+        snap = self.snapshot()
+        self.assertEqual(snap['active_opus_owners'], 0)
+        self.assertIs(snap['seven_day']['dispatch_only'], True)
+        self.assertIs(snap['weekly_dispatch_only'], True)
+        self.assertIs(snap['seven_day']['blocked'], True)
+        self.assertEqual(snap['dispatch_only'], [])
+        with journal.transaction(self.path) as conn:
+            queued = quota.admit(conn, {'task_ref': 'org/repo#1', 'owner_mode': 'single_opus'})
+        self.assertEqual((queued['status'], queued['reason']), ('quota_queued', 'seven_day_limited'))
+
     def test_existing_concurrency_reserve_and_five_hour_rules_remain(self):
         self.weekly(76)
         self.start(1)
@@ -173,7 +247,7 @@ class WeeklyQuotaTests(unittest.TestCase):
         weekly = self.snapshot()['seven_day']
         self.assertEqual(weekly, dict(utilization_pct=76, limited=False, exhausted=False,
             exhausted_until=None, reset_at=self.NOW+400, dispatch_only_threshold_pct=70, queue_threshold_pct=85,
-            blocked=False, source='weekly', recorded_at=self.NOW+1))
+            dispatch_only=True, blocked=False, source='weekly', recorded_at=self.NOW+1))
 
     def test_success_recovers_weekly_hard_limit_and_new_banner_reblocks(self):
         self.weekly(100, limited=True, at=self.NOW-10)
