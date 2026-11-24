@@ -20,6 +20,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     COCODB_JOURNAL=/var/lib/cocodb/journal/journal.sqlite \
     COCODB_SA_PROD_DIR=/var/lib/cocodb \
     COCODB_SA_TASK_EXECUTOR=bridge_hapi_owner \
+    COCODB_QUOTA_PROBE_ENABLED=1 \
     COCODB_SA_NODE=/usr/local/bin/node \
     COCODB_SA_RUNTIME=/opt/cocodb/upstream/dsh-runtime/node_modules/@deepseek-ai/dsh/lib/bin.js \
     COCODB_SA_AUTH_ENV=/var/lib/cocodb-secrets/proxy.env \

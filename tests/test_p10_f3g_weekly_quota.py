@@ -17,7 +17,6 @@ class WeeklyQuotaTests(unittest.TestCase):
     resolver = staticmethod(fixtures.QuotaTests.resolver)
     ordinary = fixtures.QuotaTests.ordinary
     reply = fixtures.IncrementalRecoveryTests.reply
-    session = fixtures.IncrementalRecoveryTests.session
     probe_client = fixtures.IncrementalRecoveryTests.probe_client
     probe = fixtures.IncrementalRecoveryTests.probe
 
@@ -26,6 +25,9 @@ class WeeklyQuotaTests(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
         fixtures.QuotaTests.setUp(self)
+
+    def session(self, pool, messages, sid='real-call'):
+        fixtures.IncrementalRecoveryTests.session(self, pool, messages, sid, managed='owner')
 
     def weekly(self, pct=85, limited=False, at=None, reset=None, source='weekly'):
         quota.record_signal(self.path, source, pct, reset, limited,
@@ -260,6 +262,15 @@ class WeeklyQuotaTests(unittest.TestCase):
         self.assertEqual(self.start()['status'], 'created')
         self.weekly(100, limited=True)
         self.assertEqual(self.start(2)['reason'], 'seven_day_limited')
+
+    def test_unmanaged_success_cannot_clear_weekly_hard_limit(self):
+        self.weekly(100, limited=True, at=self.NOW-10)
+        fixtures.IncrementalRecoveryTests.session(
+            self, 'claude', [self.reply('claude')], managed=None)
+        snap = quota.sync_claude_usage(self.path, self.client, now=self.NOW)
+        self.assertTrue(snap['seven_day']['blocked'])
+        self.assertEqual(self.rows('quota_recoveries'), [])
+        self.assertEqual(self.rows('claude_usage_ledger')[0]['output_tokens'], 1)
 
     def test_automatic_success_does_not_clear_weekly_warning(self):
         self.weekly(85, at=self.NOW-5)
