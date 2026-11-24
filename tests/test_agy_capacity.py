@@ -107,6 +107,8 @@ class AgyCapacityTests(unittest.TestCase):
         client.post_with_raw.return_value = ({'type': 'success', 'sessionId': 'retry'}, '{}')
         client.post.return_value = {'ok': True}
         client.get.return_value = {'messages': [{'id': 'ok', 'role': 'assistant', 'content': 'OK'}]}
+        client.get.side_effect = lambda endpoint: ({'session': {'active': True}}
+            if endpoint == '/api/sessions/retry' else client.get.return_value)
         result = quota.probe_exhausted_pool(self.path, 'agy', client, machine_id='machine',
                                             directory='/work', now=self.NOW)
         self.assertEqual(result['status'], 'recovered')

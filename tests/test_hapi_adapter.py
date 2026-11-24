@@ -186,6 +186,8 @@ class StableErrorCodeTests(unittest.TestCase):
                 with self.assertRaises(hapi.HapiError) as raised:
                     client.get(endpoint)
             self.assertEqual(hapi.error_code(raised.exception), expected)
+            self.assertEqual((raised.exception.http_status, raised.exception.http_method,
+                              raised.exception.request_path), (status, 'GET', endpoint))
             self.assertIn('[invalid_permission_mode:permissionMode]', str(raised.exception))
             self.assertNotIn('secret', str(raised.exception))
         with mock.patch.object(hapi.urllib.request, 'urlopen', side_effect=TimeoutError('private')):

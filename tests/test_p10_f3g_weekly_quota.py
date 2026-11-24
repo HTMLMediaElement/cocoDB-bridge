@@ -464,7 +464,9 @@ class WeeklyQuotaTests(unittest.TestCase):
                 quota.record_signal(self.path, early, limited=True, recorded_at=self.NOW-20,
                                     reset_at=self.NOW+100, note=early)
                 client = self.probe_client()
-                def response(_endpoint):
+                def response(endpoint):
+                    if endpoint == '/api/sessions/probe-session':
+                        return {'session': {'active': True}}
                     quota.record_signal(self.path, later, limited=True, recorded_at=self.NOW,
                                         reset_at=self.NOW+100, note=later)
                     return {'messages': [self.reply('claude', usage=False)]}
@@ -487,7 +489,9 @@ class WeeklyQuotaTests(unittest.TestCase):
         self.weekly(limited=True, at=self.NOW-10)
         client = self.probe_client()
 
-        def response(_endpoint):
+        def response(endpoint):
+            if endpoint == '/api/sessions/probe-session':
+                return {'session': {'active': True}}
             quota.record_signal(self.path, 'during-probe', limited=True, recorded_at=self.NOW+1)
             return {'messages': [self.reply('claude', at=self.NOW+2, usage=False)]}
 
@@ -648,7 +652,9 @@ class WeeklyQuotaTests(unittest.TestCase):
         self.assertEqual(self.start()['reason'], 'seven_day_limited')
         probe_client = self.probe_client()
 
-        def response(_endpoint):
+        def response(endpoint):
+            if endpoint == '/api/sessions/probe-session':
+                return {'session': {'active': True}}
             quota.record_signal(self.path, 'five-hour-limit', limited=True, recorded_at=self.NOW)
             return {'messages': [self.reply('claude', usage=False)]}
 

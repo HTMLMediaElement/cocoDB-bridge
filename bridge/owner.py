@@ -94,6 +94,14 @@ def _admission_intent(conn, data, *, previous_directory=None):
 
 
 def _set_admission_state(conn, intent, state, *, reason=None, lease=None, operation_id=None):
+    # A blocked drain tick is not a fresh admission claim. Keep its version
+    # and timestamp stable unless the reason, lease or operation changes.
+    if state == 'quota_queued' and conn.execute('''SELECT 1 FROM owner_admission_intents
+        WHERE claim_version=? AND state=? AND reason IS ? AND lease_until IS ?
+        AND (? IS NULL OR operation_id=?) AND ''' + ADMISSION_KEY,
+        (intent['claim_version'], state, reason, lease, operation_id, operation_id,
+         *_admission_key(intent))).fetchone():
+        return intent['claim_version']
     version = intent['claim_version'] + 1
     updated = conn.execute('''UPDATE owner_admission_intents SET state=?,reason=?,lease_until=?,
         operation_id=COALESCE(?,operation_id),claim_version=?,updated_at=?
@@ -275,6 +283,48 @@ def _mode_change_busy(conn, task_ref):
                         (task_ref,)).fetchone() is not None
 
 
+def _mode_reset_post_stop(conn, task_ref):
+    """Only the private mode reset may treat a fenced operator replacement as idle."""
+    replaceable = set()
+    for role in ('owner', 'secondary_owner'):
+        slot = _slot(conn, task_ref, role)
+        if not slot or slot['status'] == 'stopped':
+            continue
+        if slot['status'] != 'replacing':
+            return False
+        # stop(operator_replace) leaves the old operation on the slot, bumps
+        # its epoch and records each predecessor assignment's replacement.
+        # Neither the replacing status nor a cancelled operation alone
+        # distinguishes it from shutdown or secondary invalidation.
+        assignments = conn.execute("""SELECT a.ticket_id,a.assignment_id
+            FROM owner_instances i
+            JOIN operations o ON o.operation_id=i.operation_id
+                AND o.task_ref=i.task_ref AND o.owner_epoch=i.owner_epoch
+            JOIN owner_assignments a ON a.task_ref=i.task_ref
+                AND a.slot_role=i.slot_role AND a.owner_epoch=i.owner_epoch
+            JOIN owner_events e ON e.task_ref=a.task_ref AND e.assignment_id=a.assignment_id
+                AND e.owner_epoch=i.superseded_by_epoch
+            WHERE i.task_ref=? AND i.slot_role=? AND i.operation_id=?
+                AND i.superseded_by_epoch=? AND i.owner_epoch<i.superseded_by_epoch
+                AND i.ended_at IS NOT NULL AND o.state='cancelled' AND a.state='ended'
+                AND e.kind='assignment_replacement_pending'
+                AND CASE WHEN json_valid(e.payload_json) THEN
+                    json_extract(e.payload_json,'$.reason')='operator_replace'
+                    AND json_extract(e.payload_json,'$.slot_role')=i.slot_role
+                    AND json_extract(e.payload_json,'$.previous_epoch')=i.owner_epoch
+                    AND json_extract(e.payload_json,'$.ticket_id')=a.ticket_id END""",
+            (task_ref, role, slot['current_operation_id'], slot['owner_epoch'])).fetchall()
+        if not assignments:
+            return False
+        replaceable.update((role, slot['current_operation_id'], row['ticket_id'], row['assignment_id'])
+                           for row in assignments)
+    # Reserved intents have no stop reason in v21. Each must belong to
+    # the cancelled predecessor and its recorded replacement assignment.
+    return bool(replaceable) and all(tuple(row) in replaceable for row in conn.execute(
+        """SELECT slot_role,operation_id,ticket_id,assignment_id FROM owner_admission_intents
+           WHERE task_ref=? AND state='reserved'""", (task_ref,)))
+
+
 def _admission_route(mode, role):
     runtime = 'agy' if mode == 'single_neon' or role == 'secondary_owner' else 'claude'
     return dict(owner_mode=mode, runtime=runtime, tier='neon' if runtime == 'agy' else 'opus',
@@ -450,22 +500,88 @@ def _adopt_fallback_inputs(path, task_ref):
                      (primary['owner_epoch'], task_ref))
 
 
-def _deliver_one(path, row, slot, client):
-    slot_role = row.get("slot_role", "owner")
-    if row["state"] in ("invoked", "turn_ended", "failed"):
-        return _receipt(row)
-    if slot["status"] != "ready" or slot["current_native_session_id"] is None:
-        return _receipt(row)
+DELIVERY_KEY = 'id=? AND task_ref=? AND assignment_id IS ? AND input_id=? AND owner_epoch=? AND slot_role=?'
+
+
+def _delivery_key(row):
+    return (row['id'], row['task_ref'], row['assignment_id'], row['input_id'],
+            row['owner_epoch'], row['slot_role'])
+
+
+def _delivery_blocked(conn, row, reason):
+    # At most one audit row per input identity, epoch and guard reason, even
+    # across daemon restarts and arbitrarily many blocked ticks.
+    event_id = 'delivery-blocked:' + hapi.digest(json.dumps((*_delivery_key(row), reason)))
+    if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (event_id,)).fetchone():
+        _event(conn, row['task_ref'], row['owner_epoch'], 'delivery_blocked',
+               row['input_id'], row['assignment_id'],
+               {'reason': reason, 'local_id': row['local_id'], 'slot_role': row['slot_role']}, event_id=event_id)
+    return _receipt(row)
+
+
+def _current_input_instance(row, instance):
+    # This is a non-retroactive boundary, not the daemon's startup time:
+    # a recovered input must have been created for this very instance and
+    # have the unambiguous row-ID-based local ID used by current producers.
+    return bool(instance and instance['ended_at'] is None and instance['superseded_by_epoch'] is None
+                and row['received_at'] >= instance['started_at']
+                and row['local_id'] == 'cocodb-owner-input-' + str(row['id']))
+
+
+def _deliver_one(path, row, slot, client, *, recovery=False):
+    slot_role = row['slot_role']
+    key = _delivery_key(row)
     with journal.transaction(path) as conn:
-        if task_lifecycle.terminal(conn, row['task_ref']):
-            return dict(_receipt(row), status='held', reason='task_terminal')
-        current = _slot(conn, row["task_ref"], slot_role)
-        if not current or current["owner_epoch"] != row["owner_epoch"] or journal.root_held(conn, row["task_ref"]) or _quota_exhausted(conn, current, slot_role):
+        fresh = conn.execute('SELECT * FROM owner_inputs WHERE ' + DELIVERY_KEY, key).fetchone()
+        if not fresh:
             return _receipt(row)
+        row = dict(fresh)
+        if (row['invoked_at'] is not None or row['state'] in ('invoked', 'turn_ended', 'failed')
+                or recovery and row['state'] == 'held'):
+            return _receipt(row)
+        if task_lifecycle.terminal(conn, row['task_ref']):
+            return dict(_delivery_blocked(conn, row, 'task_terminal'), status='held', reason='task_terminal')
+        current = _slot(conn, row['task_ref'], slot_role)
+        if (not current or current['owner_epoch'] != row['owner_epoch']
+                or current['current_hapi_session_id'] != slot['current_hapi_session_id']
+                or journal.current_epoch(conn, row['task_ref'], slot_role) > row['owner_epoch']):
+            return _delivery_blocked(conn, row, 'stale_owner_epoch')
+        if journal.root_held(conn, row['task_ref']):
+            return _delivery_blocked(conn, row, 'root_held')
+        if current['status'] != 'ready' or not current['current_native_session_id'] or not current['current_hapi_session_id']:
+            return _delivery_blocked(conn, row, 'slot_not_ready')
+        if _quota_exhausted(conn, current, slot_role):
+            return _delivery_blocked(conn, row, 'quota_exhausted')
+        if recovery or row['state'] == 'accepted':
+            instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                                    (row['task_ref'], row['owner_epoch'], slot_role)).fetchone()
+            # Existing explicit delivery paths can create a fresh input on a
+            # legacy slot without an instance record. Automatic recovery
+            # never infers provenance for such a slot.
+            if (row['local_id'] != 'cocodb-owner-input-' + str(row['id']) or
+                    (recovery or instance is not None) and not _current_input_instance(row, instance)):
+                return _delivery_blocked(conn, row, 'historical_input')
+            if recovery and not _authenticated_slot(current, instance):
+                return _delivery_blocked(conn, row, 'slot_not_authenticated')
+            if recovery and row['assignment_id'] is not None and not conn.execute('''SELECT 1 FROM owner_assignments
+                WHERE task_ref=? AND owner_epoch=? AND slot_role=? AND assignment_id=? AND ticket_id=? AND state!='ended' ''',
+                (row['task_ref'], row['owner_epoch'], slot_role, row['assignment_id'], row['ticket_id'])).fetchone():
+                return _delivery_blocked(conn, row, 'assignment_inactive')
+        slot = dict(current)
+        sending = row['state'] in ('accepted', 'held')
+        expected_state = row['state']
+        if sending:
+            # Commit the delivery claim BEFORE the remote POST. Unknown is
+            # deliberately non-resendable: a crash in the HTTP gap can only
+            # be resolved by HAPI's queued-state or the native prompt hook.
+            if not conn.execute("UPDATE owner_inputs SET state='unknown' WHERE " + DELIVERY_KEY +
+                                ' AND state=? AND invoked_at IS NULL', (*key, expected_state)).rowcount:
+                return _receipt(row)
+            expected_state = 'unknown'
     endpoint = hapi.session_path(slot["current_hapi_session_id"])
     lookup = {"local_id": row["local_id"], "hapi_session_id": slot["current_hapi_session_id"]}
     try:
-        if row["state"] in ("queued", "unknown"):
+        if not sending:
             state = hapi.queued_state(client, lookup)
             status = "invoked" if state == "running" else\
                      "queued" if state == "delivering" else "unknown"
@@ -475,18 +591,33 @@ def _deliver_one(path, row, slot, client):
                 "localId": row["local_id"]})
             status = "queued" if isinstance(response, dict) and response.get("ok") is True else "failed"
     except hapi.HapiError as exc:
-        status = "unknown" if exc.unknown else "failed"
+        # A failed status lookup cannot reject a previously accepted POST.
+        status = ("unknown" if exc.unknown else "failed") if sending else expected_state
+    if recovery and sending and status == 'queued':
+        try:
+            observed = hapi.queued_state(client, lookup)
+            if observed == 'running':
+                status = 'invoked'
+        except hapi.HapiError:
+            pass  # ACK is durable; a later tick can confirm invocation.
     with journal.transaction(path) as conn:
         current = _slot(conn, row["task_ref"], slot_role)
-        if not current or current["owner_epoch"] != row["owner_epoch"]:
+        if (not current or current['owner_epoch'] != row['owner_epoch']
+                or current['current_hapi_session_id'] != slot['current_hapi_session_id']):
             return _receipt(row)
-        conn.execute("UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ?='invoked' THEN ? ELSE invoked_at END WHERE id=?",
-                     (status, status, time.time(), row["id"]))
-        _event(conn, row["task_ref"], row["owner_epoch"], "invoked" if status == "invoked" else
-               "failed" if status == "failed" else "accepted", row["input_id"], row["assignment_id"],
-               {"state": status, "local_id": row["local_id"]})
-        receipt = _receipt(dict(conn.execute("SELECT * FROM owner_inputs WHERE id=?", (row["id"],)).fetchone()))
-    if status == "failed" and slot_role == "owner":
+        # Do not overwrite an invocation (or a hold) established by another
+        # reconciler or the native hook while the HTTP request was in flight.
+        changed = (sending or status != expected_state) and conn.execute(
+            "UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ?='invoked' THEN ? ELSE invoked_at END WHERE "
+            + DELIVERY_KEY + ' AND state=? AND invoked_at IS NULL',
+            (status, status, time.time(), *key, expected_state)).rowcount
+        if changed:
+            _event(conn, row["task_ref"], row["owner_epoch"], "invoked" if status == "invoked" else
+                   "failed" if status == "failed" else "accepted", row["input_id"], row["assignment_id"],
+                   {"state": status, "local_id": row["local_id"]})
+        fresh = conn.execute('SELECT * FROM owner_inputs WHERE ' + DELIVERY_KEY, key).fetchone()
+        receipt = _receipt(fresh or row)
+    if changed and status == "failed" and slot_role == "owner":
         upgrade = maybe_upgrade(path, row["task_ref"], "failed: input delivery rejected", client)
         if upgrade:
             receipt["upgrade"] = upgrade
@@ -1184,7 +1315,8 @@ def mode_reset(path, data):
                 return dict(result, control_seq=previous['seq'])
         mode = conn.execute('SELECT owner_mode,upgraded FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
         if (not mode or dict(mode) != before or journal.root_held(conn, task_ref)
-                or task_lifecycle.terminal(conn, task_ref) or _mode_change_busy(conn, task_ref)):
+                or task_lifecycle.terminal(conn, task_ref)
+                or (_mode_change_busy(conn, task_ref) and not _mode_reset_post_stop(conn, task_ref))):
             raise ValueError('owner_mode_cas_conflict')
         if dry_run:
             return dict(result, status='dry_run', event_id=None)
@@ -1193,6 +1325,12 @@ def mode_reset(path, data):
             (target, task_ref, expected, int(upgraded))).rowcount
         if changed != 1:
             raise ValueError('owner_mode_cas_conflict')
+        # Any reserved intents that passed the guard belong to an operator
+        # replacement. Reopen them so convergence clears the old claim and
+        # reroutes the original admission key. Keep the replacing epoch for
+        # _start_slot's normal replacement path; stopped would block admission.
+        conn.execute("UPDATE owner_admission_intents SET state='pending',reason=NULL "
+                     "WHERE task_ref=? AND state='reserved'", (task_ref,))
         _converge_idle_route(conn, task_ref, target)
         _mode_change_event(conn, task_ref, 'operator_reset',
                            dict(before=before, after=after, request=request, operator=identity), event_id=event_id)
@@ -1838,24 +1976,46 @@ def _turn_finished(client, session_id, local_id):
 
 def reconcile_inputs(path, task_ref, client, slot_role="owner"):
     with journal.connect(path) as conn:
+        blocked_reason = None
         if task_lifecycle.terminal(conn, task_ref):
-            return {'status': 'held', 'reason': 'task_terminal'}
-        if journal.root_held(conn, task_ref):
-            return {'status': 'held', 'reason': 'root_held'}
-        slot = _slot(conn, task_ref, slot_role)
-        if not slot or not slot["current_hapi_session_id"] or _quota_exhausted(conn, slot, slot_role):
+            blocked_reason = 'task_terminal'
+        elif journal.root_held(conn, task_ref):
+            blocked_reason = 'root_held'
+        else:
+            slot = _slot(conn, task_ref, slot_role)
+            if not slot or not slot["current_hapi_session_id"]:
+                blocked_reason = 'slot_not_ready'
+            elif _quota_exhausted(conn, slot, slot_role):
+                blocked_reason = 'quota_exhausted'
+        if blocked_reason:
+            # These guards return before held rows can reach _deliver_one's
+            # audit path. Record the denial without attempting delivery.
+            held = conn.execute("""SELECT * FROM owner_inputs WHERE task_ref=? AND slot_role=?
+                AND state='held' AND invoked_at IS NULL ORDER BY id""", (task_ref, slot_role)).fetchall()
+            if held:
+                with journal.transaction(path) as audit_conn:
+                    for row in held:
+                        _delivery_blocked(audit_conn, row, blocked_reason)
+            if blocked_reason in ('task_terminal', 'root_held'):
+                return {'status': 'held', 'reason': blocked_reason}
             return
         rows = [dict(row) for row in conn.execute(f"""SELECT * FROM owner_inputs WHERE task_ref=?
             AND owner_epoch=? AND slot_role='{slot_role}' AND state IN ('accepted','held','queued','unknown','invoked') ORDER BY id""",
             (task_ref, slot["owner_epoch"]))]
         slot = dict(slot)
-        mode = conn.execute("SELECT owner_mode FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
-        legacy = not mode or mode[0] == "single_opus"
+        instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                                (task_ref, slot['owner_epoch'], slot_role)).fetchone()
     for row in rows:
         try:
-            if row["state"] == "accepted" and legacy:
+            if row['state'] == 'accepted':
+                if row['invoked_at'] is None:
+                    if _current_input_instance(row, instance):
+                        _deliver_one(path, row, slot, client, recovery=True)
+                    else:
+                        with journal.transaction(path) as conn:
+                            _delivery_blocked(conn, row, 'historical_input')
                 continue
-            if row["state"] in ("accepted", "held"):
+            if row['state'] == 'held':
                 _deliver_one(path, row, slot, client)
                 continue
             state = row["state"]
@@ -1872,16 +2032,40 @@ def reconcile_inputs(path, task_ref, client, slot_role="owner"):
         if state != row["state"]:
             with journal.transaction(path) as conn:
                 current = _slot(conn, task_ref, slot_role)
-                if journal.root_held(conn, task_ref) or not current or current["owner_epoch"] != row["owner_epoch"]:
+                if (journal.root_held(conn, task_ref) or not current or current['owner_epoch'] != row['owner_epoch']
+                        or current['current_hapi_session_id'] != slot['current_hapi_session_id']):
                     continue
-                conn.execute("""UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ? IN
+                changed = conn.execute("""UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ? IN
                     ('invoked','turn_ended') THEN COALESCE(invoked_at,?) ELSE invoked_at END,
-                    finished_at=CASE WHEN ?='turn_ended' THEN ? ELSE finished_at END WHERE id=?""",
-                    (state, state, time.time(), state, time.time(), row["id"]))
+                    finished_at=CASE WHEN ?='turn_ended' THEN ? ELSE finished_at END WHERE """ +
+                    DELIVERY_KEY + ' AND state=?',
+                    (state, state, time.time(), state, time.time(), *_delivery_key(row), row['state'])).rowcount
+                if not changed:
+                    continue
                 _event(conn, task_ref, row["owner_epoch"],
                        "turn_ended" if state == "turn_ended" else "invoked" if state == "invoked"
                        else "accepted", row["input_id"], row["assignment_id"],
                        {"state": state, "local_id": row["local_id"]})
+
+
+def sweep_ready_inputs(path, client):
+    """Recover current ready inputs, and only observe uncertain/queued sends."""
+    for role in ('owner', 'secondary_owner'):
+        with journal.connect(path) as conn:
+            rows = [dict(row) for row in conn.execute(f'''SELECT i.* FROM owner_inputs i
+                JOIN {journal.slot_table(role)} s ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
+                JOIN owner_instances n ON n.task_ref=i.task_ref AND n.owner_epoch=i.owner_epoch AND n.slot_role=i.slot_role
+                WHERE i.slot_role=? AND s.status='ready' AND i.invoked_at IS NULL
+                AND i.state IN ('accepted','queued','unknown') AND n.ended_at IS NULL AND n.superseded_by_epoch IS NULL
+                AND i.received_at>=n.started_at AND i.local_id='cocodb-owner-input-' || i.id ORDER BY i.id''', (role,))]
+        for row in rows:
+            with journal.connect(path) as conn:
+                slot = _slot(conn, row['task_ref'], role)
+            if slot:
+                try:
+                    _deliver_one(path, row, slot, client, recovery=True)
+                except (hapi.HapiError, ValueError, KeyError, TypeError):
+                    continue
 
 
 def _advance_epoch(conn, task_ref, slot_role, epoch):
@@ -2679,11 +2863,16 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
                     continue
                 if all(_admission_key(request)) and request.get('runtime') == request_pool:
                     _admission_intent(conn, request)
-            result = start(path, request, client, resolver, drain_claim=(request_pool, now))
-            if result['status'] in ('quota_queued', 'held'):
-                with journal.transaction(path) as conn:
-                    conn.execute('UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=? AND pool=? AND draining_at=?',
-                                 (task_ref, request_pool, now))
+            result = None
+            try:
+                result = start(path, request, client, resolver, drain_claim=(request_pool, now))
+            finally:
+                # Preserve the normal-path releases, and release this exact
+                # claim on any exception before start could finish.
+                if result is None or result['status'] in ('quota_queued', 'held'):
+                    with journal.transaction(path) as conn:
+                        conn.execute('UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=? AND pool=? AND draining_at=?',
+                                     (task_ref, request_pool, now))
         else:
             result = start(path, request, client, resolver, replay_intent=True)
         if result.get('reason') == 'stale_admission_claim':

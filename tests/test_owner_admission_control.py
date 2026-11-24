@@ -171,6 +171,50 @@ class OwnerAdmissionControlTests(unittest.TestCase):
                                                 pool='claude')['promoted'], [])
         self.assertEqual(len(self.client.spawns), 1)
 
+    def test_blocked_queue_head_preserves_claim_version_and_fifo(self):
+        # Queue order and admission versions captured before stopping p10a:
+        # #64 and #65 arrived 33 ms apart, followed by #58, #57 and #28.
+        queue_order = (64, 65, 58, 57, 28)
+        queued_at = (1795535659.378485, 1795535659.411584, 1795546812.0389283,
+                     1795546814.5527909, 1795546818.0798736)
+        refs = [f'org/repo#{number}' for number in queue_order]
+        with mock.patch.dict(os.environ, COCODB_MAX_CONCURRENT_OPUS_OWNERS='2'):
+            active = [self.start(number) for number in (66, 67)]
+            with journal.transaction(self.path) as conn:
+                for number, result in zip((66, 67), active):
+                    native = f'native-{number}'
+                    conn.execute("UPDATE owner_slots SET status='ready',current_native_session_id=? WHERE task_ref=?",
+                                 (native, f'org/repo#{number}'))
+                    conn.execute("UPDATE owner_instances SET native_session_id=?,environment_probe_passed=1,credential_hash='fixture' WHERE hapi_session_id=?",
+                                 (native, result['hapi_session_id']))
+            for number in queue_order:
+                result = self.start(number)
+                self.assertEqual((result['status'], result['reason']), ('quota_queued', 'concurrency_cap'))
+            with journal.transaction(self.path) as conn:
+                for ref, at, version in zip(refs, queued_at, (154, 4, 1, 1, 1)):
+                    conn.execute('UPDATE owner_quota_queue SET queued_at=? WHERE task_ref=?', (at, ref))
+                    conn.execute('UPDATE owner_admission_intents SET queued_at=?,claim_version=? WHERE task_ref=?',
+                                 (at, version, ref))
+
+            before = [self.intent(ref) for ref in refs]
+            for _ in range(5):
+                owner.drain_quota_queue(self.path, self.client, self.resolver, pool='claude')
+                self.assertEqual([self.intent(ref) for ref in refs], before)
+            self.assertEqual(len(self.client.spawns), 2)
+
+            for index, original in enumerate(active):
+                # One existing Owner exits at a time, releasing only one slot.
+                self.client.sessions[original['hapi_session_id']]['active'] = False
+                result = owner.drain_quota_queue(self.path, self.client, self.resolver, pool='claude')
+                self.assertEqual([row['task_ref'] for row in result['promoted'] if row['status'] == 'created'],
+                                 [refs[index]])
+                self.assertGreater(self.intent(refs[index])['claim_version'], before[index]['claim_version'])
+                with journal.connect(self.path) as conn:
+                    self.assertEqual([row['task_ref'] for row in conn.execute(
+                        'SELECT task_ref FROM owner_quota_queue ORDER BY queued_at,task_ref')], refs[index+1:])
+                self.assertEqual([self.intent(ref) for ref in refs[index+1:]], before[index+1:])
+            self.assertEqual(len(self.client.spawns), 4)
+
     def test_control_paging_and_wake_after_commit(self):
         wake = mock.MagicMock()
         wake.__enter__.return_value = wake
