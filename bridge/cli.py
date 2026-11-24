@@ -176,8 +176,11 @@ def parser(*, managed_only=False):
     backfill = commands.add_parser("backfill-finished-at", help="audit and repair missing terminal timestamps")
     backfill.add_argument("--dry-run", action="store_true")
     backfill.add_argument("--reason", default="terminal timestamp hygiene")
-    timeout = commands.add_parser("reconcile-delivering", help="reconcile expired delivery after HAPI confirmation")
+    timeout = commands.add_parser("reconcile-delivering", help="reconcile expired delivery or running operations after HAPI confirmation")
     timeout.add_argument("--timeout-seconds", type=float)
+    timeout.add_argument("--zombie-idle-seconds", type=float)
+    timeout.add_argument("--sample-interval-seconds", type=float)
+    timeout.add_argument("--stale-ready-seconds", type=float)
     connection_args(timeout)
     show = commands.add_parser("operation")
     show.add_argument("operation_id")
@@ -596,7 +599,9 @@ def main(argv=None):
         elif args.command == "reconcile-delivering":
             timeout = hapi.delivering_timeout_seconds(args.timeout_seconds)
             print(json.dumps(hapi.reconcile_delivering(path,
-                hapi.Client(args.hapi_url, args.access_token), timeout_seconds=timeout), ensure_ascii=False))
+                hapi.Client(args.hapi_url, args.access_token), timeout_seconds=timeout,
+                zombie_idle_seconds=args.zombie_idle_seconds, sample_interval_seconds=args.sample_interval_seconds,
+                stale_ready_seconds=args.stale_ready_seconds), ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
         elif args.command == "operations":
