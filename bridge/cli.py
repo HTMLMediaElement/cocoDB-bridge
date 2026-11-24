@@ -159,6 +159,12 @@ def parser(*, managed_only=False):
     reconcile = commands.add_parser("reconcile")
     reconcile.add_argument("operation_id")
     connection_args(reconcile)
+    backfill = commands.add_parser("backfill-finished-at", help="audit and repair missing terminal timestamps")
+    backfill.add_argument("--dry-run", action="store_true")
+    backfill.add_argument("--reason", default="terminal timestamp hygiene")
+    timeout = commands.add_parser("reconcile-delivering", help="reconcile expired delivery after HAPI confirmation")
+    timeout.add_argument("--timeout-seconds", type=float)
+    connection_args(timeout)
     show = commands.add_parser("operation")
     show.add_argument("operation_id")
     listing = commands.add_parser("operations", help="list dispatch operations and alerts")
@@ -543,6 +549,13 @@ def main(argv=None):
                 ensure_ascii=False))
         elif args.command == "sweep":
             print(json.dumps(poll.sweep(path), ensure_ascii=False))
+        elif args.command == "backfill-finished-at":
+            print(json.dumps(journal.backfill_terminal_finished_at(
+                path, dry_run=args.dry_run, reason=args.reason), ensure_ascii=False))
+        elif args.command == "reconcile-delivering":
+            timeout = hapi.delivering_timeout_seconds(args.timeout_seconds)
+            print(json.dumps(hapi.reconcile_delivering(path,
+                hapi.Client(args.hapi_url, args.access_token), timeout_seconds=timeout), ensure_ascii=False))
         elif args.command == "operation":
             print(json.dumps(journal.operation(path, args.operation_id), ensure_ascii=False))
         elif args.command == "operations":

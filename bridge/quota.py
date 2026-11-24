@@ -839,13 +839,14 @@ def _snapshot(conn, config, now):
         COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
         FROM claude_usage_ledger WHERE recorded_at>?''', (cutoff,)).fetchone()
     effective_budget = _adjust_budget_upward(budget, until is not None, totals[0], pool='claude')
-    active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
+    active = [dict(row) for row in conn.execute(f'''SELECT s.task_ref,s.status,i.runtime
         FROM owner_slots s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
         AND i.slot_role='owner' WHERE i.runtime='claude' AND s.status IN ('ready','held','provisioning','unknown')
         AND NOT EXISTS (SELECT 1 FROM claude_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
         AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
-        AND o.state='spawn_failed')''', (now-config.window_seconds,))]
+        AND o.state IN ({','.join('?' for _ in journal.TERMINAL_STATES)}))''',
+        (now-config.window_seconds, *journal.TERMINAL_STATES))]
     per_owner = {row[0]: row[1] / effective_budget * 100 for row in conn.execute(
         '''SELECT task_ref,SUM(weighted_tokens) FROM claude_usage_ledger
         WHERE recorded_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
@@ -1214,7 +1215,7 @@ def _agy_snapshot(conn, config, now):
         COALESCE(SUM(CASE WHEN task_ref IS NOT NULL THEN (input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1) ELSE 0 END),0)
         FROM agy_usage_ledger WHERE observed_at>?''', (cutoff,)).fetchone()
     effective_budget = _adjust_budget_upward(budget, until is not None, totals[0])
-    active = [dict(row) for row in conn.execute('''SELECT s.task_ref,s.status,i.runtime
+    active = [dict(row) for row in conn.execute(f'''SELECT s.task_ref,s.status,i.runtime
         FROM (SELECT *, 'owner' AS slot_role FROM owner_slots UNION ALL SELECT *, 'secondary_owner' AS slot_role FROM secondary_owner_slots) s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
         AND i.slot_role=s.slot_role WHERE i.runtime='agy' AND s.status IN ('ready','held','provisioning','unknown')
         AND NOT EXISTS (SELECT 1 FROM owner_modes m WHERE m.task_ref=s.task_ref
@@ -1222,7 +1223,8 @@ def _agy_snapshot(conn, config, now):
         AND NOT EXISTS (SELECT 1 FROM agy_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
         AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
-        AND o.state='spawn_failed')''', (now-config.window_seconds,))]
+        AND o.state IN ({','.join('?' for _ in journal.TERMINAL_STATES)}))''',
+        (now-config.window_seconds, *journal.TERMINAL_STATES))]
     per_owner = {row[0]: row[1] / effective_budget * 100 for row in conn.execute(
         '''SELECT task_ref,SUM((input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1)) FROM agy_usage_ledger
         WHERE observed_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}

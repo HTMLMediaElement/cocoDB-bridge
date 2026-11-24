@@ -537,10 +537,9 @@ def _start_slot(path, data, client=None, resolver=resolve):
         with journal.transaction(path) as conn:
             conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status=?,updated_at=? WHERE task_ref=? AND owner_epoch=?",
                          ("unknown" if status == "spawn_unknown" else "stopped", time.time(), task_ref, epoch))
-            conn.execute("UPDATE operations SET state=?,last_error=?,updated_at=? WHERE operation_id=?",
-                         ("spawn_unknown" if status == "spawn_unknown" else
-                          "incompatible" if compatibility else "spawn_failed", error,
-                          time.time(), slot["current_operation_id"]))
+            journal._update_operation(conn, slot["current_operation_id"],
+                "spawn_unknown" if status == "spawn_unknown" else
+                "incompatible" if compatibility else "spawn_failed", last_error=error)
             _event(conn, task_ref, epoch, "failed", input_id, assignment_id, {"error_code": error})
         return {"status": status, "owner_epoch": epoch, "hapi_session_id": None,
                 "native_session_id": None, "hapi_url": None, "operation_id": slot["current_operation_id"],
@@ -877,8 +876,7 @@ def _reconcile_launch_exit(path, task_ref, client, slot_role="owner"):
             return
         now = time.time()
         conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status='unknown',updated_at=? WHERE task_ref=?", (now, task_ref))
-        conn.execute("""UPDATE operations SET state='spawn_failed',last_error='owner_process_exited',
-            updated_at=? WHERE operation_id=?""", (now, operation_id))
+        journal._update_operation(conn, operation_id, "spawn_failed", last_error="owner_process_exited")
         _event(conn, task_ref, epoch, "failed", payload={"error_code": "owner_process_exited",
                                                     "detail": detail})
 

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -477,8 +478,112 @@ ALERTS = {
     "delivery_unknown": "投递结果未知：先 reconcile，仍未知再 redeliver（同一 localId，不会重复 spawn）",
 }
 
+DEFAULT_DELIVERING_TIMEOUT_SECONDS = 1800
+
+
+def delivering_timeout_seconds(timeout_seconds=None):
+    value = (timeout_seconds if timeout_seconds is not None else
+             os.environ.get("COCODB_DELIVERING_TIMEOUT_SECONDS", DEFAULT_DELIVERING_TIMEOUT_SECONDS))
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("delivering timeout must be a positive finite number") from None
+    if isinstance(value, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("delivering timeout must be a positive finite number")
+    return timeout
+
+
+def _delivery_held(conn, op):
+    item = conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
+                        (op["task_ref"], op["work_item_id"])).fetchone()
+    return journal.root_held(conn, op["task_ref"]) or bool(item and item[0])
+
+
+def reconcile_delivering(path, client, *, timeout_seconds=None, now=None):
+    """Converge expired deliveries only with affirmative HAPI exit evidence.
+
+    Network I/O stays outside the write transaction. Holds, state, timestamp and
+    session identity are checked again under the write lock before any mutation.
+    """
+    timeout = delivering_timeout_seconds(timeout_seconds)
+    now = time.time() if now is None else now
+    receipt = {"timeout_seconds": timeout, "converged": [], "skipped_held": [],
+               "skipped_active": [], "skipped_error": [], "skipped_changed": []}
+    with journal.connect(path) as conn:
+        candidates = [dict(row) for row in conn.execute(
+            "SELECT * FROM operations WHERE state='delivering' AND updated_at<=? ORDER BY operation_id",
+            (now - timeout,))]
+    for op in candidates:
+        detail = {key: op[key] for key in ("operation_id", "task_ref", "work_item_id", "slot_id")}
+        detail["age_seconds"] = now - op["updated_at"]
+        with journal.connect(path) as conn:
+            held = _delivery_held(conn, op)
+        if held:
+            receipt["skipped_held"].append(detail)
+            continue
+        result, confirmation = {}, "no_session"
+        if op["hapi_session_id"]:
+            try:
+                body = client.get(session_path(op["hapi_session_id"]))
+                session = body.get("session", body) if isinstance(body, dict) else {}
+                if not isinstance(session, dict) or session.get("active") is not False:
+                    receipt["skipped_active"].append(detail)
+                    continue
+                confirmation = "inactive"
+                if op["kind"] == "worker":
+                    result = inspect(path, op["operation_id"], client)
+                    # inspect reads messages; confirm the session has not become active again.
+                    body = client.get(session_path(op["hapi_session_id"]))
+                    session = body.get("session", body) if isinstance(body, dict) else {}
+                    if not isinstance(session, dict) or session.get("active") is not False:
+                        receipt["skipped_active"].append(detail)
+                        continue
+            except HapiError as exc:
+                if exc.code == "hapi_session_not_found":
+                    confirmation, result = "absent", {}
+                else:
+                    receipt["skipped_error"].append(dict(detail, error_code=error_code(exc)))
+                    continue
+            except (OSError, TimeoutError, ConnectionError) as exc:
+                receipt["skipped_error"].append(dict(detail, error_code=type(exc).__name__))
+                continue
+        with journal.transaction(path) as conn:
+            current = conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                                   (op["operation_id"],)).fetchone()
+            if (not current or current["state"] != "delivering" or
+                    current["updated_at"] != op["updated_at"] or
+                    current["hapi_session_id"] != op["hapi_session_id"]):
+                receipt["skipped_changed"].append(detail)
+                continue
+            if _delivery_held(conn, current):
+                receipt["skipped_held"].append(detail)
+                continue
+            reason = "delivering timeout: " + ("no HAPI session ID to query" if confirmation == "no_session"
+                                               else "HAPI confirmed " + confirmation)
+            if (confirmation == "inactive" and result.get("completed") is True and
+                    result.get("assistant_text") and current["kind"] == "worker"):
+                finished = journal._finish_operation(conn, op["operation_id"], "result_received",
+                    result["assistant_text"], json.loads(current["evidence_refs"] or "[]"))
+                state = finished["state"]
+            else:
+                state = "unknown"
+                conn.execute("""UPDATE operations SET state='unknown',finished_at=COALESCE(finished_at,?),
+                    updated_at=?,last_error=?,worker_credential_hash=NULL,worker_credential_issued_at=NULL,
+                    worker_process_marker=NULL WHERE operation_id=?""",
+                    (now, now, reason, op["operation_id"]))
+            audit = dict(detail, operation_type="delivering_timeout", state=state,
+                         confirmation=confirmation, reconciled_at=now, reason=reason)
+            journal._operation_audit(conn, "delivering-timeout:" + op["operation_id"], op["task_ref"],
+                current["caller_owner_epoch"] or current["owner_epoch"], "delivering_timeout", audit, now)
+            receipt["converged"].append(audit)
+    return receipt
+
+
 def alert(op):
     message = ALERTS.get(op.get("state"))
+    if (op.get("state") == "delivering" and op.get("updated_at") is not None and
+            time.time() - op["updated_at"] >= delivering_timeout_seconds()):
+        message = "投递超时；检查 hold 并经 HAPI 确认会话状态后运行 reconcile-delivering"
     if op.get("state") == "spawn_failed":
         if op.get("hapi_session_id"):
             message = (f"已创建会话 {op['hapi_session_id']}，后续阶段失败（如 epoch 绑定被拒绝）："
