@@ -95,6 +95,60 @@ class OwnerContractTests(unittest.TestCase):
             return owner.require_owner(self.path, TASK, "dispatch",
                 credential=claimed["credential"], session=started["hapi_session_id"])
 
+    def test_operator_replace_same_assignment_generates_epoch_identity_atomically_and_replays(self):
+        first = self.start()
+        stop = dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
+                    scope='owner', reason='operator_replace')
+        owner.stop(self.path, stop)
+        self.assertEqual(owner.stop(self.path, stop)['owner_epoch'], 2)
+        self.client.session_id = 'owner-session-2'
+        replacement = self.start()
+        self.assertEqual(replacement['owner_epoch'], 2)
+        self.assertEqual(replacement['assignment_id'], 'assignment-1:e2')
+        again = self.start()
+        self.assertEqual(again['assignment_id'], replacement['assignment_id'])
+        self.assertEqual(again['input']['local_id'], replacement['input']['local_id'])
+        self.assertEqual(len(self.client.spawns), 2)
+        # An old stop replay cannot fence the new session or delete its queued work.
+        with journal.transaction(self.path) as conn:
+            conn.execute("INSERT INTO owner_quota_queue(task_ref,reason,start_json,queued_at,pool) VALUES (?,'test','{}',1,'agy')", (TASK,))
+        self.assertEqual(owner.stop(self.path, stop)['owner_epoch'], 2)
+        with journal.transaction(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_quota_queue').fetchone()[0], 1)
+            conn.execute('DELETE FROM owner_quota_queue')
+        with journal.connect(self.path) as conn:
+            assignments = [tuple(row) for row in conn.execute(
+                'SELECT assignment_id,owner_epoch,state FROM owner_assignments ORDER BY owner_epoch')]
+            self.assertEqual(assignments, [('assignment-1', 1, 'ended'), ('assignment-1:e2', 2, 'authorized')])
+            audits = list(conn.execute("SELECT * FROM owner_events WHERE kind='assignment_replaced'"))
+            self.assertEqual(len(audits), 1)
+            self.assertEqual(json.loads(audits[0]['payload_json'])['previous_assignment_id'], 'assignment-1')
+            self.assertEqual(conn.execute('SELECT owner_epoch FROM owner_slots').fetchone()[0], 2)
+        # A second genuine replacement advances once and keeps every predecessor ended.
+        owner.stop(self.path, dict(stop, assignment_id=replacement['assignment_id']))
+        self.client.session_id = 'owner-session-3'
+        third = self.start(assignment_id=replacement['assignment_id'])
+        self.assertEqual(third['owner_epoch'], 3)
+        self.assertNotIn(third['assignment_id'], ('assignment-1', 'assignment-1:e2'))
+
+    def test_replacement_assignment_creation_rolls_back_with_journal_transaction(self):
+        self.start()
+        owner.stop(self.path, dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
+                                  scope='owner', reason='operator_replace'))
+        self.client.session_id = 'owner-session-2'
+        actual = owner._event
+        def fail_audit(conn, task_ref, epoch, kind, *args, **kwargs):
+            if kind == 'assignment_replaced':
+                raise RuntimeError('simulated transaction failure')
+            return actual(conn, task_ref, epoch, kind, *args, **kwargs)
+        with mock.patch('bridge.owner._event', side_effect=fail_audit):
+            with self.assertRaisesRegex(RuntimeError, 'simulated'):
+                self.start()
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_assignments').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT status FROM owner_slots').fetchone()[0], 'replacing')
+        self.assertEqual(self.start()['assignment_id'], 'assignment-1:e2')
+
     def test_start_replay_and_second_ticket_share_one_session(self):
         with self.assertRaisesRegex(ValueError, "contract_revision_incompatible"):
             self.start(contract_revision="p9-e0")

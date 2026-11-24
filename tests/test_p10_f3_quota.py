@@ -52,6 +52,82 @@ class QuotaTests(unittest.TestCase):
             pass
         self.client = FakeHapi()
 
+    def test_operator_recovery_invalidates_old_agy_banners_preserves_audit_and_is_pool_scoped(self):
+        now = 2_000_000_000.0
+        quota.record_agy_signal(self.path, 'old-banner', utilization_pct=100, limited=True,
+                                recorded_at=now-10, reset_at=now+7200, note='real provider banner')
+        quota.record_agy_signal(self.path, 'other-banner', limited=True, recorded_at=now-5, reset_at=now+9000)
+        quota.record_signal(self.path, 'claude-banner', limited=True, recorded_at=now-10, reset_at=now+5000)
+        # A normal operator utilization sample must not clear an exhaustion banner.
+        quota.record_agy_signal(self.path, 'operator', utilization_pct=0, recorded_at=now-1)
+        self.assertTrue(quota.evaluate_agy_quota(self.path, now=now)['exhausted'])
+        request = {'request_id': 'verified-recovery', 'provenance': 'operator verified provider recovered'}
+        recovered = quota.recover_agy(self.path, request, now=now)
+        self.assertFalse(recovered['quota']['exhausted'])
+        self.assertEqual(recovered['quota']['utilization_pct'], 0)
+        self.assertTrue(quota.evaluate_quota(self.path, now=now)['exhausted'])
+        with journal.connect(self.path) as conn:
+            old = list(conn.execute('SELECT * FROM agy_quota_signals WHERE limited=1'))
+            self.assertEqual(len(old), 2)
+            audit = dict(conn.execute('SELECT * FROM agy_quota_recoveries').fetchone())
+            self.assertEqual(json.loads(audit['request_json']), request)
+            self.assertEqual(json.loads(audit['operator_json'])['source'], 'private_control_plane')
+            self.assertEqual(len(json.loads(audit['signals_json'])), 3)
+        # Re-reading old transcript evidence cannot resurrect the old episode.
+        quota.record_agy_signal(self.path, 'old-banner', utilization_pct=100, limited=True,
+                                recorded_at=now-10, reset_at=now+7200, note='real provider banner')
+        self.assertFalse(quota.evaluate_agy_quota(self.path, now=now+1)['exhausted'])
+        # A genuinely new banner exhausts again, even with the same source/reset time.
+        quota.record_agy_signal(self.path, 'old-banner', utilization_pct=100, limited=True,
+                                recorded_at=now+2, reset_at=now+7200, note='new provider banner')
+        again = quota.recover_agy(self.path, request, now=now+3)
+        self.assertEqual(again['status'], 'duplicate')
+        self.assertEqual(again['confirmed_at'], now)
+        self.assertTrue(again['quota']['exhausted'])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agy_quota_recoveries').fetchone()[0], 1)
+        with self.assertRaisesRegex(ValueError, 'quota_recovery_conflict'):
+            quota.recover_agy(self.path, dict(request, provenance='changed'), now=now+4)
+
+    def test_readonly_legacy_agy_quota_remains_exhausted_until_operator_migration(self):
+        now = 2_000_000_000.0
+        quota.record_agy_signal(self.path, 'banner', limited=True, recorded_at=now-1, reset_at=now+7200)
+        with journal.transaction(self.path) as conn:
+            conn.execute('DROP TABLE agy_quota_recoveries')
+        self.assertTrue(quota.evaluate_agy_quota(self.path, now=now, update_modes=False)['exhausted'])
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name='agy_quota_recoveries'").fetchone())
+        self.assertFalse(quota.recover_agy(self.path, {'request_id': 'migration', 'provenance': 'verified'}, now=now)['quota']['exhausted'])
+
+    def test_quota_recovery_rejects_managed_sessions_before_any_migration(self):
+        from bridge import core_admin
+        with journal.transaction(self.path) as conn:
+            conn.execute('DROP TABLE agy_quota_recoveries')
+        for name in ('COCODB_OWNER_CREDENTIAL', 'COCODB_WORKER_CREDENTIAL', 'HAPI_SESSION_ID'):
+            with mock.patch.dict(os.environ, {name: 'managed'}):
+                with self.assertRaisesRegex(core_admin.AdminError, 'operator_context_required'):
+                    quota.recover_agy(self.path, {'request_id': 'denied', 'provenance': 'denied'})
+        with journal.connect(self.path) as conn:
+            self.assertIsNone(conn.execute("SELECT name FROM sqlite_master WHERE name='agy_quota_recoveries'").fetchone())
+        self.assertNotIn('owner.quota_recover', bridge_daemon.OWNER_ACTIONS | bridge_daemon.WORKER_ACTIONS)
+
+    def test_operator_recovery_cli_reads_back_without_hapi_credentials_or_calls(self):
+        import subprocess
+        command = Path(__file__).resolve().parents[1] / 'bin/cocodb-bridge-sa'
+        now = time.time()
+        quota.record_agy_signal(self.path, 'banner', limited=True, recorded_at=now-1, reset_at=now+7200)
+        request = {'request_id': 'cli-recovery', 'provenance': 'operator confirmed recovered'}
+        output = subprocess.run([str(command), 'owner', 'quota-recover', '--operator', '--pool', 'agy', '--json-file', '-'],
+            env=dict(os.environ, COCODB_HAPI_TOKEN_FILE=str(self.root / 'nonexistent-token')),
+            input=json.dumps(request), text=True, capture_output=True)
+        self.assertEqual(output.returncode, 0, output.stderr)
+        self.assertEqual(output.stderr, '')
+        self.assertFalse(json.loads(output.stdout)['quota']['exhausted'])
+        denied = subprocess.run([str(command), 'owner', 'quota-recover', '--operator', '--json-file', '-'],
+            env=dict(os.environ, COCODB_WORKER_CREDENTIAL='worker'), input='{}', text=True, capture_output=True)
+        self.assertEqual(denied.returncode, 1)
+        self.assertEqual(json.loads(denied.stdout)['error_code'], 'operator_context_required')
+
     def start(self, number=1, neon=False):
         data = start_input(task_ref=f'org/repo#{number}', ticket_id=f't-{number}', assignment_id=f'a-{number}',
                            input_id=f'i-{number}', source_event_id=f'event-{number}')

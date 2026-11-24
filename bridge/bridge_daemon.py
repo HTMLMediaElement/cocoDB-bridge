@@ -86,7 +86,7 @@ def _hook(path, payload, auth=None):
         if line.startswith("cocodb-bridge: circuit_breaker_tripped "):
             print(line, file=sys.stderr)
     if child.returncode:
-        raise Error("operation_failed")
+        raise Error("owner_hook_failed")
     return json.loads(child.stdout)
 
 
@@ -1180,7 +1180,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                         pending_acp = bool(slot and "hookEventName" in payload and native and
                             slot["current_native_session_id"] is None and slot["status"] in ("provisioning", "held"))
                         if not pending_acp and (not slot or not native or slot["current_native_session_id"] != native or slot["status"] not in ("ready", "held")):
-                            raise Error("operation_failed")
+                            raise Error("owner_session_mismatch")
             elif action == "owner.quota_status":
                 owner_broker._object(params, {"pool"})
                 value = owner.quota_status(path, pool=params.get("pool", "both"))
@@ -1248,15 +1248,18 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "hapi_dispatch_disabled", "dispatch_circuit_open", "dispatch_backoff_active", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",
                 "resolver_runtime_incompatible", "hapi_token_unavailable", "invalid_machine", "machine_unavailable",
-                "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden"}
-        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe | MANAGED_ERRORS | tool_roles.ERRORS else "operation_failed"
+                "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden", "owner_session_mismatch", "owner_hook_failed"}
+        code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe | MANAGED_ERRORS | tool_roles.ERRORS else hapi.error_code(exc)
         response = {"status": "failed", "error_code": code, "exit_code": 1}
     secrets = [credential, *(os.environ.get(name) for name in
                ("HAPI_ACCESS_TOKEN", "CLI_API_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))]
     # Preserve claim credentials only on the host-only runner plane.
+    public_code = response.get('error_code')
     response = owner_broker._scrub(response, secrets)
     if client is not None:
         response = json.loads(client.safe(json.dumps(response, ensure_ascii=False)))
+    if public_code is not None:
+        response['error_code'] = public_code  # Already fixed/allowlisted above.
     return response
 
 

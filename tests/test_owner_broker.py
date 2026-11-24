@@ -40,6 +40,42 @@ class BrokerTests(unittest.TestCase):
         return broker.handle_request(frame(action, params, **kwargs), path=self.path,
                                      client_factory=lambda: self.client)
 
+    def test_typed_hapi_errors_survive_both_brokers_without_exception_text(self):
+        from bridge import bridge_daemon, hapi
+        for code in sorted(hapi.PUBLIC_ERROR_CODES):
+            for daemon in (False, True):
+                with self.subTest(code=code, daemon=daemon):
+                    request = json.loads(frame('inspect', {'operation_id': 'op'}))
+                    if daemon:
+                        request.update(schema_version=bridge_daemon.SCHEMA, action='worker.inspect')
+                    with mock.patch.object(broker, '_execute', side_effect=hapi.HapiError(
+                            'host-token /private/path raw stderr valid', code=code)):
+                        response = (bridge_daemon.handle_request(json.dumps(request).encode(), 'owner',
+                                    path=self.path, client_factory=lambda: self.client) if daemon else
+                                    self.call('inspect', {'operation_id': 'op'}))
+                    self.assertEqual(response, {'status': 'failed', 'error_code': code, 'exit_code': 1})
+        with mock.patch.object(broker, '_execute', side_effect=RuntimeError('/secret valid host-token')):
+            self.assertEqual(self.call()['error_code'], 'operation_failed')
+
+    def test_host_token_file_is_also_used_for_cli_reference_registration(self):
+        from bridge import hapi
+        token_file = Path(self.temp.name) / 'synthetic-settings.json'
+        token_file.write_text(json.dumps({'cliApiToken': 'synthetic-host-token'}))
+        with mock.patch.dict(os.environ, {'COCODB_HAPI_TOKEN_FILE': str(token_file)}, clear=True):
+            client = broker._client()
+            self.assertEqual(client.token, 'synthetic-host-token')
+            self.assertEqual(client.cli_token, 'synthetic-host-token')
+            with mock.patch.object(hapi.urllib.request, 'urlopen') as opened:
+                opened.return_value.__enter__.return_value.read.return_value = b'{}'
+                opened.return_value.__enter__.return_value.status = 200
+                client._request('POST', '/api/sessions/register-reference', {}, authorized='cli')
+            request = opened.call_args.args[0]
+            self.assertEqual(request.headers['Authorization'], 'Bearer synthetic-host-token')
+            self.assertNotIn('synthetic-host-token', client.safe('synthetic-host-token'))
+            token_file.write_text('{}')
+            with self.assertRaisesRegex(broker.BrokerError, '^hapi_token_unavailable$'):
+                broker._client()
+
     def test_machines_is_unknown_before_authentication(self):
         self.assertEqual(self.call("machines"), {"status": "failed",
                          "error_code": "unknown_action", "exit_code": 1})

@@ -74,6 +74,10 @@ def parser(*, managed_only=False):
     quota_command.add_argument("--utilization-pct", type=float)
     quota_command.add_argument("--limited", action="store_true")
     quota_command.add_argument("--reset-at")
+    recovery = owner_actions.add_parser('quota-recover', help='private operator confirmation of agy recovery')
+    recovery.add_argument('--operator', action='store_true', required=True)
+    recovery.add_argument('--pool', choices=('agy',), default='agy')
+    recovery.add_argument('--json-file', required=True, help='request_id and recovery provenance JSON, or - for stdin')
     observation = owner_actions.add_parser('quota-import-observation', help='private verified Claude no-banner observation')
     observation.add_argument('--operator', action='store_true', required=True)
     observation.add_argument('--json-file', required=True, help='verified observation JSON path, or - for stdin')
@@ -396,6 +400,15 @@ def main(argv=None):
             return response.get("exit_code", 0 if response.get("status") == "ok" else 1)
         if args.command == "owner":
             try:
+                if args.owner_action == 'quota-recover':
+                    from bridge import quota
+                    from bridge.core_admin import require_operator
+                    path = journal.journal_path()
+                    require_operator(path)
+                    data = json.loads(sys.stdin.read() if args.json_file == '-' else Path(args.json_file).read_text(encoding='utf-8'))
+                    result = quota.recover_agy(path, data)
+                    print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+                    return 0
                 if args.owner_action == 'quota-import-observation':
                     from bridge import quota
                     from bridge.core_admin import require_operator

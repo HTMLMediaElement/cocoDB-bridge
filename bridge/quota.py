@@ -238,10 +238,51 @@ def _adjust_budget_upward(budget, limited, weighted_tokens, pool='agy'):
     return budget['token_budget']
 
 
+def _agy_recovered_at(conn):
+    # Preserve read-only access to journals created before the additive audit table.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_quota_recoveries'").fetchone():
+        return -1
+    return conn.execute('SELECT COALESCE(MAX(confirmed_at), -1) FROM agy_quota_recoveries').fetchone()[0]
+
+
 def exhausted_until(conn, pool, now=None):
     now = time.time() if now is None else now
-    return conn.execute(f'SELECT MAX(reset_at) FROM {pool}_quota_signals WHERE limited=1 AND reset_at>?',
+    if pool not in ('claude', 'agy'):
+        raise ValueError('invalid_quota_pool')
+    if pool == 'agy':
+        return conn.execute('''SELECT MAX(reset_at) FROM agy_quota_signals
+            WHERE limited=1 AND reset_at>? AND recorded_at>?''', (now, _agy_recovered_at(conn))).fetchone()[0]
+    return conn.execute('SELECT MAX(reset_at) FROM claude_quota_signals WHERE limited=1 AND reset_at>?',
                         (now,)).fetchone()[0]
+
+
+def recover_agy(path, data, now=None):
+    """Private operator confirmation, not inferred from a zero utilization sample."""
+    from bridge.core_admin import require_operator
+    operator = require_operator(path)
+    now = timestamp(now)
+    if (not isinstance(data, dict) or set(data) != {'request_id', 'provenance'} or
+            any(not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 2048
+                for key in ('request_id', 'provenance'))):
+        raise ValueError('invalid_quota_recovery')
+    request = json.dumps(data, sort_keys=True)
+    with journal.connect(path, write=True):
+        pass
+    with journal.transaction(path) as conn:
+        old = conn.execute('SELECT * FROM agy_quota_recoveries WHERE request_id=?',
+                           (data['request_id'],)).fetchone()
+        if old and old['request_json'] != request:
+            raise ValueError('quota_recovery_conflict')
+        if not old:
+            signals = [dict(row) for row in conn.execute('SELECT * FROM agy_quota_signals')]
+            conn.execute('INSERT INTO agy_quota_recoveries VALUES (?,?,?,?,?)',
+                         (data['request_id'], now, request, json.dumps(operator, sort_keys=True),
+                          json.dumps(signals, sort_keys=True)))
+        confirmed = old['confirmed_at'] if old else now
+    # Read back through the same exhaustion/admission path used by Owners.
+    return dict(status='duplicate' if old else 'recovered', pool='agy',
+                request_id=data['request_id'], confirmed_at=confirmed,
+                quota=evaluate_agy_quota(path, now=now, update_modes=False))
 
 
 def agy_long_exhausted(conn, now=None):
@@ -829,7 +870,8 @@ def _agy_snapshot(conn, config, now):
     tokens_pct = totals[0] / effective_budget * 100
     signals = [dict(row) for row in conn.execute('''SELECT * FROM agy_quota_signals
         WHERE (recorded_at>? OR limited=1) AND (reset_at IS NULL OR reset_at>?)
-        ORDER BY recorded_at''', (cutoff, now))]
+        AND recorded_at>?
+        ORDER BY recorded_at''', (cutoff, now, _agy_recovered_at(conn)))]
     # A later signal from the same source supersedes its previous observation.
     latest = {row['source']: row for row in signals}
     signal_pct = 100 if until is not None else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)
