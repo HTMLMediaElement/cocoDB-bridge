@@ -46,38 +46,46 @@ def _admission_config(data):
     return config
 
 
-def _queued_request(conn, task_ref, role):
-    return next((row for row in conn.execute(
-        'SELECT * FROM owner_quota_queue WHERE task_ref=? ORDER BY queued_at', (task_ref,))
-        if json.loads(row['start_json']).get('slot_role', 'owner') == role), None)
+def _queued_request(conn, task_ref, role, *, key=None):
+    for row in conn.execute('SELECT * FROM owner_quota_queue WHERE task_ref=? ORDER BY queued_at,pool',
+                            (task_ref,)):
+        config = json.loads(row['start_json'])
+        if config.get('slot_role', 'owner') == role and (key is None or _admission_key(config) == key):
+            return row
+    return None
 
 
-def _admission_intent(conn, data):
-    key = _admission_key(data)
-    config = _admission_config(data)
+def _admission_digest(config):
     # Effective routing and revision aliases may change during an authorized takeover.
     content = {name: value for name, value in config.items()
                if name not in ('owner_mode', 'runtime', 'role', 'tier', 'contract_revision')}
-    content.setdefault('slot_role', key[1])
+    content.setdefault('slot_role', 'owner')
     content.setdefault('facts_ref', [])
     content.setdefault('legacy_assignments', [])
-    digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _admission_intent(conn, data, *, previous_directory=None):
+    key = _admission_key(data)
+    config = _admission_config(data)
+    digest = _admission_digest(config)
     old = conn.execute('SELECT * FROM owner_admission_intents WHERE ' + ADMISSION_KEY, key).fetchone()
     mode = data.get('owner_mode') or ('single_neon' if data['runtime'] == 'agy' else 'single_opus')
     pool, now = data['runtime'], time.time()
     if old:
-        if old['request_sha256'] != digest:
+        expected = _admission_digest(dict(config, directory=previous_directory)) if previous_directory else digest
+        if old['request_sha256'] != expected:
             raise ValueError('quota_queue_request_conflict')
-        if old['state'] != 'cancelled' and (old['mode'], old['pool']) != (mode, pool):
-            conn.execute('''UPDATE owner_admission_intents SET mode=?,pool=?,start_json=?,state='pending',
+        if old['state'] != 'cancelled' and (previous_directory or (old['mode'], old['pool']) != (mode, pool)):
+            conn.execute('''UPDATE owner_admission_intents SET mode=?,pool=?,start_json=?,request_sha256=?,state='pending',
                             reason=NULL,lease_until=NULL,operation_id=NULL,claim_version=claim_version+1,
                             updated_at=? WHERE ''' + ADMISSION_KEY,
-                         (mode, pool, json.dumps(config, ensure_ascii=False), now, *key))
+                         (mode, pool, json.dumps(config, ensure_ascii=False), digest, now, *key))
         else:
             return old
     else:
-        queued = _queued_request(conn, key[0], key[1])
-        queued_at = queued['queued_at'] if queued and _admission_key(json.loads(queued['start_json'])) == key else now
+        queued = _queued_request(conn, key[0], key[1], key=key)
+        queued_at = queued['queued_at'] if queued else now
         conn.execute('''INSERT INTO owner_admission_intents
             (task_ref,slot_role,ticket_id,assignment_id,input_id,request_sha256,start_json,
              mode,pool,state,queued_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)''',
@@ -210,9 +218,9 @@ def validate_neon(model):
         raise ValueError("agy_model_forbidden")
 
 
-def _event(conn, task_ref, epoch, kind, input_id=None, assignment_id=None, payload=None):
+def _event(conn, task_ref, epoch, kind, input_id=None, assignment_id=None, payload=None, *, event_id=None):
     # event_id is an identity; seq is the transaction-ordered cursor.
-    event_id = uuid.uuid4().hex
+    event_id = event_id or uuid.uuid4().hex
     conn.execute("""INSERT INTO owner_events
         (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at,seq)
         VALUES (?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
@@ -256,6 +264,70 @@ def _receipt(row):
 
 def _slot(conn, task_ref, slot_role="owner"):
     return conn.execute(f"SELECT * FROM {journal.slot_table(slot_role)} WHERE task_ref=?", (task_ref,)).fetchone()
+
+
+def _mode_change_busy(conn, task_ref):
+    for role in ('owner', 'secondary_owner'):
+        slot = _slot(conn, task_ref, role)
+        if slot and slot['status'] != 'stopped':
+            return True
+    return conn.execute("SELECT 1 FROM owner_admission_intents WHERE task_ref=? AND state='reserved' LIMIT 1",
+                        (task_ref,)).fetchone() is not None
+
+
+def _admission_route(mode, role):
+    runtime = 'agy' if mode == 'single_neon' or role == 'secondary_owner' else 'claude'
+    return dict(owner_mode=mode, runtime=runtime, tier='neon' if runtime == 'agy' else 'opus',
+                slot_role=role, role=role)
+
+
+def _converge_idle_route(conn, task_ref, mode, *, preferred_key=None):
+    """Move waiting work with the mode CAS, keeping displaced heads as intents."""
+    queued = [(row, json.loads(row['start_json'])) for row in conn.execute(
+        'SELECT * FROM owner_quota_queue WHERE task_ref=? ORDER BY queued_at,pool', (task_ref,))]
+    heads = {}
+    # v21 has one queue head per task and pool. Keep start's matching head if
+    # present, otherwise the oldest; every displaced key remains replayable.
+    for row, request in sorted(queued, key=lambda item: _admission_key(item[1]) != preferred_key):
+        key = _admission_key(request)
+        config = _admission_config(dict(request, **_admission_route(mode, key[1])))
+        intent = conn.execute('SELECT state,request_sha256 FROM owner_admission_intents WHERE ' + ADMISSION_KEY,
+                              key).fetchone()
+        if intent is None:
+            # Legacy queue rows can predate the per-key admission ledger.
+            intent = _admission_intent(conn, config)
+        if intent['state'] == 'cancelled':
+            continue
+        if intent['request_sha256'] != _admission_digest(config):
+            raise ValueError('quota_queue_request_conflict')
+        if key[1] != 'secondary_owner' or mode == 'dual_opus_neon':
+            heads.setdefault(config['runtime'], (json.dumps(config, ensure_ascii=False), row['reason'], row['queued_at']))
+
+    intents = conn.execute("""SELECT * FROM owner_admission_intents WHERE task_ref=?
+        AND state IN ('pending','quota_queued','held')""", (task_ref,)).fetchall()
+    now = time.time()
+    for intent in intents:
+        role = intent['slot_role']
+        config = _admission_config(dict(json.loads(intent['start_json']), **_admission_route(mode, role)))
+        reason = intent['reason'] if intent['reason'] == 'explicit_replace_required' else None
+        if role == 'secondary_owner' and mode != 'dual_opus_neon':
+            reason = 'secondary_owner_requires_dual'
+        conn.execute("""UPDATE owner_admission_intents SET mode=?,pool=?,start_json=?,state=?,reason=?,
+            lease_until=NULL,operation_id=NULL,claim_version=claim_version+1,updated_at=? WHERE """ + ADMISSION_KEY,
+            (mode, config['runtime'], json.dumps(config, ensure_ascii=False), 'held' if reason else 'pending',
+             reason, now, *_admission_key(intent)))
+    if queued:
+        conn.execute('DELETE FROM owner_quota_queue WHERE task_ref=?', (task_ref,))
+        conn.executemany('INSERT INTO owner_quota_queue (task_ref,pool,start_json,reason,queued_at) VALUES (?,?,?,?,?)',
+                         ((task_ref, pool, *head) for pool, head in heads.items()))
+
+
+def _mode_change_event(conn, task_ref, reason, payload, *, event_id=None):
+    event_id = _event(conn, task_ref, journal.current_epoch(conn, task_ref, 'owner'),
+                      'owner_mode_changed', payload=payload, event_id=event_id)
+    journal.owner_control_event(conn, 'task', 'owner_mode_changed', task_ref=task_ref,
+                                reason=reason, event_id=event_id)
+    return event_id
 
 
 def is_managed_session(path, session):
@@ -763,9 +835,10 @@ def _start(path, data, client=None, resolver=resolve, *, drain_claim=None):
 
 
 def _record_operator_result(conn, task_ref, result):
-    audit_row = conn.execute("SELECT event_id,payload_json FROM owner_events WHERE task_ref=? "
-                             "AND kind='operator_upgrade' ORDER BY seq DESC LIMIT 1",
-                             (task_ref,)).fetchone()
+    audit_row = conn.execute("""SELECT e.event_id,e.payload_json FROM owner_events e
+        JOIN owner_modes m ON m.task_ref=e.task_ref AND m.upgraded=1 AND m.upgrade_reason=?
+        WHERE e.task_ref=? AND e.kind='operator_upgrade' ORDER BY e.seq DESC LIMIT 1""",
+        (OPERATOR_UPGRADE_REASON, task_ref)).fetchone()
     if audit_row:
         audit = json.loads(audit_row['payload_json'])
         result.update(request_id=audit['request']['request_id'], event_id=audit_row['event_id'],
@@ -1061,6 +1134,63 @@ def _reconcile_launch_exit(path, task_ref, client, slot_role="owner"):
 def _require_control_schema(conn):
     if conn.execute('PRAGMA user_version').fetchone()[0] < 21:
         raise ValueError('schema_incompatible')
+
+
+def mode_show(path, data):
+    task_ref = task(data)
+    with journal.connect(path) as conn:
+        _require_control_schema(conn)
+        mode = conn.execute('SELECT owner_mode,upgraded,upgrade_reason,upgrade_state FROM owner_modes WHERE task_ref=?',
+                            (task_ref,)).fetchone()
+    return dict(mode, status='ok', task_ref=task_ref) if mode else dict(status='absent', task_ref=task_ref)
+
+
+def mode_reset(path, data):
+    from bridge.core_admin import require_operator
+    from bridge.owner_routing import OWNER_MODES
+
+    identity = require_operator(path)
+    task_ref = task(data)
+    expected, target = field(data, 'expected_mode'), field(data, 'to')
+    request_id, reason = field(data, 'request_id'), field(data, 'reason')
+    upgraded, dry_run = data.get('expected_upgraded'), data.get('dry_run', False)
+    if (data.keys() - {'task_ref', 'expected_mode', 'expected_upgraded', 'to', 'request_id', 'reason', 'dry_run'}
+            or expected not in OWNER_MODES or target not in OWNER_MODES or len(request_id) > 128
+            or type(upgraded) not in (bool, int) or upgraded not in (0, 1) or type(dry_run) is not bool):
+        raise ValueError('invalid_mode_reset_request')
+    before, after = dict(owner_mode=expected, upgraded=int(upgraded)), dict(owner_mode=target, upgraded=0)
+    request = dict(task_ref=task_ref, expected_mode=expected, expected_upgraded=int(upgraded),
+                   to=target, request_id=request_id, reason=reason)
+    event_id = 'operator-mode-reset:' + hashlib.sha256((task_ref + '\0' + request_id).encode()).hexdigest()
+    context = journal.connect(path) if dry_run else journal.transaction(path)
+    with context as conn:
+        if dry_run:
+            conn.execute('BEGIN')
+        _require_control_schema(conn)
+        result = dict(status='reset', before=before, after=after, event_id=event_id, control_seq=None)
+        if not dry_run:
+            previous = conn.execute("""SELECT e.payload_json,c.seq FROM owner_events e
+                JOIN owner_control_events c ON c.event_id=e.event_id WHERE e.event_id=?""", (event_id,)).fetchone()
+            if previous:
+                if json.loads(previous['payload_json'])['request'] != request:
+                    raise ValueError('owner_mode_cas_conflict')
+                return dict(result, control_seq=previous['seq'])
+        mode = conn.execute('SELECT owner_mode,upgraded FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+        if (not mode or dict(mode) != before or journal.root_held(conn, task_ref)
+                or task_lifecycle.terminal(conn, task_ref) or _mode_change_busy(conn, task_ref)):
+            raise ValueError('owner_mode_cas_conflict')
+        if dry_run:
+            return dict(result, status='dry_run', event_id=None)
+        changed = conn.execute("""UPDATE owner_modes SET owner_mode=?,upgraded=0,upgrade_reason='operator_reset',
+            upgrade_state=NULL,receipt_text=NULL WHERE task_ref=? AND owner_mode=? AND upgraded=?""",
+            (target, task_ref, expected, int(upgraded))).rowcount
+        if changed != 1:
+            raise ValueError('owner_mode_cas_conflict')
+        _converge_idle_route(conn, task_ref, target)
+        _mode_change_event(conn, task_ref, 'operator_reset',
+                           dict(before=before, after=after, request=request, operator=identity), event_id=event_id)
+        result['control_seq'] = conn.execute('SELECT seq FROM owner_control_events WHERE event_id=?', (event_id,)).fetchone()[0]
+        return result
 
 
 def events(path, data):
@@ -1766,7 +1896,58 @@ def _stop_session(session, runner=subprocess.run):
             pass  # The durable epoch fence is authoritative even if stop is unknown.
 
 
-def start(path, data, client=None, resolver=resolve, *, drain_claim=None):
+def _legacy_directory(previous, directory):
+    if not isinstance(previous, str):
+        return None
+    old = Path(previous)
+    if old.is_absolute() and old.parent.parts[-2:] == ('sa-state', 'work') and old.name == directory.name:
+        return previous
+    return None
+
+
+def _directory_rebuild(conn, data, existing, queued_config):
+    directory = Path(data['directory'])
+    if directory.parent != Path(os.environ.get('COCODB_SA_OWNER_DIRECTORY', '/owner')):
+        return None, None
+    previous = conn.execute('SELECT start_json FROM owner_admission_intents WHERE ' + ADMISSION_KEY,
+                            _admission_key(data)).fetchone()
+    intent_directory = _legacy_directory(json.loads(previous[0]).get('directory'), directory) if previous else None
+    mode_directory = _legacy_directory(json.loads(existing['start_json']).get('directory'), directory) if existing else None
+    queue_directory = _legacy_directory(queued_config.get('directory'), directory)
+    return intent_directory or mode_directory or queue_directory, intent_directory
+
+
+def _refresh_quota_request(conn, queued, previous, data, rebuilt_from):
+    if not previous:
+        return
+    pool = data['runtime']
+    if (previous.get('owner_mode', data['owner_mode']), queued['pool'], previous.get('directory')) == (
+            data['owner_mode'], pool, data['directory']):
+        return
+    config = _admission_config(data)
+    expected = dict(config, directory=rebuilt_from) if rebuilt_from else config
+    if _admission_digest(_admission_config(previous)) != _admission_digest(expected):
+        raise ValueError('quota_queue_request_conflict')
+    if queued['pool'] == pool:
+        conn.execute('UPDATE owner_quota_queue SET start_json=?,draining_at=NULL WHERE task_ref=? AND pool=?',
+                     (json.dumps(config, ensure_ascii=False), data['task_ref'], pool))
+    else:
+        # The admission intent retains queued_at. Recheck capacity in the new pool.
+        conn.execute('DELETE FROM owner_quota_queue WHERE task_ref=? AND pool=?',
+                     (data['task_ref'], queued['pool']))
+
+
+def _current_admission_replay(conn, data, drain_claim):
+    if drain_claim:
+        row = conn.execute('SELECT start_json FROM owner_quota_queue WHERE task_ref=? AND pool=? AND draining_at=?',
+                           (data['task_ref'], *drain_claim)).fetchone()
+    else:
+        row = conn.execute("SELECT start_json FROM owner_admission_intents WHERE state!='cancelled' AND " + ADMISSION_KEY,
+                           _admission_key(data)).fetchone()
+    return row is not None and json.loads(row[0]) == data
+
+
+def start(path, data, client=None, resolver=resolve, *, drain_claim=None, replay_intent=False):
     from bridge.owner_routing import OWNER_MODES, select_owner_mode
     from bridge import quota
     data = dict(data)
@@ -1798,6 +1979,10 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None):
     with journal.transaction(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+        replay = drain_claim is not None or replay_intent
+        stale = {'status': 'skipped', 'reason': 'stale_admission_claim', 'task_ref': task_ref}
+        if replay and not _current_admission_replay(conn, data, drain_claim):
+            return stale
         existing = conn.execute("SELECT * FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
         mode = data.get("owner_mode", existing["owner_mode"] if existing else
                         "dual_opus_neon" if role == "secondary_owner" else
@@ -1819,14 +2004,22 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None):
                 conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=? AND pool='agy'", (task_ref,))
                 existing = conn.execute('SELECT * FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
             fallback = True
-        if existing and existing["owner_mode"] != mode:
-            raise ValueError("owner_mode_conflict")
-        expected_runtime = "agy" if mode == "single_neon" or role == "secondary_owner" else "claude"
+        changed_mode = existing and existing['owner_mode'] != mode
+        if changed_mode:
+            # A queue snapshot is a replay of its original admission, not a new routing decision.
+            if replay:
+                return stale
+            if existing['upgraded'] != 0 or _mode_change_busy(conn, task_ref):
+                raise ValueError('owner_mode_conflict')
+            if journal.root_held(conn, task_ref):
+                return {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
+        routing = _admission_route(mode, role)
+        expected_runtime = routing['runtime']
         if role == "secondary_owner" and mode != "dual_opus_neon":
             raise ValueError("secondary_owner_requires_dual")
         if data.get("runtime", expected_runtime) != expected_runtime:
             raise ValueError("owner_runtime_mismatch")
-        expected_tier = "neon" if expected_runtime == "agy" else "opus"
+        expected_tier = routing['tier']
         if data.get("tier", expected_tier) != expected_tier or data.get("role", role) != role:
             raise ValueError("owner role/tier required")
         current_slot = _slot(conn, task_ref, role)
@@ -1839,7 +2032,27 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None):
         elif data.get('expected_old_epoch') is not None and data['expected_old_epoch'] != (
                 current_slot['owner_epoch'] if current_slot else 0):
             raise ValueError('migration_epoch_conflict')
-        data.update(slot_role=role, owner_mode=mode, runtime=expected_runtime, tier=expected_tier, role=role)
+        data.update(routing)
+        key = _admission_key(data)
+        queued_request = _queued_request(conn, task_ref, role, key=key)
+        queued_config = json.loads(queued_request['start_json']) if queued_request else {}
+        rebuilt_from, intent_directory = _directory_rebuild(conn, data, existing, queued_config)
+        if rebuilt_from:
+            if journal.root_held(conn, task_ref):
+                return {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
+            if _mode_change_busy(conn, task_ref):
+                raise ValueError('owner_directory_conflict')
+            from bridge.fs_helper import open_directory, validate_owner_name
+            validate_owner_name(Path(data['directory']).name)
+            os.close(open_directory(data['directory']))
+        if changed_mode:
+            updated = conn.execute("""UPDATE owner_modes SET owner_mode=?,upgraded=0,upgrade_reason='routing_label'
+                WHERE task_ref=? AND owner_mode=?""", (mode, task_ref, existing['owner_mode'])).rowcount
+            if updated != 1:
+                raise ValueError('owner_mode_conflict')
+            _converge_idle_route(conn, task_ref, mode, preferred_key=key)
+            queued_request = _queued_request(conn, task_ref, role, key=key)
+            queued_config = json.loads(queued_request['start_json']) if queued_request else {}
         data = _service_start(conn, data)
         # Persist only restart inputs, never any credential or arbitrary request keys.
         config = {key: data[key] for key in ("task_ref", "ticket_id", "assignment_id", "source_event_id",
@@ -1850,9 +2063,26 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None):
             if fallback:
                 conn.execute('UPDATE owner_modes SET upgraded=1,upgrade_reason=? WHERE task_ref=?',
                              (AGY_FALLBACK_REASON, task_ref))
-        intent = _admission_intent(conn, data)
+        elif (changed_mode and role == 'owner') or rebuilt_from:
+            start_config = config if role == 'owner' else dict(json.loads(existing['start_json']), directory=data['directory'])
+            conn.execute('UPDATE owner_modes SET start_json=? WHERE task_ref=?',
+                         (json.dumps(start_config, ensure_ascii=False), task_ref))
+        intent = _admission_intent(conn, data, previous_directory=intent_directory)
         if intent['state'] == 'cancelled':
+            if changed_mode or rebuilt_from:
+                raise ValueError('assignment_ended')
             return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
+        if not fallback or rebuilt_from:
+            _refresh_quota_request(conn, queued_request, queued_config, data,
+                                   _legacy_directory(queued_config.get('directory'), Path(data['directory']))
+                                   if rebuilt_from else None)
+        if changed_mode:
+            _mode_change_event(conn, task_ref, 'routing_label',
+                               {'before': existing['owner_mode'], 'after': mode, 'labels': data.get('labels', [])})
+        if rebuilt_from:
+            _event(conn, task_ref, journal.current_epoch(conn, task_ref, role), 'owner_directory_normalized',
+                   input_id=data['input_id'], assignment_id=data['assignment_id'],
+                   payload={'before': rebuilt_from, 'after': data['directory']})
         if role == 'secondary_owner' and (fallback or quota.exhausted_until(conn, 'agy')):
             reason = 'sticky_claude_owner' if fallback else 'agy_exhausted'
             _set_admission_state(conn, intent, 'held', reason=reason)
@@ -2382,7 +2612,8 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
             WHERE (?='both' OR pool=?) AND (draining_at IS NULL OR draining_at<=?)
             UNION ALL SELECT i.pool,i.start_json,i.queued_at,i.task_ref,1 FROM owner_admission_intents i
             WHERE (?='both' OR i.pool=?) AND (i.lease_until IS NULL OR i.lease_until<=?)
-            AND (i.reason IS NULL OR i.reason NOT IN ('sticky_claude_owner','explicit_replace_required'))
+            AND (i.reason IS NULL OR i.reason NOT IN (
+                'sticky_claude_owner','explicit_replace_required','secondary_owner_requires_dual'))
             AND (i.state IN ('pending','quota_queued','held') OR (i.state='reserved' AND EXISTS (
                 SELECT 1 FROM operations o WHERE o.operation_id=i.operation_id AND o.state='intent')))
             AND NOT EXISTS (SELECT 1 FROM owner_quota_queue q WHERE q.task_ref=i.task_ref AND q.pool=i.pool)
@@ -2425,7 +2656,9 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
                     conn.execute('UPDATE owner_quota_queue SET draining_at=NULL WHERE task_ref=? AND pool=? AND draining_at=?',
                                  (task_ref, request_pool, now))
         else:
-            result = start(path, request, client, resolver)
+            result = start(path, request, client, resolver, replay_intent=True)
+        if result.get('reason') == 'stale_admission_claim':
+            continue
         if result.get('reason') in ('task_terminal', 'github_unverified'):
             held_tasks[task_ref] = dict(result, task_ref=task_ref)
             continue
