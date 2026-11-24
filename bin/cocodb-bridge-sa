@@ -28,7 +28,7 @@ case "${1:-}" in
         exec python3 -m bridge.atlassian "$@"
         ;;
 esac
-if [[ ${1:-} == owner && ( ${2:-} == upgrade || ${2:-} == terminal || ${2:-} == cleanup-terminal || ${2:-} == quota-import-observation ) ]]; then
+if [[ ${1:-} == owner && ( ${2:-} == upgrade || ${2:-} == terminal || ${2:-} == cleanup-terminal || ${2:-} == quota-import-observation || ${2:-} == quota-recover || ${2:-} == quota-probe ) ]]; then
     # Authenticate before prod initializes state or loads its HAPI token.
     export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
     python3 - <<'OPERATOR_CHECK' || exit 1
@@ -40,6 +40,11 @@ except (OSError, ValueError):
     print(json.dumps({'status': 'failed', 'error_code': 'operator_context_required'}))
     raise SystemExit(1)
 OPERATOR_CHECK
+    if [[ ${2:-} == quota-recover ]]; then
+        # This local confirmation needs neither HAPI credentials nor a network client.
+        export COCODB_JOURNAL="${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}"
+        exec "$ROOT/bin/cocodb-bridge" "$@"
+    fi
 fi
 if [[ ${1:-} == git || ${1:-} == worktree ]]; then
     if [[ ${COCODB_SA_READONLY:-0} == 1 && !( ${1:-} == worktree && ${2:-} == audit ) ]]; then

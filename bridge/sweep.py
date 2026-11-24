@@ -324,12 +324,35 @@ def completion(path, op, client, runner, closed):
     return entry
 
 
+def finalize(path, op, client, runner):
+    if op['state'] in journal.LIVE_STATES:
+        if not op['hapi_session_id']:
+            return op, None
+        client = client or hapi.Client()
+        result = hapi.inspect(path, op['operation_id'], client)
+        session = client.get(hapi.session_path(op['hapi_session_id'])).get('session') or {}
+        op = hapi.finalize_worker_exit(path, op['operation_id'], result, session)
+    if op['state'] != 'unknown':
+        return op, None
+    entry = {'rule': 'finalize', 'operation_id': op['operation_id'], 'warning': hapi.alert(op)}
+    if owner.TASK.fullmatch(op['task_ref']):
+        repo, number = op['task_ref'].rsplit('#', 1)
+        event = 'sweep:unknown:' + op['operation_id']
+        body = entry['warning']
+        if not message.already_sent(path, repo, int(number), 'control', 'discussion', body, event):
+            entry['reminder'] = message.send(path, repo, int(number), 'control', 'discussion', body, event,
+                sender=partial(message.gh_send, runner=runner), runner=runner)
+    return op, entry
+
+
 def selected_operations(path):
     with journal.connect(path) as conn:
         return [dict(row) for row in conn.execute("""SELECT o.* FROM operations o
             LEFT JOIN worker_outbox w ON w.operation_id=o.operation_id
             WHERE o.kind='worker' AND COALESCE(w.state,'')!='stale_evidence' AND (
-                (o.state='completed' AND w.operation_id IS NULL)
+                (o.state IN ('intent','spawning','spawn_unknown','delivering','delivery_unknown','running')
+                    AND o.hapi_session_id IS NOT NULL) OR o.state='unknown'
+                OR (o.state='completed' AND w.operation_id IS NULL)
                 OR w.state IN ('pending','queued','unknown','failed')
                 OR (o.state='completed' AND COALESCE(o.outcome,'')!='result_received'
                     AND NOT EXISTS (SELECT 1 FROM owner_inputs i
@@ -360,6 +383,11 @@ def run(path, runner=None, client=None, closed=(), operations=None, plans=None):
     output = []
     for op in operations:
         try:
+            op, finalized = finalize(path, op, client, runner)
+            if finalized:
+                output.append(finalized)
+            if op['state'] in journal.LIVE_STATES or op['state'] == 'unknown':
+                continue
             entry = completion(path, op, client, runner, closed)
             if entry:
                 output.append(entry)

@@ -113,6 +113,11 @@ class InspectDshTests(unittest.TestCase):
         with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "dsh-1"}):
             return hapi.inspect("unused", "op-1", client)
 
+    def test_native_result_text_is_preserved_when_assistant_message_is_absent(self):
+        result = self.inspect([{'type': 'result', 'result': 'formal native result'}])
+        self.assertEqual(result['assistant_text'], 'formal native result')
+        self.assertTrue(result['completed'])
+
     def test_nested_dsh_reply_and_ready(self):
         result = self.inspect([{"type": "message", "message": "摘要 " + SECRET}, {"type": "ready"}])
         self.assertEqual(result, {"operation_id": "op-1", "assistant_text": "摘要 [REDACTED]",
@@ -166,6 +171,34 @@ class InspectDshTests(unittest.TestCase):
                     with mock.patch("bridge.hapi.journal.operation", return_value={"hapi_session_id": "legacy-1"}):
                         self.assertEqual(hapi.inspect("unused", "op-1", client), {
                             "operation_id": "op-1", "assistant_text": "原回复", "completed": completed})
+
+
+class StableErrorCodeTests(unittest.TestCase):
+    def test_http_transport_and_json_codes_are_stable_and_validation_is_bounded(self):
+        client = hapi.Client('http://fake', 'synthetic')
+        client.jwt = 'synthetic-jwt'
+        for status, endpoint, expected in ((400, '/spawn', 'hapi_http_4xx'),
+                (503, '/spawn', 'hapi_http_5xx'), (404, '/api/sessions/session', 'hapi_session_not_found'),
+                (404, '/api/sessions/session/messages', 'hapi_http_4xx')):
+            error = HTTPError('http://fake', status, 'private stderr', {},
+                             io.BytesIO(b'{"code":"invalid_permission_mode","field":"permissionMode","error":"secret"}'))
+            with mock.patch.object(hapi.urllib.request, 'urlopen', side_effect=error):
+                with self.assertRaises(hapi.HapiError) as raised:
+                    client.get(endpoint)
+            self.assertEqual(hapi.error_code(raised.exception), expected)
+            self.assertIn('[invalid_permission_mode:permissionMode]', str(raised.exception))
+            self.assertNotIn('secret', str(raised.exception))
+        with mock.patch.object(hapi.urllib.request, 'urlopen', side_effect=TimeoutError('private')):
+            with self.assertRaises(hapi.HapiError) as raised:
+                client.get('/private')
+        self.assertEqual(hapi.error_code(raised.exception), 'hapi_transport')
+        with mock.patch.object(hapi.urllib.request, 'urlopen') as opened:
+            opened.return_value.__enter__.return_value.read.return_value = b'invalid-json'
+            opened.return_value.__enter__.return_value.status = 200
+            with self.assertRaises(hapi.HapiError) as raised:
+                client.get('/private')
+        self.assertEqual(hapi.error_code(raised.exception), 'hapi_invalid_json')
+        self.assertEqual(hapi.error_code(hapi.HapiError('arbitrary', code='/private')), 'operation_failed')
 
 
 class MemoryConnection:

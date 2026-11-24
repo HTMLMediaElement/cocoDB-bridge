@@ -23,7 +23,7 @@ class OwnerFallbackTests(unittest.TestCase):
         quota.record_agy_signal(self.path, 'provider', limited=True, reset_at=time.time() + seconds)
 
     def recover(self):
-        quota.record_agy_signal(self.path, 'provider', 0, limited=False)
+        quota.recover_quota(self.path, 'agy', {'request_id': 'recovered', 'provenance': 'verified by operator'})
 
     def ready(self, task_ref='org/repo#1'):
         with journal.transaction(self.path) as conn:
@@ -95,6 +95,26 @@ class OwnerFallbackTests(unittest.TestCase):
         self.assertEqual(self.start(neon=True)['reason'], 'five_hour_limited')
         owner.drain_quota_queue(self.path, self.client, self.resolver)
         self.assertEqual(self.client.spawns, [])
+
+    def test_drain_syncs_agy_success_before_long_exhaustion_takeover(self):
+        actor = self.actor(neon=True, ready=True)
+        now = time.time()
+        quota.record_agy_signal(self.path, 'provider', limited=True,
+                                recorded_at=now-10, reset_at=now+7200)
+        self.client.sessions[actor['hapi_session_id']]['messages'].append({
+            'id': 'recovered-reply', 'createdAt': (now-1)*1000,
+            'content': {'type': 'assistant', 'text': 'OK', 'model': 'gemini-4-neon-high',
+                        'usage': {'input_tokens': 0, 'output_tokens': 1}}})
+        with journal.connect(self.path) as conn:
+            self.assertTrue(quota.agy_long_exhausted(conn))
+        with mock.patch.object(owner, '_ensure_quota_fallback', wraps=owner._ensure_quota_fallback) as fallback:
+            owner.drain_quota_queue(self.path, self.client, self.resolver)
+        fallback.assert_not_called()
+        self.assertEqual([s['agent'] for s in self.client.spawns], ['agy'])
+        with journal.connect(self.path) as conn:
+            self.assertFalse(quota.agy_long_exhausted(conn))
+            self.assertEqual(conn.execute('SELECT owner_mode FROM owner_modes').fetchone()[0], 'single_neon')
+            self.assertEqual(conn.execute('SELECT source FROM quota_recoveries').fetchone()[0], 'hapi_success')
 
     def test_claude_concurrency_cap_is_never_bypassed(self):
         self.start(1)

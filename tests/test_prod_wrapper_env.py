@@ -55,6 +55,26 @@ class ProdWrapperEnvironmentTests(unittest.TestCase):
         self.assertEqual(captured["CLI_API_TOKEN"], "synthetic-token")
         return captured
 
+    def test_missing_or_malformed_token_file_returns_only_stable_failure(self):
+        import json
+        import sys
+        fake_python = self.root / 'fake-bin/python3'
+        fake_python.write_text('#!/bin/sh\nexec ' + sys.executable + ' "$@"\n')
+        settings = self.root / 'synthetic-settings.json'
+        for contents in (None, '{}', '{', '{"cliApiToken":null}', '{"cliApiToken":""}'):
+            if contents is not None:
+                settings.write_text(contents)
+            result = subprocess.run([str(self.root / 'bin/cocodb-bridge-prod'), 'status'],
+                env=dict(self.env, COCODB_HAPI_TOKEN_FILE=str(settings)), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, '')
+            self.assertEqual(json.loads(result.stdout), {'status': 'failed', 'error_code': 'hapi_token_unavailable'})
+            self.assertFalse(self.env_file.exists())
+
+    def test_explicit_environment_token_is_propagated_without_reading_settings(self):
+        self.run_sa({'CLI_API_TOKEN': 'synthetic-token', 'COCODB_HAPI_TOKEN_FILE': '/nonexistent'})
+        self.assertFalse(self.token_path.exists())
+
     def test_unset_uses_production_defaults(self):
         env = self.run_sa()
         self.assertEqual(env["HAPI_PUBLIC_URL"], "http://192.168.20.187:3006")
@@ -92,6 +112,17 @@ class ProdWrapperEnvironmentTests(unittest.TestCase):
                 self.assertEqual(env[key], value)
         self.assertEqual(self.token_path.read_text(), overrides["COCODB_HAPI_TOKEN_FILE"])
         self.assertEqual(self.install.read_text().splitlines()[-1], str(isolated))
+
+    def test_operator_quota_probe_keeps_prod_hapi_token_route(self):
+        args = ['owner', 'quota-probe', '--operator', '--pool', 'claude', '--force',
+                '--machine-id', 'machine', '--directory', '/work', '--model', 'haiku']
+        result = subprocess.run([str(self.root / 'bin/cocodb-bridge-sa'), *args],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.args.read_text().splitlines(), args)
+        captured = dict(line.split('=', 1) for line in self.env_file.read_text().splitlines() if '=' in line)
+        self.assertEqual(captured['HAPI_ACCESS_TOKEN'], 'synthetic-token')
+        self.assertTrue(self.token_path.exists())
 
 
 if __name__ == "__main__":

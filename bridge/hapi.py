@@ -14,10 +14,23 @@ import uuid
 from bridge import breaker, journal
 
 class HapiError(Exception):
-    def __init__(self, message, unknown=False, retry_after=None):
+    def __init__(self, message, unknown=False, retry_after=None, code=None):
         super().__init__(message)
         self.unknown = unknown
         self.retry_after = retry_after
+        self.code = code
+
+
+PUBLIC_ERROR_CODES = frozenset({"hapi_http_4xx", "hapi_http_5xx", "hapi_transport",
+    "hapi_invalid_json", "hapi_session_not_found", "owner_session_mismatch",
+    "spawn_payload_invalid"})
+
+
+def error_code(error):
+    """Only typed, fixed codes cross the broker boundary; never parse free prose."""
+    if isinstance(error, HapiError) and error.code in PUBLIC_ERROR_CODES:
+        return error.code
+    return "operation_failed"
 
 
 def incompatibility_code(error):
@@ -45,7 +58,7 @@ def required(value, name):
     return value
 
 class Client:
-    def __init__(self, base_url=None, access_token=None, timeout=None):
+    def __init__(self, base_url=None, access_token=None, timeout=None, cli_api_token=None):
         self.base = required(base_url or os.environ.get("HAPI_PUBLIC_URL"), "HAPI_PUBLIC_URL").rstrip("/")
         parsed = urllib.parse.urlsplit(self.base)
         if (parsed.scheme not in ("http", "https") or not parsed.netloc or
@@ -55,7 +68,7 @@ class Client:
                               os.environ.get("CLI_API_TOKEN"), "HAPI access token")
         self.timeout = float(timeout or os.environ.get("HAPI_HTTP_TIMEOUT", "5"))
         self.jwt = None
-        self.cli_token = os.environ.get("CLI_API_TOKEN")
+        self.cli_token = cli_api_token or os.environ.get("CLI_API_TOKEN")
 
     def _request(self, method, path, body=None, authorized=True, timeout=None):
         url = self.base + path
@@ -82,14 +95,17 @@ class Client:
                     delay = max(0, int(exc.headers.get("Retry-After", "1")))
                 except (TypeError, ValueError, AttributeError):
                     delay = 1
-            raise HapiError(reason, unknown=exc.code >= 500, retry_after=delay) from None
+            code = ("hapi_session_not_found" if exc.code in (404, 410) and
+                    method == "GET" and re.fullmatch(r"/api/sessions/[^/]+", path) else
+                    "hapi_http_5xx" if exc.code >= 500 else "hapi_http_4xx")
+            raise HapiError(reason, unknown=exc.code >= 500, retry_after=delay, code=code) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             raise HapiError(f"transport failure at {path}: {type(exc).__name__}",
-                            unknown=True) from None
+                            unknown=True, code="hapi_transport") from None
         try:
             return status, json.loads(raw), raw
         except (ValueError, TypeError):
-            raise HapiError(f"invalid JSON at {path}", unknown=True) from None
+            raise HapiError(f"invalid JSON at {path}", unknown=True, code="hapi_invalid_json") from None
 
     def _validation_code(self, exc):
         try:
@@ -451,6 +467,7 @@ def machines(client):
 
 # Non-success states that need an explicit operator step; the CLI exits non-zero.
 ALERTS = {
+    "unknown": "执行者会话已结束但缺少可信结果：保留身份、证据与 lease，请核查正式回执",
     "incompatible": "HAPI 能力或模型配置不兼容（终态）：查看 last_error 并修正配置；禁止删除权限字段重试",
     "spawn_failed": "spawn 失败且未记录会话 ID（终态）：查看 last_error，修正连接或 "
                     "machine/agent/model/目录后用 retry 重新派发",
@@ -521,11 +538,30 @@ def redeliver(path, operation_id, prompt_file, client):
     except HapiError:
         pass
     return _send(path, client, op, prompt)
+def finalize_worker_exit(path, operation_id, result, session):
+    """Only a positively inactive session can be finalized by exit reconciliation."""
+    op = journal.operation(path, operation_id)
+    if (op['kind'] != 'worker' or op['state'] not in journal.LIVE_STATES or
+            session.get('active') is not False):
+        return op
+    if result.get('completed') is True and result.get('assistant_text'):
+        try:
+            return journal.finish_operation(path, operation_id, 'result_received',
+                result['assistant_text'], json.loads(op['evidence_refs'] or '[]'))
+        except ValueError:
+            # A formal result/cancellation can arrive between the GET and transaction.
+            current = journal.operation(path, operation_id)
+            if current['state'] in journal.TERMINAL_STATES:
+                return current
+            raise
+    return journal.mark_unknown(path, operation_id)
+
+
 def wait(path, operation_id, client, deadline, interval=10):
     """Poll one operation until its HAPI turn reports an assistant text or the deadline.
 
-    Read-only: only session and message GETs. Returns completed with the reply, or
-    ended / timeout when the turn closed without prose.
+    Polls session/message GETs and finalizes workers only on a confirmed inactive
+    session. Transient inspection failures and active sessions stay live.
     """
     last_error = None
     while True:
@@ -537,12 +573,17 @@ def wait(path, operation_id, client, deadline, interval=10):
         try:
             result = inspect(path, operation_id, client)
             session = client.get(session_path(op["hapi_session_id"])).get("session") or {}
+            if session.get('active') is False:
+                finalized = finalize_worker_exit(path, operation_id, result, session)
+                if finalized['state'] == 'unknown':
+                    return {'status': 'ended', 'assistant_text': None,
+                            'last_error': finalized['last_error'], 'warning': alert(finalized)}
             if result["assistant_text"] and (result["completed"] or
                                              session.get("active") is False or
                                              session.get("thinking") is False):
                 return {"status": "completed", "assistant_text": result["assistant_text"],
                         "thinking": session.get("thinking")}
-            if session.get("active") is False or result["completed"]:
+            if session.get("active") is False:
                 # The turn ended without closing prose: fail closed instead of waiting
                 # for a reply that will not come.
                 return {"status": "ended", "assistant_text": None,
@@ -577,11 +618,15 @@ def inspect(path, operation_id, client):
                 content = json.loads(content)
             except ValueError:
                 continue
-        if isinstance(content, dict) and content.get("role") == "user": completed = False
+        if isinstance(content, dict) and content.get("role") == "user":
+            latest, completed = None, False
+            continue
         data = content.get("content", {}) if isinstance(content, dict) else {}
         data = unwrap_dsh(data)
         if not isinstance(data, dict):
             continue
+        if data.get("type") == "user":
+            latest = None
         if data.get("type") in ("user", "assistant", "message"):
             completed = False
         if data.get("type") == "assistant":
@@ -596,6 +641,8 @@ def inspect(path, operation_id, client):
             if isinstance(text, str) and text:
                 latest = client.safe(text)
         if data.get("type") == "result" or data.get("type") == "ready":
+            if data.get('type') == 'result' and isinstance(data.get('result'), str) and data['result'].strip():
+                latest = client.safe(data['result'])
             completed = True
     return {"operation_id": operation_id, "assistant_text": latest,
             "completed": completed and session.get("thinking") is False}

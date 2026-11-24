@@ -164,6 +164,19 @@ CREATE TABLE IF NOT EXISTS worktree_leases (
     old_oid TEXT, new_oid TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
     released_at REAL
 );
+CREATE TABLE IF NOT EXISTS quota_recoveries (
+    request_id TEXT PRIMARY KEY,
+    pool TEXT NOT NULL CHECK(pool IN ('agy','claude')),
+    window TEXT NOT NULL DEFAULT 'five_hour' CHECK(window IN ('five_hour','seven_day','all')),
+    source TEXT NOT NULL CHECK(source IN ('operator','hapi_probe','hapi_success')),
+    confirmed_at REAL NOT NULL, request_json TEXT NOT NULL,
+    operator_json TEXT, signals_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_probe_state (
+    pool TEXT PRIMARY KEY CHECK(pool IN ('agy','claude')),
+    last_probe_at REAL NOT NULL, last_outcome TEXT NOT NULL,
+    last_session_id TEXT, last_error TEXT
+);
 CREATE TABLE IF NOT EXISTS git_operations (
     request_id TEXT PRIMARY KEY, lease_id TEXT NOT NULL, action TEXT NOT NULL,
     task_ref TEXT NOT NULL, actor_kind TEXT NOT NULL, operation_id TEXT,
@@ -173,7 +186,7 @@ CREATE TABLE IF NOT EXISTS git_operations (
 );
 """
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 
 def _record_calibration_sample(conn, pool, source, observed_at, reset_at,
@@ -575,7 +588,28 @@ LIVE_STATES = ("intent", "spawning", "spawn_unknown", "delivering",
 RESULT_STATES = {"interrupted": "cancelled", "error": "failed",
                  "finished_no_report": "completed", "result_received": "completed"}
 TERMINAL_STATES = ("completed", "failed", "cancelled", "spawn_failed", "delivery_failed",
-                   "incompatible")
+                   "incompatible", "unknown")
+def mark_unknown(path, operation_id):
+    """Record a confirmed worker exit without inventing a result or dropping identity."""
+    with transaction(path) as conn:
+        row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+        if row is None or row['kind'] != 'worker':
+            raise ValueError('worker operation required')
+        if row['state'] in TERMINAL_STATES:
+            return dict(row)  # A racing formal result always wins.
+        if row['state'] not in LIVE_STATES:
+            raise ValueError('operation is not live')
+        now = time.time()
+        conn.execute("""UPDATE operations SET state='unknown',finished_at=?,updated_at=?,
+            last_error='worker_exited_without_result' WHERE operation_id=?""", (now, now, operation_id))
+        conn.execute("""INSERT OR IGNORE INTO owner_events
+            (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
+            VALUES (?,?,?,'worker_unknown',?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
+            ('worker:unknown:' + operation_id, row['task_ref'], row['caller_owner_epoch'] or 0,
+             json.dumps({'operation_id': operation_id, 'reason': 'worker_exited_without_result'}), now))
+        return dict(conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone())
+
+
 def finish_operation(path, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
     if outcome is not None and outcome not in RESULT_STATES:
         raise ValueError("invalid outcome")

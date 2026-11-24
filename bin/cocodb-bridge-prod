@@ -19,9 +19,24 @@ if [[ ${1:-} != init-journal ]]; then
     fi
 fi
 if [[ -z ${COCODB_OWNER_BROKER_SOCKET:-} || -z ${COCODB_OWNER_CREDENTIAL:-} ]]; then
-    HAPI_ACCESS_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "${COCODB_HAPI_TOKEN_FILE:-/home/cclt/.hapi/settings.json}")
+    HAPI_ACCESS_TOKEN="${HAPI_ACCESS_TOKEN:-${CLI_API_TOKEN:-}}"
+    if [[ -z $HAPI_ACCESS_TOKEN ]]; then
+        if ! HAPI_ACCESS_TOKEN=$(python3 -c '
+import json,sys
+try:
+    token = json.load(open(sys.argv[1]))["cliApiToken"]
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError()
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+print(token)
+' "${COCODB_HAPI_TOKEN_FILE:-/home/cclt/.hapi/settings.json}"); then
+            printf '%s\n' '{"status":"failed","error_code":"hapi_token_unavailable"}'
+            exit 1
+        fi
+    fi
     export HAPI_ACCESS_TOKEN
-    export CLI_API_TOKEN="$HAPI_ACCESS_TOKEN"
+    export CLI_API_TOKEN="${CLI_API_TOKEN:-$HAPI_ACCESS_TOKEN}"
 else
     unset HAPI_ACCESS_TOKEN CLI_API_TOKEN
 fi

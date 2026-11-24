@@ -124,6 +124,87 @@ class RecoveryTests(unittest.TestCase):
         with journal.connect(self.path) as conn:
             return [dict(row) for row in conn.execute('SELECT * FROM ' + table)]
 
+    def exit_client(self, events=(), active=False):
+        frames = [{'seq': i, 'content': {'role': 'agent', 'content': event}}
+                  for i, event in enumerate(events)]
+        self.client.get = mock.Mock(side_effect=lambda endpoint:
+            {'messages': frames} if endpoint.endswith('/messages') else
+            {'session': {'active': active, 'thinking': False}})
+        self.client.safe = lambda text: text
+
+    def test_confirmed_worker_exit_finalizes_real_result_and_keeps_receipt_identity(self):
+        op = self.operation(state='running', outcome=None, refs=['evidence'], lease_id='lease')
+        self.exit_client([{'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'real result'}]}},
+                          {'type': 'result'}])
+        self.run_sweep()
+        result = journal.operation(self.path, 'code')
+        self.assertEqual((result['state'], result['outcome']), ('completed', 'result_received'))
+        self.assertEqual(result['result_summary_sha'], hashlib.sha256(b'real result').hexdigest())
+        for key in ('hapi_session_id', 'native_session_id', 'owner_epoch', 'lease_id', 'evidence_refs'):
+            self.assertEqual(result[key], op[key])
+        self.assertEqual(json.loads(self.rows('worker_outbox')[0]['payload_json'])['summary'], 'real result')
+        repeated = journal.finish_operation(self.path, 'code', 'result_received', 'duplicate')
+        self.assertEqual(repeated['result_summary_sha'], result['result_summary_sha'])
+        self.assertEqual(len(self.rows('worker_outbox')), 1)
+
+    def test_exit_without_formal_result_is_unknown_and_warns_once(self):
+        original = self.operation(state='delivering', outcome=None, refs=['evidence'], lease_id='lease')
+        self.exit_client([{'type': 'message', 'message': 'unconfirmed prose'}])
+        for _ in range(2):
+            output = self.run_sweep()
+            self.assertIn('[unknown]', output[0]['warning'])
+        result = journal.operation(self.path, 'code')
+        self.assertEqual(result['state'], 'unknown')
+        self.assertIsNone(result['outcome'])
+        self.assertIsNone(result['result_summary_sha'])
+        for key in ('hapi_session_id', 'native_session_id', 'owner_epoch', 'lease_id', 'evidence_refs'):
+            self.assertEqual(result[key], original[key])
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.rows('owner_events')), 1)
+        self.assertEqual(self.rows('worker_outbox'), [])
+        self.assertNotIn('unknown', journal.LIVE_STATES)
+        self.assertIn('unknown', journal.TERMINAL_STATES)
+
+    def test_active_worker_even_idle_with_ready_is_not_terminal(self):
+        self.operation(state='running', outcome=None)
+        self.exit_client([{'type': 'message', 'message': 'draft'}, {'type': 'ready'}], active=True)
+        self.assertEqual(self.run_sweep(), [])
+        self.assertEqual(journal.operation(self.path, 'code')['state'], 'running')
+        self.assertEqual(self.rows('owner_events'), [])
+
+    def test_temporary_inspection_failure_does_not_finalize_or_warn(self):
+        self.operation(state='running', outcome=None)
+        with mock.patch('bridge.hapi.inspect', side_effect=hapi.HapiError('temporary', code='hapi_transport')):
+            for _ in range(3):
+                self.run_sweep()
+        self.assertEqual(journal.operation(self.path, 'code')['state'], 'running')
+        self.assertEqual(self.rows('owner_events'), [])
+        self.assertEqual(self.posts, [])
+
+    def test_previous_turn_prose_cannot_be_used_as_current_result(self):
+        self.operation(state='running', outcome=None)
+        self.exit_client([{'type': 'message', 'message': 'old result'}, {'type': 'ready'},
+                          {'type': 'user'}, {'type': 'ready'}])
+        self.run_sweep()
+        self.assertEqual(journal.operation(self.path, 'code')['state'], 'unknown')
+
+    def test_wait_uses_formal_exit_reconciliation_but_timeout_does_not_end_active_worker(self):
+        self.operation(state='running', outcome=None)
+        self.exit_client([], active=True)
+        self.assertEqual(hapi.wait(self.path, 'code', self.client, deadline=0)['status'], 'timeout')
+        self.assertEqual(journal.operation(self.path, 'code')['state'], 'running')
+        self.exit_client([], active=False)
+        result = hapi.wait(self.path, 'code', self.client, deadline=0)
+        self.assertEqual(result['status'], 'ended')
+        self.assertIn('[unknown]', result['warning'])
+        self.assertEqual(journal.operation(self.path, 'code')['state'], 'unknown')
+
+    def test_racing_formal_result_is_preserved_by_unknown_reconciliation(self):
+        self.operation(state='running', outcome=None)
+        result = journal.finish_operation(self.path, 'code', 'result_received', 'official', ['ref'])
+        again = journal.mark_unknown(self.path, 'code')
+        self.assertEqual(again, result)
+
     def test_owner_initiates_review_with_full_author_identity_once_per_head(self):
         self.slot()
         self.operation()
@@ -613,7 +694,10 @@ class RecoveryTests(unittest.TestCase):
                         conn.execute("INSERT INTO stale_issues VALUES ('a/b',7,1)")
                 with mock.patch('bridge.hapi.inspect') as inspect:
                     self.assertEqual(self.run_sweep(), [])
-                    inspect.assert_not_called()
+                    if condition == 'live_worker':
+                        inspect.assert_called_once()  # monitoring is read-only while active
+                    else:
+                        inspect.assert_not_called()
                 self.assertEqual(self.rows('worker_outbox'), [])
                 self.assertEqual(self.rows('owner_inputs'), [])
                 self.assertEqual(self.posts, [])
@@ -767,4 +851,4 @@ class SchemaTests(unittest.TestCase):
             review._update(path, 'a/b', 23, resolver_evidence_json=json.dumps({'review_author_operation_id': 'code'}))
             record = review.record(path, 'a/b', 23)
             self.assertEqual(json.loads(record['resolver_evidence_json'])['review_author_operation_id'], 'code')
-            self.assertEqual(journal.SCHEMA_VERSION, 19)
+            self.assertEqual(journal.SCHEMA_VERSION, 20)

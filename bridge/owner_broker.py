@@ -45,7 +45,10 @@ def _token():
     token = os.environ.get("HAPI_ACCESS_TOKEN") or os.environ.get("CLI_API_TOKEN")
     if not token:
         path = os.environ.get("COCODB_HAPI_TOKEN_FILE", str(Path.home() / ".hapi/settings.json"))
-        token = json.loads(Path(path).read_text(encoding="utf-8"))["cliApiToken"]
+        try:
+            token = json.loads(Path(path).read_text(encoding="utf-8"))["cliApiToken"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise BrokerError("hapi_token_unavailable") from None
     if not _string(token):
         raise BrokerError("hapi_token_unavailable")
     return token
@@ -61,9 +64,11 @@ def _hapi_timeout():
 
 
 def _client():
+    token = _token()
     return hapi.Client(os.environ.get("COCODB_BROKER_HAPI_URL") or
                        os.environ.get("HAPI_PUBLIC_URL") or "http://127.0.0.1:3006",
-                       _token(), timeout=_hapi_timeout())
+                       token, timeout=_hapi_timeout(),
+                       cli_api_token=os.environ.get("CLI_API_TOKEN") or token)
 
 
 def _private_prompt(text, notice=False):
@@ -318,7 +323,7 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
                str(exc) if isinstance(exc, ValueError) and str(exc) in {
                    "dispatch_circuit_open", "dispatch_backoff_active",
                    "stale_owner", "owner_credential_invalid", "owner_credential_required",
-                   "owner_not_ready", "owner_native_unbound", "owner_held", "secondary_owner_forbidden"} else "operation_failed"
+                   "owner_not_ready", "owner_native_unbound", "owner_held", "secondary_owner_forbidden"} else hapi.error_code(exc)
         response = {"status": "failed", "error_code": code, "exit_code": 1}
     secrets = (credential,)
     for field in ("result", "warning"):
@@ -327,7 +332,11 @@ def handle_request(raw_bytes, *, path=None, client_factory=None):
     encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
     if client is not None:
         encoded = client.safe(encoded)
-    return json.loads(encoded)
+    decoded = json.loads(encoded)
+    if 'error_code' in response:
+        # Codes are fixed, allowlisted constants, not caller or provider prose.
+        decoded['error_code'] = response['error_code']
+    return decoded
 
 
 def request(socket_path, action, params):

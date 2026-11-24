@@ -267,6 +267,6 @@ class ClaudeQuotaFloorTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]['operator_json'])['uid'], os.geteuid())
         self.assertEqual(rows[0]['provenance'], request['provenance'])
         with journal.connect(self.path) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 19)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], journal.SCHEMA_VERSION)
             for table, (columns, rows) in before.items():
                 self.assertEqual([tuple(row) for row in conn.execute('SELECT ' + columns + ' FROM ' + table)], rows, table)

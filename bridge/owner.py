@@ -382,6 +382,24 @@ def _start_slot(path, data, client=None, resolver=resolve):
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
         old = _slot(conn, task_ref, slot_role)
+        requested_assignment = assignment_id
+        replacement = None
+        if old:
+            replacement = conn.execute("""SELECT payload_json FROM owner_events
+                WHERE task_ref=? AND owner_epoch=? AND assignment_id=?
+                AND kind='assignment_replacement_pending' ORDER BY seq DESC LIMIT 1""",
+                (task_ref, old['owner_epoch'], requested_assignment)).fetchone()
+        if replacement:
+            pending = json.loads(replacement['payload_json'])
+            if pending['ticket_id'] != ticket_id or pending['slot_role'] != slot_role:
+                raise ValueError('assignment identity conflict')
+            # A rollback may invalidate the epoch reserved by stop.
+            target_epoch = (max(old['owner_epoch'], journal.current_epoch(conn, task_ref, slot_role) + 1)
+                            if old['status'] == 'replacing' else old['owner_epoch'])
+            assignment_id = requested_assignment + ':e' + str(target_epoch)
+            data = dict(data, assignment_id=assignment_id)
+            input_id += ':e' + str(target_epoch)
+            data['source_event_id'] += ':e' + str(target_epoch)
         if old and migration_id:
             current_migration = conn.execute(f"SELECT migration_id FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                                              (task_ref, old["owner_epoch"])).fetchone()
@@ -443,6 +461,19 @@ def _start_slot(path, data, client=None, resolver=resolve):
                  machine, "cocodb-owner-bootstrap-" + operation_id, time.time(), time.time(),
                  epoch, "owner", "owner:" + task_ref + (":secondary" if slot_role == "secondary_owner" else "") + ":" + str(epoch)))
             _assign(conn, data, epoch)
+            if old and old['status'] == 'replacing':
+                # Old assignment termination, replacement creation and audit commit together,
+                # including callers that already supplied a fresh assignment identity.
+                predecessor = conn.execute('SELECT assignment_id FROM owner_assignments WHERE task_ref=? AND ticket_id=? AND slot_role=? AND owner_epoch<? ORDER BY owner_epoch DESC LIMIT 1',
+                                           (task_ref, ticket_id, slot_role, epoch)).fetchone()
+                conn.execute("UPDATE owner_assignments SET state='ended' WHERE task_ref=? AND ticket_id=? "
+                             "AND slot_role=? AND assignment_id!=?", (task_ref, ticket_id, slot_role, assignment_id))
+                _event(conn, task_ref, epoch, 'assignment_replaced', assignment_id=assignment_id,
+                       payload={'previous_assignment_id': predecessor[0] if predecessor else None,
+                                'assignment_id': assignment_id, 'ticket_id': ticket_id, 'slot_role': slot_role})
+                if replacement and epoch != old['owner_epoch']:
+                    _event(conn, task_ref, epoch, 'assignment_replacement_pending', assignment_id=requested_assignment,
+                           payload=json.loads(replacement['payload_json']))
             for legacy in data.get("legacy_assignments", []):
                 if not isinstance(legacy, dict):
                     raise ValueError("invalid legacy assignment")
@@ -579,6 +610,12 @@ def _start_slot(path, data, client=None, resolver=resolve):
 
 def _start(path, data, client=None, resolver=resolve):
     result = _start_slot(path, data, client, resolver)
+    local_id = result.get('input', {}).get('local_id')
+    if local_id:
+        with journal.connect(path) as conn:
+            assignment = conn.execute('SELECT assignment_id FROM owner_inputs WHERE local_id=?', (local_id,)).fetchone()
+        if assignment:
+            result['assignment_id'] = assignment[0]
     if data.get("runtime") in ("claude", "agy"):
         from bridge import quota
         snapshot = (quota.evaluate_agy_quota if data["runtime"] == "agy" else quota.evaluate_quota)(path)
@@ -704,6 +741,17 @@ def stop(path, data, runner=subprocess.run):
         raise ValueError("invalid stop scope/reason")
     secondary = None
     with journal.transaction(path) as conn:
+        slot = _slot(conn, task_ref, slot_role)
+        previous_assignment = conn.execute('SELECT * FROM owner_assignments WHERE assignment_id=? AND task_ref=? AND ticket_id=? AND slot_role=?',
+                                           (assignment_id, task_ref, ticket_id, slot_role)).fetchone()
+        if (scope == 'owner' and slot and previous_assignment and previous_assignment['state'] == 'ended'
+                and previous_assignment['owner_epoch'] < slot['owner_epoch']):
+            previous_instance = conn.execute('SELECT hapi_session_id FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                                            (task_ref, previous_assignment['owner_epoch'], slot_role)).fetchone()
+            # A replay cannot cancel a new quota request or claim that an external
+            # session is gone merely because its old journal identity was fenced.
+            return {'status': 'unknown', 'owner_epoch': slot['owner_epoch'],
+                    'hapi_session_id': previous_instance[0] if previous_instance else None}
         queued = next((row for row in conn.execute("SELECT start_json,pool FROM owner_quota_queue WHERE task_ref=?", (task_ref,))
                        if json.loads(row['start_json']).get('slot_role', 'owner') == slot_role), None)
         if queued:
@@ -724,6 +772,15 @@ def stop(path, data, runner=subprocess.run):
             if slot_role == "owner":
                 secondary = _invalidate_secondary(conn, task_ref)
             next_epoch = max(journal.current_epoch(conn, task_ref, slot_role), slot["owner_epoch"]) + 1
+            if reason == 'operator_replace':
+                assignments = list(conn.execute('SELECT * FROM owner_assignments WHERE task_ref=? AND slot_role=? AND owner_epoch=?',
+                                                (task_ref, slot_role, slot['owner_epoch'])))
+                for assignment in assignments:
+                    conn.execute("UPDATE owner_assignments SET state='ended' WHERE assignment_id=?", (assignment['assignment_id'],))
+                    _event(conn, task_ref, next_epoch, 'assignment_replacement_pending',
+                           assignment_id=assignment['assignment_id'],
+                           payload={'ticket_id': assignment['ticket_id'], 'slot_role': slot_role,
+                                    'previous_epoch': slot['owner_epoch'], 'reason': reason})
             conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET status='replacing',owner_epoch=?,updated_at=? WHERE task_ref=?",
                          (next_epoch, time.time(), task_ref))
             conn.execute(f"UPDATE owner_instances SET ended_at=?,superseded_by_epoch=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
@@ -1988,6 +2045,14 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     pools = ('claude', 'agy') if pool == 'both' else (pool,)
     if any(name not in ('claude', 'agy') for name in pools):
         raise ValueError('invalid_quota_pool')
+    # Confirm recovery before deciding whether attached Owners need takeover.
+    exhausted_pools = set()
+    for name in pools:
+        if quota_status(path, client, name)['exhausted']:
+            exhausted_pools.add(name)
+            if os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1':
+                if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
+                    exhausted_pools.discard(name)
     # Stalled attached Owners need takeover even when no quota request exists.
     with journal.connect(path) as conn:
         takeover_tasks = [row[0] for row in conn.execute("""SELECT task_ref FROM owner_modes
@@ -2008,17 +2073,12 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         if eligible(task_ref):
             _ensure_quota_fallback(path, task_ref, client, resolver)
     with journal.connect(path) as conn:
-        exhausted_pools = {name for name in pools if quota.exhausted_until(conn, name)}
         provisioning = [row[0] for row in conn.execute(
             "SELECT task_ref FROM owner_slots WHERE status='provisioning'")
             if not _quota_exhausted(conn, _slot(conn, row[0]))]
     for task_ref in provisioning:
         if eligible(task_ref):
             _reconcile_launch_exit(path, task_ref, client)
-    for name in pools:
-        if name not in exhausted_pools:
-            if quota_status(path, client, name)['exhausted']:
-                exhausted_pools.add(name)
     with journal.connect(path) as conn:
         requests = [(row['pool'], json.loads(row['start_json'])) for row in conn.execute(
             "SELECT pool,start_json FROM owner_quota_queue WHERE (?='both' OR pool=?) ORDER BY queued_at,task_ref", (pool, pool))]
