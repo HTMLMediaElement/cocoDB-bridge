@@ -48,8 +48,9 @@ class QuotaTests(unittest.TestCase):
         github = mock.patch('bridge.task_lifecycle.issue_tree.api', return_value={'state': 'open'})
         github.start()
         self.addCleanup(github.stop)
-        with journal.connect(self.path, write=True):
-            pass
+        # Initialization commits in connect(); close now so its WAL checkpoint
+        # cannot be deferred until cyclic garbage collection during a test.
+        journal.connect(self.path, write=True).close()
         self.client = FakeHapi()
 
     def test_operator_recovery_invalidates_old_agy_banners_preserves_audit_and_is_pool_scoped(self):

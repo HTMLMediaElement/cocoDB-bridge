@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import errno
 from functools import partial
+import gc
 import io
 import json
 import os
@@ -317,3 +318,23 @@ class OwnerAdmissionControlTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)['status'], expected)
         self.assertEqual(self.path.read_bytes(), before)
+
+
+class OwnerAdmissionControlFixtureIsolationTests(unittest.TestCase):
+    def test_sa_wrapper_reads_during_parent_gc(self):
+        # Reproduce the checkpoint timing without depending on the preceding
+        # test's allocations or automatic GC thresholds.
+        if gc.isenabled():
+            self.addCleanup(gc.enable)
+        gc.disable()
+        fixtures.QuotaTests.setUp(self)
+        run = subprocess.run
+
+        def collect_then_run(*args, **kwargs):
+            gc.collect()
+            return run(*args, **kwargs)
+
+        # Force collection between the original raw-byte snapshots while
+        # still executing the real read-only wrapper commands.
+        with mock.patch.object(subprocess, 'run', collect_then_run):
+            OwnerAdmissionControlTests.test_sa_wrapper_reads_without_hapi_or_journal_writes(self)
