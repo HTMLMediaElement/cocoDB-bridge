@@ -130,6 +130,13 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
              timestamp(reset_at) if reset_at is not None else None)
     conflict = 'source' if pool == 'agy' else 'source,recorded_at,note'
     with journal.transaction(path) as conn:
+        if pool == 'claude' and source.startswith('hapi-catalogue:') and limited and reset_at is None:
+            previous = conn.execute('''SELECT limited,utilization_pct FROM claude_quota_signals
+                WHERE source=? AND note=? ORDER BY recorded_at DESC LIMIT 1''', (source, note)).fetchone()
+            if previous and previous['limited'] and previous['utilization_pct'] == pct:
+                # The catalogue may retain the same banner while its session timestamp moves.
+                # New transcript evidence or an explicit provider reset still updates the window.
+                return
         if pool == 'agy' and not limited:
             previous = conn.execute('SELECT * FROM agy_quota_signals WHERE source=?', (source,)).fetchone()
             if (previous and previous['limited'] and previous['reset_at'] > observed
@@ -314,7 +321,37 @@ def _write_recovery(conn, pool, window, source, confirmed_at, data, operator=Non
                      (data['request_id'], pool, window, source, confirmed_at, request,
                       json.dumps(operator, sort_keys=True) if operator else None,
                       json.dumps(signals, sort_keys=True)))
+        journal.owner_control_event(conn, 'pool', 'quota_recovered', pool=pool, reason=source)
     return old
+
+
+def _publish_quota_refresh(conn, pool, now, previous_weekly=None):
+    """Publish a refreshed availability edge once per observed quota episode."""
+    config = Config.from_env() if pool == 'claude' else AgyConfig.from_env()
+    if (exhausted_until(conn, pool, now, window='all') is not None or
+            pool == 'claude' and _weekly_snapshot(conn, config, now)['blocked']):
+        return
+    windows = [('five_hour', config.window_seconds, 101)]
+    if pool == 'claude':
+        windows.append(('seven_day', config.weekly_window_seconds, config.weekly_queue_threshold_pct))
+    episodes = []
+    for window, seconds, threshold in windows:
+        recovered_at = _recovered_at(conn, pool, window)
+        reset = conn.execute(f"""SELECT MAX(COALESCE(reset_at,recorded_at+?))
+            FROM {pool}_quota_signals WHERE (note IS 'seven_day')=? AND recorded_at>?
+            AND (limited=1 OR utilization_pct>=?)
+            AND COALESCE(reset_at,recorded_at+?)<=?""",
+            (seconds, int(window == 'seven_day'), recovered_at, threshold, seconds, now)).fetchone()[0]
+        if (window == 'seven_day' and previous_weekly and previous_weekly['blocked']
+                and not previous_weekly['limited']):
+            refreshed = previous_weekly['reset_at'] or previous_weekly['recorded_at'] + seconds
+            reset = refreshed if reset is None else max(reset, refreshed)
+        if reset is not None:
+            episodes.append((window, reset, recovered_at))
+    if episodes:
+        event_id = f'quota-reset:{pool}:' + json.dumps(episodes, separators=(',', ':'))
+        journal.owner_control_event(conn, 'pool', 'quota_recovered', pool=pool, reason='provider_reset',
+                                    event_id=event_id)
 
 
 def _evaluate_pool(path, pool, now):
@@ -663,9 +700,10 @@ def record_messages(path, session_id, task_ref, messages, model='claude', signal
     # must not hide a genuine provider block from the batch's signal pass.
     if signal_events is not None:
         for message in messages:
-            if not _is_user_message(message):
+            observed_at = message.get('createdAt', message.get('timestamp'))
+            if observed_at is not None and not _is_user_message(message):
                 signal_events.append((path, 'hapi:' + session_id, message,
-                    timestamp(message.get('createdAt', message.get('timestamp')))))
+                                      timestamp(observed_at)))
     for message in messages:
         if _is_user_message(message):
             continue
@@ -705,10 +743,9 @@ def record_messages(path, session_id, task_ref, messages, model='claude', signal
     if signal_events is not None:
         return found
     for message in messages:
-        if not _is_user_message(message):
-            event = (path, 'hapi:' + session_id, message,
-                     timestamp(message.get('createdAt', message.get('timestamp'))))
-            _signals(*event)
+        observed_at = message.get('createdAt', message.get('timestamp'))
+        if observed_at is not None and not _is_user_message(message):
+            _signals(path, 'hapi:' + session_id, message, timestamp(observed_at))
     return found
 
 
@@ -748,6 +785,8 @@ def sync_claude_usage(path, client, now=None):
     gaps = []
     observation_complete = True
     config = Config.from_env()
+    with journal.connect(path) as conn:
+        previous_weekly = _weekly_snapshot(conn, config, now)
     try:
         result = client.get('/api/sessions')
         sessions = result.get('sessions', []) if isinstance(result, dict) else result
@@ -772,13 +811,12 @@ def sync_claude_usage(path, client, now=None):
                 gaps.append('catalogue:session_id_missing')
                 continue
             if sid in managed and type(session.get('active')) is bool:
-                with journal.transaction(path) as conn:
-                    conn.execute('INSERT OR REPLACE INTO claude_session_activity VALUES (?,?,?)',
-                                 (sid, int(session['active']), now))
+                _record_owner_activity(path, 'claude', sid, session['active'], now)
             updated = session.get('updatedAt')
             if session.get('active') is False and updated is not None and timestamp(updated) < now - Config.from_env().window_seconds:
                 continue
-            signal_events.append((path, 'hapi:' + sid, {k: v for k, v in session.items() if k != 'messages'}, now))
+            signal_events.append((path, 'hapi-catalogue:' + sid, {k: v for k, v in session.items() if k != 'messages'},
+                                  timestamp(updated if updated is not None else session.get('createdAt'), now)))
             try:
                 found = False
                 message_count = 0
@@ -804,15 +842,19 @@ def sync_claude_usage(path, client, now=None):
         missing, error = 1, type(exc).__name__
     # Usage from every session/page must be available before freezing limit samples.
     batch_banner = False
+    signals_checked = not error and all(gap.endswith(':usage_missing') for gap in gaps)
     for event in sorted(signal_events, key=lambda event: event[3]):
         try:
             batch_banner = _signals(*event) or batch_banner
         except (ValueError, KeyError, TypeError):
             missing += 1
+            signals_checked = False
             complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
     recovered = _recover_hapi_success(path, 'claude', signal_events, complete_sessions, now)
     error = error or (';'.join(gaps) if gaps else None)
     with journal.transaction(path) as conn:
+        if signals_checked and not recovered:
+            _publish_quota_refresh(conn, 'claude', now, previous_weekly)
         conn.execute('INSERT OR REPLACE INTO claude_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
         if (not recovered and not missing and not error and observation_complete and not batch_banner
                 and exhausted_until(conn, 'claude', now) is None
@@ -841,6 +883,42 @@ def _weekly_snapshot(conn, config, now):
                 recorded_at=evidence['recorded_at'] if evidence else None)
 
 
+def active_owner_slots(conn, pool, now, window_seconds):
+    return [dict(row) for row in conn.execute(f'''SELECT s.task_ref,s.status,i.runtime,
+        s.slot_role,s.owner_epoch,i.hapi_session_id,s.current_native_session_id
+        FROM (SELECT *, 'owner' AS slot_role FROM owner_slots
+              UNION ALL SELECT *, 'secondary_owner' AS slot_role FROM secondary_owner_slots) s
+        JOIN owner_instances i USING(task_ref,owner_epoch,slot_role)
+        WHERE i.runtime=? AND s.status IN ('ready','held','provisioning','unknown')
+        AND NOT EXISTS (SELECT 1 FROM task_lifecycle t WHERE t.task_ref=s.task_ref
+                        AND t.terminal_state IN ('closed','completed','cancelled'))
+        AND NOT (i.runtime='agy' AND EXISTS (SELECT 1 FROM owner_modes m WHERE m.task_ref=s.task_ref
+            AND m.upgraded=1 AND m.upgrade_reason IN ('agy_long_exhausted','operator_upgrade')))
+        AND NOT EXISTS (SELECT 1 FROM {pool}_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
+            AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
+            AND o.state IN ({','.join('?' for _ in journal.TERMINAL_STATES)}))
+        ORDER BY s.slot_role DESC,s.task_ref''',
+        (pool, now-window_seconds, *journal.TERMINAL_STATES))]
+
+
+def _record_owner_activity(path, pool, session_id, active, now):
+    config = Config.from_env() if pool == 'claude' else AgyConfig.from_env()
+    with journal.transaction(path) as conn:
+        released = None
+        if not active:
+            released = next((slot for slot in active_owner_slots(conn, pool, now, config.window_seconds)
+                             if slot['hapi_session_id'] == session_id and slot['current_native_session_id']), None)
+        changed = conn.execute(f'''INSERT INTO {pool}_session_activity VALUES (?,?,?)
+            ON CONFLICT(hapi_session_id) DO UPDATE SET active=excluded.active,sampled_at=excluded.sampled_at
+            WHERE excluded.sampled_at>={pool}_session_activity.sampled_at''',
+            (session_id, int(active), now)).rowcount
+        if released and changed:
+            journal.owner_control_event(conn, 'task', 'owner_exited', task_ref=released['task_ref'],
+                                        pool=pool, owner_epoch=released['owner_epoch'], reason='session_inactive')
+            journal.owner_control_event(conn, 'pool', 'capacity_available', pool=pool, reason='session_inactive')
+
+
 def _snapshot(conn, config, now):
     budget = _budget(conn, 'claude', config.token_budget)
     until = exhausted_until(conn, 'claude', now)
@@ -849,14 +927,7 @@ def _snapshot(conn, config, now):
         COALESCE(SUM(CASE WHEN session_kind='managed_owner' THEN weighted_tokens ELSE 0 END),0)
         FROM claude_usage_ledger WHERE recorded_at>?''', (cutoff,)).fetchone()
     effective_budget = _adjust_budget_upward(budget, until is not None, totals[0], pool='claude')
-    active = [dict(row) for row in conn.execute(f'''SELECT s.task_ref,s.status,i.runtime
-        FROM owner_slots s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
-        AND i.slot_role='owner' WHERE i.runtime='claude' AND s.status IN ('ready','held','provisioning','unknown')
-        AND NOT EXISTS (SELECT 1 FROM claude_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
-        AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
-        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
-        AND o.state IN ({','.join('?' for _ in journal.TERMINAL_STATES)}))''',
-        (now-config.window_seconds, *journal.TERMINAL_STATES))]
+    active = active_owner_slots(conn, 'claude', now, config.window_seconds)
     per_owner = {row[0]: row[1] / effective_budget * 100 for row in conn.execute(
         '''SELECT task_ref,SUM(weighted_tokens) FROM claude_usage_ledger
         WHERE recorded_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
@@ -911,33 +982,50 @@ def evaluate_quota(path, now=None, config=None, update_modes=True):
 
 def admit(conn, data, pool="claude"):
     """Called inside the same immediate transaction that reserves an Owner slot."""
-    from bridge.owner import _service_start
+    from bridge.owner import _admission_config, _admission_key, _service_start
     data = _service_start(conn, data, pool)
     config = AgyConfig.from_env() if pool == 'agy' else Config.from_env()
     snapshot_fn = _agy_snapshot if pool == 'agy' else _snapshot
-    snapshot = snapshot_fn(conn, config, time.time())
+    now = time.time()
+    snapshot = snapshot_fn(conn, config, now)
     active_key = 'active_neon_owners' if pool == 'agy' else 'active_opus_owners'
     concurrency = snapshot['effective_max_concurrent_neon_owners'] if pool == 'agy' else config.max_concurrent_opus_owners
     admission_pct = snapshot['managed_owner_pct'] if pool == 'agy' else snapshot['utilization_pct']
     weekly = snapshot.get('seven_day', {})
+    try:
+        global_cap = int(os.environ.get('COCODB_OWNER_GLOBAL_MAX_CONCURRENT', '4'))
+    except ValueError:
+        raise ValueError('invalid_owner_global_max_concurrent') from None
+    if global_cap < 1:
+        raise ValueError('invalid_owner_global_max_concurrent')
+    other_pool = 'claude' if pool == 'agy' else 'agy'
+    other_config = Config.from_env() if other_pool == 'claude' else AgyConfig.from_env()
     reason = ('seven_day_limited' if weekly.get('limited') else
               'seven_day_threshold' if weekly.get('blocked') else
               'five_hour_limited' if snapshot['limited'] else
               'probe_failed' if pool == 'agy' and snapshot['probe_failed'] else
               'pool_threshold' if admission_pct >= config.queue_threshold_pct else
+              'global_concurrency_cap' if snapshot[active_key] +
+              len(active_owner_slots(conn, other_pool, now, other_config.window_seconds)) >= global_cap else
               'concurrency_cap' if snapshot[active_key] >= concurrency else
               ('looper_reserve' if pool == 'agy' else 'main_reserve') if snapshot['owner_capacity_remaining_pct'] <= 0 else None)
-    keys = ('task_ref','ticket_id','assignment_id','source_event_id','machine_id','directory',
-            'contract_revision','input_id','text','facts_ref','owner_mode','slot_role','role','tier','runtime',
-            'migration_id','expected_old_epoch','legacy_assignments')
-    safe = {key: data[key] for key in keys if key in data}
-    old = conn.execute('SELECT start_json FROM owner_quota_queue WHERE pool=? AND task_ref=?', (pool, data['task_ref'])).fetchone()
-    if old and json.loads(old[0]) != safe:
-        raise ValueError('quota_queue_request_conflict')
+    safe = _admission_config(data)
+    old = conn.execute('SELECT * FROM owner_quota_queue WHERE pool=? AND task_ref=?',
+                       (pool, data['task_ref'])).fetchone()
+    if old:
+        previous = _admission_config(json.loads(old['start_json']))
+        if _admission_key(previous) != _admission_key(safe):
+            return dict(status='quota_queued', reason=reason or old['reason'],
+                        quota=snapshot, owner_mode=data['owner_mode'])
+        if not all(key in safe and safe[key] == value for key, value in previous.items()):
+            raise ValueError('quota_queue_request_conflict')
     if reason:
-        conn.execute('INSERT OR IGNORE INTO owner_quota_queue (task_ref,start_json,reason,queued_at,pool) VALUES (?,?,?,?,?)',
-                     (data['task_ref'], json.dumps(safe, ensure_ascii=False), reason, time.time(), pool))
-        return dict(status='quota_queued', reason=reason, quota=snapshot_fn(conn, config, time.time()), owner_mode=data['owner_mode'])
+        queued_at = conn.execute('''SELECT queued_at FROM owner_admission_intents
+            WHERE (task_ref,slot_role,ticket_id,assignment_id,input_id)=(?,?,?,?,?)''', _admission_key(data)).fetchone()
+        conn.execute('''INSERT INTO owner_quota_queue (task_ref,start_json,reason,queued_at,pool) VALUES (?,?,?,?,?)
+            ON CONFLICT(pool,task_ref) DO UPDATE SET reason=excluded.reason''',
+            (data['task_ref'], json.dumps(safe, ensure_ascii=False), reason, queued_at[0] if queued_at else now, pool))
+        return dict(status='quota_queued', reason=reason, quota=snapshot_fn(conn, config, now), owner_mode=data['owner_mode'])
     conn.execute('DELETE FROM owner_quota_queue WHERE pool=? AND task_ref=?', (pool, data['task_ref']))
     return None
 
@@ -1211,9 +1299,7 @@ def sync_agy_usage(path, client, now=None):
                 error = 'session_id_missing'
                 continue
             if sid in managed and type(session.get('active')) is bool:
-                with journal.transaction(path) as conn:
-                    conn.execute('INSERT OR REPLACE INTO agy_session_activity VALUES (?,?,?)',
-                                 (sid, int(session['active']), now))
+                _record_owner_activity(path, 'agy', sid, session['active'], now)
             updated = _agy_session_updated_at(session.get('updatedAt'))
             if session.get('active') is False and updated is not None and updated < now - AgyConfig.from_env().window_seconds:
                 continue
@@ -1240,8 +1326,10 @@ def sync_agy_usage(path, client, now=None):
         except (ValueError, KeyError, TypeError):
             error = 'signal_parse_failed'
             complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
-    _recover_hapi_success(path, 'agy', signal_events, complete_sessions, now)
+    recovered = _recover_hapi_success(path, 'agy', signal_events, complete_sessions, now)
     with journal.transaction(path) as conn:
+        if not error and not recovered:
+            _publish_quota_refresh(conn, 'agy', now)
         conn.execute('INSERT OR REPLACE INTO agy_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
     return evaluate_agy_quota(path, now=now)
 
@@ -1254,16 +1342,7 @@ def _agy_snapshot(conn, config, now):
         COALESCE(SUM(CASE WHEN task_ref IS NOT NULL THEN (input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1) ELSE 0 END),0)
         FROM agy_usage_ledger WHERE observed_at>?''', (cutoff,)).fetchone()
     effective_budget = _adjust_budget_upward(budget, until is not None, totals[0])
-    active = [dict(row) for row in conn.execute(f'''SELECT s.task_ref,s.status,i.runtime
-        FROM (SELECT *, 'owner' AS slot_role FROM owner_slots UNION ALL SELECT *, 'secondary_owner' AS slot_role FROM secondary_owner_slots) s JOIN owner_instances i ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
-        AND i.slot_role=s.slot_role WHERE i.runtime='agy' AND s.status IN ('ready','held','provisioning','unknown')
-        AND NOT EXISTS (SELECT 1 FROM owner_modes m WHERE m.task_ref=s.task_ref
-            AND m.upgraded=1 AND m.upgrade_reason IN ('agy_long_exhausted','operator_upgrade'))
-        AND NOT EXISTS (SELECT 1 FROM agy_session_activity a WHERE a.hapi_session_id=i.hapi_session_id
-        AND a.active=0 AND a.sampled_at>? AND s.current_native_session_id IS NOT NULL)
-        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=s.current_operation_id
-        AND o.state IN ({','.join('?' for _ in journal.TERMINAL_STATES)}))''',
-        (now-config.window_seconds, *journal.TERMINAL_STATES))]
+    active = active_owner_slots(conn, 'agy', now, config.window_seconds)
     per_owner = {row[0]: row[1] / effective_budget * 100 for row in conn.execute(
         '''SELECT task_ref,SUM((input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1)) FROM agy_usage_ledger
         WHERE observed_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}

@@ -22,6 +22,18 @@ def observe(path, task_ref, state, source='github_poll'):
         state = 'unknown'
     now = time.time()
     with journal.transaction(path) as conn:
+        if state == 'closed' and not terminal(conn, task_ref):
+            from bridge import quota
+            slot = conn.execute('SELECT owner_epoch FROM owner_slots WHERE task_ref=?', (task_ref,)).fetchone()
+            epoch = slot[0] if slot else journal.current_epoch(conn, task_ref, 'owner')
+            journal.owner_control_event(conn, 'task', 'owner_exited', task_ref=task_ref,
+                                        owner_epoch=epoch or None, reason='task_terminal')
+            for pool, config in (('claude', quota.Config.from_env()), ('agy', quota.AgyConfig.from_env())):
+                if any(row['task_ref'] == task_ref for row in quota.active_owner_slots(
+                        conn, pool, now, config.window_seconds)):
+                    journal.owner_control_event(conn, 'pool', 'capacity_available', pool=pool, reason='task_terminal')
+            conn.execute("""UPDATE owner_admission_intents SET state='cancelled',lease_until=NULL,
+                claim_version=claim_version+1,updated_at=? WHERE task_ref=? AND state!='cancelled'""", (now, task_ref))
         conn.execute('''INSERT INTO task_lifecycle
             (task_ref,terminal_state,terminal_at,terminal_source,github_state,verified_at,verification_error)
             VALUES (?,?,?,?,?,?,?) ON CONFLICT(task_ref) DO UPDATE SET

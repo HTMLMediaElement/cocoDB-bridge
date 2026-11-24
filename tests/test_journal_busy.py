@@ -39,7 +39,7 @@ class JournalBusyTests(unittest.TestCase):
                  closing(journal.connect(self.path, **kwargs)) as conn:
                 self.assertEqual(connect.call_args.kwargs["timeout"], 10)
                 self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 20)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], journal.SCHEMA_VERSION)
 
     def test_cli_inspect_busy_then_succeeds_after_lock_released(self):
         with closing(journal.connect(self.path, write=True)):

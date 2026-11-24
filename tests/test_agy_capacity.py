@@ -31,7 +31,7 @@ class AgyCapacityTests(unittest.TestCase):
         self.assertEqual(snap['budget_floor'], 17_000_000)
         self.assertIn('19M * 0.9', snap['budget_floor_basis'])
         with journal.connect(self.path) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 20)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], journal.SCHEMA_VERSION)
             self.assertEqual(list(conn.execute('SELECT type,name,sql FROM sqlite_master ORDER BY name')), before)
 
     def test_configured_floor_survives_small_samples_and_real_limit(self):

@@ -204,9 +204,14 @@ try {
                NO_PROXY="127.0.0.1,localhost,192.168.20.187", no_proxy="127.0.0.1,localhost,192.168.20.187")
     if model_resolver is not None:
         env["COCODB_MODEL_RESOLVER"] = model_resolver
+    journal_path = Path(os.environ.get("COCODB_JOURNAL") or "/home/cclt/soft/cocodb-bridge/state/journal.sqlite")
+    env["COCODB_OWNER_WAKE_SOCK"] = os.environ.get(
+        "COCODB_OWNER_WAKE_SOCK", str(journal_path.with_name("owner-wake.sock")))
     for key in ("COCODB_FS_HELPER_SOCKET", "COCODB_JOURNAL", "COCODB_JOURNAL_REGISTRY",
                 "COCODB_HMAC_KEY_FILE", "COCODB_HAPI_TOKEN_FILE", "COCODB_BROKER_HAPI_URL",
-                "COCODB_OWNER_PROBE_COMMAND", "HAPI_PUBLIC_URL"):
+                "COCODB_OWNER_PROBE_COMMAND",
+                "COCODB_OWNER_GLOBAL_MAX_CONCURRENT", "COCODB_CLAUDE_MAX_CONCURRENT_OPUS_OWNERS",
+                "COCODB_AGY_MAX_CONCURRENT_NEON_OWNERS", "HAPI_PUBLIC_URL"):
         if key in os.environ:
             env[key] = os.environ[key]
     subprocess.run([NODE, "--experimental-transform-types", "--input-type=module", "-e", bootstrap],

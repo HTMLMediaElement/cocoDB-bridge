@@ -945,7 +945,7 @@ class IncrementalRecoveryTests(unittest.TestCase):
                         self.assertEqual(len(rows), 1)
                         self.assertEqual(tuple(rows[0])[:2], (pool, 'hapi_success'))
                         self.assertEqual(json.loads(rows[0]['request_json'])['session_id'], sid)
-                        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 20)
+                        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], journal.SCHEMA_VERSION)
 
     def test_owner_runtime_and_probe_pool_cannot_authorize_other_pool_recovery(self):
         for pool, other in (('agy', 'claude'), ('claude', 'agy')):
