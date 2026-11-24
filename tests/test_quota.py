@@ -83,7 +83,7 @@ class QuotaCalibrationTests(unittest.TestCase):
                 'content': {'type': 'message', 'message': self.AGY_BANNER if pool == 'agy' else "You've hit your limit"}}])
             self.assertFalse(evaluate(self.path, now=self.NOW)['limited'])
 
-    def test_short_agy_or_claude_exhaustion_zero_hapi_calls_and_recovery(self):
+    def test_short_agy_or_claude_exhaustion_syncs_without_dispatch_and_recovers(self):
         with mock.patch('time.time', return_value=self.NOW) as clock:
             for pool, number in (('claude', 1), ('agy', 11)):
                 with self.subTest(pool=pool):
@@ -114,7 +114,7 @@ class QuotaCalibrationTests(unittest.TestCase):
                         self.assertEqual(owner.deliver(self.path, data, self.client)['status'], 'held')
                         self.assertEqual(owner.flush_worker(self.path, 'worker-'+pool, self.client)['status'], 'held')
                         self.assertEqual(owner.drain_quota_queue(self.path, self.client, self.resolver, pool=pool)['promoted'], [])
-                        get.assert_not_called()
+                        self.assertIn(mock.call('/api/sessions'), get.call_args_list)
                         post.assert_not_called()
                     until = evaluate(self.path, now=self.NOW)['exhausted_until']
                     self.assertTrue(evaluate(self.path, now=until-1)['exhausted'])

@@ -164,9 +164,18 @@ CREATE TABLE IF NOT EXISTS worktree_leases (
     old_oid TEXT, new_oid TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
     released_at REAL
 );
-CREATE TABLE IF NOT EXISTS agy_quota_recoveries (
-    request_id TEXT PRIMARY KEY, confirmed_at REAL NOT NULL,
-    request_json TEXT NOT NULL, operator_json TEXT NOT NULL, signals_json TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS quota_recoveries (
+    request_id TEXT PRIMARY KEY,
+    pool TEXT NOT NULL CHECK(pool IN ('agy','claude')),
+    window TEXT NOT NULL DEFAULT 'five_hour' CHECK(window IN ('five_hour','seven_day','all')),
+    source TEXT NOT NULL CHECK(source IN ('operator','hapi_probe','hapi_success')),
+    confirmed_at REAL NOT NULL, request_json TEXT NOT NULL,
+    operator_json TEXT, signals_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_probe_state (
+    pool TEXT PRIMARY KEY CHECK(pool IN ('agy','claude')),
+    last_probe_at REAL NOT NULL, last_outcome TEXT NOT NULL,
+    last_session_id TEXT, last_error TEXT
 );
 CREATE TABLE IF NOT EXISTS git_operations (
     request_id TEXT PRIMARY KEY, lease_id TEXT NOT NULL, action TEXT NOT NULL,

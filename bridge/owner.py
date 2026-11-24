@@ -2045,6 +2045,14 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     pools = ('claude', 'agy') if pool == 'both' else (pool,)
     if any(name not in ('claude', 'agy') for name in pools):
         raise ValueError('invalid_quota_pool')
+    # Confirm recovery before deciding whether attached Owners need takeover.
+    exhausted_pools = set()
+    for name in pools:
+        if quota_status(path, client, name)['exhausted']:
+            exhausted_pools.add(name)
+            if os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1':
+                if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
+                    exhausted_pools.discard(name)
     # Stalled attached Owners need takeover even when no quota request exists.
     with journal.connect(path) as conn:
         takeover_tasks = [row[0] for row in conn.execute("""SELECT task_ref FROM owner_modes
@@ -2065,17 +2073,12 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         if eligible(task_ref):
             _ensure_quota_fallback(path, task_ref, client, resolver)
     with journal.connect(path) as conn:
-        exhausted_pools = {name for name in pools if quota.exhausted_until(conn, name)}
         provisioning = [row[0] for row in conn.execute(
             "SELECT task_ref FROM owner_slots WHERE status='provisioning'")
             if not _quota_exhausted(conn, _slot(conn, row[0]))]
     for task_ref in provisioning:
         if eligible(task_ref):
             _reconcile_launch_exit(path, task_ref, client)
-    for name in pools:
-        if name not in exhausted_pools:
-            if quota_status(path, client, name)['exhausted']:
-                exhausted_pools.add(name)
     with journal.connect(path) as conn:
         requests = [(row['pool'], json.loads(row['start_json'])) for row in conn.execute(
             "SELECT pool,start_json FROM owner_quota_queue WHERE (?='both' OR pool=?) ORDER BY queued_at,task_ref", (pool, pool))]

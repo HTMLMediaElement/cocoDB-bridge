@@ -28,7 +28,7 @@ case "${1:-}" in
         exec python3 -m bridge.atlassian "$@"
         ;;
 esac
-if [[ ${1:-} == owner && ( ${2:-} == upgrade || ${2:-} == terminal || ${2:-} == cleanup-terminal || ${2:-} == quota-import-observation || ${2:-} == quota-recover ) ]]; then
+if [[ ${1:-} == owner && ( ${2:-} == upgrade || ${2:-} == terminal || ${2:-} == cleanup-terminal || ${2:-} == quota-import-observation || ${2:-} == quota-recover || ${2:-} == quota-probe ) ]]; then
     # Authenticate before prod initializes state or loads its HAPI token.
     export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
     python3 - <<'OPERATOR_CHECK' || exit 1

@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import time
+import urllib.parse
 
 from bridge import gate, hapi, journal
 
@@ -117,12 +118,17 @@ def _record_pool_signal(path, pool, source, utilization_pct, reset_at, limited, 
              timestamp(reset_at) if reset_at is not None else None)
     conflict = 'source' if pool == 'agy' else 'source,recorded_at,note'
     with journal.transaction(path) as conn:
+        if pool == 'agy' and not limited:
+            previous = conn.execute('SELECT * FROM agy_quota_signals WHERE source=?', (source,)).fetchone()
+            if (previous and previous['limited'] and previous['reset_at'] > observed
+                    and previous['recorded_at'] > _recovered_at(conn, pool)):
+                return  # An ordinary percentage sample cannot revoke provider exhaustion.
         conn.execute(f"""INSERT INTO {pool}_quota_signals VALUES (?,?,?,?,?,?)
             ON CONFLICT({conflict}) DO UPDATE SET utilization_pct=excluded.utilization_pct, reset_at=excluded.reset_at,
             limited=excluded.limited, recorded_at=excluded.recorded_at, note=excluded.note
             WHERE excluded.recorded_at>={pool}_quota_signals.recorded_at""",
             (source, pct, reset, int(bool(limited)), observed, note))
-        if limited:
+        if limited and note != 'seven_day':
             # Cooldown repeats preserve the episode's first hit and peak usage.
             if pool == 'agy':
                 table, column = 'agy_usage_ledger', 'observed_at'
@@ -238,51 +244,276 @@ def _adjust_budget_upward(budget, limited, weighted_tokens, pool='agy'):
     return budget['token_budget']
 
 
-def _agy_recovered_at(conn):
-    # Preserve read-only access to journals created before the additive audit table.
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_quota_recoveries'").fetchone():
-        return -1
-    return conn.execute('SELECT COALESCE(MAX(confirmed_at), -1) FROM agy_quota_recoveries').fetchone()[0]
-
-
-def exhausted_until(conn, pool, now=None):
-    now = time.time() if now is None else now
-    if pool not in ('claude', 'agy'):
+def _validate_pool_window(pool, window):
+    if pool not in ('agy', 'claude'):
         raise ValueError('invalid_quota_pool')
-    if pool == 'agy':
-        return conn.execute('''SELECT MAX(reset_at) FROM agy_quota_signals
-            WHERE limited=1 AND reset_at>? AND recorded_at>?''', (now, _agy_recovered_at(conn))).fetchone()[0]
-    return conn.execute('SELECT MAX(reset_at) FROM claude_quota_signals WHERE limited=1 AND reset_at>?',
-                        (now,)).fetchone()[0]
+    if window not in ('five_hour', 'seven_day', 'all'):
+        raise ValueError('invalid_quota_window')
 
 
-def recover_agy(path, data, now=None):
-    """Private operator confirmation, not inferred from a zero utilization sample."""
+def _recovered_at(conn, pool, window='five_hour', *, operator_only=False):
+    """Read old journals without migrating them; automatic evidence only clears limits."""
+    _validate_pool_window(pool, window)
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    cutoff = -1
+    if 'quota_recoveries' in tables:
+        cutoff = conn.execute("""SELECT COALESCE(MAX(confirmed_at),-1) FROM quota_recoveries
+            WHERE pool=? AND window IN (?, 'all') AND (?=0 OR source='operator')""",
+            (pool, window, int(operator_only))).fetchone()[0]
+    if pool == 'agy' and window == 'five_hour' and 'agy_quota_recoveries' in tables:
+        cutoff = max(cutoff, conn.execute(
+            'SELECT COALESCE(MAX(confirmed_at),-1) FROM agy_quota_recoveries').fetchone()[0])
+    return cutoff
+
+
+def _active_signals(conn, pool, now, window_seconds=None, window='five_hour'):
+    _validate_pool_window(pool, window)
+    seconds = window_seconds or (AgyConfig.from_env() if pool == 'agy' else Config.from_env()).window_seconds
+    windows = ('five_hour', 'seven_day') if window == 'all' else (window,)
+    cutoffs = {name: (_recovered_at(conn, pool, name),
+                      _recovered_at(conn, pool, name, operator_only=True)) for name in windows}
+    rows = conn.execute(f"""SELECT * FROM {pool}_quota_signals
+        WHERE (recorded_at>? OR limited=1) AND (reset_at IS NULL OR reset_at>?)
+        ORDER BY recorded_at""", (now-seconds, now))
+    return [dict(row) for row in rows
+            if (name := ('seven_day' if row['note'] == 'seven_day' else 'five_hour')) in cutoffs
+            and row['recorded_at'] > cutoffs[name][0 if row['limited'] else 1]]
+
+
+def exhausted_until(conn, pool, now=None, window='five_hour'):
+    now = time.time() if now is None else now
+    return max((row['reset_at'] for row in _active_signals(conn, pool, now, window=window)
+                if row['limited'] and row['reset_at'] is not None and row['reset_at'] > now), default=None)
+
+
+def _write_recovery(conn, pool, window, source, confirmed_at, data, operator=None):
+    request = json.dumps(data, sort_keys=True)
+    old = conn.execute('SELECT * FROM quota_recoveries WHERE request_id=?', (data['request_id'],)).fetchone()
+    if old and (old['pool'], old['window'], old['source'], old['request_json']) != (pool, window, source, request):
+        raise ValueError('quota_recovery_conflict')
+    if not old:
+        signals = [dict(row) for row in conn.execute(f'SELECT * FROM {pool}_quota_signals')]
+        conn.execute('INSERT INTO quota_recoveries VALUES (?,?,?,?,?,?,?,?)',
+                     (data['request_id'], pool, window, source, confirmed_at, request,
+                      json.dumps(operator, sort_keys=True) if operator else None,
+                      json.dumps(signals, sort_keys=True)))
+    return old
+
+
+def _evaluate_pool(path, pool, now):
+    evaluate = evaluate_agy_quota if pool == 'agy' else evaluate_quota
+    return evaluate(path, now=now, update_modes=False)
+
+
+def recover_quota(path, pool, data, window='all', now=None):
+    """Private operator confirmation, never inferred from a zero utilization sample."""
     from bridge.core_admin import require_operator
     operator = require_operator(path)
+    _validate_pool_window(pool, window)
     now = timestamp(now)
     if (not isinstance(data, dict) or set(data) != {'request_id', 'provenance'} or
             any(not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 2048
                 for key in ('request_id', 'provenance'))):
         raise ValueError('invalid_quota_recovery')
-    request = json.dumps(data, sort_keys=True)
-    with journal.connect(path, write=True):
-        pass
     with journal.transaction(path) as conn:
-        old = conn.execute('SELECT * FROM agy_quota_recoveries WHERE request_id=?',
-                           (data['request_id'],)).fetchone()
-        if old and old['request_json'] != request:
-            raise ValueError('quota_recovery_conflict')
-        if not old:
-            signals = [dict(row) for row in conn.execute('SELECT * FROM agy_quota_signals')]
-            conn.execute('INSERT INTO agy_quota_recoveries VALUES (?,?,?,?,?)',
-                         (data['request_id'], now, request, json.dumps(operator, sort_keys=True),
-                          json.dumps(signals, sort_keys=True)))
+        old = _write_recovery(conn, pool, window, 'operator', now, data, operator)
         confirmed = old['confirmed_at'] if old else now
-    # Read back through the same exhaustion/admission path used by Owners.
-    return dict(status='duplicate' if old else 'recovered', pool='agy',
+    return dict(status='duplicate' if old else 'recovered', pool=pool, window=window,
                 request_id=data['request_id'], confirmed_at=confirmed,
-                quota=evaluate_agy_quota(path, now=now, update_modes=False))
+                quota=_evaluate_pool(path, pool, now))
+
+
+def recover_agy(path, data, now=None):
+    """Compatibility alias for the original agy operator API."""
+    return recover_quota(path, 'agy', data, now=now)
+
+
+def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None, model=None,
+                         now=None, force=False, poll_interval=1.0, timeout_seconds=None,
+                         sleep_fn=time.sleep):
+    """Confirm recovery using a disposable HAPI session, outside Owner lifecycle state."""
+    _validate_pool_window(pool, 'all')
+    now = timestamp(now)
+    snapshot = _evaluate_pool(path, pool, now)
+    if not snapshot['exhausted']:
+        return dict(status='not_exhausted', pool=pool, quota=snapshot)
+    try:
+        interval = float(os.environ.get('COCODB_QUOTA_PROBE_INTERVAL_SECONDS', '1800'))
+    except ValueError:
+        interval = float('nan')
+    with journal.connect(path) as conn:
+        state = conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone()
+    if not force and state and now-state['last_probe_at'] < interval:
+        return dict(status='cooldown', pool=pool, quota=snapshot)
+    machine_id = machine_id or os.environ.get('COCODB_QUOTA_PROBE_MACHINE_ID')
+    directory = directory or os.environ.get('COCODB_QUOTA_PROBE_DIR')
+    if not machine_id or not directory:
+        return dict(status='skipped_unconfigured', pool=pool, quota=snapshot)
+    sid, status, error = None, 'probe_failed', None
+    try:
+        timeout = float(timeout_seconds if timeout_seconds is not None else
+                        os.environ.get('COCODB_QUOTA_PROBE_TIMEOUT_SECONDS', '60'))
+        if (not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(poll_interval)
+                or poll_interval <= 0 or not math.isfinite(interval) or interval < 0):
+            raise ValueError('invalid_probe_config')
+        model = model or os.environ.get('COCODB_' + pool.upper() + '_PROBE_MODEL') or (
+            'gemini-4-neon-high' if pool == 'agy' else 'haiku')
+        permission = 'always-proceed' if pool == 'agy' else 'bypassPermissions'
+        body = hapi.spawn_body(directory, pool, model, permission, effort='low')
+        deadline = time.monotonic() + timeout
+        result, _ = client.post_with_raw('/api/machines/' + urllib.parse.quote(machine_id, safe='') + '/spawn', body)
+        if isinstance(result, dict):
+            sid = result.get('sessionId')
+        if not sid or result.get('type') != 'success':
+            raise ValueError('probe_spawn_invalid')
+        ack = client.post(hapi.session_path(sid) + '/messages',
+                          dict(text='Reply OK', localId=f'quota-probe:{pool}:{sid}'))
+        if not isinstance(ack, dict) or ack.get('ok') is not True:
+            raise ValueError('probe_delivery_failed')
+        # Iteration bound also keeps deterministic tests with a no-op sleep finite.
+        for _ in range(max(1, math.ceil(timeout / poll_interval))):
+            if time.monotonic() >= deadline:
+                break
+            result = client.get(hapi.session_path(sid) + '/messages')
+            messages = result.get('messages') if isinstance(result, dict) else None
+            if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
+                raise ValueError('probe_messages_invalid')
+            events = [row for row in messages if not _is_user_message(row)]
+            signal = _agy_signals if pool == 'agy' else _signals
+            for row in events:
+                signal(path, 'hapi:' + sid, row, timestamp(row.get('createdAt', row.get('timestamp')), now))
+            if any(_message_limited(pool, row) for row in events):
+                status = 'still_exhausted'
+                break
+            if any(_message_failed(pool, row) for row in events):
+                raise ValueError('probe_response_error')
+            if any(_assistant_reply(pool, row) for row in events):
+                with journal.transaction(path) as conn:
+                    _write_recovery(conn, pool, 'all', 'hapi_probe', now,
+                                    dict(request_id=f'hapi_probe:{pool}:{sid}', session_id=sid))
+                status = 'recovered'
+                break
+            sleep_fn(min(poll_interval, max(0, deadline-time.monotonic())))
+        else:
+            raise TimeoutError()
+        if status == 'probe_failed':
+            raise TimeoutError()
+    except Exception as exc:
+        error = 'probe_timeout' if isinstance(exc, TimeoutError) else hapi.error_code(exc)
+    finally:
+        if sid:
+            try:
+                # HAPI archive stops the runner child; abort only interrupts a turn.
+                client.post(hapi.session_path(sid) + '/archive', {})
+            except Exception:
+                error = error or 'probe_stop_failed'
+        with journal.transaction(path) as conn:
+            conn.execute('INSERT OR REPLACE INTO quota_probe_state VALUES (?,?,?,?,?)',
+                         (pool, now, status, sid, error))
+    return dict(status=status, pool=pool, session_id=sid, error_code=error,
+                quota=_evaluate_pool(path, pool, now))
+
+
+def _message_limited(pool, message):
+    if _is_user_message(message):
+        return False
+    for obj in _objects(message):
+        if (obj.get('limited') or obj.get('isLimited')
+                or obj.get('status') in (429, '429', 'rejected', 'limited', 'exceeded', 'quota_exceeded', 'rate_limit_exceeded')
+                or obj.get('code') in (429, '429', 'TooManyRequests', 'RESOURCE_EXHAUSTED')):
+            return True
+        text = obj.get('text', obj.get('message', obj.get('error', '')))
+        if not isinstance(text, str):
+            continue
+        if pool == 'agy':
+            scan = obj.get('type') not in _AGY_PROSE_TYPES or _AGY_BANNER_RE.match(text.strip())
+            if scan and _AGY_LIMIT_TEXT_RE.search(text):
+                return True
+        elif (re.search(r'^(?:API Error:\s*|HTTP\s+|Error:\s*)?429\b', text.strip(), re.I)
+              or _CLAUDE_LIMIT_TEXT_RE.search(text) and
+              (_CLAUDE_BANNER_RE.match(text.strip()) or obj.get('type') in ('error', 'event', 'system', 'rate_limit_event')
+               or obj.get('is_error') or 'error' in obj)
+              or re.match(r'Claude AI usage limit reached\|', text.strip())):
+            return True
+    return False
+
+
+def _message_failed(pool, message):
+    if _is_user_message(message):
+        return False
+    if _message_limited(pool, message):
+        return True
+    for obj in _objects(message):
+        if (obj.get('is_error') or obj.get('error') or obj.get('type') == 'error'
+                or any(isinstance(obj.get(key), int) and obj[key] >= 400 for key in ('status', 'code'))):
+            return True
+        text = obj.get('text', obj.get('message', ''))
+        if isinstance(text, str) and re.match(
+                r'^(?:API Error:|Error:|Authentication (?:error|failed)\b|Unauthorized\b|Forbidden\b)', text.strip(), re.I):
+            return True
+    return False
+
+
+def _assistant_reply(pool, message):
+    if _is_user_message(message) or _message_failed(pool, message):
+        return False
+    ignored = {'tool_use', 'tool_result', 'tool-call', 'tool-call-result', 'thinking', 'reasoning', 'result'}
+
+    def walk(value, agent=False, reply=False):
+        if isinstance(value, str):
+            try:
+                return walk(json.loads(value), agent, reply)
+            except ValueError:
+                return reply and bool(value.strip())
+        if isinstance(value, list):
+            return any(walk(child, agent, reply) for child in value)
+        if not isinstance(value, dict) or value.get('type') in ignored:
+            return False
+        agent = agent or value.get('role') in ('agent', 'assistant') or value.get('type') == 'assistant'
+        reply = reply or value.get('role') == 'assistant' or value.get('type') == 'assistant' or (
+            pool == 'agy' and agent and value.get('type') == 'message')
+        # Only message content carries replies; tool arguments and metadata do not.
+        return any(walk(value[key], agent, reply) for key in ('text', 'message', 'content', 'data') if key in value)
+
+    return walk(message)
+
+
+def _recover_hapi_success(path, pool, signal_events, complete_sessions, now):
+    with journal.transaction(path) as conn:
+        limits = [row for row in _active_signals(conn, pool, now, window='all') if row['limited']]
+        if not limits:
+            return False
+        latest = max(row['recorded_at'] for row in limits)
+        failures = {}
+        replies = []
+        observed_messages = set()
+        for _, source, message, observed in signal_events:
+            sid = source.removeprefix('hapi:')
+            identity = message.get('uuid', message.get('id'))
+            if identity and message.get('createdAt', message.get('timestamp')) is not None:
+                observed_messages.add((sid, str(identity)))
+            if _message_failed(pool, message):
+                failures[sid] = max(failures.get(sid, -1), observed)
+            if (pool == 'agy' and message.get('createdAt', message.get('timestamp')) is not None
+                    and _assistant_reply(pool, message)):
+                if identity:
+                    replies.append((sid, str(identity), observed))
+        if pool == 'agy':
+            rows = conn.execute('''SELECT session_id,msg_uuid,observed_at FROM agy_usage_ledger
+                WHERE observed_at>? AND observed_at<=? AND (output_tokens>0 OR thinking_tokens>0)''', (latest, now+60))
+        else:
+            rows = conn.execute('''SELECT hapi_session_id,message_id,recorded_at FROM claude_usage_ledger
+                WHERE recorded_at>? AND recorded_at<=? AND output_tokens>0''', (latest, now+60))
+        candidates = list(rows) + replies
+        candidates = [(sid, mid, at) for sid, mid, at in candidates
+                      if sid in complete_sessions and (sid, mid) in observed_messages
+                      and latest < at <= now+60 and failures.get(sid, -1) < at]
+        if not candidates:
+            return False
+        sid, mid, at = min(candidates, key=lambda row: (row[2], row[0], row[1]))
+        data = dict(request_id=f'hapi_success:{pool}:{sid}:{mid}', session_id=sid, msg_id=mid)
+        _write_recovery(conn, pool, 'all', 'hapi_success', at, data)
+        return True
 
 
 def agy_long_exhausted(conn, now=None):
@@ -295,8 +526,14 @@ def agy_long_exhausted(conn, now=None):
 def _signals(path, source, value, observed):
     saw_banner = False
     for obj in _objects(value):
+        if obj.get('status') in (429, '429') or obj.get('code') in (429, '429', 'TooManyRequests', 'RESOURCE_EXHAUSTED'):
+            record_signal(path, source, limited=True, recorded_at=observed, note='five_hour')
+            saw_banner = True
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         if isinstance(text, str):
+            if re.search(r'^(?:API Error:\s*|HTTP\s+|Error:\s*)?429\b', text.strip(), re.I):
+                record_signal(path, source, limited=True, recorded_at=observed, note=text)
+                saw_banner = True
             banner = _CLAUDE_LIMIT_TEXT_RE.search(text)
             if banner and (_CLAUDE_BANNER_RE.match(text.strip()) or
                            obj.get('type') in ('event', 'error', 'rate_limit_event', 'system') or
@@ -312,7 +549,11 @@ def _signals(path, source, value, observed):
         signal = nested if isinstance(nested, dict) else obj
         label = str(obj.get('rateLimitType', obj.get('rate_limit_type', obj.get('window', obj.get('type', '')))))
         if not isinstance(nested, dict) and label != 'five_hour':
-            continue
+            if not label and (obj.get('limited') or obj.get('isLimited')
+                              or obj.get('status') in ('rejected', 'limited', 'exceeded')):
+                label = 'five_hour'
+            else:
+                continue
         pct = signal.get('utilization_pct', signal.get('utilization', signal.get('utilizationPct')))
         if pct is not None and float(pct) <= 1 and 'utilization_pct' not in signal and 'utilizationPct' not in signal:
             pct = float(pct) * 100
@@ -334,6 +575,8 @@ def record_messages(path, session_id, task_ref, messages, model='claude', signal
                 signal_events.append((path, 'hapi:' + session_id, message,
                     timestamp(message.get('createdAt', message.get('timestamp')))))
     for message in messages:
+        if _is_user_message(message):
+            continue
         identity = message.get('uuid', message.get('id'))
         observed = timestamp(message.get('createdAt', message.get('timestamp')))
         candidates = list(_objects(message.get('content', message)))
@@ -409,6 +652,7 @@ def sync_claude_usage(path, client, now=None):
     now = time.time() if now is None else now
     missing, error = 0, None
     signal_events = []
+    complete_sessions = set()
     gaps = []
     observation_complete = True
     config = Config.from_env()
@@ -454,6 +698,7 @@ def sync_claude_usage(path, client, now=None):
                     ledger_ever = conn.execute('SELECT 1 FROM claude_usage_ledger WHERE hapi_session_id=? LIMIT 1', (sid,)).fetchone() is not None
                 stale_placeholder = (message_count == 0 and not ledger_ever and updated is not None
                                      and timestamp(updated) < now - 86400)
+                complete_sessions.add(sid)
                 # No usage in an ordinary session means the token estimate lacks coverage.
                 if not found and sid not in managed and not stale_placeholder:
                     missing += 1
@@ -472,10 +717,12 @@ def sync_claude_usage(path, client, now=None):
             batch_banner = _signals(*event) or batch_banner
         except (ValueError, KeyError, TypeError):
             missing += 1
+            complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
+    recovered = _recover_hapi_success(path, 'claude', signal_events, complete_sessions, now)
     error = error or (';'.join(gaps) if gaps else None)
     with journal.transaction(path) as conn:
         conn.execute('INSERT OR REPLACE INTO claude_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
-        if not missing and not error and observation_complete and not batch_banner and exhausted_until(conn, 'claude', now) is None:
+        if not recovered and not missing and not error and observation_complete and not batch_banner and exhausted_until(conn, 'claude', now) is None:
             total = conn.execute('''SELECT COALESCE(SUM(weighted_tokens),0) FROM claude_usage_ledger
                 WHERE recorded_at>? AND recorded_at<=?''', (now-config.window_seconds, now)).fetchone()[0]
             _record_no_banner_observation(conn, 'service', now, total, 'complete_hapi_catalogue', now)
@@ -501,9 +748,7 @@ def _snapshot(conn, config, now):
         '''SELECT task_ref,SUM(weighted_tokens) FROM claude_usage_ledger
         WHERE recorded_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
     tokens_pct = totals[0] / effective_budget * 100
-    signals = [dict(row) for row in conn.execute('''SELECT * FROM claude_quota_signals
-        WHERE (recorded_at>? OR limited=1) AND (reset_at IS NULL OR reset_at>?)
-        ORDER BY recorded_at''', (cutoff, now))]
+    signals = _active_signals(conn, 'claude', now, config.window_seconds)
     # A later signal from the same source supersedes its previous observation.
     latest = {row['source']: row for row in signals}
     signal_pct = 100 if until is not None else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)
@@ -763,13 +1008,16 @@ def _agy_signals(path, source, value, observed):
 def record_agy_messages(path, session_id, task_ref, messages, model='gemini-neon', signal_events=None):
     found = False
     for message in messages:
+        if _is_user_message(message):
+            continue
         identity = message.get('uuid', message.get('id'))
         observed = timestamp(message.get('createdAt', message.get('timestamp')))
         for obj in _objects(message.get('content', message)):
             usage = obj.get('agy_usage', obj.get('usage'))
             if not identity or not isinstance(usage, dict) or obj.get('type') == 'result':
                 continue
-            if not any(key in usage for key in ('input_tokens', 'output_tokens', 'inputTokens', 'outputTokens')):
+            if not any(key in usage for key in ('input_tokens', 'output_tokens', 'inputTokens', 'outputTokens',
+                                                'thinking_tokens', 'thinkingTokens')):
                 continue
             values = [usage.get(key, usage.get(alias, 0)) for key, alias in (
                 ('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens'),
@@ -799,6 +1047,7 @@ def sync_agy_usage(path, client, now=None):
     now = time.time() if now is None else now
     missing, error = 0, None
     signal_events = []
+    complete_sessions = set()
     try:
         result = client.get('/api/sessions')
         sessions = result.get('sessions', []) if isinstance(result, dict) else result
@@ -829,6 +1078,7 @@ def sync_agy_usage(path, client, now=None):
                 found = False
                 for messages in _message_pages(client, sid, now - AgyConfig.from_env().window_seconds):
                     found = record_agy_messages(path, sid, managed.get(sid), messages, model, signal_events=signal_events) or found
+                complete_sessions.add(sid)
                 # No usage in an ordinary session means the token estimate lacks coverage.
                 if not found and sid not in managed:
                     missing += 1
@@ -842,6 +1092,8 @@ def sync_agy_usage(path, client, now=None):
             _agy_signals(*event)
         except (ValueError, KeyError, TypeError):
             missing += 1
+            complete_sessions.clear()  # An unparsed signal may contain a newer pool limit.
+    _recover_hapi_success(path, 'agy', signal_events, complete_sessions, now)
     with journal.transaction(path) as conn:
         conn.execute('INSERT OR REPLACE INTO agy_quota_sampling VALUES (1,?,?,?)', (missing, now, error))
     return evaluate_agy_quota(path, now=now)
@@ -868,10 +1120,7 @@ def _agy_snapshot(conn, config, now):
         '''SELECT task_ref,SUM((input_tokens + output_tokens*5 + thinking_tokens*5 + cache_read_tokens*0.1)) FROM agy_usage_ledger
         WHERE observed_at>? AND task_ref IS NOT NULL GROUP BY task_ref''', (cutoff,))}
     tokens_pct = totals[0] / effective_budget * 100
-    signals = [dict(row) for row in conn.execute('''SELECT * FROM agy_quota_signals
-        WHERE (recorded_at>? OR limited=1) AND (reset_at IS NULL OR reset_at>?)
-        AND recorded_at>?
-        ORDER BY recorded_at''', (cutoff, now, _agy_recovered_at(conn)))]
+    signals = _active_signals(conn, 'agy', now, config.window_seconds)
     # A later signal from the same source supersedes its previous observation.
     latest = {row['source']: row for row in signals}
     signal_pct = 100 if until is not None else max((row['utilization_pct'] or 0 for row in latest.values()), default=0)

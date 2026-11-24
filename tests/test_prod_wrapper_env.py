@@ -113,6 +113,17 @@ class ProdWrapperEnvironmentTests(unittest.TestCase):
         self.assertEqual(self.token_path.read_text(), overrides["COCODB_HAPI_TOKEN_FILE"])
         self.assertEqual(self.install.read_text().splitlines()[-1], str(isolated))
 
+    def test_operator_quota_probe_keeps_prod_hapi_token_route(self):
+        args = ['owner', 'quota-probe', '--operator', '--pool', 'claude', '--force',
+                '--machine-id', 'machine', '--directory', '/work', '--model', 'haiku']
+        result = subprocess.run([str(self.root / 'bin/cocodb-bridge-sa'), *args],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.args.read_text().splitlines(), args)
+        captured = dict(line.split('=', 1) for line in self.env_file.read_text().splitlines() if '=' in line)
+        self.assertEqual(captured['HAPI_ACCESS_TOKEN'], 'synthetic-token')
+        self.assertTrue(self.token_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

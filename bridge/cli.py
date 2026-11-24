@@ -74,10 +74,17 @@ def parser(*, managed_only=False):
     quota_command.add_argument("--utilization-pct", type=float)
     quota_command.add_argument("--limited", action="store_true")
     quota_command.add_argument("--reset-at")
-    recovery = owner_actions.add_parser('quota-recover', help='private operator confirmation of agy recovery')
+    recovery = owner_actions.add_parser('quota-recover', help='private operator confirmation of quota recovery')
     recovery.add_argument('--operator', action='store_true', required=True)
-    recovery.add_argument('--pool', choices=('agy',), default='agy')
+    recovery.add_argument('--pool', choices=('agy', 'claude'), required=True)
+    recovery.add_argument('--window', choices=('five_hour', 'seven_day', 'all'), default='all')
     recovery.add_argument('--json-file', required=True, help='request_id and recovery provenance JSON, or - for stdin')
+    probe = owner_actions.add_parser('quota-probe', help='private operator HAPI recovery probe')
+    probe.add_argument('--operator', action='store_true', required=True)
+    probe.add_argument('--pool', choices=('agy', 'claude'), required=True)
+    probe.add_argument('--force', action='store_true')
+    for name in ('machine-id', 'directory', 'model'):
+        probe.add_argument('--' + name)
     observation = owner_actions.add_parser('quota-import-observation', help='private verified Claude no-banner observation')
     observation.add_argument('--operator', action='store_true', required=True)
     observation.add_argument('--json-file', required=True, help='verified observation JSON path, or - for stdin')
@@ -406,7 +413,16 @@ def main(argv=None):
                     path = journal.journal_path()
                     require_operator(path)
                     data = json.loads(sys.stdin.read() if args.json_file == '-' else Path(args.json_file).read_text(encoding='utf-8'))
-                    result = quota.recover_agy(path, data)
+                    result = quota.recover_quota(path, args.pool, data, window=args.window)
+                    print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+                    return 0
+                if args.owner_action == 'quota-probe':
+                    from bridge import quota
+                    from bridge.core_admin import require_operator
+                    path = journal.journal_path()
+                    require_operator(path)
+                    result = quota.probe_exhausted_pool(path, args.pool, hapi.Client(), force=args.force,
+                        machine_id=args.machine_id, directory=args.directory, model=args.model)
                     print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
                     return 0
                 if args.owner_action == 'quota-import-observation':
