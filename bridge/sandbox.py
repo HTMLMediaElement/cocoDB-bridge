@@ -285,10 +285,9 @@ def _session_path(config, role, source_env, hidden, host_tools, writable, git_me
         owner_only = owner_bins | {resolved for key in OWNER_ROLES
                                   for _, resolved in role_paths.get(key, [])}
         owner_only.difference_update(prepend)
-    # A masked host tool may be a file rather than a dedicated directory. Do
-    # not inherit its containing directory, but leave unrelated siblings alone.
+    # A file mask hides only that tool; keep its containing directory on PATH.
+    # Drop isolated directories and their descendants from the inherited PATH.
     isolated = [*hidden, *host_tools]
-    host_tool_parents = {path.parent for path in host_tools if not path.is_dir()}
 
     def base_entries(value):
         for entry in value.split(os.pathsep):
@@ -299,8 +298,7 @@ def _session_path(config, role, source_env, hidden, host_tools, writable, git_me
                 resolved = Path(entry).resolve(strict=False)
             except (OSError, RuntimeError, ValueError):
                 continue
-            if any(path in host_tool_parents or
-                   any(path == item or item in path.parents for item in isolated)
+            if any(any(path == item or item in path.parents for item in isolated)
                    for path in (raw, resolved)):
                 continue
             if resolved not in owner_only and resolved not in prepend:

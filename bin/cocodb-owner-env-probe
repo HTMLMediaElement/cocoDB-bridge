@@ -88,8 +88,11 @@ def main():
         errors.append("AGENTS rules are not a readable file")
     if not BRIDGE.is_file() or not os.access(BRIDGE, os.X_OK):
         errors.append(f"cocodb-bridge-sa is not executable: {BRIDGE}")
-    if not shutil.which("cocodb-bridge-sa"):
+    which_bridge = shutil.which("cocodb-bridge-sa")
+    if not which_bridge:
         errors.append("current PATH is missing cocodb-bridge-sa")
+    elif Path(which_bridge).resolve() != BRIDGE.resolve():
+        errors.append(f"current PATH resolves cocodb-bridge-sa to unexpected binary: {which_bridge}")
     errors.extend(writable_probe_errors())
     if errors:
         print("owner environment probe failed: " + "; ".join(errors), file=sys.stderr)

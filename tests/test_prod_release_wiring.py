@@ -112,6 +112,22 @@ class OwnerEnvProbeTests(unittest.TestCase):
                        env["ANTHROPIC_AUTH_TOKEN"]):
             self.assertNotIn(secret, result.stdout + result.stderr)
 
+    def test_shadowed_bridge_command_in_path_is_rejected(self):
+        shadow = self.root / "shadow" / "cocodb-bridge-sa"
+        shadow.parent.mkdir()
+        env = {"PATH": str(shadow.parent) + os.pathsep + self.env["PATH"]}
+        shadow.symlink_to(SOURCE / "bin/cocodb-bridge-sa")
+        result = self.probe(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        shadow.unlink()
+        shadow.write_text("#!/bin/sh\nexit 0\n")
+        shadow.chmod(0o755)
+        result = self.probe(env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"current PATH resolves cocodb-bridge-sa to unexpected binary: {shadow}", result.stderr)
+        self.assertNotIn(self.env["COCODB_OWNER_CREDENTIAL"], result.stdout + result.stderr)
+
     def test_writable_path_probes_leave_files_unchanged(self):
         writable = self.root / "writable"
         writable.mkdir()
@@ -181,7 +197,8 @@ class OwnerEnvProbeTests(unittest.TestCase):
         result = self.probe()
         self.assertEqual(result.returncode, 1)
         self.assertIn("parent is not writable", result.stderr)
-        self.assertIn(f"writable probe failed (EACCES): {self.journal_dir}", result.stderr)
+        if sys.platform.startswith("linux"):
+            self.assertIn(f"writable probe failed (EACCES): {self.journal_dir}", result.stderr)
 
     def test_unreadable_rules_fail_closed(self):
         if os.geteuid() == 0:

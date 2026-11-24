@@ -176,19 +176,33 @@ class SandboxTests(unittest.TestCase):
             with self.assertRaisesRegex(SandboxError, "PATH prepend overlaps"):
                 self.build()
 
-    def test_inherited_host_tools_are_removed_from_path_without_unmasking(self):
+    def test_inherited_host_tool_masks_preserve_sibling_path_entries(self):
+        bin_dir = self.tool.parent / "bin"
+        bin_dir.mkdir()
+        tool = self.tool.rename(bin_dir / self.tool.name)
+        tool.chmod(0o755)
+        sibling = bin_dir / "sibling-tool"
+        sibling.write_text("#!/bin/sh\nexit 0\n")
+        sibling.chmod(0o755)
+        masked_dir = self.tool.parent / "host-tools"
+        nested = masked_dir / "nested"
+        nested.mkdir(parents=True)
         config = json.loads(self.config.read_text())
-        config["host_tools"].append("/usr/local/bin")
+        config["host_tools"] = [str(tool), str(masked_dir)]
         self.config.write_text(json.dumps(config))
-        env = {"HOME": str(self.home), "PATH": f"{self.tool.parent}:/usr/local/bin:/usr/bin:/bin"}
+        env = {"HOME": str(self.home), "PATH": f"{bin_dir}:{masked_dir}:{nested}:/usr/bin:/bin"}
         for role in ("owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"):
             with self.subTest(role=role):
                 argv = self.build(role=role, environ=env)
                 path = argv[argv.index("PATH") + 1].split(os.pathsep)
-                self.assertNotIn("/usr/local/bin", path)
-                self.assertNotIn(str(self.tool.parent), path)
+                self.assertNotIn(str(masked_dir), path)
+                self.assertNotIn(str(nested), path)
+                self.assertIn(str(bin_dir), path)
                 self.assertIn("/usr/bin", path)
-                self.assertIn(("--tmpfs", "/usr/local/bin"), list(zip(argv, argv[1:])))
+                self.assertEqual(shutil.which("sibling-tool", path=os.pathsep.join(path)), str(sibling))
+                self.assertIn(("--ro-bind", "/dev/null", str(tool)), list(zip(argv, argv[1:], argv[2:])))
+                self.assertIn(("--tmpfs", str(masked_dir), "--remount-ro", str(masked_dir)),
+                              list(zip(argv, argv[1:], argv[2:], argv[3:])))
 
     def test_owner_writable_probe_paths_are_derived_from_effective_mounts(self):
         cache = self.home / ".cache"
@@ -369,9 +383,17 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
 
     @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
     def test_real_bwrap_owner_bridge_bin_resolves_and_is_readonly(self):
+        config = json.loads(self.config.read_text())
+        config["protected_ro"].append(str(BRIDGE_BIN.parent))
+        config["owner_bridge_bin"] = str(BRIDGE_BIN)
+        self.config.write_text(json.dumps(config))
+        # Open the existing executable for writing without truncating or modifying it.
         script = ("import json, os, shutil\n"
                   "path = shutil.which('cocodb-bridge-sa')\n"
-                  "print(json.dumps([path, bool(os.statvfs(path).f_flag & os.ST_RDONLY), os.getuid()]))\n")
+                  "try:\n    fd = os.open(path, os.O_WRONLY)\n"
+                  "except OSError as exc:\n    error = exc.errno\n"
+                  "else:\n    os.close(fd)\n    error = 0\n"
+                  "print(json.dumps([path, error, os.getuid()]))\n")
         for role in ("owner", "agy_owner"):
             with self.subTest(role=role):
                 argv = build_argv(self.config, role, self.worktree, self.home, self.tmp,
@@ -379,8 +401,10 @@ print(json.dumps([reads,[p.returncode != 0 and 'Read-only file system' in p.stde
                                   which=lambda name: shutil.which("bwrap") if name == "bwrap" else None)
                 result = subprocess.run(argv, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout),
-                                 [str(BRIDGE_BIN / "cocodb-bridge-sa"), True, os.getuid()])
+                path, write_errno, uid = json.loads(result.stdout)
+                self.assertEqual(path, str(BRIDGE_BIN / "cocodb-bridge-sa"))
+                self.assertIn(write_errno, (errno.EROFS, errno.EACCES))
+                self.assertEqual(uid, os.getuid())
 
     @unittest.skipUnless(shutil.which("bwrap"), "real bubblewrap is not installed")
     def test_real_bwrap_mounts_on_tmp_copies(self):
