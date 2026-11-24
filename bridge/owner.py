@@ -2048,11 +2048,17 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     # Confirm recovery before deciding whether attached Owners need takeover.
     exhausted_pools = set()
     for name in pools:
-        if quota_status(path, client, name)['exhausted']:
+        snapshot = quota_status(path, client, name)
+        with journal.connect(path) as conn:
+            hard_exhausted = quota.exhausted_until(conn, name, window='all') is not None
+        if snapshot['exhausted'] or hard_exhausted:
             exhausted_pools.add(name)
             if os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1':
                 if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
                     exhausted_pools.discard(name)
+                    snapshot = quota._evaluate_pool(path, name, time.time())
+        if snapshot.get('seven_day', {}).get('blocked'):
+            exhausted_pools.add(name)
     # Stalled attached Owners need takeover even when no quota request exists.
     with journal.connect(path) as conn:
         takeover_tasks = [row[0] for row in conn.execute("""SELECT task_ref FROM owner_modes
