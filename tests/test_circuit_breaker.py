@@ -344,14 +344,20 @@ class BreakerTests(unittest.TestCase):
                      mock.patch.object(owner, "start", side_effect=RuntimeError("offline") if raises else None,
                                        return_value={"status": "failed", "error_code": "spawn_failed"}) as start:
                     if raises:
-                        with self.assertRaises(RuntimeError):
-                            owner.drain_quota_queue(self.path, client=mock.Mock())
+                        # ⑤-B releases the exact claim on exceptions, so the
+                        # next drain may retry immediately and propagate its error.
+                        for attempt in (1, 2):
+                            with self.assertRaisesRegex(RuntimeError, '^offline$'):
+                                owner.drain_quota_queue(self.path, client=mock.Mock())
+                            self.assertEqual(start.call_count, attempt)
+                            with journal.connect(self.path) as conn:
+                                self.assertIsNone(conn.execute("SELECT draining_at FROM owner_quota_queue").fetchone()[0])
                     else:
                         owner.drain_quota_queue(self.path, client=mock.Mock())
-                    owner.drain_quota_queue(self.path, client=mock.Mock())
-                    self.assertEqual(start.call_count, 1)
-                with journal.connect(self.path) as conn:
-                    self.assertIsNotNone(conn.execute("SELECT draining_at FROM owner_quota_queue").fetchone()[0])
+                        owner.drain_quota_queue(self.path, client=mock.Mock())
+                        self.assertEqual(start.call_count, 1)
+                        with journal.connect(self.path) as conn:
+                            self.assertIsNotNone(conn.execute("SELECT draining_at FROM owner_quota_queue").fetchone()[0])
 
     def test_migrations_are_additive_and_idempotent(self):
         self.seed_owner()

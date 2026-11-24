@@ -684,23 +684,47 @@ class HotfixJournalContractSmokeTests(unittest.TestCase):
                             and node.value.id == 'journal'):
                         self.assertTrue(hasattr(journal, node.attr),
                                         f'{path.name}:{node.lineno}: undefined journal.{node.attr}')
-                for name in ('_has_worker_result', '_worker_result_payload'):
-                    self.assertNotIn(name, source, f'{path.name} references {name}')
+        self.assertTrue(hasattr(journal, '_has_worker_result'))
+        self.assertTrue(hasattr(journal, '_worker_result_payload'))
 
     def test_flush_worker_on_independent_tree(self):
         self.client = RecordingHapi()
         started = time.time() - 10
         self.ready_slot(101, 1, started, started + 1)
         session = 'hapi-101-e1-owner'
-        operation_id, local_id = 'worker-smoke', 'worker-smoke-result'
+        operation_id = 'worker-smoke'
+        local_id = 'cocodb-worker-' + operation_id
         with journal.transaction(self.path) as conn:
-            conn.execute('''INSERT INTO worker_outbox(operation_id,task_ref,owner_epoch,
-                target_hapi_session_id,local_id,state,payload_json,slot_role)
-                VALUES (?,?,?,?,?,'pending',?,'owner')''',
-                (operation_id, self.ref(101), 1, session, local_id, json.dumps({'summary': 'smoke'})))
+            conn.execute('''INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,
+                attempt_no,state,request_fingerprint,machine_id,created_at,updated_at,kind,
+                caller_owner_epoch,caller_hapi_session_id)
+                VALUES (?,?,?,'worker',1,'running','fp','machine-fixture',?,?,'worker',1,?)''',
+                (operation_id, 'worker-smoke-slot', self.ref(101), started, started+1, session))
+        # W2-ZOMBIE requires a terminal worker and its matching result payload.
+        journal.finish_operation(self.path, operation_id, 'result_received', 'smoke')
 
         self.assertEqual(owner.flush_worker(self.path, operation_id, self.client),
                          {'status': 'queued', 'local_id': local_id})
         self.assertEqual(owner.flush_worker(self.path, operation_id, self.client),
                          {'status': 'invoked', 'local_id': local_id})
         self.assertEqual(self.client.input_posts, [(f'/api/sessions/{session}/messages', local_id)])
+
+    def test_flush_worker_quarantines_orphan_outbox(self):
+        self.client = RecordingHapi()
+        started = time.time() - 10
+        self.ready_slot(101, 1, started, started + 1)
+        operation_id = 'worker-smoke'
+        local_id = 'cocodb-worker-' + operation_id
+        with journal.transaction(self.path) as conn:
+            conn.execute('''INSERT INTO worker_outbox(operation_id,task_ref,owner_epoch,
+                target_hapi_session_id,local_id,state,payload_json,slot_role)
+                VALUES (?,?,?,?,?,'pending',?,'owner')''',
+                (operation_id, self.ref(101), 1, 'hapi-101-e1-owner', local_id,
+                 json.dumps({'operation_id': operation_id, 'state': 'completed',
+                             'summary': 'smoke', 'evidence_refs': []})))
+        self.assertEqual(owner.flush_worker(self.path, operation_id, self.client),
+                         {'status': 'stale_evidence', 'local_id': local_id})
+        self.assertEqual(self.client.input_posts, [])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT state FROM worker_outbox WHERE operation_id=?',
+                                          (operation_id,)).fetchone()[0], 'stale_evidence')
