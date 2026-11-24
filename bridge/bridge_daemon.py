@@ -1292,6 +1292,14 @@ class _Handler(socketserver.StreamRequestHandler):
             return
 
 
+def _owner_maintenance_tick(path, client):
+    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs):
+        try:
+            action(path, client)
+        except (ValueError, hapi.HapiError, journal.sqlite3.Error):
+            pass
+
+
 def serve(owner_socket, runner_socket, pid_file=None):
     with closing(journal.connect(journal.journal_path(), write=True)):
         pass
@@ -1329,7 +1337,7 @@ def serve(owner_socket, runner_socket, pid_file=None):
             Path(pid_file).write_text(str(os.getpid()) + "\n", encoding="ascii")
         while not stopped.wait(30):
             try:
-                owner.drain_quota_queue(journal.journal_path(), owner_broker._client())
+                _owner_maintenance_tick(journal.journal_path(), owner_broker._client())
             except (ValueError, hapi.HapiError, journal.sqlite3.Error):
                 pass
     finally:

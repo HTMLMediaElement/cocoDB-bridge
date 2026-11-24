@@ -620,8 +620,11 @@ class OwnerContractTests(unittest.TestCase):
         filtered = owner.inspect(self.path, {"task_ref": TASK, "ticket_id": "ticket-2"})
         self.assertEqual([x["input_id"] for x in filtered["deliveries"]],
                          ["input-3", "input-4"])
-        self.assertEqual([x["input_id"] for x in filtered["events"] if x["input_id"]],
-                         ["input-3", "input-4"])
+        self.assertEqual([(x["input_id"], x["kind"]) for x in filtered["events"] if x["input_id"]],
+                         [("input-3", "accepted"), ("input-3", "delivery_blocked"),
+                          ("input-4", "accepted"), ("input-4", "delivery_blocked")])
+        self.assertEqual([x["payload"]["reason"] for x in filtered["events"] if x["kind"] == "delivery_blocked"],
+                         ["slot_not_ready", "slot_not_ready"])
         self.assertEqual([x["seq"] for x in filtered["events"]],
                          sorted(x["seq"] for x in filtered["events"]))
 

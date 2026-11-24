@@ -15,11 +15,15 @@ import uuid
 from bridge import breaker, journal
 
 class HapiError(Exception):
-    def __init__(self, message, unknown=False, retry_after=None, code=None):
+    def __init__(self, message, unknown=False, retry_after=None, code=None, *,
+                 http_status=None, http_method=None, request_path=None):
         super().__init__(message)
         self.unknown = unknown
         self.retry_after = retry_after
         self.code = code
+        self.http_status = http_status
+        self.http_method = http_method
+        self.request_path = request_path
 
 
 PUBLIC_ERROR_CODES = frozenset({"hapi_http_4xx", "hapi_http_5xx", "hapi_transport",
@@ -99,7 +103,8 @@ class Client:
             code = ("hapi_session_not_found" if exc.code in (404, 410) and
                     method == "GET" and re.fullmatch(r"/api/sessions/[^/]+", path) else
                     "hapi_http_5xx" if exc.code >= 500 else "hapi_http_4xx")
-            raise HapiError(reason, unknown=exc.code >= 500, retry_after=delay, code=code) from None
+            raise HapiError(reason, unknown=exc.code >= 500, retry_after=delay, code=code,
+                            http_status=exc.code, http_method=method, request_path=path) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             raise HapiError(f"transport failure at {path}: {type(exc).__name__}",
                             unknown=True, code="hapi_transport") from None

@@ -898,13 +898,136 @@ class IncrementalRecoveryTests(unittest.TestCase):
         client.post_with_raw.return_value = ({'type': 'success', 'sessionId': 'probe-session'}, '{}')
         client.post.return_value = {'ok': True}
         client.get.return_value = {'messages': messages or []}
-        if failure:
-            client.get.side_effect = failure
+
+        def get(endpoint):
+            if endpoint == '/api/sessions/probe-session':
+                return {'session': {'active': True}}
+            if failure:
+                raise failure
+            return client.get.return_value
+
+        client.get.side_effect = get
         return client
 
     def probe(self, pool, client, **kwargs):
         return quota.probe_exhausted_pool(self.path, pool, client, machine_id='machine /1',
             directory='/work/probe', now=self.NOW, timeout_seconds=2, sleep_fn=lambda _: None, **kwargs)
+
+    def probe_http(self, *, inactive=False, errors=None, model=None):
+        """v0.34.5 wire contract, including the spawn/websocket activation gap."""
+        client = hapi.Client('http://hapi-fixture', 'fixture-token')
+        client.jwt = 'fixture-jwt'
+        calls = []
+        active = not inactive
+        errors = errors or {}
+        if 'authenticate' in errors:
+            client.jwt = None
+
+        def urlopen(request, **_kwargs):
+            nonlocal active
+            path = hapi.urllib.parse.urlsplit(request.full_url).path
+            method = request.get_method()
+            if path == '/api/auth':
+                site = 'authenticate'
+            elif path.endswith('/spawn'):
+                site = 'spawn'
+            elif path.endswith('/archive'):
+                site = 'archive'
+            elif path.endswith('/messages'):
+                site = 'post_message' if method == 'POST' else 'get_messages'
+            else:
+                self.assertEqual((method, path), ('GET', '/api/sessions/probe-session'))
+                site = 'get_session'
+            body = json.loads(request.data) if request.data else None
+            calls.append((site, method, body))
+            status = errors.get(site)
+            if site == 'post_message' and not active:
+                status = 409
+            if status:
+                raise hapi.urllib.error.HTTPError(request.full_url, status, 'private response', {},
+                    io.BytesIO(b'{"error":"private credential=secret","code":"session_inactive"}'))
+            if site == 'spawn':
+                value = {'type': 'success', 'sessionId': 'probe-session'}
+            elif site == 'get_session':
+                value = {'session': {'id': 'probe-session', 'active': active}}
+                active = True  # realtime connection registers after spawn returns
+            elif site == 'get_messages':
+                value = {'messages': [self.reply('claude', usage=False)]}
+            else:
+                value = {'ok': True}
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.status = 200
+            response.read.return_value = json.dumps(value).encode()
+            return response
+
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM quota_recoveries')
+        self.limit('claude')
+        with mock.patch.object(hapi.urllib.request, 'urlopen', side_effect=urlopen):
+            result = self.probe('claude', client, force=True, model=model)
+        with journal.connect(self.path) as conn:
+            state = dict(conn.execute("SELECT * FROM quota_probe_state WHERE pool='claude'").fetchone())
+        return result, state, calls
+
+    def test_probe_waits_for_active_and_uses_exact_v0345_payload(self):
+        for model in (None, 'claude-haiku-4-5'):
+            with self.subTest(model=model):
+                result, state, calls = self.probe_http(inactive=True, model=model)
+                self.assertEqual((result['status'], state['last_outcome']), ('recovered', 'recovered'))
+                self.assertIsNone(state['last_error'])
+                self.assertEqual(calls, [
+                    ('spawn', 'POST', {'directory': '/work/probe', 'agent': 'claude', 'model': model or 'haiku',
+                                       'startingMode': 'remote', 'permissionMode': 'bypassPermissions', 'effort': 'low'}),
+                    ('get_session', 'GET', None), ('get_session', 'GET', None),
+                    ('post_message', 'POST', {'text': 'Reply OK', 'localId': 'quota-probe:claude:probe-session'}),
+                    ('get_messages', 'GET', None), ('archive', 'POST', {})])
+
+    def test_probe_http_failures_preserve_status_and_site_without_retries(self):
+        for status in (400, 401, 403, 404, 422):
+            for site in ('spawn', 'get_session', 'post_message', 'get_messages', 'archive'):
+                with self.subTest(status=status, site=site):
+                    result, state, calls = self.probe_http(errors={site: status})
+                    code = 'hapi_session_not_found' if (status, site) == (404, 'get_session') else 'hapi_http_4xx'
+                    detail = f'{code}:{status}:{site}'
+                    self.assertEqual(result['status'], 'recovered' if site == 'archive' else 'probe_failed')
+                    self.assertEqual(result['error_code'], 'probe_stop_failed' if site == 'archive' else code)
+                    self.assertEqual(result['error_detail'], detail)
+                    self.assertEqual(state['last_error'], detail)
+                    self.assertEqual([call[0] for call in calls].count(site), 1)
+                    # Cleanup is a distinct operation, never a retry of the failed call.
+                    self.assertEqual([call[0] for call in calls].count('archive'), 0 if site == 'spawn' else 1)
+                    self.assertNotIn('secret', json.dumps(result))
+        result, state, calls = self.probe_http(errors={'post_message': 403, 'archive': 404})
+        self.assertEqual(result['error_detail'], 'hapi_http_4xx:403:post_message;hapi_http_4xx:404:archive')
+        self.assertEqual(state['last_error'], result['error_detail'])
+        self.assertEqual([call[0] for call in calls], ['spawn', 'get_session', 'post_message', 'archive'])
+        for status in (401, 403):
+            result, state, calls = self.probe_http(errors={'authenticate': status})
+            self.assertEqual(result['status'], 'probe_failed')
+            self.assertEqual(state['last_error'], f'hapi_http_4xx:{status}:spawn:authenticate')
+            self.assertEqual([call[0] for call in calls], ['authenticate'])
+
+    def test_failed_probe_usage_gap_does_not_hide_independent_recovery(self):
+        result, _, _ = self.probe_http(errors={'post_message': 404})
+        self.assertEqual(result['status'], 'probe_failed')
+        # A recently archived probe without a turn is visible in the ordinary
+        # Claude catalogue; it is not a credible zero-usage sample.
+        sid = result['session_id']
+        self.client.sessions[sid] = {'metadata': {'flavor': 'claude'}, 'active': False,
+                                     'updatedAt': self.NOW, 'messages': []}
+        snapshot = self.sync('claude')
+        self.assertEqual(snapshot['missing_sessions'], 1)
+        self.assertIn(sid + ':usage_missing', snapshot['sampling_error'])
+        self.assertFalse(snapshot['coverage_complete'])
+        self.assertTrue(snapshot['exhausted'])
+        self.session('claude', [self.reply('claude')], sid='real-owner')
+        snapshot = self.sync('claude')
+        self.assertFalse(snapshot['exhausted'])
+        self.assertEqual(snapshot['missing_sessions'], 1)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT source FROM quota_recoveries').fetchone()[0], 'hapi_success')
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM claude_no_banner_observations').fetchone()[0], 0)
 
     def test_unmanaged_success_keeps_exhaustion_but_ingests_usage_and_limits(self):
         for pool in ('agy', 'claude'):

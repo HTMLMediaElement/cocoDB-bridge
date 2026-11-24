@@ -542,6 +542,20 @@ def recover_agy(path, data, now=None):
     return recover_quota(path, 'agy', data, now=now)
 
 
+def _probe_error(exc, call_site):
+    code = 'probe_timeout' if isinstance(exc, TimeoutError) else hapi.error_code(exc)
+    # Persist only fixed call-site labels and typed status, never an HTTP
+    # body, URL, bearer token, or arbitrary exception text.
+    if isinstance(exc, hapi.HapiError) and exc.http_status is not None:
+        detail = f'{code}:{exc.http_status}:{call_site}'
+        if exc.request_path == '/api/auth':
+            detail += ':authenticate'
+    else:
+        # Keep the existing non-HTTP codes stable. Readiness is a new stage.
+        detail = f'{code}:get_session' if call_site == 'get_session' else code
+    return code, detail
+
+
 def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None, model=None,
                          now=None, force=False, poll_interval=1.0, timeout_seconds=None,
                          sleep_fn=time.sleep):
@@ -568,7 +582,8 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
                  or os.environ.get('COCODB_SA_OWNER_DIRECTORY'))
     if not machine_id or not directory:
         return dict(status='skipped_unconfigured', pool=pool, quota=snapshot)
-    sid, status, error = None, 'probe_failed', None
+    sid, status, error, error_detail = None, 'probe_failed', None, None
+    call_site = None
     try:
         timeout = float(timeout_seconds if timeout_seconds is not None else
                         os.environ.get('COCODB_QUOTA_PROBE_TIMEOUT_SECONDS', '60'))
@@ -580,20 +595,42 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
         permission = 'always-proceed' if pool == 'agy' else 'bypassPermissions'
         body = hapi.spawn_body(directory, pool, model, permission, effort='low')
         deadline = time.monotonic() + timeout
+        polls = max(1, math.ceil(timeout / poll_interval))
+        call_site = 'spawn'
         result, _ = client.post_with_raw('/api/machines/' + urllib.parse.quote(machine_id, safe='') + '/spawn', body)
         if isinstance(result, dict):
             sid = result.get('sessionId')
         if not sid or result.get('type') != 'success':
             raise ValueError('probe_spawn_invalid')
-        ack = client.post(hapi.session_path(sid) + '/messages',
+        endpoint = hapi.session_path(sid)
+        # v0.34.5 spawn success acknowledges the runner webhook, not the
+        # realtime session-alive event. The message route rejects inactive
+        # sessions with 409. Wait for the observable precondition before the
+        # first POST; do not retry a failed POST or change its localId.
+        call_site = 'get_session'
+        for _ in range(polls):
+            if time.monotonic() >= deadline:
+                raise TimeoutError()
+            details = client.get(endpoint)
+            session = details.get('session') if isinstance(details, dict) else None
+            if not isinstance(session, dict) or type(session.get('active')) is not bool:
+                raise ValueError('probe_session_invalid')
+            if session['active']:
+                break
+            sleep_fn(min(poll_interval, max(0, deadline-time.monotonic())))
+        else:
+            raise TimeoutError()
+        call_site = 'post_message'
+        ack = client.post(endpoint + '/messages',
                           dict(text='Reply OK', localId=f'quota-probe:{pool}:{sid}'))
         if not isinstance(ack, dict) or ack.get('ok') is not True:
             raise ValueError('probe_delivery_failed')
         # Iteration bound also keeps deterministic tests with a no-op sleep finite.
-        for _ in range(max(1, math.ceil(timeout / poll_interval))):
+        call_site = 'get_messages'
+        for _ in range(polls):
             if time.monotonic() >= deadline:
                 break
-            result = client.get(hapi.session_path(sid) + '/messages')
+            result = client.get(endpoint + '/messages')
             messages = result.get('messages') if isinstance(result, dict) else None
             if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
                 raise ValueError('probe_messages_invalid')
@@ -637,18 +674,24 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
         if status == 'probe_failed':
             raise TimeoutError()
     except Exception as exc:
-        error = 'probe_timeout' if isinstance(exc, TimeoutError) else hapi.error_code(exc)
+        error, error_detail = _probe_error(exc, call_site)
     finally:
         if sid:
             try:
                 # HAPI archive stops the runner child; abort only interrupts a turn.
-                client.post(hapi.session_path(sid) + '/archive', {})
-            except Exception:
+                archived = client.post(hapi.session_path(sid) + '/archive', {})
+                if not isinstance(archived, dict) or archived.get('ok') is not True:
+                    raise ValueError('probe_archive_invalid')
+            except Exception as exc:
+                _, detail = _probe_error(exc, 'archive')
+                if not isinstance(exc, hapi.HapiError) or exc.http_status is None:
+                    detail = 'probe_stop_failed'
+                error_detail = f'{error_detail};{detail}' if error_detail else detail
                 error = error or 'probe_stop_failed'
         with journal.transaction(path) as conn:
             conn.execute('INSERT OR REPLACE INTO quota_probe_state VALUES (?,?,?,?,?)',
-                         (pool, now, status, sid, error))
-    return dict(status=status, pool=pool, session_id=sid, error_code=error,
+                         (pool, now, status, sid, error_detail))
+    return dict(status=status, pool=pool, session_id=sid, error_code=error, error_detail=error_detail,
                 quota=_evaluate_pool(path, pool, probe_at))
 
 
