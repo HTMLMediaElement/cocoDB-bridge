@@ -13,6 +13,10 @@ fi
 if [[ ${1:-} == owner && ( ${2:-} == events || ${2:-} == snapshot ) ]]; then
     exec "$ROOT/bin/cocodb-bridge-prod" "$@"
 fi
+if [[ ${1:-} == owner && ${2:-} == mode && ${3:-} == show ]]; then
+    export COCODB_JOURNAL="${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}"
+    exec "$ROOT/bin/cocodb-bridge" "$@"
+fi
 case "${1:-}" in
     tool-role)
         if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
@@ -32,7 +36,9 @@ case "${1:-}" in
         exec python3 -m bridge.atlassian "$@"
         ;;
 esac
-if [[ ${1:-} == owner && ( ${2:-} == upgrade || ${2:-} == terminal || ${2:-} == cleanup-terminal || ${2:-} == quota-import-observation || ${2:-} == quota-recover || ${2:-} == quota-probe ) ]]; then
+if [[ ${1:-} == owner && ( ${2:-} == upgrade || ${2:-} == terminal || ${2:-} == cleanup-terminal ||
+    ${2:-} == quota-import-observation || ${2:-} == quota-recover || ${2:-} == quota-probe ||
+    ( ${2:-} == mode && ${3:-} == reset ) ) ]]; then
     # Authenticate before prod initializes state or loads its HAPI token.
     export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
     python3 - <<'OPERATOR_CHECK' || exit 1
@@ -44,8 +50,12 @@ except (OSError, ValueError):
     print(json.dumps({'status': 'failed', 'error_code': 'operator_context_required'}))
     raise SystemExit(1)
 OPERATOR_CHECK
-    if [[ ${2:-} == quota-recover ]]; then
-        # This local confirmation needs neither HAPI credentials nor a network client.
+    if [[ ${2:-} == mode && ${COCODB_SA_READONLY:-0} == 1 ]]; then
+        printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
+        exit 1
+    fi
+    if [[ ${2:-} == quota-recover || ${2:-} == mode ]]; then
+        # These local actions need neither HAPI credentials nor a network client.
         export COCODB_JOURNAL="${COCODB_JOURNAL:-/home/cclt/soft/cocodb-bridge/state/journal.sqlite}"
         exec "$ROOT/bin/cocodb-bridge" "$@"
     fi

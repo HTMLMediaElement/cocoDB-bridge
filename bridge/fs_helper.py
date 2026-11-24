@@ -614,9 +614,13 @@ def open_directory(path):
         raise
 
 
-def ensure_owner_dir(owner_root, name, dir_mode=0o750):
+def validate_owner_name(name):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name) or ".." in name:
         raise Error("invalid_name")
+
+
+def ensure_owner_dir(owner_root, name, dir_mode=0o750):
+    validate_owner_name(name)
     if not 0 <= dir_mode <= 0o777:
         raise Error("invalid_mode")
     root_fd = open_directory(owner_root)

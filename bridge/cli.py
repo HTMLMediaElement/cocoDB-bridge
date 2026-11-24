@@ -68,6 +68,19 @@ def parser(*, managed_only=False):
         command.add_argument('--operator', action='store_true', required=True,
                              help='explicit intent; identity comes from private journal OS access')
         command.add_argument('--json-file', required=True, help='request JSON path, or - for stdin')
+    mode_actions = owner_actions.add_parser('mode').add_subparsers(dest='mode_action', required=True)
+    mode_show = mode_actions.add_parser('show', help='read the persisted Owner routing mode')
+    show_input = mode_show.add_mutually_exclusive_group(required=True)
+    show_input.add_argument('--task-ref')
+    show_input.add_argument('--json-file', help='request JSON path, or - for stdin')
+    mode_reset = mode_actions.add_parser('reset', help='private operator reset of an idle Owner mode')
+    mode_reset.add_argument('--operator', action='store_true', required=True,
+                            help='explicit intent; identity comes from private journal OS access')
+    mode_reset.add_argument('--json-file', help='request JSON path, or - for stdin')
+    for option in ('task-ref', 'expected-mode', 'to', 'request-id', 'reason'):
+        mode_reset.add_argument('--' + option)
+    mode_reset.add_argument('--expected-upgraded', type=int, choices=(0, 1))
+    mode_reset.add_argument('--dry-run', action='store_true')
     quota_command = owner_actions.add_parser("quota")
     quota_command.add_argument("--pool", choices=("claude", "agy", "both"), default="both")
     quota_command.add_argument("--sync", action="store_true")
@@ -396,6 +409,22 @@ def labels_command(args):
             **labels.plan(desired, existing, current), "stale_defaults": stale,
             "brief": labels.brief(desired, existing, issues, stale)}
 
+def _owner_mode_input(args):
+    keys = ('task_ref',) if args.mode_action == 'show' else (
+        'task_ref', 'expected_mode', 'expected_upgraded', 'to', 'request_id', 'reason')
+    data = {key: getattr(args, key) for key in keys if getattr(args, key) is not None}
+    if args.json_file is not None:
+        if data:
+            raise ValueError('owner mode input must use either JSON or flags')
+        data = json.loads(sys.stdin.read() if args.json_file == '-' else
+                          Path(args.json_file).read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError('owner JSON must be object')
+    if args.mode_action == 'reset' and args.dry_run:
+        data['dry_run'] = True
+    return data
+
+
 def main(argv=None):
     from bridge import (autoreg, breaker, journal, journal_guard, hapi, handoff,
                         message, issue_tree, labels, poll, review, owner)
@@ -455,18 +484,22 @@ def main(argv=None):
                               owner.quota_status(path, hapi.Client() if args.sync else None, pool=args.pool))
                     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
                     return 0
-                if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal'):
+                action_name = 'mode_' + args.mode_action if args.owner_action == 'mode' else args.owner_action
+                if action_name in ('upgrade', 'terminal', 'cleanup-terminal', 'mode_reset'):
                     from bridge.core_admin import require_operator
                     require_operator(journal.journal_path())  # before any schema writes
-                read_only = args.owner_action in ('events', 'snapshot')
+                read_only = action_name in ('events', 'snapshot', 'mode_show')
                 if read_only and (os.environ.get('COCODB_OWNER_CREDENTIAL') or os.environ.get('COCODB_WORKER_CREDENTIAL')):
                     raise ValueError('operator_context_required')
-                data = json.loads(sys.stdin.read() if args.owner_action in ('upgrade', 'terminal', 'cleanup-terminal', 'events', 'snapshot') and args.json_file == '-'
-                                  else Path(args.json_file).read_text(encoding="utf-8"))
+                if args.owner_action == 'mode':
+                    data = _owner_mode_input(args)
+                else:
+                    data = json.loads(sys.stdin.read() if action_name in ('upgrade', 'terminal', 'cleanup-terminal', 'events', 'snapshot') and args.json_file == '-'
+                                      else Path(args.json_file).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("owner JSON must be object")
-                if read_only:
-                    result = getattr(owner, args.owner_action)(journal.journal_path(), data)
+                if read_only or action_name == 'mode_reset':
+                    result = getattr(owner, action_name)(journal.journal_path(), data)
                     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
                     return 0
                 # Legacy inspect and the mutation commands also initialize old journals.
