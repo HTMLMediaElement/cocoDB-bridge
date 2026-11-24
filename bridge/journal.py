@@ -231,7 +231,8 @@ def was_managed(path, session_id):
 
 def connect(path, write=False, writable=False):
     if write:
-        conn = sqlite3.connect(str(path), timeout=5)
+        conn = sqlite3.connect(str(path), timeout=10)
+        conn.execute("PRAGMA busy_timeout = 10000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
         for table, columns in {
@@ -399,7 +400,8 @@ def connect(path, write=False, writable=False):
         conn.commit()
     else:
         mode = "rw" if writable else "ro"
-        conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5)
+        conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=10)
+        conn.execute("PRAGMA busy_timeout = 10000")
     conn.row_factory = sqlite3.Row
     return conn
 @contextmanager

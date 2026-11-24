@@ -460,7 +460,15 @@ def main(argv=None):
                     with journal.connect(journal.journal_path(), write=True):
                         pass
                 except journal.sqlite3.Error as exc:
-                    raise ValueError("schema_incompatible") from exc
+                    error = str(exc).lower()
+                    if isinstance(exc, journal.sqlite3.OperationalError) and any(
+                            message in error for message in (
+                                "database is locked", "database table is locked", "database is busy")):
+                        raise ValueError("journal_busy") from exc
+                    if any(message in error for message in (
+                            "no such table", "no such column", "has no column named", "readonly database")):
+                        raise ValueError("schema_incompatible") from exc
+                    raise
                 action = getattr(owner, args.owner_action.replace("-", "_"))
                 if args.owner_action == "inspect" and os.environ.get("HAPI_PUBLIC_URL") and \
                         (os.environ.get("HAPI_ACCESS_TOKEN") or os.environ.get("CLI_API_TOKEN")):
