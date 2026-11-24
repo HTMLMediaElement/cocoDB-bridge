@@ -603,7 +603,8 @@ def mark_unknown(path, operation_id):
             raise ValueError('operation is not live')
         now = time.time()
         conn.execute("""UPDATE operations SET state='unknown',finished_at=?,updated_at=?,
-            last_error='worker_exited_without_result' WHERE operation_id=?""", (now, now, operation_id))
+            last_error='worker_exited_without_result',worker_credential_hash=NULL,
+            worker_credential_issued_at=NULL,worker_process_marker=NULL WHERE operation_id=?""", (now, now, operation_id))
         conn.execute("""INSERT OR IGNORE INTO owner_events
             (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
             VALUES (?,?,?,'worker_unknown',?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
@@ -616,30 +617,37 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
     if outcome is not None and outcome not in RESULT_STATES:
         raise ValueError("invalid outcome")
     with transaction(path) as conn:
-        row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
-        if row is None:
-            raise ValueError("unknown operation_id")
-        if row["state"] in TERMINAL_STATES:
-            if outcome and row["outcome"] == outcome:
-                return dict(row)
-            raise ValueError("operation already terminal")
-        if row["state"] not in LIVE_STATES:
-            raise ValueError("operation is not live")
-        if outcome is None and not reason:
-            raise ValueError("cancel reason is required")
-        state = RESULT_STATES[outcome] if outcome else "cancelled"
-        digest = hashlib.sha256(summary.encode()).hexdigest() if summary is not None else None
-        refs = json.dumps(list(evidence_refs), ensure_ascii=False)
-        now = time.time()
-        conn.execute("""UPDATE operations SET state=?, outcome=?, result_summary_sha=?,
-            evidence_refs=?, finished_at=?, updated_at=?, last_error=? WHERE operation_id=?""",
-            (state, outcome, digest, refs, now, now,
-             f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
-        completed = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
-        if row["kind"] == "worker":
-            _queue_worker_result(conn, completed, summary, evidence_refs)
-        return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
-                                 (operation_id,)).fetchone())
+        return _finish_operation(conn, operation_id, outcome, summary, evidence_refs, reason)
+
+
+def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
+    row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+    if row is None:
+        raise ValueError("unknown operation_id")
+    if row["state"] in TERMINAL_STATES:
+        if outcome and row["outcome"] == outcome:
+            return dict(row)
+        raise ValueError("operation already terminal")
+    if row["state"] not in LIVE_STATES:
+        raise ValueError("operation is not live")
+    if outcome is None and not reason:
+        raise ValueError("cancel reason is required")
+    state = RESULT_STATES[outcome] if outcome else "cancelled"
+    digest = hashlib.sha256(summary.encode()).hexdigest() if summary is not None else None
+    refs = json.dumps(list(evidence_refs), ensure_ascii=False)
+    now = time.time()
+    conn.execute("""UPDATE operations SET state=?, outcome=?, result_summary_sha=?,
+        evidence_refs=?, finished_at=COALESCE(finished_at,?), updated_at=?, last_error=?,
+        worker_credential_hash=NULL,worker_credential_issued_at=NULL,worker_process_marker=NULL
+        WHERE operation_id=?""",
+        (state, outcome, digest, refs, now, now,
+         f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
+    completed = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+    if row["kind"] == "worker":
+        _queue_worker_result(conn, completed, summary, evidence_refs)
+    return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                             (operation_id,)).fetchone())
+
 
 def _queue_worker_result(conn, row, summary, evidence_refs):
     """Keep the original caller epoch and local ID when repairing a missing outbox."""
@@ -779,25 +787,33 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
                            (values["operation_id"],)).fetchone()
         return dict(row), True
 def update_operation(path, operation_id, state=None, **fields):
+    with transaction(path) as conn:
+        _update_operation(conn, operation_id, state, **fields)
+
+
+def _update_operation(conn, operation_id, state=None, **fields):
     allowed = {"hapi_session_id", "native_session_id", "local_id", "hapi_url", "last_error"}
     if set(fields) - allowed:
         raise ValueError("invalid operation field")
     if state is not None:
         fields["state"] = state
-    if state in ("spawn_failed", "cancelled"):
+    if state in TERMINAL_STATES:
         # A failed launch must retire its consumed secret and runner identity atomically.
         fields.update(worker_credential_hash=None, worker_credential_issued_at=None,
                       worker_process_marker=None)
     fields["updated_at"] = time.time()
     columns = ",".join(f"{name}=?" for name in fields)
-    with transaction(path) as conn:
-        if fields.get("hapi_session_id") is not None:
-            existing = conn.execute("SELECT hapi_session_id FROM operations WHERE operation_id=?",
-                                    (operation_id,)).fetchone()
-            if existing and existing[0] is not None and existing[0] != fields["hapi_session_id"]:
-                raise ValueError("session_conflict")
-        conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=?",
-                     (*fields.values(), operation_id))
+    params = list(fields.values())
+    if state in TERMINAL_STATES:
+        columns += ",finished_at=COALESCE(finished_at,?)"
+        params.append(fields["updated_at"])
+    if fields.get("hapi_session_id") is not None:
+        existing = conn.execute("SELECT hapi_session_id FROM operations WHERE operation_id=?",
+                                (operation_id,)).fetchone()
+        if existing and existing[0] is not None and existing[0] != fields["hapi_session_id"]:
+            raise ValueError("session_conflict")
+    conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=?",
+                 (*params, operation_id))
 
 
 def record_agy_usage(path, session_id, msg_uuid, task_ref, model, input_tokens=0,
@@ -846,3 +862,35 @@ def record_agy_messages(path, session_id, task_ref, messages):
                         total_tokens=usage.get("total_tokens"), observed_at=message.get("createdAt"))
                 break
             content = content.get("data", content.get("content"))
+
+
+def _operation_audit(conn, event_id, task_ref, epoch, kind, payload, now):
+    conn.execute("""INSERT INTO owner_events
+        (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
+        VALUES (?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
+        (event_id, task_ref, epoch or 0, kind, json.dumps(payload, ensure_ascii=False), now))
+
+
+def backfill_terminal_finished_at(path, *, dry_run=False, reason="terminal timestamp hygiene"):
+    """Repair historical timestamps and audit the batch atomically, without schema changes."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("backfill reason is required")
+    placeholders = ",".join("?" for _ in TERMINAL_STATES)
+    context = connect(path) if dry_run else transaction(path)
+    with context as conn:
+        rows = list(conn.execute(f"""SELECT operation_id,
+            COALESCE(updated_at,created_at,?) AS finished_at FROM operations
+            WHERE state IN ({placeholders}) AND finished_at IS NULL ORDER BY operation_id""",
+            (now := time.time(), *TERMINAL_STATES)))
+        receipt = {"operation_type": "backfill_terminal_finished_at", "dry_run": dry_run,
+                   "count": len(rows), "operation_ids": [row["operation_id"] for row in rows],
+                   "backfilled_at": now, "reason": reason,
+                   "records": [dict(row) for row in rows]}
+        if rows and not dry_run:
+            conn.executemany("UPDATE operations SET finished_at=? WHERE operation_id=?",
+                             [(row["finished_at"], row["operation_id"]) for row in rows])
+            event_id = "backfill-finished-at:" + hashlib.sha256(
+                json.dumps(receipt, sort_keys=True).encode()).hexdigest()
+            _operation_audit(conn, event_id, "__journal__", 0,
+                             "backfill_terminal_finished_at", receipt, now)
+        return receipt
