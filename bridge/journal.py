@@ -660,20 +660,43 @@ def mark_unknown(path, operation_id):
         row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
         if row is None or row['kind'] != 'worker':
             raise ValueError('worker operation required')
-        if row['state'] in TERMINAL_STATES:
-            return dict(row)  # A racing formal result always wins.
-        if row['state'] not in LIVE_STATES:
-            raise ValueError('operation is not live')
-        now = time.time()
-        conn.execute("""UPDATE operations SET state='unknown',finished_at=?,updated_at=?,
-            last_error='worker_exited_without_result',worker_credential_hash=NULL,
-            worker_credential_issued_at=NULL,worker_process_marker=NULL WHERE operation_id=?""", (now, now, operation_id))
+        return _mark_unknown(conn, operation_id)
+
+
+def operation_held(conn, row):
+    return root_held(conn, row['task_ref']) or bool(conn.execute(
+        'SELECT 1 FROM holds WHERE task_ref=? AND work_item_id=? AND held=1',
+        (row['task_ref'], row['work_item_id'])).fetchone())
+
+
+def _mark_unknown(conn, operation_id, *, reason='worker_exited_without_result', now=None):
+    """Transaction-scoped unknown transition shared by exit and timeout recovery."""
+    row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+    if row is None:
+        raise ValueError('unknown operation_id')
+    if row['state'] in TERMINAL_STATES or operation_held(conn, row):
+        return dict(row)  # A racing formal result or hold always wins.
+    if row['state'] not in LIVE_STATES:
+        raise ValueError('operation is not live')
+    now = time.time() if now is None else now
+    conn.execute("""UPDATE operations SET state='unknown',finished_at=COALESCE(finished_at,?),updated_at=?,
+        last_error=?,worker_credential_hash=NULL,worker_credential_issued_at=NULL,
+        worker_process_marker=NULL WHERE operation_id=?""", (now, now, reason, operation_id))
+    if row['kind'] == 'worker':
         conn.execute("""INSERT OR IGNORE INTO owner_events
             (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
             VALUES (?,?,?,'worker_unknown',?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
             ('worker:unknown:' + operation_id, row['task_ref'], row['caller_owner_epoch'] or 0,
-             json.dumps({'operation_id': operation_id, 'reason': 'worker_exited_without_result'}), now))
-        return dict(conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone())
+             json.dumps({'operation_id': operation_id, 'reason': reason}), now))
+    terminal = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+    _retire_operation_links(conn, terminal, now)
+    if row['kind'] == 'owner' and row['work_item_id'] in ('owner', 'secondary_owner'):
+        role = row['work_item_id']
+        slot = conn.execute(f'SELECT * FROM {slot_table(role)} WHERE task_ref=?', (row['task_ref'],)).fetchone()
+        if (slot and slot['current_operation_id'] == operation_id and slot['owner_epoch'] == row['owner_epoch']
+                and slot['current_hapi_session_id'] == row['hapi_session_id']):
+            _retire_owner_slot(conn, slot, role, 'unknown', reason, now)
+    return dict(terminal)
 
 
 def finish_operation(path, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
@@ -683,13 +706,17 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
         return _finish_operation(conn, operation_id, outcome, summary, evidence_refs, reason)
 
 
-def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None):
+def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None, *, now=None):
     row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
     if row is None:
         raise ValueError("unknown operation_id")
     if row["state"] in TERMINAL_STATES:
         if outcome and row["outcome"] == outcome:
-            return dict(row)
+            if not operation_held(conn, row):
+                _retire_operation_links(conn, row, time.time())
+                if _has_worker_result(row):
+                    _queue_worker_result(conn, row, summary, json.loads(row['evidence_refs'] or '[]'))
+            return dict(conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone())
         raise ValueError("operation already terminal")
     if row["state"] not in LIVE_STATES:
         raise ValueError("operation is not live")
@@ -698,7 +725,7 @@ def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_r
     state = RESULT_STATES[outcome] if outcome else "cancelled"
     digest = hashlib.sha256(summary.encode()).hexdigest() if summary is not None else None
     refs = json.dumps(list(evidence_refs), ensure_ascii=False)
-    now = time.time()
+    now = time.time() if now is None else now
     conn.execute("""UPDATE operations SET state=?, outcome=?, result_summary_sha=?,
         evidence_refs=?, finished_at=COALESCE(finished_at,?), updated_at=?, last_error=?,
         worker_credential_hash=NULL,worker_credential_issued_at=NULL,worker_process_marker=NULL
@@ -706,35 +733,191 @@ def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_r
         (state, outcome, digest, refs, now, now,
          f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
     completed = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+    _retire_operation_links(conn, completed, now)
     if row["kind"] == "worker":
-        _queue_worker_result(conn, completed, summary, evidence_refs)
+        _queue_worker_result(conn, completed, summary, evidence_refs, new_result=True)
     return dict(conn.execute("SELECT * FROM operations WHERE operation_id=?",
                              (operation_id,)).fetchone())
 
 
-def _queue_worker_result(conn, row, summary, evidence_refs):
-    """Keep the original caller epoch and local ID when repairing a missing outbox."""
+def _has_worker_result(row):
+    return bool(row and row['kind'] == 'worker' and row['state'] in RESULT_STATES.values()
+                and (row['outcome'] is None or RESULT_STATES.get(row['outcome']) == row['state']))
+
+
+def _worker_result_payload(row, outbox):
+    if not outbox:
+        return None
+    try:
+        payload = json.loads(outbox['payload_json'])
+        if (not isinstance(payload, dict) or payload.get('operation_id') != row['operation_id']
+                or payload.get('state') != row['state']
+                or payload.get('evidence_refs') != json.loads(row['evidence_refs'] or '[]')):
+            return None
+        summary = payload.get('summary')
+        if row['result_summary_sha'] and (not isinstance(summary, str) or
+                hashlib.sha256(summary.encode()).hexdigest() != row['result_summary_sha']):
+            return None
+        return payload
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _worker_target_current(conn, row, outbox):
+    if (not outbox or outbox['task_ref'] != row['task_ref'] or
+            outbox['local_id'] != 'cocodb-worker-' + row['operation_id'] or
+            outbox['slot_role'] not in ('owner', 'secondary_owner') or not outbox['target_hapi_session_id']):
+        return False
+    role = outbox['slot_role']
+    slot = conn.execute(f'SELECT * FROM {slot_table(role)} WHERE task_ref=?', (row['task_ref'],)).fetchone()
+    if (not slot or slot['status'] in ('stopped', 'replacing') or slot['owner_epoch'] != outbox['owner_epoch']
+            or slot['current_hapi_session_id'] != outbox['target_hapi_session_id']):
+        return False
+    if (role, outbox['owner_epoch'], outbox['target_hapi_session_id']) == (
+            row['caller_slot_role'], row['caller_owner_epoch'], row['caller_hapi_session_id']):
+        return True
+    # A recorded secondary-to-primary fallback may legitimately retarget delivery.
+    return bool(role == 'owner' and row['caller_slot_role'] == 'secondary_owner' and conn.execute(
+        "SELECT 1 FROM owner_modes WHERE task_ref=? AND upgraded=1 AND upgrade_reason IN "
+        "('agy_long_exhausted','operator_upgrade')", (row['task_ref'],)).fetchone())
+
+
+def _worker_summary(conn, row, outbox):
+    payload = _worker_result_payload(row, outbox)
+    if payload:
+        return payload.get('summary')
+    event = conn.execute("SELECT payload_json FROM owner_events WHERE event_id=? AND task_ref=?",
+                         ('worker:' + row['operation_id'], row['task_ref'])).fetchone()
+    if event:
+        try:
+            payload = json.loads(event[0])
+        except (ValueError, TypeError):
+            return None
+        summary = payload.get('summary') if isinstance(payload, dict) else None
+        if isinstance(summary, str) and hashlib.sha256(summary.encode()).hexdigest() == row['result_summary_sha']:
+            return summary
+    return None
+
+
+def _retire_operation_links(conn, row, now):
+    """Revoke obsolete authority, retaining worktree/branch evidence for recovery."""
+    if row['state'] not in TERMINAL_STATES or operation_held(conn, row):
+        return []
+    changes = []
+    if any(row[key] is not None for key in ('worker_credential_hash', 'worker_credential_issued_at', 'worker_process_marker')):
+        conn.execute('UPDATE operations SET worker_credential_hash=NULL,worker_credential_issued_at=NULL,worker_process_marker=NULL '
+                     'WHERE operation_id=?', (row['operation_id'],))
+        changes.append('terminal_credentials')
+    if conn.execute("""UPDATE owner_admission_intents SET lease_until=NULL,claim_version=claim_version+1,
+        state=CASE WHEN state='reserved' THEN 'held' ELSE state END,
+        reason=CASE WHEN state='reserved' THEN 'explicit_replace_required' ELSE reason END,updated_at=?
+        WHERE operation_id=? AND task_ref=? AND lease_until IS NOT NULL""",
+        (now, row['operation_id'], row['task_ref'])).rowcount:
+        changes.append('admission_lease')
+    if not _has_worker_result(row) and conn.execute("""UPDATE worker_outbox SET state='stale_evidence'
+        WHERE operation_id=? AND state!='stale_evidence' AND NOT EXISTS (SELECT 1 FROM holds h
+            WHERE h.task_ref=worker_outbox.task_ref AND h.work_item_id='owner' AND h.held=1)""",
+        (row['operation_id'],)).rowcount:
+        changes.append('outbox_without_result')
+    return changes
+
+
+def _retire_owner_slot(conn, slot, role, status, reason, now):
+    if root_held(conn, slot['task_ref']) or slot['status'] in ('held', 'stopped', 'replacing'):
+        return False
+    task_ref, epoch = slot['task_ref'], slot['owner_epoch']
+    instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                            (task_ref, epoch, role)).fetchone()
+    conn.execute(f'UPDATE {slot_table(role)} SET status=?,updated_at=? WHERE task_ref=? AND owner_epoch=?',
+                 (status, now, task_ref, epoch))
+    if instance and (instance['operation_id'] == slot['current_operation_id'] or
+                     (slot['current_hapi_session_id'] and instance['hapi_session_id'] == slot['current_hapi_session_id'])):
+        conn.execute("""UPDATE owner_instances SET ended_at=COALESCE(ended_at,?),credential_hash=NULL,
+            credential_issued_at=NULL,process_marker=NULL WHERE task_ref=? AND owner_epoch=? AND slot_role=?""",
+            (now, task_ref, epoch, role))
+    conn.execute("""UPDATE owner_admission_intents SET lease_until=NULL,claim_version=claim_version+1,
+        state='held',reason='explicit_replace_required',updated_at=? WHERE task_ref=? AND slot_role=?
+        AND operation_id IS ? AND state='reserved'""", (now, task_ref, role, slot['current_operation_id']))
+    conn.execute("""UPDATE worker_outbox SET state='stale_evidence' WHERE task_ref=? AND slot_role=?
+        AND owner_epoch=? AND target_hapi_session_id=? AND state!='stale_evidence'
+        AND NOT EXISTS (SELECT 1 FROM operations o JOIN holds h
+            ON h.task_ref=o.task_ref AND h.work_item_id=o.work_item_id AND h.held=1
+            WHERE o.operation_id=worker_outbox.operation_id)""",
+        (task_ref, role, epoch, slot['current_hapi_session_id']))
+    pool = instance['runtime'] if instance else None
+    key = f'reconcile-owner:{task_ref}:{role}:{epoch}'
+    owner_control_event(conn, 'task', 'owner_exited', task_ref=task_ref, pool=pool,
+                        owner_epoch=epoch, reason=reason, event_id=key)
+    if pool in ('claude', 'agy'):
+        owner_control_event(conn, 'pool', 'capacity_available', pool=pool, reason=reason, event_id=key + ':capacity')
+    return True
+
+
+def _queue_worker_result(conn, row, summary, evidence_refs, *, new_result=False):
+    """Repair result payloads without changing a delivery's localId or replaying an acknowledgement."""
     operation_id = row["operation_id"]
+    if row['caller_slot_role'] not in ('owner', 'secondary_owner'):
+        return False
+    existing = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()
+    if row['result_summary_sha'] and (not isinstance(summary, str) or
+            hashlib.sha256(summary.encode()).hexdigest() != row['result_summary_sha']):
+        summary = _worker_summary(conn, row, existing)
+        if summary is None:
+            return False  # A hash is evidence of a result, not the result itself.
+    elif summary is None and existing and (payload := _worker_result_payload(row, existing)):
+        summary = payload.get('summary')
     slot = conn.execute(f"SELECT * FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
                         (row["task_ref"],)).fetchone()
-    current = bool(slot and row["caller_owner_epoch"] is not None and
+    current = bool(slot and slot['status'] not in ('stopped', 'replacing') and row["caller_owner_epoch"] is not None and
+                   row['caller_hapi_session_id'] and
                    row["caller_owner_epoch"] == slot["owner_epoch"] and
                    row["caller_hapi_session_id"] == slot["current_hapi_session_id"])
     out_state = "pending" if current else "stale_evidence"
-    conn.execute("""INSERT OR IGNORE INTO worker_outbox
+    payload = {"operation_id": operation_id, "state": row["state"],
+               "summary": summary, "evidence_refs": list(evidence_refs)}
+    encoded = json.dumps(payload, ensure_ascii=False)
+    queued = True
+    if existing:
+        old_state = existing['state']
+        valid_target = _worker_target_current(conn, row, existing)
+        same_payload = _worker_result_payload(row, existing) == payload
+        if valid_target and old_state in ('pending', 'failed'):
+            out_state = old_state
+        elif valid_target and old_state in ('queued', 'unknown', 'invoked') and same_payload:
+            out_state = old_state
+        elif valid_target and old_state == 'stale_evidence' and new_result and existing['delivered_at'] is None:
+            # Only a known unsent quarantine may resume; uncertain or invoked
+            # identities remain historical even when their result arrives late.
+            previous = conn.execute("""SELECT payload_json FROM owner_events WHERE task_ref=?
+                AND kind='cross_table_divergence' AND json_extract(payload_json,'$.operation_id')=?
+                ORDER BY seq DESC LIMIT 1""", (row['task_ref'], operation_id)).fetchone()
+            prior_state = json.loads(previous[0]).get('previous_outbox_state') if previous else None
+            out_state = 'pending' if prior_state in ('pending', 'failed') else 'stale_evidence'
+        else:
+            out_state = 'stale_evidence'
+        if not (existing['task_ref'] != row['task_ref'] and root_held(conn, existing['task_ref'])):
+            # A foreign task/target is quarantined, never retargeted. Keep its
+            # old payload; the authoritative receipt below retains the result.
+            conn.execute('UPDATE worker_outbox SET state=?,payload_json=? WHERE operation_id=?',
+                         (out_state, encoded if existing['task_ref'] == row['task_ref'] else existing['payload_json'], operation_id))
+    elif conn.execute('SELECT 1 FROM worker_outbox WHERE local_id=?', ('cocodb-worker-' + operation_id,)).fetchone():
+        # The unique localId is already bound to another operation. Do not steal
+        # that identity; persist the result receipt so a later repair can recover it.
+        queued, out_state = False, 'stale_evidence'
+    else:
+        conn.execute("""INSERT INTO worker_outbox
         (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json,slot_role)
         VALUES (?,?,?,?,?,?,?,?)""", (operation_id, row["task_ref"],
         row["caller_owner_epoch"], slot["current_hapi_session_id"] if current else None,
-        "cocodb-worker-" + operation_id, out_state,
-        json.dumps({"operation_id": operation_id, "state": row["state"],
-                    "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False), row["caller_slot_role"]))
+        "cocodb-worker-" + operation_id, out_state, encoded, row["caller_slot_role"]))
     conn.execute("""INSERT OR IGNORE INTO owner_events
         (event_id,task_ref,owner_epoch,kind,input_id,assignment_id,payload_json,created_at,seq)
         VALUES (?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""", ("worker:" + operation_id, row["task_ref"],
         row["caller_owner_epoch"] or 0, "worker_result", None, None,
         json.dumps({"operation_id": operation_id, "state": row["state"],
                     "outbox_state": out_state, "summary_sha256": row["result_summary_sha"],
-                    "evidence_refs": list(evidence_refs)}, ensure_ascii=False), time.time()))
+                    "summary": summary, "evidence_refs": list(evidence_refs)}, ensure_ascii=False), time.time()))
+    return queued
 
 
 def recover_completed(path, operation_id, summary=None):

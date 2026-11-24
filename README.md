@@ -50,6 +50,8 @@ Claude 无实时限额 banner 时，准入预算为 `max(COCODB_CLAUDE_5H_TOKEN_
 真实未过期 banner 始终阻止准入，35% 预留、Owner 并发 2、B 串行及 root hold 继续生效。
 AGY 配额策略保持原样。
 
+状态行（statusline）额度文件注入已废弃，默认不启用；仅在显式设置 `COCODB_CLAUDE_RATE_LIMITS_FILE` 时读取。
+
 完整 catalogue/page 采样并处理全部 banner 后，服务才记录无 banner 的带时间实耗观测。
 新 banner 的 raw 实耗若低于此前 5h 内的最高观测，记为 `accounting_coverage_gap` 并拒绝该校准更新；
 有效样本的 0.9 安全系数及最近三样本最小值均受该 floor 约束。观测本身不直接提高旧校准或预算。

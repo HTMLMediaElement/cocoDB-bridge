@@ -317,7 +317,14 @@ def _converge_idle_route(conn, task_ref, mode, *, preferred_key=None):
             (mode, config['runtime'], json.dumps(config, ensure_ascii=False), 'held' if reason else 'pending',
              reason, now, *_admission_key(intent)))
     if queued:
-        conn.execute('DELETE FROM owner_quota_queue WHERE task_ref=?', (task_ref,))
+        # v21's PRIMARY KEY(pool,task_ref) permits exactly one head per pool.
+        # Invalidate the old drain claims intentionally: after rerouting, only a
+        # fresh claim may promote a rewritten head. In-flight drainers skip
+        # stale_admission_claim; all displaced admission keys remain durable.
+        deleted = conn.executemany('DELETE FROM owner_quota_queue WHERE task_ref=? AND pool=?',
+                                   ((task_ref, row['pool']) for row, _ in queued)).rowcount
+        if deleted != len(queued):
+            raise ValueError('quota_queue_head_conflict')
         conn.executemany('INSERT INTO owner_quota_queue (task_ref,pool,start_json,reason,queued_at) VALUES (?,?,?,?,?)',
                          ((task_ref, pool, *head) for pool, head in heads.items()))
 
@@ -1397,7 +1404,10 @@ def flush_worker(path, operation_id, client=None):
     slot_role = "owner"
     """Deliver one completed worker result to its own current Owner, idempotently."""
     with journal.connect(path) as conn:
-        task_row = conn.execute('SELECT task_ref FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()
+        task_row = conn.execute('''SELECT w.task_ref FROM worker_outbox w JOIN operations o
+            ON o.operation_id=w.operation_id AND o.task_ref=w.task_ref
+            WHERE w.operation_id=? AND o.kind='worker' AND o.state IN ('completed','failed','cancelled')''',
+            (operation_id,)).fetchone()
     if task_row:
         _ensure_quota_fallback(path, task_row[0], client)
     with journal.transaction(path) as conn:
@@ -1405,6 +1415,12 @@ def flush_worker(path, operation_id, client=None):
         if row is None:
             return {"status": "absent"}
         row = dict(row)
+        op = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+        if (not journal._has_worker_result(op) or op['task_ref'] != row['task_ref']
+                or not journal._worker_result_payload(op, row)):
+            if not journal.root_held(conn, row['task_ref']) and not (op and journal.operation_held(conn, op)):
+                conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?", (operation_id,))
+            return {'status': 'stale_evidence', 'local_id': row['local_id']}
         if task_lifecycle.terminal(conn, row['task_ref']):
             return {'status': 'held', 'reason': 'task_terminal', 'local_id': row['local_id']}
         slot_role = row["slot_role"]
@@ -1445,8 +1461,14 @@ def flush_worker(path, operation_id, client=None):
     except hapi.HapiError as exc:
         status = "unknown" if exc.unknown else "failed"
     with journal.transaction(path) as conn:
+        current = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()
+        if not current:
+            return {'status': 'absent'}
+        if dict(current) != row:
+            return {'status': current['state'], 'local_id': current['local_id']}
         slot = _slot(conn, row["task_ref"], slot_role)
-        if slot["owner_epoch"] != row["owner_epoch"]:
+        if not slot or slot['status'] in ('stopped', 'replacing') or slot["owner_epoch"] != row["owner_epoch"] or \
+                slot['current_hapi_session_id'] != row['target_hapi_session_id']:
             status = "stale_evidence"
         conn.execute("UPDATE worker_outbox SET state=?,delivered_at=? WHERE operation_id=?",
                      (status, time.time() if status == "invoked" else None, operation_id))
@@ -1958,9 +1980,13 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None, replay
     # start also initializes a new/legacy journal before quota routing reads it.
     with journal.connect(path, write=True):
         pass
+    replay = drain_claim is not None or replay_intent
+    stale = {'status': 'skipped', 'reason': 'stale_admission_claim', 'task_ref': task_ref}
     with journal.connect(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
+        if replay and not _current_admission_replay(conn, data, drain_claim):
+            return stale
         mode = conn.execute('SELECT owner_mode FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
         if mode and data.get('owner_mode', mode[0]) == mode[0]:
             # Validate the existing lane before fallback reconciliation writes.
@@ -1979,8 +2005,6 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None, replay
     with journal.transaction(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             return {'status': 'held', 'reason': 'task_terminal', 'task_ref': task_ref}
-        replay = drain_claim is not None or replay_intent
-        stale = {'status': 'skipped', 'reason': 'stale_admission_claim', 'task_ref': task_ref}
         if replay and not _current_admission_replay(conn, data, drain_claim):
             return stale
         existing = conn.execute("SELECT * FROM owner_modes WHERE task_ref=?", (task_ref,)).fetchone()
@@ -2001,7 +2025,7 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None, replay
             if existing and existing['owner_mode'] == 'single_neon':
                 conn.execute("UPDATE owner_modes SET owner_mode=?,upgraded=1,upgrade_reason=? WHERE task_ref=?",
                              (mode, AGY_FALLBACK_REASON, task_ref))
-                conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=? AND pool='agy'", (task_ref,))
+                conn.execute("DELETE FROM owner_quota_queue WHERE task_ref=? AND pool=?", (task_ref, 'agy'))
                 existing = conn.execute('SELECT * FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
             fallback = True
         changed_mode = existing and existing['owner_mode'] != mode
@@ -2567,13 +2591,41 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     pools = ('claude', 'agy') if pool == 'both' else (pool,)
     if any(name not in ('claude', 'agy') for name in pools):
         raise ValueError('invalid_quota_pool')
+    held_tasks = {}
+
+    def eligible(task_ref):
+        with journal.connect(path) as conn:
+            if journal.root_held(conn, task_ref):
+                held_tasks[task_ref] = {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
+                return False
+        blocked = task_lifecycle.gate(path, task_ref)
+        if blocked:
+            held_tasks[task_ref] = blocked
+        return not blocked
+
+    def pending_requests(name):
+        with journal.connect(path) as conn:
+            now = time.time()
+            return conn.execute("""SELECT pool,start_json,queued_at,task_ref,0 AS priority FROM owner_quota_queue
+                WHERE (?='both' OR pool=?) AND (draining_at IS NULL OR draining_at<=?)
+                UNION ALL SELECT i.pool,i.start_json,i.queued_at,i.task_ref,1 FROM owner_admission_intents i
+                WHERE (?='both' OR i.pool=?) AND (i.lease_until IS NULL OR i.lease_until<=?)
+                AND (i.reason IS NULL OR i.reason NOT IN (
+                    'sticky_claude_owner','explicit_replace_required','secondary_owner_requires_dual'))
+                AND (i.state IN ('pending','quota_queued','held') OR (i.state='reserved' AND EXISTS (
+                    SELECT 1 FROM operations o WHERE o.operation_id=i.operation_id AND o.state='intent')))
+                AND NOT EXISTS (SELECT 1 FROM owner_quota_queue q WHERE q.task_ref=i.task_ref AND q.pool=i.pool)
+                ORDER BY queued_at,priority,task_ref""",
+                (name, name, now-ADMISSION_LEASE_SECONDS, name, name, now)).fetchall()
+
     # Confirm recovery before deciding whether attached Owners need takeover.
     exhausted_pools = set()
     for name in pools:
         snapshot = quota_status(path, client, name)
         with journal.connect(path) as conn:
             hard_exhausted = quota.exhausted_until(conn, name, window='all') is not None
-        if (snapshot['exhausted'] or hard_exhausted) and os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1':
+        if ((snapshot['exhausted'] or hard_exhausted) and os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1'
+                and any(eligible(ref) for ref in dict.fromkeys(row['task_ref'] for row in pending_requests(name)))):
             if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
                 snapshot = quota._evaluate_pool(path, name, time.time())
                 with journal.connect(path) as conn:
@@ -2586,16 +2638,6 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
             WHERE (owner_mode='single_neon' AND ?) OR (upgrade_reason IN (?,?) AND upgrade_state='provisioning'
             AND NOT EXISTS (SELECT 1 FROM owner_slots s WHERE s.task_ref=owner_modes.task_ref))""",
             (quota.agy_long_exhausted(conn), AGY_FALLBACK_REASON, OPERATOR_UPGRADE_REASON))]
-    held_tasks = {}
-    def eligible(task_ref):
-        with journal.connect(path) as conn:
-            if journal.root_held(conn, task_ref):
-                held_tasks[task_ref] = {'status': 'held', 'reason': 'root_held', 'task_ref': task_ref}
-                return False
-        blocked = task_lifecycle.gate(path, task_ref)
-        if blocked:
-            held_tasks[task_ref] = blocked
-        return not blocked
     for task_ref in takeover_tasks:
         if eligible(task_ref):
             _ensure_quota_fallback(path, task_ref, client, resolver)
@@ -2606,23 +2648,10 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
     for task_ref in provisioning:
         if eligible(task_ref):
             _reconcile_launch_exit(path, task_ref, client)
-    with journal.connect(path) as conn:
-        now = time.time()
-        pending = conn.execute("""SELECT pool,start_json,queued_at,task_ref,0 AS priority FROM owner_quota_queue
-            WHERE (?='both' OR pool=?) AND (draining_at IS NULL OR draining_at<=?)
-            UNION ALL SELECT i.pool,i.start_json,i.queued_at,i.task_ref,1 FROM owner_admission_intents i
-            WHERE (?='both' OR i.pool=?) AND (i.lease_until IS NULL OR i.lease_until<=?)
-            AND (i.reason IS NULL OR i.reason NOT IN (
-                'sticky_claude_owner','explicit_replace_required','secondary_owner_requires_dual'))
-            AND (i.state IN ('pending','quota_queued','held') OR (i.state='reserved' AND EXISTS (
-                SELECT 1 FROM operations o WHERE o.operation_id=i.operation_id AND o.state='intent')))
-            AND NOT EXISTS (SELECT 1 FROM owner_quota_queue q WHERE q.task_ref=i.task_ref AND q.pool=i.pool)
-            ORDER BY queued_at,priority,task_ref""",
-            (pool, pool, now-ADMISSION_LEASE_SECONDS, pool, pool, now))
-        requests = {}
-        for row in pending:
-            request = json.loads(row['start_json'])
-            requests.setdefault(_admission_key(request), (row['pool'], request, row['priority'] == 0))
+    requests = {}
+    for row in pending_requests(pool):
+        request = json.loads(row['start_json'])
+        requests.setdefault(_admission_key(request), (row['pool'], request, row['priority'] == 0))
     results = []
     blocked_pools = set(exhausted_pools)
     for request_pool, request, queue_head in requests.values():

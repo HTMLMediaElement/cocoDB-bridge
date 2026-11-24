@@ -98,10 +98,12 @@ class QuotaCalibrationTests(unittest.TestCase):
                         'inputs': [{'input_id': 'later-'+pool, 'source': 'control', 'source_event_id': 'later-'+pool,
                             'text': 'continue', 'payload_sha256': hashlib.sha256(b'continue').hexdigest()}]}
                     with journal.transaction(self.path) as conn:
-                        conn.execute('''INSERT INTO worker_outbox
-                            (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state,payload_json)
-                            VALUES (?,?,?,?,?,'pending','result')''',
-                            ('worker-'+pool, actor['task_ref'], 1, sid, 'worker-local-'+pool))
+                        conn.execute('''INSERT INTO operations
+                            (operation_id,slot_id,task_ref,work_item_id,attempt_no,state,request_fingerprint,
+                             machine_id,created_at,updated_at,kind,caller_owner_epoch,caller_hapi_session_id)
+                            VALUES (?,?,?,'worker',1,'running','fp','machine',?,?,'worker',1,?)''',
+                            ('worker-'+pool, 'worker-slot-'+pool, actor['task_ref'], self.NOW, self.NOW, sid))
+                    journal.finish_operation(self.path, 'worker-'+pool, 'result_received', 'result')
                     with mock.patch.object(self.client, 'get', wraps=self.client.get) as get, \
                          mock.patch.object(self.client, 'post', wraps=self.client.post) as post:
                         with journal.transaction(self.path) as conn:

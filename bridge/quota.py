@@ -205,6 +205,8 @@ def record_signal(path, source, utilization_pct=None, reset_at=None, limited=Fal
 
 
 def _read_claude_rate_limits(config, now):
+    # Optional, deprecated statusline input for older installations; disabled by default.
+    # Active only when COCODB_CLAUDE_RATE_LIMITS_FILE is explicitly exported (deploy no longer sets it).
     path = os.environ.get('COCODB_CLAUDE_RATE_LIMITS_FILE')
     if not path or not os.path.isfile(path):
         return []

@@ -586,6 +586,38 @@ class WeeklyQuotaTests(unittest.TestCase):
         probing.assert_called_once()
         self.assertEqual(result['promoted'][0]['status'], 'created')
 
+    def test_drain_never_probes_exhausted_pool_without_an_eligible_candidate(self):
+        self.weekly(100, limited=True, at=self.NOW-10)
+        with mock.patch.dict(os.environ, COCODB_QUOTA_PROBE_ENABLED='1'), \
+             mock.patch('bridge.quota.probe_exhausted_pool') as probe:
+            self.assertEqual(owner.drain_quota_queue(self.path, self.client, self.resolver,
+                                                     pool='claude')['promoted'], [])
+            probe.assert_not_called()
+            self.assertEqual(self.start()['status'], 'quota_queued')
+            head, = self.rows('owner_quota_queue')
+            journal.set_hold(self.path, head['task_ref'], 'owner', True, 1, 'park')
+            self.assertEqual(owner.drain_quota_queue(self.path, self.client, self.resolver,
+                                                     pool='claude')['promoted'], [])
+            probe.assert_not_called()
+            self.assertEqual(self.rows('owner_quota_queue'), [head])
+            journal.set_hold(self.path, head['task_ref'], 'owner', False, 2, 'continue')
+            with mock.patch('bridge.task_lifecycle.gate', return_value={'status': 'held',
+                            'reason': 'github_unverified', 'task_ref': head['task_ref']}):
+                self.assertEqual(owner.drain_quota_queue(self.path, self.client, self.resolver,
+                                                         pool='claude')['promoted'], [])
+            probe.assert_not_called()
+            with journal.transaction(self.path) as conn:
+                conn.execute('UPDATE owner_quota_queue SET draining_at=?', (self.NOW,))
+            self.assertEqual(owner.drain_quota_queue(self.path, self.client, self.resolver,
+                                                     pool='claude')['promoted'], [])
+            probe.assert_not_called()
+            with journal.transaction(self.path) as conn:
+                conn.execute('UPDATE owner_quota_queue SET draining_at=NULL')
+            probe.return_value = {'status': 'exhausted'}
+            self.assertEqual(owner.drain_quota_queue(self.path, self.client, self.resolver,
+                                                     pool='claude')['promoted'], [])
+            probe.assert_called_once_with(self.path, 'claude', self.client)
+
     def test_drain_success_unblocks_weekly_hard_exhaustion_without_probe(self):
         self.weekly(100, limited=True, at=self.NOW-10)
         self.assertEqual(self.start()['reason'], 'seven_day_limited')

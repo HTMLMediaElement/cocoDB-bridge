@@ -51,6 +51,10 @@ class OpsHygieneTests(unittest.TestCase):
     def converge(self, **kwargs):
         return hapi.reconcile_delivering(self.path, self.client, now=2000, **kwargs)
 
+    def confirm(self, **kwargs):
+        self.assertEqual(self.converge(**kwargs)['converged'], [])
+        return hapi.reconcile_delivering(self.path, self.client, now=2060, **kwargs)
+
     def assert_unchanged(self, before):
         self.assertEqual(journal.operation(self.path, before['operation_id']), before)
 
@@ -135,7 +139,7 @@ class OpsHygieneTests(unittest.TestCase):
         self.client.get.assert_not_called()
         self.assert_unchanged(before)
         with mock.patch.dict(os.environ, COCODB_DELIVERING_TIMEOUT_SECONDS='40'):
-            self.assertEqual(self.converge()['converged'][0]['state'], 'unknown')
+            self.assertEqual(self.confirm()['converged'][0]['state'], 'unknown')
 
     def test_root_and_item_hold_keep_every_operation_field_and_slot_occupied(self):
         for item in ('owner', 'op'):
@@ -165,12 +169,12 @@ class OpsHygieneTests(unittest.TestCase):
                 self.op(confirmation)
                 self.client.get.side_effect = (hapi.HapiError('HTTP 404', code='hapi_session_not_found')
                                                if confirmation == 'absent' else None)
-                result = self.converge()
+                result = self.confirm()
                 audit = result['converged'][0]
                 self.assertEqual((audit['state'], audit['confirmation']), ('unknown', confirmation))
                 row = journal.operation(self.path, confirmation)
                 self.assertEqual(row['state'], 'unknown')
-                self.assertEqual(row['finished_at'], 2000)
+                self.assertEqual(row['finished_at'], 2060)
                 self.assertEqual(row['last_error'], 'delivering timeout: HAPI confirmed ' + confirmation)
                 self.assertTrue(all(row[key] is None for key in (
                     'worker_credential_hash', 'worker_credential_issued_at', 'worker_process_marker')))
@@ -203,7 +207,7 @@ class OpsHygieneTests(unittest.TestCase):
         self.op()
         self.client.get.return_value['messages'] = [
             {'content': {'content': {'type': 'result', 'result': 'final answer'}}}]
-        receipt = self.converge()
+        receipt = self.confirm()
         row = journal.operation(self.path, 'op')
         self.assertEqual((row['state'], row['outcome']), ('completed', 'result_received'))
         self.assertIsNotNone(row['finished_at'])
@@ -221,7 +225,7 @@ class OpsHygieneTests(unittest.TestCase):
         self.assert_unchanged(before)
         self.client.get.return_value['messages'] = [
             {'content': {'content': {'type': 'message', 'message': 'unfinished text'}}}]
-        self.assertEqual(self.converge()['converged'][0]['state'], 'unknown')
+        self.assertEqual(self.confirm()['converged'][0]['state'], 'unknown')
 
     def test_owner_terminal_failure_paths_also_record_timestamp(self):
         from bridge import owner
@@ -251,6 +255,135 @@ class OpsHygieneTests(unittest.TestCase):
             self.assertEqual(len(self.converge()['skipped_error']), 1)
             self.assert_unchanged(before)
         self.assertEqual(self.audits('delivering_timeout'), [])
+
+    def test_zombie_active_requires_two_unchanged_samples_after_day_of_idle(self):
+        now = 2_000_000_000
+        before = self.op(state='running', updated=now-86400)
+        self.client.get.return_value['session'] = {'active': True, 'thinking': False,
+            'backgroundTaskCount': 0, 'updatedAt': (now-86400)*1000}
+        first = hapi.reconcile_delivering(self.path, self.client, now=now)
+        self.assertEqual(first['converged'], [])
+        self.assert_unchanged(before)
+        early = hapi.reconcile_delivering(self.path, self.client, now=now+59)
+        self.assertEqual(early['converged'], [])
+        self.assert_unchanged(before)
+        confirmed = hapi.reconcile_delivering(self.path, self.client, now=now+60)
+        self.assertEqual(confirmed['alerts']['zombie_active']['operation_ids'], ['op'])
+        self.assertEqual(confirmed['alerts']['zombie_active']['task_refs'], ['repo#1'])
+        self.assertEqual(confirmed['alerts']['zombie_active']['count'], 1)
+        self.assertEqual(journal.operation(self.path, 'op')['state'], 'unknown')
+        self.assertEqual(journal.operation(self.path, 'op')['finished_at'], now+60)
+        self.assertEqual(hapi.reconcile_delivering(self.path, self.client, now=now+120)['converged'], [])
+        self.client.post.assert_not_called()
+        self.assertEqual(len(self.audits('worker_unknown')), 1)
+
+    def test_cross_table_divergence_repairs_result_and_preserves_invoked_identity(self):
+        self.op('delivered', state='running')
+        self.op('missing', state='running', sid='missing-session')
+        self.op('live-outbox', state='running', updated=1999)
+        with journal.transaction(self.path) as conn:
+            conn.execute("INSERT INTO owner_slots (task_ref,owner_epoch,current_hapi_session_id,status,updated_at) "
+                         "VALUES ('repo#1',6,'owner-session','ready',1999)")
+            conn.execute("UPDATE operations SET caller_owner_epoch=6,caller_hapi_session_id='owner-session'")
+        journal.finish_operation(self.path, 'delivered', 'result_received', 'first result')
+        journal.finish_operation(self.path, 'missing', 'result_received', 'saved result')
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE worker_outbox SET state='invoked',delivered_at=123 WHERE operation_id='delivered'")
+            expected = dict(conn.execute("SELECT * FROM worker_outbox WHERE operation_id='delivered'").fetchone())
+            conn.execute("DELETE FROM worker_outbox WHERE operation_id='missing'")
+            conn.execute("INSERT INTO worker_outbox (operation_id,task_ref,owner_epoch,target_hapi_session_id,local_id,state) "
+                         "VALUES ('live-outbox','repo#1',6,'owner-session','cocodb-worker-live-outbox','queued')")
+        result = self.converge()
+        bucket = result['alerts']['cross_table_divergence']
+        self.assertEqual(set(bucket['operation_ids']), {'missing', 'live-outbox'})
+        self.assertEqual(bucket['count'], 2)
+        with journal.connect(self.path) as conn:
+            rows = {row['operation_id']: dict(row) for row in conn.execute('SELECT * FROM worker_outbox')}
+        self.assertEqual(rows['delivered'], expected)
+        self.assertEqual(rows['missing']['local_id'], 'cocodb-worker-missing')
+        self.assertEqual(json.loads(rows['missing']['payload_json'])['summary'], 'saved result')
+        self.assertEqual(rows['live-outbox']['state'], 'stale_evidence')
+        self.assertEqual(self.converge()['alerts']['cross_table_divergence']['count'], 0)
+        self.client.post.assert_not_called()
+
+    def test_zombie_samples_reset_on_progress_and_background_work(self):
+        now = 2_000_000_000
+        before = self.op(state='delivering', updated=now-20)
+        session = {'active': True, 'thinking': False, 'backgroundTaskCount': 0, 'updatedAt': now-20}
+        self.client.get.return_value['session'] = session
+        def tick(offset):
+            return hapi.reconcile_delivering(self.path, self.client, now=now+offset, timeout_seconds=1)
+        with mock.patch.dict(os.environ, COCODB_ZOMBIE_IDLE_SECONDS='10', COCODB_RECONCILE_SAMPLE_SECONDS='3'):
+            self.assertEqual(len(tick(0)['pending_confirmation']), 1)
+            session['backgroundTaskCount'] = 1
+            self.assertEqual(tick(3)['pending_confirmation'], [])
+            self.assert_unchanged(before)
+            session['backgroundTaskCount'] = 0
+            session['updatedAt'] = now+4
+            self.assertEqual(tick(4)['converged'], [])
+            self.assertEqual(len(tick(14)['pending_confirmation']), 1)
+            self.assertEqual(tick(16)['converged'], [])
+            self.assertEqual(tick(17)['converged'][0]['category'], 'zombie_active')
+
+    def test_running_missing_session_is_confirmed_twice_and_aggregated(self):
+        for ident in ('one', 'two'):
+            self.op(ident, state='running', sid=ident)
+        self.client.get.side_effect = hapi.HapiError('not found', code='hapi_session_not_found')
+        first = self.converge()
+        self.assertEqual(len(first['pending_confirmation']), 2)
+        self.assertEqual(first['converged'], [])
+        result = hapi.reconcile_delivering(self.path, self.client, now=2060)
+        self.assertEqual(result['alerts']['no_session']['count'], 2)
+        self.assertEqual(result['alerts']['no_session']['operation_ids'], ['one', 'two'])
+        self.assertEqual(result['alerts']['no_session']['task_refs'], ['repo#1'])
+        self.assertEqual([row['state'] for row in result['converged']], ['unknown', 'unknown'])
+
+    def test_stale_ready_reclaims_only_orphans_and_preserves_root_held_42(self):
+        self.op('parked', state='running')
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE operations SET task_ref='repo#42',work_item_id='owner',kind='owner',owner_epoch=6 "
+                         "WHERE operation_id='parked'")
+            for task, operation, updated in (('repo#1','lost',1), ('repo#2','fresh',1999),
+                                              ('repo#3','assigned',1), ('repo#42','parked',1)):
+                conn.execute("INSERT INTO owner_slots (task_ref,owner_epoch,current_operation_id,current_hapi_session_id,status,updated_at) "
+                             "VALUES (?,6,?,'session','ready',?)", (task, operation, updated))
+            conn.execute("INSERT INTO owner_instances (task_ref,owner_epoch,operation_id,started_at,hapi_session_id,credential_hash) "
+                         "VALUES ('repo#1',6,'lost',1,'session','old-credential')")
+            conn.execute("INSERT INTO owner_assignments (ticket_id,assignment_id,task_ref,owner_epoch,state) "
+                         "VALUES ('ticket','assignment','repo#3',6,'active')")
+            conn.execute("INSERT INTO holds VALUES ('repo#42','owner',1,1,1,'park')")
+            conn.execute("INSERT INTO owner_admission_intents (task_ref,slot_role,ticket_id,assignment_id,input_id,request_sha256,"
+                         "start_json,mode,pool,state,operation_id,queued_at,lease_until,updated_at) "
+                         "VALUES ('repo#1','owner','ticket','assignment','input','sha','{}','single_opus','claude','reserved','lost',1,2,1)")
+            conn.execute("INSERT INTO worktree_leases (lease_id,repo_id,repo,worktree_path,branch,task_ref,work_item_id,"
+                         "operation_id,actor_kind,owner_epoch,status,created_at,updated_at) "
+                         "VALUES ('orphan','repo','repo','/isolated/work','branch','repo#1','owner','lost','owner',6,'active',1,1)")
+        before = journal.operation(self.path, 'parked')
+        with journal.connect(self.path) as conn:
+            held_slot = dict(conn.execute("SELECT * FROM owner_slots WHERE task_ref='repo#42'").fetchone())
+            held = dict(conn.execute("SELECT * FROM holds WHERE task_ref='repo#42'").fetchone())
+        result = self.converge(stale_ready_seconds=100)
+        self.assertEqual(result['alerts']['stale_ready']['operation_ids'], ['lost'])
+        self.assertEqual(result['alerts']['stale_ready']['count'], 1)
+        self.assertEqual([row['operation_id'] for row in result['skipped_held']], ['parked'])
+        with journal.connect(self.path) as conn:
+            slots = {row['task_ref']: dict(row) for row in conn.execute('SELECT * FROM owner_slots')}
+            self.assertEqual(slots['repo#1']['status'], 'stopped')
+            self.assertEqual(slots['repo#2']['status'], 'ready')
+            self.assertEqual(slots['repo#3']['status'], 'ready')
+            self.assertEqual(slots['repo#42'], held_slot)
+            self.assertEqual(dict(conn.execute("SELECT * FROM holds WHERE task_ref='repo#42'").fetchone()), held)
+            instance = conn.execute("SELECT * FROM owner_instances WHERE task_ref='repo#1'").fetchone()
+            self.assertIsNone(instance['credential_hash'])
+            self.assertEqual(instance['ended_at'], 2000)
+            intent = conn.execute("SELECT * FROM owner_admission_intents WHERE task_ref='repo#1'").fetchone()
+            self.assertIsNone(intent['lease_until'])
+            self.assertEqual(intent['state'], 'held')
+            self.assertEqual(conn.execute("SELECT status FROM worktree_leases WHERE lease_id='orphan'").fetchone()[0], 'unknown')
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 21)
+        self.assert_unchanged(before)
+        self.client.get.assert_not_called()
+        self.assertEqual(self.converge(stale_ready_seconds=100)['alerts']['stale_ready']['count'], 0)
 
     def test_racing_result_new_hold_and_progress_are_not_overwritten(self):
         for change in ('terminal', 'root_hold', 'item_hold', 'progress'):
@@ -286,7 +419,11 @@ class OpsHygieneTests(unittest.TestCase):
         before = self.op()
         with mock.patch.dict(os.environ, COCODB_JOURNAL=str(self.path)), \
              mock.patch('bridge.hapi.Client', return_value=self.client), \
+             mock.patch('bridge.hapi.time.time', return_value=2000) as clock, \
              mock.patch('builtins.print') as output:
+            self.assertEqual(cli.main(['reconcile-delivering', '--timeout-seconds', '50']), 0)
+            self.assertEqual(json.loads(output.call_args.args[0])['converged'], [])
+            clock.return_value = 2060
             self.assertEqual(cli.main(['reconcile-delivering', '--timeout-seconds', '50']), 0)
         self.assertEqual(json.loads(output.call_args.args[0])['converged'][0]['state'], 'unknown')
         before = self.op('held')

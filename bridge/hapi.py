@@ -479,43 +479,354 @@ ALERTS = {
 }
 
 DEFAULT_DELIVERING_TIMEOUT_SECONDS = 1800
+DEFAULT_ZOMBIE_IDLE_SECONDS = 86400
+DEFAULT_RECONCILE_SAMPLE_SECONDS = 60
+DEFAULT_STALE_READY_SECONDS = 86400
+RECONCILE_REASONS = ('zombie_active', 'no_session', 'stale_ready', 'cross_table_divergence')
 
 
 def delivering_timeout_seconds(timeout_seconds=None):
-    value = (timeout_seconds if timeout_seconds is not None else
-             os.environ.get("COCODB_DELIVERING_TIMEOUT_SECONDS", DEFAULT_DELIVERING_TIMEOUT_SECONDS))
+    return _positive_seconds(timeout_seconds, 'COCODB_DELIVERING_TIMEOUT_SECONDS',
+                             DEFAULT_DELIVERING_TIMEOUT_SECONDS, 'delivering timeout')
+
+
+def _positive_seconds(value, env, default, name):
+    value = value if value is not None else os.environ.get(env, default)
     try:
         timeout = float(value)
     except (TypeError, ValueError, OverflowError):
-        raise ValueError("delivering timeout must be a positive finite number") from None
+        raise ValueError(f"{name} must be a positive finite number") from None
     if isinstance(value, bool) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("delivering timeout must be a positive finite number")
+        raise ValueError(f"{name} must be a positive finite number")
     return timeout
 
 
 def _delivery_held(conn, op):
-    item = conn.execute("SELECT held FROM holds WHERE task_ref=? AND work_item_id=?",
-                        (op["task_ref"], op["work_item_id"])).fetchone()
-    return journal.root_held(conn, op["task_ref"]) or bool(item and item[0])
+    return journal.operation_held(conn, op)
 
 
-def reconcile_delivering(path, client, *, timeout_seconds=None, now=None):
-    """Converge expired deliveries only with affirmative HAPI exit evidence.
+def _reconcile_alert(receipt, category, detail, status):
+    bucket = receipt['alerts'][category]
+    ident = detail.get('operation_id')
+    record = dict(detail, status=status)
+    if record not in bucket['records']:
+        bucket['records'].append(record)
+    if ident is not None and ident not in bucket['operation_ids']:
+        bucket['operation_ids'].append(ident)
+    if detail['task_ref'] not in bucket['task_refs']:
+        bucket['task_refs'].append(detail['task_ref'])
+    bucket['count'] = len({(r.get('operation_id'), r['task_ref']) for r in bucket['records']})
+    bucket['oldest_age_seconds'] = max(bucket['oldest_age_seconds'], detail.get('age_seconds', 0))
+
+
+def _session_progress(session, sid):
+    """Only explicit HAPI state and activity evidence can qualify a sample."""
+    if not isinstance(session, dict) or session.get('id', sid) != sid:
+        raise HapiError('invalid session identity', code='owner_session_mismatch')
+    fields = ('active', 'thinking', 'backgroundTaskCount', 'updatedAt', 'lastUserMessageAt',
+              'lastAssistantMessageAt', 'lastMessageAt', 'lastActivityAt')
+    metadata = session.get('metadata')
+    return {**{field: session.get(field) for field in fields},
+            'process': [metadata.get('hostPid'), metadata.get('hostStartMarker')]
+                       if isinstance(metadata, dict) else None}
+
+
+def _activity_times(values):
+    from bridge.quota import timestamp
+    for value in values:
+        if value is not None:
+            if type(value) not in (str, int, float):
+                raise ValueError('invalid activity timestamp')
+            yield timestamp(value)
+
+
+def _reconcile_evidence(client, op, now, timeout, idle):
+    """Take one read-only observation; never infer death from a transport error."""
+    sid = op['hapi_session_id']
+    endpoint = session_path(sid)
+
+    def read_session():
+        body = client.get(endpoint)
+        session = body.get('session', body) if isinstance(body, dict) else None
+        return session, _session_progress(session, sid)
+
+    try:
+        session, progress = read_session()
+    except HapiError as exc:
+        if exc.code == 'hapi_session_not_found':
+            return ('no_session', 'absent', 'absent', {})
+        raise
+    active, thinking, bg = (progress[key] for key in ('active', 'thinking', 'backgroundTaskCount'))
+    if active is True:
+        if thinking is not False or type(bg) is not int or bg != 0 or progress['updatedAt'] is None:
+            return None
+        category, confirmation, threshold = 'zombie_active', 'active_idle', idle
+    elif active is False:
+        if thinking is True or (bg is not None and (type(bg) is not int or bg != 0)):
+            return None
+        category, confirmation, threshold = 'no_session', 'inactive', timeout
+    else:
+        return None
+    timestamps = ('updatedAt', 'lastUserMessageAt', 'lastAssistantMessageAt', 'lastMessageAt', 'lastActivityAt')
+    last_progress = max((op['updated_at'], *_activity_times(progress[key] for key in timestamps)))
+    if now - last_progress < threshold:
+        return None
+    body = client.get(endpoint + '/messages')
+    messages = body.get('messages') if isinstance(body, dict) else None
+    if not isinstance(messages, list) or any(not isinstance(item, dict) for item in messages):
+        raise HapiError('invalid messages', code='hapi_invalid_json')
+    last_progress = max((last_progress, *_activity_times(
+        item.get('createdAt', item.get('timestamp')) for item in messages)))
+    if now - last_progress < threshold:
+        return None
+    # A session that resumed while we fetched messages is not an idle sample.
+    try:
+        final_session, final_progress = read_session()
+    except HapiError as exc:
+        if exc.code == 'hapi_session_not_found':
+            return ('no_session', 'absent', 'absent', {})
+        raise
+    if final_progress != progress:
+        return None
+    signature = digest(json.dumps([progress, messages], sort_keys=True, ensure_ascii=False))
+    result = (_inspect_message_result(op['operation_id'], final_session, messages, client)
+              if op['kind'] == 'worker' else {})
+    return category, confirmation, signature, result
+
+
+def _confirmed_observation(conn, row, evidence, now, interval):
+    """Bounded durable observation in the v21 event ledger, across CLI invocations."""
+    event_id = 'reconcile-observation:' + row['operation_id']
+    previous = conn.execute('SELECT payload_json FROM owner_events WHERE event_id=?', (event_id,)).fetchone()
+    sample = json.loads(previous[0]) if previous else None
+    if evidence is None and not previous:
+        return False
+    fingerprint = None
+    if evidence is not None:
+        holds = [tuple(r) for r in conn.execute('SELECT work_item_id,control_seq FROM holds '
+            'WHERE task_ref=? AND work_item_id IN (?,?) ORDER BY work_item_id',
+            (row['task_ref'], 'owner', row['work_item_id']))]
+        fingerprint = digest(json.dumps([dict(row), holds, evidence[:3]], sort_keys=True, ensure_ascii=False))
+        if sample and sample.get('fingerprint') == fingerprint and now >= sample['sampled_at']:
+            return now - sample['sampled_at'] >= interval
+    if sample and sample.get('fingerprint') is None and fingerprint is None:
+        return False
+    current = {'operation_id': row['operation_id'], 'fingerprint': fingerprint, 'sampled_at': now}
+    if previous:
+        conn.execute('UPDATE owner_events SET payload_json=? WHERE event_id=?',
+                     (json.dumps(current), event_id))
+    else:
+        journal._operation_audit(conn, event_id, row['task_ref'], row['caller_owner_epoch'] or row['owner_epoch'],
+                                 'reconcile_observation', current, now)
+    return False
+
+
+def _outbox_diverged(conn, op, outbox):
+    if not outbox:
+        return journal._has_worker_result(op)
+    if outbox['state'] == 'stale_evidence':
+        # Historical evidence is never automatically retargeted. Its result
+        # payload can nevertheless be repaired when the authoritative text exists.
+        return (journal._has_worker_result(op) and outbox['task_ref'] == op['task_ref']
+                and not journal._worker_result_payload(op, outbox))
+    return (not journal._has_worker_result(op) or not journal._worker_target_current(conn, op, outbox)
+            or not journal._worker_result_payload(op, outbox)
+            or outbox['state'] not in ('pending', 'queued', 'unknown', 'failed', 'invoked'))
+
+
+def _operation_links_diverged(conn, op):
+    return op['state'] in journal.TERMINAL_STATES and (any(op[key] is not None for key in (
+        'worker_credential_hash', 'worker_credential_issued_at', 'worker_process_marker')) or conn.execute(
+        'SELECT 1 FROM owner_admission_intents WHERE operation_id=? AND task_ref=? AND lease_until IS NOT NULL',
+        (op['operation_id'], op['task_ref'])).fetchone() is not None)
+
+
+def _link_audit(conn, receipt, detail, changes, now, *, unresolved=False):
+    if not changes and not unresolved:
+        return
+    record = dict(detail, repairs=changes)
+    if changes:
+        journal._operation_audit(conn, 'reconcile-link:' + uuid.uuid4().hex, detail['task_ref'],
+                                 detail.get('owner_epoch'), 'cross_table_divergence', record, now)
+        receipt['repairs'].append(record)
+    _reconcile_alert(receipt, 'cross_table_divergence', record, 'unresolved' if unresolved else 'repaired')
+
+
+def _reconcile_operation_links(path, client, now, receipt):
+    """Repair proven DB disagreements, recovering missing result text only by hash."""
+    with journal.connect(path) as conn:
+        candidates = []
+        states = ','.join('?' for _ in journal.TERMINAL_STATES)
+        for row in conn.execute(f'''SELECT * FROM operations o WHERE o.state IN ({states})
+            OR EXISTS (SELECT 1 FROM worker_outbox w WHERE w.operation_id=o.operation_id) ORDER BY operation_id''',
+            journal.TERMINAL_STATES):
+            outbox = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (row['operation_id'],)).fetchone()
+            if _outbox_diverged(conn, row, outbox) or _operation_links_diverged(conn, row):
+                detail = dict(operation_id=row['operation_id'], task_ref=row['task_ref'],
+                              age_seconds=max(0, now-row['updated_at']))
+                if outbox:
+                    detail['previous_outbox_state'] = outbox['state']
+                if _delivery_held(conn, row) or (outbox and journal.root_held(conn, outbox['task_ref'])):
+                    _reconcile_alert(receipt, 'cross_table_divergence', detail, 'held')
+                    continue
+                summary = journal._worker_summary(conn, row, outbox) if journal._has_worker_result(row) else None
+                candidates.append((dict(row), dict(outbox) if outbox else None, summary, detail))
+    for op, outbox, summary, detail in candidates:
+        if (journal._has_worker_result(op) and op['result_summary_sha'] and summary is None
+                and op['hapi_session_id']):
+            try:
+                evidence = inspect(path, op['operation_id'], client)
+                if (evidence.get('completed') is True and isinstance(evidence.get('assistant_text'), str)
+                        and digest(evidence['assistant_text']) == op['result_summary_sha']):
+                    summary = evidence['assistant_text']
+            except (HapiError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass  # Never synthesize a lost result from a hash or partial response.
+        with journal.transaction(path) as conn:
+            current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+            delivery = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (op['operation_id'],)).fetchone()
+            if (not current or dict(current) != op or (dict(delivery) if delivery else None) != outbox):
+                continue
+            if _delivery_held(conn, current) or (delivery and journal.root_held(conn, delivery['task_ref'])):
+                _reconcile_alert(receipt, 'cross_table_divergence', detail, 'held')
+                continue
+            changes = journal._retire_operation_links(conn, current, now)
+            unresolved = False
+            if _outbox_diverged(conn, current, delivery):
+                if journal._has_worker_result(current) and journal._queue_worker_result(
+                        conn, current, summary, json.loads(current['evidence_refs'] or '[]')):
+                    changes.append('worker_outbox_repaired')
+                else:
+                    unresolved = journal._has_worker_result(current)
+                    if delivery and delivery['state'] != 'stale_evidence':
+                        conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?",
+                                     (op['operation_id'],))
+                        if 'outbox_without_result' not in changes:
+                            changes.append('outbox_quarantined')
+            _link_audit(conn, receipt, detail, changes, now, unresolved=unresolved)
+
+
+def _reconcile_orphan_links(path, now, timeout, receipt):
+    """Fence orphaned DB reservations; never claim that a worktree was removed."""
+    with journal.connect(path) as conn:
+        outboxes = [dict(r) for r in conn.execute('''SELECT w.* FROM worker_outbox w
+            WHERE w.state!='stale_evidence' AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=w.operation_id)''')]
+        admissions = [dict(r) for r in conn.execute('''SELECT i.* FROM owner_admission_intents i
+            WHERE i.lease_until<=? AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=i.operation_id
+                AND o.task_ref=i.task_ref AND o.work_item_id=i.slot_role AND o.state IN
+                ('intent','spawning','spawn_unknown','delivering','delivery_unknown','running'))''', (now,))]
+        leases = [dict(r) for r in conn.execute('''SELECT l.* FROM worktree_leases l
+            WHERE l.operation_id IS NOT NULL AND l.status IN ('active','intent','releasing') AND l.updated_at<=?
+            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=l.operation_id
+                AND o.task_ref=l.task_ref AND o.work_item_id=l.work_item_id AND o.lease_id=l.lease_id
+                AND (l.status='active' OR o.state IN ('intent','spawning','spawn_unknown','delivering','delivery_unknown','running')))''', (now-timeout,))]
+    for table, rows, keys, changes, sql in (
+        ('worker_outbox', outboxes, ('operation_id',), ['orphan_outbox'], "SET state='stale_evidence'"),
+        ('owner_admission_intents', admissions, ('task_ref','slot_role','ticket_id','assignment_id','input_id'),
+         ['orphan_admission_lease'], "SET lease_until=NULL,claim_version=claim_version+1,state=CASE WHEN state='reserved' THEN 'held' ELSE state END,reason=CASE WHEN state='reserved' THEN 'explicit_replace_required' ELSE reason END"),
+        ('worktree_leases', leases, ('lease_id',), ['orphan_worktree_lease'], "SET status='unknown'"),
+    ):
+        where = ' AND '.join(key + '=?' for key in keys)
+        for row in rows:
+            detail = dict(operation_id=row['operation_id'], task_ref=row['task_ref'], table=table)
+            with journal.connect(path) as conn:
+                if journal.root_held(conn, row['task_ref']):
+                    _reconcile_alert(receipt, 'cross_table_divergence', detail, 'held')
+                    continue
+            with journal.transaction(path) as conn:
+                params = tuple(row[key] for key in keys)
+                current = conn.execute(f'SELECT * FROM {table} WHERE {where}', params).fetchone()
+                if not current or dict(current) != row or journal.root_held(conn, row['task_ref']):
+                    continue
+                op = conn.execute('SELECT * FROM operations WHERE operation_id=?', (row['operation_id'],)).fetchone()
+                if op and (_delivery_held(conn, op) or (table == 'worker_outbox') or
+                           (table == 'owner_admission_intents' and op['state'] in journal.LIVE_STATES
+                            and op['task_ref'] == row['task_ref'] and op['work_item_id'] == row['slot_role']) or
+                           (table == 'worktree_leases' and op['task_ref'] == row['task_ref']
+                            and op['work_item_id'] == row['work_item_id'] and op['lease_id'] == row['lease_id']
+                            and (row['status'] == 'active' or op['state'] in journal.LIVE_STATES))):
+                    continue  # A concurrent repair or new binding wins.
+                if table != 'worker_outbox':
+                    conn.execute(f'UPDATE {table} {sql},updated_at=? WHERE {where}', (now, *params))
+                else:
+                    conn.execute(f'UPDATE {table} {sql} WHERE {where}', params)
+                _link_audit(conn, receipt, detail, changes, now)
+
+
+def _owner_work_pending(conn, task_ref, role):
+    return bool(conn.execute("SELECT 1 FROM owner_assignments WHERE task_ref=? AND slot_role=? AND state!='ended'",
+                             (task_ref, role)).fetchone() or conn.execute(
+        "SELECT 1 FROM owner_inputs WHERE task_ref=? AND slot_role=? AND (state IN ('accepted','held','queued','unknown') OR (state='invoked' AND finished_at IS NULL))",
+        (task_ref, role)).fetchone())
+
+
+def _reconcile_stale_ready(path, now, stale, receipt):
+    for role in ('owner', 'secondary_owner'):
+        table = journal.slot_table(role)
+        with journal.connect(path) as conn:
+            slots = [dict(row) for row in conn.execute(
+                f"SELECT * FROM {table} WHERE status='ready' AND updated_at<=? ORDER BY task_ref", (now-stale,))]
+        for slot in slots:
+            task_ref = slot['task_ref']
+            detail = dict(task_ref=task_ref, work_item_id=role, operation_id=slot['current_operation_id'],
+                          owner_epoch=slot['owner_epoch'], age_seconds=now-slot['updated_at'])
+            def actionable(conn):
+                states = ','.join('?' for _ in journal.LIVE_STATES)
+                return not (_owner_work_pending(conn, task_ref, role) or conn.execute(
+                    f'''SELECT 1 FROM operations WHERE state IN ({states}) AND
+                    (operation_id=? OR (task_ref=? AND work_item_id=?))''',
+                    (*journal.LIVE_STATES, slot['current_operation_id'], task_ref, role)).fetchone())
+            with journal.connect(path) as conn:
+                if not actionable(conn):
+                    continue
+                if journal.operation_held(conn, detail):
+                    _reconcile_alert(receipt, 'stale_ready', detail, 'held')
+                    continue
+            with journal.transaction(path) as conn:
+                current = conn.execute(f'SELECT * FROM {table} WHERE task_ref=?', (task_ref,)).fetchone()
+                if not current or dict(current) != slot or not actionable(conn):
+                    continue
+                if journal.operation_held(conn, detail):
+                    _reconcile_alert(receipt, 'stale_ready', detail, 'held')
+                    continue
+                if journal._retire_owner_slot(conn, current, role, 'stopped', 'stale_ready', now):
+                    record = dict(detail, state='stopped', category='stale_ready')
+                    journal._operation_audit(conn, 'stale-ready:' + uuid.uuid4().hex, task_ref,
+                                             slot['owner_epoch'], 'stale_ready', record, now)
+                    receipt['repairs'].append(record)
+                    _reconcile_alert(receipt, 'stale_ready', record, 'repaired')
+
+
+def reconcile_delivering(path, client, *, timeout_seconds=None, zombie_idle_seconds=None,
+                         sample_interval_seconds=None, stale_ready_seconds=None, now=None):
+    """Converge expired operations only with two stable, affirmative observations.
 
     Network I/O stays outside the write transaction. Holds, state, timestamp and
     session identity are checked again under the write lock before any mutation.
     """
     timeout = delivering_timeout_seconds(timeout_seconds)
-    now = time.time() if now is None else now
+    idle = _positive_seconds(zombie_idle_seconds, 'COCODB_ZOMBIE_IDLE_SECONDS',
+                             DEFAULT_ZOMBIE_IDLE_SECONDS, 'zombie idle timeout')
+    interval = _positive_seconds(sample_interval_seconds, 'COCODB_RECONCILE_SAMPLE_SECONDS',
+                                 DEFAULT_RECONCILE_SAMPLE_SECONDS, 'reconcile sample interval')
+    stale = _positive_seconds(stale_ready_seconds, 'COCODB_STALE_READY_SECONDS',
+                              DEFAULT_STALE_READY_SECONDS, 'stale ready timeout')
+    clock_now = time.time() if now is None else now
     receipt = {"timeout_seconds": timeout, "converged": [], "skipped_held": [],
-               "skipped_active": [], "skipped_error": [], "skipped_changed": []}
+               "skipped_active": [], "skipped_error": [], "skipped_changed": [],
+               "zombie_idle_seconds": idle, "sample_interval_seconds": interval,
+               "stale_ready_seconds": stale, "pending_confirmation": [], "repairs": [],
+               "alerts": {reason: dict(count=0, operation_ids=[], task_refs=[], records=[], oldest_age_seconds=0)
+                          for reason in RECONCILE_REASONS}}
+    _reconcile_stale_ready(path, clock_now, stale, receipt)
+    _reconcile_operation_links(path, client, clock_now, receipt)
+    _reconcile_orphan_links(path, clock_now, timeout, receipt)
     with journal.connect(path) as conn:
         candidates = [dict(row) for row in conn.execute(
-            "SELECT * FROM operations WHERE state='delivering' AND updated_at<=? ORDER BY operation_id",
-            (now - timeout,))]
+            "SELECT * FROM operations WHERE state IN ('delivering','running') AND updated_at<=? ORDER BY operation_id",
+            (clock_now - timeout,))]
     for op in candidates:
         detail = {key: op[key] for key in ("operation_id", "task_ref", "work_item_id", "slot_id")}
-        detail["age_seconds"] = now - op["updated_at"]
+        detail["age_seconds"] = clock_now - op["updated_at"]
         with journal.connect(path) as conn:
             held = _delivery_held(conn, op)
         if held:
@@ -523,64 +834,55 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, now=None):
             continue
         if not op["hapi_session_id"]:
             receipt["skipped_error"].append(dict(detail, error_code="no_session"))
+            _reconcile_alert(receipt, 'no_session', detail, 'unresolved')
             continue
-        result = {}
+        evidence = None
         try:
-            body = client.get(session_path(op["hapi_session_id"]))
-            session = body.get("session", body) if isinstance(body, dict) else {}
-            if not isinstance(session, dict) or session.get("active") is not False:
-                receipt["skipped_active"].append(detail)
-                continue
-            confirmation = "inactive"
-            if op["kind"] == "worker":
-                result = inspect(path, op["operation_id"], client)
-                # inspect reads messages; confirm the session has not become active again.
-                body = client.get(session_path(op["hapi_session_id"]))
-                session = body.get("session", body) if isinstance(body, dict) else {}
-                if not isinstance(session, dict) or session.get("active") is not False:
-                    receipt["skipped_active"].append(detail)
-                    continue
+            evidence = _reconcile_evidence(client, op, clock_now, timeout, idle)
+            if evidence is None:
+                receipt['skipped_active'].append(detail)
         except HapiError as exc:
-            if exc.code == "hapi_session_not_found":
-                confirmation, result = "absent", {}
-            else:
-                receipt["skipped_error"].append(dict(detail, error_code=error_code(exc)))
-                continue
-        except (OSError, TimeoutError, ConnectionError) as exc:
+            receipt['skipped_error'].append(dict(detail, error_code=error_code(exc)))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             receipt["skipped_error"].append(dict(detail, error_code=type(exc).__name__))
-            continue
+        sampled_at = time.time() if now is None else now
         with journal.transaction(path) as conn:
             current = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                                    (op["operation_id"],)).fetchone()
-            if (not current or current["state"] != "delivering" or
-                    current["updated_at"] != op["updated_at"] or
-                    current["hapi_session_id"] != op["hapi_session_id"]):
-                receipt["skipped_changed"].append(detail)
-                continue
-            if _delivery_held(conn, current):
+            if current and _delivery_held(conn, current):
                 current_detail = {key: current[key] for key in
                                   ("operation_id", "task_ref", "work_item_id", "slot_id")}
-                current_detail["age_seconds"] = now - current["updated_at"]
+                current_detail["age_seconds"] = sampled_at - current["updated_at"]
                 receipt["skipped_held"].append(dict(current_detail, stage="final"))
                 continue
-            reason = "delivering timeout: HAPI confirmed " + confirmation
-            if (confirmation == "inactive" and result.get("completed") is True and
+            if not current or dict(current) != op:
+                receipt['skipped_changed'].append(detail)
+                continue
+            if (evidence and evidence[1] != 'absent' and current['kind'] == 'owner'
+                    and current['state'] == 'running' and _owner_work_pending(conn, current['task_ref'], current['work_item_id'])):
+                # A long-lived Owner may be waiting on an authorized assignment.
+                evidence = None
+                receipt['skipped_active'].append(detail)
+            if not _confirmed_observation(conn, current, evidence, sampled_at, interval):
+                if evidence:
+                    receipt['pending_confirmation'].append(dict(detail, category=evidence[0], confirmation=evidence[1]))
+                continue
+            category, confirmation, _, result = evidence
+            reason = (op['state'] + ' timeout: HAPI confirmed ' + confirmation if category == 'no_session'
+                      else 'zombie_active: HAPI idle across confirmed samples')
+            if (confirmation != 'absent' and result.get("completed") is True and
                     result.get("assistant_text") and current["kind"] == "worker"):
                 finished = journal._finish_operation(conn, op["operation_id"], "result_received",
-                    result["assistant_text"], json.loads(current["evidence_refs"] or "[]"))
+                    result["assistant_text"], json.loads(current["evidence_refs"] or "[]"), now=sampled_at)
                 state = finished["state"]
             else:
-                state = "unknown"
-                # Match journal.mark_unknown by recording finished_at for unknown.
-                conn.execute("""UPDATE operations SET state='unknown',finished_at=COALESCE(finished_at,?),
-                    updated_at=?,last_error=?,worker_credential_hash=NULL,worker_credential_issued_at=NULL,
-                    worker_process_marker=NULL WHERE operation_id=?""",
-                    (now, now, reason, op["operation_id"]))
+                state = journal._mark_unknown(conn, op['operation_id'], reason=reason, now=sampled_at)['state']
             audit = dict(detail, operation_type="delivering_timeout", state=state,
-                         confirmation=confirmation, reconciled_at=now, reason=reason)
+                         confirmation=confirmation, reconciled_at=sampled_at, reason=reason, category=category)
             journal._operation_audit(conn, "delivering-timeout:" + op["operation_id"], op["task_ref"],
-                current["caller_owner_epoch"] or current["owner_epoch"], "delivering_timeout", audit, now)
+                current["caller_owner_epoch"] or current["owner_epoch"], "delivering_timeout", audit, sampled_at)
             receipt["converged"].append(audit)
+            _reconcile_alert(receipt, category, audit, 'converged')
     return receipt
 
 
@@ -719,9 +1021,13 @@ def inspect(path, operation_id, client):
         raise ValueError("operation has no HAPI session ID")
     endpoint = session_path(op["hapi_session_id"])
     session = client.get(endpoint)["session"]
+    messages = client.get(endpoint + "/messages").get("messages", [])
+    return _inspect_message_result(operation_id, session, messages, client)
+
+
+def _inspect_message_result(operation_id, session, messages, client):
     latest, completed = None, False
-    for item in sorted(client.get(endpoint + "/messages").get("messages", []),
-                       key=lambda item: item.get("seq", 0)):
+    for item in sorted(messages, key=lambda item: item.get("seq", 0)):
         content = item.get("content", {})
         if isinstance(content, str):
             try:

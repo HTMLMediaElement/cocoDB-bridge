@@ -113,6 +113,37 @@ class OwnerModeRoutingTests(unittest.TestCase):
             self.assertFalse(owner._fallback_mode(conn, TASK))
         self.assertEqual(self.client.spawns, [])
 
+    def test_drainer_races_route_convergence_without_losing_queue_head(self):
+        data = start_input()
+        quota.record_signal(self.path, 'operator', limited=True, reset_at=time.time() + 1000)
+        self.assertEqual(self.launch(data)['status'], 'quota_queued')
+        original, = self.rows('owner_quota_queue')
+        quota.recover_quota(self.path, 'claude', {'request_id': 'resume-drain', 'provenance': 'test'})
+        start = owner.start
+        attempts = []
+
+        def race(path, request, client, resolver, **kwargs):
+            claimed, = self.rows('owner_quota_queue')
+            self.assertIsNotNone(claimed['draining_at'])
+            owner.mode_reset(path, self.reset_request())
+            result = start(path, request, client, resolver, **kwargs)
+            attempts.append(result)
+            return result
+
+        with mock.patch.object(owner, 'start', side_effect=race):
+            receipt = owner.drain_quota_queue(self.path, self.client, self.resolver, pool='claude')
+        self.assertEqual([row['reason'] for row in attempts], ['stale_admission_claim'])
+        self.assertEqual(receipt['promoted'], [])
+        self.assertEqual(self.client.spawns, [])
+        head, = self.rows('owner_quota_queue')
+        self.assertEqual((head['pool'], head['queued_at'], head['draining_at']),
+                         ('agy', original['queued_at'], None))
+        self.assertEqual(owner._admission_key(json.loads(head['start_json'])), owner._admission_key(data))
+        promoted = owner.drain_quota_queue(self.path, self.client, self.resolver, pool='agy')['promoted']
+        self.assertEqual([row['status'] for row in promoted], ['created'])
+        self.assertEqual([spawn['agent'] for spawn in self.client.spawns], ['agy'])
+        self.assertEqual(self.rows('owner_quota_queue'), [])
+
     def test_conflict_for_active_primary_secondary_upgraded_and_reserved(self):
         data = start_input()
         self.seed_pending(data)
