@@ -16,7 +16,10 @@ import time
 
 
 ROLES = frozenset({"owner", "agy_owner", "codex_worker", "dsh_worker", "sa_native"})
+OWNER_ROLES = frozenset({"owner", "agy_owner"})
 REAL_HOME_ROLES = frozenset({"agy_owner", "owner", "codex_worker", "dsh_worker"})
+DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
+OWNER_WRITABLE_PATHS_ENV = "COCODB_OWNER_WRITABLE_PATHS"
 DEFAULT_PASS_ENV = frozenset({"USER", "LANG", "TERM", "ANTHROPIC_API_KEY",
                               "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
                               "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"})
@@ -234,6 +237,83 @@ def _overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
+def _path_directory(value, label):
+    if not isinstance(value, str) or not value.startswith("/") or os.pathsep in value:
+        raise SandboxError(f"{label} must contain absolute directories without PATH separators")
+    resolved = _path(value, label, directory=True)
+    if os.pathsep in str(resolved):
+        raise SandboxError(f"{label} contains a PATH separator in the resolved directory")
+    return Path(os.path.abspath(value)), resolved
+
+
+def _session_path(config, role, source_env, hidden, host_tools, writable, git_metadata):
+    """Prepend trusted role directories without widening any writable mount."""
+    roles = config.get("role_path_prepend", {})
+    if not isinstance(roles, dict) or any(key not in ROLES or not isinstance(value, list)
+                                          for key, value in roles.items()):
+        raise SandboxError("role_path_prepend must be a role map of absolute path lists")
+    role_paths = {key: [_path_directory(value, "role_path_prepend") for value in values]
+                  for key, values in roles.items()}
+    installed_bin = Path(__file__).resolve().parent.parent / "bin"
+    bridge_bin = _path_directory(source_env.get("COCODB_BRIDGE_BIN",
+                                                config.get("owner_bridge_bin", str(installed_bin))),
+                                 "owner_bridge_bin")
+    roots = config.get("allowed_worktree_roots", [])
+    if not isinstance(roots, list) or any(not isinstance(root, str) or not root.startswith("/")
+                                          for root in roots):
+        raise SandboxError("allowed_worktree_roots must be an absolute path list")
+    try:
+        worktree_roots = [path for root in roots
+                          for path in (Path(os.path.abspath(root)), Path(root).resolve(strict=False))]
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SandboxError("allowed_worktree_roots cannot be resolved") from exc
+    forbidden = [*hidden, *host_tools, *writable, *git_metadata, *worktree_roots,
+                 Path("/tmp"), Path("/var/tmp"), Path("/dev"), Path("/proc")]
+    selected = role_paths.get(role, [])
+    owner_bins = {installed_bin.resolve(), bridge_bin[1]}
+    if role in OWNER_ROLES:
+        selected = [bridge_bin, *selected]
+    elif any(resolved in owner_bins for _, resolved in selected):
+        raise SandboxError("Owner bridge bin is reserved for Owner roles")
+    for raw, resolved in selected:
+        if any(_overlap(path, item) for path in (raw, resolved) for item in forbidden):
+            raise SandboxError("PATH prepend overlaps a writable, temporary or isolated path")
+
+    prepend = list(dict.fromkeys(resolved for _, resolved in selected))
+    owner_only = set()
+    if role not in OWNER_ROLES:
+        owner_only = owner_bins | {resolved for key in OWNER_ROLES
+                                  for _, resolved in role_paths.get(key, [])}
+        owner_only.difference_update(prepend)
+    # A file mask hides only that tool; keep its containing directory on PATH.
+    # Drop isolated directories and their descendants from the inherited PATH.
+    isolated = [*hidden, *host_tools]
+
+    def base_entries(value):
+        for entry in value.split(os.pathsep):
+            if not entry.startswith("/"):
+                continue
+            try:
+                raw = Path(os.path.abspath(entry))
+                resolved = Path(entry).resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if any(any(path == item or item in path.parents for item in isolated)
+                   for path in (raw, resolved)):
+                continue
+            if resolved not in owner_only and resolved not in prepend:
+                yield entry
+
+    base = list(base_entries(source_env.get("PATH") or DEFAULT_PATH))
+    if not base and (role in OWNER_ROLES or not prepend):
+        base = list(base_entries(DEFAULT_PATH))
+    entries = [*map(str, prepend), *base]
+    if not entries:
+        raise SandboxError("PATH has no usable directories")
+    # Preserve the inherited worker PATH ordering when no prepend is requested.
+    return os.pathsep.join(dict.fromkeys(entries) if prepend else entries)
+
+
 def _mount_mask(argv, path):
     if path.is_dir():
         argv.extend(("--tmpfs", str(path), "--remount-ro", str(path)))
@@ -366,7 +446,6 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             raise SandboxError("writable exception overlaps a session writable path")
         if any(_overlap(path, item) and path != item for item in hidden):
             raise SandboxError("writable exception must match an isolated path exactly")
-    source_env = os.environ if environ is None else environ
     real_home = _path(source_env.get("HOME", os.environ.get("HOME", "")), "HOME", directory=True)
     if role == "agy_owner":
         for path in (real_home / ".config/cocodb-bridge", real_home / ".config/gh", real_home / ".ssh",
@@ -396,6 +475,8 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
             if _overlap(path, other):
                 raise SandboxError("writable path overlaps a protected or isolated path")
     extra_writable = _writable_paths(config, role, real_home, protected + hidden + host_tools)
+    session_path = _session_path(config, role, source_env, hidden, host_tools,
+                                 [*writable, *writable_exceptions, *extra_writable], git_metadata)
     pass_env = config.get("pass_env", [])
     if not isinstance(pass_env, list) or any(not isinstance(key, str) for key in pass_env):
         raise SandboxError("pass_env must be a list of names")
@@ -432,11 +513,12 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
     if git_metadata:
         argv.extend(("--setenv", "GIT_OPTIONAL_LOCKS", "0"))
     argv.extend(("--setenv", "HOME", str(home_path), "--setenv", "TMPDIR", str(tmp_path),
-                 "--setenv", "PATH", source_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")))
+                 "--setenv", "PATH", session_path))
     passed = DEFAULT_PASS_ENV | set(pass_env)
     if role in WORKER_ROLES:
         passed |= WORKER_PASS_ENV
-    for key in sorted(passed - {"HOME", "PATH", "GIT_OPTIONAL_LOCKS"}):
+    for key in sorted(passed - {"HOME", "PATH", "GIT_OPTIONAL_LOCKS", OWNER_WRITABLE_PATHS_ENV,
+                                "COCODB_BRIDGE_BIN"}):
         # Enforce role isolation even with legacy global pass_env configurations.
         if role not in ("owner", "agy_owner") and key.startswith("COCODB_OWNER_") and not (
                 role in WORKER_ROLES and key == "COCODB_OWNER_BROKER_SOCKET"):
@@ -460,6 +542,7 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
                 continue
             if key in source_env:
                 argv.extend(("--setenv", key, source_env[key]))
+    probe_readonly = list(git_metadata)
     if role == "agy_owner":
         if "GEMINI_FORCE_FILE_STORAGE" in source_env:
             argv.extend(("--setenv", "GEMINI_FORCE_FILE_STORAGE", source_env["GEMINI_FORCE_FILE_STORAGE"]))
@@ -469,6 +552,15 @@ def build_argv(config_path, role, worktree, home, tmp, command, *, environ=None,
         agents_dir = worktree_path / ".agents"
         if (agents_dir / "hooks.json").exists() and not agents_dir.is_symlink():
             argv.extend(("--ro-bind", str(agents_dir), str(agents_dir)))
+            probe_readonly.append(agents_dir)
+    if role in OWNER_ROLES:
+        # Probe only the paths that are expected to stay writable after the
+        # final Git and hook read-only mounts. This is diagnostic data, not a
+        # source of mount permissions or caller-provided environment values.
+        paths = list(dict.fromkeys(str(path) for path in (*writable, *extra_writable)
+                                   if not any(path == item or item in path.parents
+                                              for item in probe_readonly)))
+        argv.extend(("--setenv", OWNER_WRITABLE_PATHS_ENV, json.dumps(paths)))
     argv.extend(("--chdir", str(worktree_path), "--", *command))
     return argv
 

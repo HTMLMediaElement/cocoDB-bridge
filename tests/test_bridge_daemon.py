@@ -457,8 +457,9 @@ class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
 
     def test_probe_and_hook_executables_without_journal(self):
         self.assertNotIn("COCODB_JOURNAL", self.env)
-        output = subprocess.run([str(ROOT / "bin/cocodb-owner-env-probe")], env=self.env,
-                                capture_output=True, text=True)
+        output = subprocess.run([str(ROOT / "bin/cocodb-owner-env-probe")],
+                                env={**self.env, "PATH": str(ROOT / "bin") + os.pathsep + self.env.get("PATH", "")},
+                                cwd=self.work, capture_output=True, text=True)
         self.assertEqual(output.returncode, 0, output.stderr)
         output = subprocess.run([str(ROOT / "bin/cocodb-owner-hook")], env=self.env, input=json.dumps({
             "hook_event_name": "PreToolUse", "session_id": "native", "tool_name": "Bash"}),
@@ -477,8 +478,9 @@ class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
             self.assertEqual(reply["hookSpecificOutput"]["permissionDecisionReason"], client.UNAVAILABLE)
             self.assertEqual(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "native"})["reason"],
                              client.UNAVAILABLE)
-        output = subprocess.run([str(ROOT / "bin/cocodb-owner-env-probe")], env=self.env,
-                                capture_output=True, text=True)
+        output = subprocess.run([str(ROOT / "bin/cocodb-owner-env-probe")],
+                                env={**self.env, "PATH": str(ROOT / "bin") + os.pathsep + self.env.get("PATH", "")},
+                                cwd=self.work, capture_output=True, text=True)
         self.assertEqual(output.returncode, 1)
         self.assertIn(client.UNAVAILABLE, output.stderr)
         output = subprocess.run([str(ROOT / "bin/cocodb-bridge-sa"), "inspect", "op"],

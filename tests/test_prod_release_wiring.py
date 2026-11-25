@@ -1,11 +1,15 @@
 """Production entry points keep mutable state outside a frozen release."""
 
+from contextlib import redirect_stderr
+import errno
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +26,7 @@ class OwnerNoticeTests(unittest.TestCase):
         for text in ("理解需求与验收条件", "派发与回收 Worker", "签名回执与决策",
                      "禁止 Owner 自己编写或修改业务代码、测试代码",
                      "禁止自己跑长耗时测试", "禁止自己做大范围源码或日志读取",
+                     "直接用 PATH 中的命令（不依赖 cwd）",
                      "cocodb-bridge-sa dispatch --role code --tier sol",
                      "--role worker --tier luna", "--role tool_user --tier flash",
                      "Owner 核实作者 operation：OpenAI→Flash，其他→sol",
@@ -65,8 +70,11 @@ class OwnerEnvProbeTests(unittest.TestCase):
         self.journal.write_bytes(b"")
         self.rules = self.root / "AGENTS.md"
         self.rules.write_text("rules\n")
+        self.tmp = self.root / "tmp"
+        self.tmp.mkdir()
         self.env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": str(SOURCE / "bin") + os.pathsep + os.environ.get("PATH", ""),
+            "TMPDIR": str(self.tmp),
             "COCODB_OWNER_CREDENTIAL": "test-credential",
             "COCODB_JOURNAL": str(self.journal),
             "COCODB_JOURNAL_REGISTRY": str(self.root / "registry.json"),
@@ -75,13 +83,102 @@ class OwnerEnvProbeTests(unittest.TestCase):
         }
 
     def probe(self, overrides=None):
-        return subprocess.run([str(SOURCE / "bin/cocodb-owner-env-probe")],
+        return subprocess.run([sys.executable, "-B", str(SOURCE / "bin/cocodb-owner-env-probe")],
                               env={**self.env, **(overrides or {})},
-                              capture_output=True, text=True)
+                              cwd=self.root, capture_output=True, text=True)
 
     def test_valid_environment_passes(self):
         result = self.probe()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_daemon_probe_keeps_path_checks_and_does_not_touch_legacy_journal(self):
+        env = {**self.env, "COCODB_OWNER_BROKER_SOCKET": str(self.root / "owner.sock"),
+               "COCODB_BRIDGE_DAEMON_MODE": "1", "COCODB_JOURNAL": str(self.root / "absent/journal.db")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("pathlib.Path.cwd", return_value=self.root), \
+                mock.patch("bridge.daemon_client.send", return_value={"status": "ok", "result": {"ok": True}}) as send:
+            loaded = runpy.run_path(str(SOURCE / "bin/cocodb-owner-env-probe"), run_name="test")
+            self.assertEqual(loaded["main"](), 0)
+        self.assertEqual(send.call_args.args[:2], (env["COCODB_OWNER_BROKER_SOCKET"], "owner.probe"))
+        self.assertFalse((self.root / "absent").exists())
+
+    def test_missing_bridge_command_in_path_is_reported_without_credentials(self):
+        env = {"PATH": str(self.tmp), "OPENAI_API_KEY": "secret-api-value",
+               "ANTHROPIC_AUTH_TOKEN": "secret-token-value"}
+        result = self.probe(env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("current PATH is missing cocodb-bridge-sa", result.stderr)
+        for secret in (self.env["COCODB_OWNER_CREDENTIAL"], env["OPENAI_API_KEY"],
+                       env["ANTHROPIC_AUTH_TOKEN"]):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_shadowed_bridge_command_in_path_is_rejected(self):
+        shadow = self.root / "shadow" / "cocodb-bridge-sa"
+        shadow.parent.mkdir()
+        env = {"PATH": str(shadow.parent) + os.pathsep + self.env["PATH"]}
+        shadow.symlink_to(SOURCE / "bin/cocodb-bridge-sa")
+        result = self.probe(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        shadow.unlink()
+        shadow.write_text("#!/bin/sh\nexit 0\n")
+        shadow.chmod(0o755)
+        result = self.probe(env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"current PATH resolves cocodb-bridge-sa to unexpected binary: {shadow}", result.stderr)
+        self.assertNotIn(self.env["COCODB_OWNER_CREDENTIAL"], result.stdout + result.stderr)
+
+    def test_writable_path_probes_leave_files_unchanged(self):
+        writable = self.root / "writable"
+        writable.mkdir()
+        file = writable / "settings.json"
+        file.write_text("private test contents")
+        before = sorted(self.root.rglob("*"))
+        result = self.probe({"COCODB_OWNER_WRITABLE_PATHS": json.dumps([str(writable), str(file)])})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+        self.assertEqual(file.read_text(), "private test contents")
+
+    def test_writable_probe_reports_exact_path_and_errno(self):
+        readonly = self.root / "readonly"
+        readonly.mkdir()
+        denied = self.root / "denied"
+        denied.mkdir()
+        file = self.root / "file.json"
+        file.write_text("private test contents")
+        missing = self.root / "missing"
+        env = {**self.env, "TMPDIR": str(readonly), "OPENAI_API_KEY": "secret-api-value",
+               "COCODB_OWNER_WRITABLE_PATHS": json.dumps([str(file), str(missing)])}
+        create = tempfile.TemporaryFile
+        open_file = os.open
+
+        def create_probe(*args, dir, **kwargs):
+            if dir == readonly:
+                raise OSError(errno.EROFS, "private error detail")
+            if dir == denied:
+                raise OSError(errno.EACCES, "private error detail")
+            return create(*args, dir=dir, **kwargs)
+
+        def open_probe(path, flags, *args, **kwargs):
+            if path == file:
+                self.assertEqual(flags & os.O_ACCMODE, os.O_WRONLY)
+                self.assertFalse(flags & (os.O_TRUNC | os.O_CREAT))
+                raise OSError(errno.EROFS, "private error detail")
+            return open_file(path, flags, *args, **kwargs)
+
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("pathlib.Path.cwd", return_value=denied), \
+                mock.patch("tempfile.TemporaryFile", side_effect=create_probe), \
+                mock.patch("os.open", side_effect=open_probe), redirect_stderr(stderr):
+            loaded = runpy.run_path(str(SOURCE / "bin/cocodb-owner-env-probe"), run_name="test")
+            self.assertEqual(loaded["main"](), 1)
+        output = stderr.getvalue()
+        for path, category in ((readonly, "EROFS"), (denied, "EACCES"), (file, "EROFS"), (missing, "ENOENT")):
+            self.assertIn(f"writable probe failed ({category}): {path}", output)
+        for secret in (env["COCODB_OWNER_CREDENTIAL"], env["OPENAI_API_KEY"], "private error detail"):
+            self.assertNotIn(secret, output)
+        self.assertEqual(file.read_text(), "private test contents")
 
     def test_missing_required_environment_fails_closed(self):
         for name in ("COCODB_OWNER_CREDENTIAL", "COCODB_JOURNAL",
@@ -100,6 +197,8 @@ class OwnerEnvProbeTests(unittest.TestCase):
         result = self.probe()
         self.assertEqual(result.returncode, 1)
         self.assertIn("parent is not writable", result.stderr)
+        if sys.platform.startswith("linux"):
+            self.assertIn(f"writable probe failed (EACCES): {self.journal_dir}", result.stderr)
 
     def test_unreadable_rules_fail_closed(self):
         if os.geteuid() == 0:
@@ -112,6 +211,7 @@ class OwnerEnvProbeTests(unittest.TestCase):
 
 class FrozenBridgeTests(unittest.TestCase):
     def test_dispatch_merges_remit_beside_journal(self):
+        from bridge import deploy
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             release = base / "release" / "bridge"
@@ -135,14 +235,18 @@ class FrozenBridgeTests(unittest.TestCase):
             remit = base / "remit.md"
             remit.write_text("bounded remit\n")
             trace = base / "args.txt"
-            release.chmod(0o555)
+            cwd = base / "business-repo"
+            cwd.mkdir()
+            deploy._freeze(release)
             try:
-                result = subprocess.run([str(bin_dir / "cocodb-bridge-sa"), "dispatch",
+                deploy._verify_frozen(release)
+                self.assertTrue(os.access(bin_dir / "cocodb-bridge-sa", os.X_OK))
+                result = subprocess.run(["cocodb-bridge-sa", "dispatch",
                                          "--prompt-file", str(remit)],
-                                        env={"PATH": os.environ.get("PATH", ""),
+                                        env={"PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
                                              "COCODB_JOURNAL": str(journal),
                                              "TRACE_ARGS": str(trace)},
-                                        capture_output=True, text=True)
+                                        cwd=cwd, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 args = trace.read_text().splitlines()
                 merged = Path(args[args.index("--prompt-file") + 1])
@@ -151,6 +255,8 @@ class FrozenBridgeTests(unittest.TestCase):
                 self.assertFalse((release / "state").exists())
             finally:
                 release.chmod(0o755)
+                for directory in (path for path in release.rglob("*") if path.is_dir()):
+                    directory.chmod(0o755)
 
 
 class SaReleaseTests(unittest.TestCase):
