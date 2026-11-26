@@ -33,6 +33,9 @@ from bridge.daemon_client import SCHEMA
 
 MAX_REQUEST_BYTES = 65536
 MAX_TASK_BYTES = 262144
+MAX_WORKER_RESULT_SUMMARY_BYTES = 32768
+MAX_WORKER_RESULT_EVIDENCE_REFS = 32
+MAX_WORKER_RESULT_EVIDENCE_REF_BYTES = 1024
 TASK_COMMANDS = {"task.message": "task-message", "task.publish_md": "publish-md",
                  "task.work_item": "work-item", "task.labels": "labels", "task.review": "review"}
 TASK_FILES = {"body": "--body-file", "report": "--report-file", "markdown": "--file",
@@ -44,7 +47,7 @@ OWNER_ACTIONS = {"hook.session_start", "hook.user_prompt_submit", "hook.pre_tool
 RUNNER_ACTIONS = {"wrapper.is_managed_owner", "wrapper.claim_owner", "wrapper.is_managed_worker",
                   "wrapper.claim_worker", "gate.decide", "health.ping"}
 TOOL_ACTIONS = {"tool.invoke", "tool.inspect"}
-WORKER_ACTIONS = {"worker.probe"} | TOOL_ACTIONS
+WORKER_ACTIONS = {"worker.probe", "worker.result"} | TOOL_ACTIONS
 OWNER_ACTIONS |= TOOL_ACTIONS
 GIT_ACTIONS = {"git.status", "git.commit", "git.update_ref"}
 MANAGED_ACTIONS = GIT_ACTIONS | {"worktree.acquire", "worktree.release", "worktree.list", "worktree.audit", "git.push"}
@@ -1048,6 +1051,15 @@ def re_request_id(value):
     return 0 < len(value) <= 128 and all(char.isascii() and (char.isalnum() or char in "_-") for char in value)
 
 
+def _bounded_utf8(value, maximum):
+    if not isinstance(value, str):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= maximum
+    except UnicodeError:
+        return False
+
+
 def handle_request(raw, plane, *, path=None, client_factory=None):
     client = None
     credential = None
@@ -1114,6 +1126,40 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
             actor = owner.require_worker(path, auth["operation_id"], credential=credential,
                                          session=auth["hapi_session_id"])
             value = {"ok": True, **actor}
+        elif action == "worker.result":
+            auth = owner_broker._object(data.get("auth"),
+                {"operation_id", "hapi_session_id", "credential"},
+                {"operation_id", "hapi_session_id"})
+            if not owner_broker._string(auth.get("credential")):
+                raise Error("worker_credential_required")
+            credential = auth["credential"]
+            if not all(owner_broker._string(auth[key]) for key in ("operation_id", "hapi_session_id")):
+                raise Error("invalid_auth")
+            actor = owner.require_worker(path, auth["operation_id"], credential=credential,
+                                         session=auth["hapi_session_id"])
+            owner_broker._object(params, {"operation_id", "outcome", "summary", "evidence_refs"},
+                                 {"outcome", "summary"})
+            operation_id = params.get("operation_id", actor["operation_id"])
+            if not owner_broker._string(operation_id) or operation_id != actor["operation_id"]:
+                raise Error("worker_scope_denied")
+            outcome = params["outcome"]
+            if not isinstance(outcome, str) or outcome not in journal.RESULT_STATES:
+                raise Error("invalid_outcome")
+            summary = params["summary"]
+            if not owner_broker._string(summary) or not _bounded_utf8(summary, MAX_WORKER_RESULT_SUMMARY_BYTES):
+                raise Error("invalid_summary")
+            refs = params.get("evidence_refs", [])
+            if (not isinstance(refs, list) or len(refs) > MAX_WORKER_RESULT_EVIDENCE_REFS
+                    or not all(_bounded_utf8(ref, MAX_WORKER_RESULT_EVIDENCE_REF_BYTES) for ref in refs)):
+                raise Error("invalid_evidence_refs")
+            completed = journal.finish_operation(path, actor["operation_id"], outcome, summary, refs)
+            value = {key: completed[key] for key in ("operation_id", "state", "outcome")}
+            # The result and outbox are durable before attempting delivery.
+            try:
+                client = client_factory() if client_factory else owner_broker._client()
+                value["owner_delivery"] = owner.flush_worker(path, actor["operation_id"], client)
+            except Exception as exc:
+                value["owner_delivery"] = {"status": "pending", "reason": hapi.error_code(exc)}
         else:
             # Every Owner action retains Owner authentication, including worker.* dispatch APIs.
             auth = owner_broker._object(data.get("auth"),
@@ -1246,6 +1292,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "owner_native_unbound", "owner_held", "hapi_runner_ancestry_missing", "hapi_runner_marker_mismatch",
                 "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",
                 "stale_worker", "worker_credential_invalid", "worker_credential_required",
+                "worker_scope_denied", "invalid_outcome", "invalid_summary", "invalid_evidence_refs",
                 "session_conflict", "ambiguous_spawning_worker",
                 "hapi_dispatch_disabled", "dispatch_circuit_open", "dispatch_backoff_active", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",

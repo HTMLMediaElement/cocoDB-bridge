@@ -1748,7 +1748,8 @@ def require_worker(path, operation_id, credential=None, session=None):
         raise ValueError("worker_credential_required")
     with journal.connect(path) as conn:
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
-        if not row or row["work_item_id"] == "owner" or row["state"] not in WORKER_ACTIVE_STATES:
+        if (not row or row["kind"] not in ("worker", "tool") or row["work_item_id"] in ("owner", "secondary_owner")
+                or row["state"] not in WORKER_ACTIVE_STATES):
             raise ValueError("stale_worker")
         if row["hapi_session_id"] != session or not row["worker_credential_hash"] or not hmac.compare_digest(
                 row["worker_credential_hash"], hashlib.sha256(credential.encode()).hexdigest()):

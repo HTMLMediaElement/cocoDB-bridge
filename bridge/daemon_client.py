@@ -1,5 +1,6 @@
 """Stdlib-only client for the cocodb bridge dual-plane protocol."""
 
+import argparse
 import json
 import os
 import socket
@@ -58,20 +59,42 @@ def owner_auth_from_env(environ=None):
             "credential": env.get("COCODB_OWNER_CREDENTIAL", "")}
 
 
+def worker_auth_from_env(environ=None):
+    env = os.environ if environ is None else environ
+    return {"operation_id": env.get("COCODB_WORKER_OPERATION_ID", ""),
+            "hapi_session_id": env.get("HAPI_SESSION_ID", ""),
+            "credential": env.get("COCODB_WORKER_CREDENTIAL", "")}
+
+
 def managed_auth_from_env(environ=None):
     env = os.environ if environ is None else environ
     if env.get("COCODB_WORKER_CREDENTIAL"):
-        return {"operation_id": env.get("COCODB_WORKER_OPERATION_ID", ""),
-                "hapi_session_id": env.get("HAPI_SESSION_ID", ""),
-                "credential": env["COCODB_WORKER_CREDENTIAL"]}
+        return worker_auth_from_env(env)
     return owner_auth_from_env(env)
 
 
 def _arguments(argv):
-    """Share managed Git/push/audit parsing and upload task files as text."""
+    """Parse client actions and upload request files as text."""
     if not argv:
         raise DaemonError("invalid_client_arguments")
     command = argv[0]
+    if command == "worker-result":
+        parser = argparse.ArgumentParser(prog="worker-result", allow_abbrev=False)
+        parser.add_argument("--operation-id")
+        parser.add_argument("--outcome", required=True)
+        source = parser.add_mutually_exclusive_group(required=True)
+        source.add_argument("--summary")
+        source.add_argument("--summary-file")
+        parser.add_argument("--evidence", action="append", default=[])
+        args = parser.parse_args(argv[1:])
+        summary = args.summary
+        if args.summary_file is not None:
+            with open(args.summary_file, encoding="utf-8") as stream:
+                summary = stream.read()
+        params = {"outcome": args.outcome, "summary": summary, "evidence_refs": args.evidence}
+        if args.operation_id is not None:
+            params["operation_id"] = args.operation_id
+        return "worker.result", params
     if command == "owner" and len(argv) == 4 and argv[1] in ("escalate", "report") and argv[2] == "--json-file":
         with open(argv[3], encoding="utf-8") as stream:
             return "owner." + argv[1], json.load(stream)
@@ -109,8 +132,14 @@ def _arguments(argv):
 def main(argv=None):
     try:
         action, params = _arguments(sys.argv[1:] if argv is None else argv)
+        if action == "worker.result":
+            auth = worker_auth_from_env()
+        elif action.startswith(("git.", "worktree.")):
+            auth = managed_auth_from_env()
+        else:
+            auth = owner_auth_from_env()
         response = send(os.environ["COCODB_OWNER_BROKER_SOCKET"], action, params,
-                        auth=managed_auth_from_env() if action.startswith(("git.", "worktree.")) else owner_auth_from_env(),
+                        auth=auth,
                         timeout=300 if action == "git.push" else 120 if action.startswith(("task.", "git.", "worktree.")) else 60)
     except DaemonUnavailableError:
         response = {"status": "failed", "error_code": "broker_unavailable", "exit_code": 1}

@@ -18,6 +18,14 @@ if [[ ${1:-} == owner && ${2:-} == mode && ${3:-} == show ]]; then
     exec "$ROOT/bin/cocodb-bridge" "$@"
 fi
 case "${1:-}" in
+    worker-result)
+        if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
+            printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
+            exit 1
+        fi
+        export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+        exec python3 -m bridge.daemon_client "$@"
+        ;;
     tool-role)
         if [[ "${COCODB_SA_READONLY:-0}" == 1 ]]; then
             printf '%s\n' '{"status":"failed","error_code":"bridge_readonly"}'
