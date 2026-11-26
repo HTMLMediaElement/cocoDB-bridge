@@ -868,6 +868,18 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, zombie_idle_seco
                 # A long-lived Owner may be waiting on an authorized assignment.
                 evidence = None
                 receipt['skipped_active'].append(detail)
+            if (current['kind'] == 'worker' and evidence and evidence[0] == 'zombie_active'
+                    and evidence[1] != 'absent'):
+                result = evidence[3]
+                if result.get('assistant_text') and result.get('completed') is False:
+                    # Record the first observation without changing the confirmation path.
+                    event_id = 'worker-result-observed:' + op['operation_id']
+                    if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (event_id,)).fetchone():
+                        journal._operation_audit(conn, event_id, op['task_ref'],
+                            current['caller_owner_epoch'] or current['owner_epoch'], 'worker_result_observed',
+                            {'operation_id': op['operation_id'], 'assistant_text_sha256': digest(result['assistant_text']),
+                             'completed': False, 'frame': result.get('frame', 'message'), 'observed_at': sampled_at},
+                            sampled_at)
             if not _confirmed_observation(conn, current, evidence, sampled_at, interval):
                 if evidence:
                     receipt['pending_confirmation'].append(dict(detail, category=evidence[0], confirmation=evidence[1]))
