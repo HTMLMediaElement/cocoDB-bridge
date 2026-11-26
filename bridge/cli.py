@@ -11,7 +11,7 @@ import time
 # Host services stay lazy so the managed client can be packaged on its own.
 def __getattr__(name):
     if name in {"autoreg", "breaker", "journal", "journal_guard", "hapi", "handoff",
-                "message", "issue_tree", "labels", "poll", "review", "owner"}:
+                "message", "issue_tree", "labels", "poll", "review", "owner", "closeout"}:
         import importlib
         return importlib.import_module("bridge." + name)
     raise AttributeError(name)
@@ -225,6 +225,7 @@ def parser(*, managed_only=False):
     task_message.add_argument("--body-file", required=True)
     task_message.add_argument("--operation-id")
     task_message.add_argument("--report-file")
+    commands.add_parser("closeout-comment").add_argument("--json-file", required=True, help="request JSON path, or - for stdin")
     inspect = commands.add_parser("inspect")
     inspect.add_argument("operation_id")
     connection_args(inspect)
@@ -631,6 +632,10 @@ def main(argv=None):
                 result["owner_delivery"] = {"status": "pending", "reason": type(exc).__name__}
             result["hapi_reference"] = autoreg.worker_operation(path, result)
             print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "closeout-comment":
+            from bridge import closeout
+            data = json.loads(sys.stdin.read() if args.json_file == '-' else Path(args.json_file).read_text(encoding="utf-8"))
+            print(json.dumps(closeout.send_closeout_comment(path, data), ensure_ascii=False))
         elif args.command == "task-message":
             task_ref = f"{args.repo}#{args.issue}"
             if os.environ.get("COCODB_OWNER_CREDENTIAL"):

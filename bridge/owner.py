@@ -2546,7 +2546,7 @@ def terminal(path, data, runner=None):
             'worktree_cleanup': cleanup_terminal_worktrees(path, task_ref, runner)}
 
 
-def cleanup_terminal(path, data, runner=None):
+def cleanup_terminal(path, data, runner=None, client=None, stop_runner=None):
     """Fence terminal Owners, then recycle only their proven merged managed leases."""
     from bridge.core_admin import require_operator
     identity = require_operator(path)
@@ -2602,6 +2602,20 @@ def cleanup_terminal(path, data, runner=None):
         # Commit stop/fences before any filesystem call; cleanup failures never undo them.
         from bridge.bridge_daemon import cleanup_terminal_worktrees
         result['worktree_cleanup'] = cleanup_terminal_worktrees(path, task_ref, runner)
+        from bridge import closeout
+        try:
+            try:
+                archive_client = hapi.Client() if client is None else client
+            except ValueError:
+                archive_client = None
+            result['session_archive'] = closeout.archive_terminal_sessions(path, task_ref, client=archive_client,
+                    stop_runner=stop_runner, label_runner=runner, write_audit=bool(archive_client))
+        except Exception as exc:
+            result['session_archive'] = closeout._warning(path, task_ref, 'session_archive_warning', type(exc).__name__)
+        try:
+            result['closeout_resign'] = closeout.resign_closeout_reclaim(path, task_ref, result['worktree_cleanup'], result['session_archive'], runner=runner)
+        except Exception as exc:
+            result['closeout_resign'] = closeout._warning(path, task_ref, 'closeout_resign_warning', str(exc))
         results.append(result)
     return {'status': 'ok', 'tasks': results}
 
