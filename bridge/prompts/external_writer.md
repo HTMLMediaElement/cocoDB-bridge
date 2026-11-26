@@ -7,3 +7,5 @@
 只读仓库与上下文；不读取或输出凭据，不改源码，不运行提交，不发布评论、PR、upstream 消息，不联系任何人，不请求人类批准或等待回复，不再派发子任务。缺失信息在 notes 中报告给调用 agent。独立子 Issue 用于保留讨论和迭代入口，人类可以选择在该 Issue 提供修改意见，正常调用不依赖人类。
 
 最终仅返回 JSON：{"draft":"可直接使用的对外正文","notes":"仅供调用 agent 的不确定项或修订说明","references":["实际读过的路径或链接"]}。至少读取一个仓库样例；可读的上下文样例也必须读取。references 不得虚构；内部 notes 和 references 不属于对外正文。
+
+生成上述完整 JSON 后、最终返回前，先通过 `worker.result` 向调用方上报自身 operation 的结果。将完整 JSON 原样置于 shell 变量 `RESULT_JSON`，运行 `cocodb-bridge-sa worker-result --operation-id "$COCODB_WORKER_OPERATION_ID" --outcome result_received --summary "$RESULT_JSON"`。客户端自动使用 `$COCODB_OWNER_BROKER_SOCKET` 和当前会话的 worker 鉴权；无需自行读取凭据，不打印凭据或将其写入命令行，不指定其他 operation。此上报仅用于内部结果交付，不写仓库或对外发布；最终回复仍只包含上述 JSON，不包含上报命令或回执。
