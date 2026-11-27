@@ -85,7 +85,7 @@ def resign(repo, body, comment_id=None, issue=None, title=None, runner=None, sco
         raise ValueError("original body has no valid signature")
     if comment_id is not None and scope_path is not None and verified["role"] in reply_scope.ROLES:
         issue_number = int(original_comment["issue_url"].rsplit("/", 1)[1])
-        reply_scope.check(scope_path, repo, issue_number, body, runner=runner)
+        reply_scope.check(scope_path, repo, issue_number, body, runner=runner, kind=verified["kind"])
     marker = MARKER.fullmatch(original.rstrip())
     body = markdown.guarded(body, ignore=(MARKER_HEAD,))
     signed = sign(body, verified["role"], verified["kind"], verified["op"],
@@ -164,7 +164,7 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
             from bridge import owner
             actor = owner.require_owner(path, task_ref, "task-message")
     if role in reply_scope.ROLES:
-        reply_scope.check(path, repo, int(issue), body, runner=runner)
+        reply_scope.check(path, repo, int(issue), body, runner=runner, kind=kind)
     receipt_usage_line = receipt_source_sha = None
     if role == "owner":
         if actor and kind in ("brief", "final"):
@@ -216,6 +216,9 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
             row = conn.execute("SELECT * FROM messages_out WHERE repo=? AND issue=? AND seq=?",
                                (repo, issue, seq)).fetchone()
         data = dict(row)
+        if kind == "final" and body.startswith("<!-- cocodb:sa-close:v1 "):
+            from bridge.closeout import MAX_COMMENT_BYTES, _bounded
+            _bounded(sign(body, role, kind, op, data["seq"], int(data["created_at"]), key), MAX_COMMENT_BYTES)
     if data["comment_id"]:
         return {"status": "sent", "seq": data["seq"], "comment_id": data["comment_id"]}
     if recovering:

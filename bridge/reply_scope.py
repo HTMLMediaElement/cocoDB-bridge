@@ -30,7 +30,22 @@ def references(text, repo):
     return result
 
 
-def check(path, repo, issue, body, runner=None):
+def _issue_ref(value, repo):
+    if isinstance(value, dict):
+        number = value.get("number")
+        value = value.get("url") or value.get("html_url") or (f"{value['repository_url']}/issues/{number}" if value.get("repository_url") else number)
+    if type(value) is int:
+        return (repo.lower(), value)
+    match = re.fullmatch(r"https?://(?:api\.github\.com/repos|github\.com)/(" + NAME + r")/issues/([0-9]+)/?", value or "", re.I)
+    return (match[1].lower(), int(match[2])) if match else None
+
+
+def _jira_tags(item):
+    return {name for label in item.get("labels") or [] if isinstance(name := label.get("name") if isinstance(label, dict) else label, str)
+            and re.fullmatch(r"jira:[A-Z][A-Z0-9]+-[0-9]+", name)}
+
+
+def check(path, repo, issue, body, runner=None, kind=None):
     """Reject references outside local work items and explicit GitHub context."""
     current = (repo.lower(), issue)
     pending = [ref for ref in references(body, repo) if ref != current]
@@ -83,11 +98,37 @@ def check(path, repo, issue, body, runner=None):
     pending = [ref for ref in pending if ref not in allowed]
     if not pending:
         return
+    if kind == "final" and any(name == current[0] for name, _ in pending):
+        try:
+            with journal.connect(path) as conn:
+                for parent, child in conn.execute("""SELECT task_ref,issue_number FROM work_items WHERE lower(task_ref)=?
+                    OR lower(task_ref) IN (SELECT lower(task_ref) FROM work_items WHERE issue_number=?
+                    AND substr(lower(task_ref),1,instr(task_ref,'#')-1)=?)""", (f"{current[0]}#{issue}", issue, current[0])):
+                    allowed.update((current[0], n) for n in (int(parent.rsplit("#", 1)[1]), child) if n is not None)
+        except Exception:
+            raise unverified(pending[0]) from None
+        pending = [ref for ref in pending if ref not in allowed]
     violations = []
+    children = None
     for name, number in pending:
         try:
-            bound = current in context(read(name, number), name)
-        except (RuntimeError, ValueError, KeyError, TypeError):
+            item = read(name, number)
+            if kind == "final" and name == current[0]:
+                origin = read(repo, issue)
+                parent, target_parent = (_issue_ref(v.get("parent_issue_url") or v.get("parent"), name) for v in (origin, item))
+                if _jira_tags(origin) & _jira_tags(item) or parent == (name, number) or target_parent == current or parent is not None and parent == target_parent:
+                    continue
+                if "title" in item and "body" in item and current in context(item, name):
+                    continue
+                if children is None:
+                    rows = issue_tree.api(f"repos/{repo}/issues/{issue}/sub_issues", paginate=True, runner=runner)
+                    children = {_issue_ref(row, repo) for row in issue_tree.pages(rows)} if isinstance(rows, list) else set()
+                if (name, number) in children:
+                    continue
+            bound = current in context(item, name)
+        except Exception as exc:
+            if kind != "final" and not isinstance(exc, (RuntimeError, ValueError, KeyError, TypeError)):
+                raise
             raise unverified((name, number)) from None
         if not bound:
             violations.append(f"{name}#{number}")
