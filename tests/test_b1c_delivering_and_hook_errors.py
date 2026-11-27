@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bridge import bridge_daemon, cli, daemon_client, hapi, journal, owner, owner_hook, poll, quota
+from bridge import bridge_daemon, cli, core_admin, daemon_client, gate, hapi, journal, owner, owner_hook, poll, quota
 
 TASK = 'org/repo#1'
 
@@ -173,10 +173,15 @@ class TerminationTests(unittest.TestCase):
 
     def test_cli_preview_and_post_commit_flush_failure(self):
         before = self.op(); self.slot(); self.lease()
+        def fixture_identity(path):
+            self.assertEqual(Path(path), self.path)
+            return {'source': 'private_control_plane'}
         def run(*args, ident='op'):
             output = io.StringIO()
-            with redirect_stdout(output), mock.patch.dict(os.environ, COCODB_JOURNAL=str(self.path)):
+            with redirect_stdout(output), mock.patch.dict(os.environ, COCODB_JOURNAL=str(self.path)), \
+                    mock.patch.object(core_admin, 'require_operator', side_effect=fixture_identity) as operator:
                 self.assertEqual(cli.main(['operator', 'terminate-worker', '--operation-id', ident, '--state', 'failed', '--reason', 'reason', *args]), 0)
+                operator.assert_called_once_with(self.path)
             return json.loads(output.getvalue())
         with mock.patch.object(journal, 'transaction', side_effect=AssertionError('dry run wrote')):
             preview = run('--dry-run')
@@ -263,6 +268,7 @@ class TerminationTests(unittest.TestCase):
              mock.patch.object(quota, 'exhausted_until', return_value=True):
             decision = owner_hook.decide(dict(hook_event_name='UserPromptSubmit', session_id='native'))
         self.assertIn('owner_held: agy_quota_limited,agy_fallback_mode', decision['reason'])
+        self.assertTrue(decision['reason'].startswith(gate.HOOK_BLOCK_MARKER + ' '))
 
     def test_hook_remote_known_errors_and_unavailable(self):
         payload = dict(hook_event_name='UserPromptSubmit', session_id='native')
@@ -272,10 +278,30 @@ class TerminationTests(unittest.TestCase):
                 with mock.patch.object(daemon_client, 'send', return_value=dict(status='failed', error_code=code, error_detail='privatefixture')):
                     reason = owner_hook.decide(payload)['reason']
                 self.assertNotIn('privatefixture', reason)
+                self.assertTrue(reason.startswith(gate.HOOK_BLOCK_MARKER + ' '))
                 self.assertIn(code if code != 'operation_failed' else '受管 Owner 身份或 journal 不可用', reason)
             with mock.patch.object(daemon_client, 'send', side_effect=daemon_client.DaemonUnavailableError('offline')):
-                self.assertEqual(owner_hook.decide(payload)['reason'], daemon_client.UNAVAILABLE)
+                self.assertEqual(owner_hook.decide(payload)['reason'], f'{gate.HOOK_BLOCK_MARKER} {daemon_client.UNAVAILABLE}')
             with mock.patch.object(daemon_client, 'send', return_value=dict(status='failed', error_code='owner_held',
                                    error_detail='agy_quota_limited,upgrade_queued')):
-                self.assertEqual(owner_hook.decide(payload)['reason'],
-                    '受管 Owner 当前处于挂起状态（owner_held: agy_quota_limited,upgrade_queued）')
+                expected = gate.HOOK_BLOCK_MARKER + ' 受管 Owner 当前处于挂起状态（owner_held: agy_quota_limited,upgrade_queued）'
+                legacy = owner_hook.decide(payload)
+                self.assertEqual(legacy, {'decision': 'block', 'reason': expected})
+                agy = dict(hookEventName='PreInvocation', conversationId='native')
+                terminated = {'terminationBehavior': 'terminate', 'injectSteps': [{'errorMessage': {'userMessage': expected}}]}
+                result = owner_hook.decide(agy)
+                self.assertEqual(result, terminated)
+                self.assertEqual(gate.adapt_result(agy, result), terminated)
+                # The real hook's Claude block must survive the fallback conversion too.
+                converted = gate.adapt_result(agy, legacy)
+                self.assertEqual(converted, terminated)
+                self.assertEqual(gate.adapt_result(agy, converted), terminated)
+                pretool = dict(agy, hookEventName='PreToolUse')
+                denied = {'decision': 'deny', 'reason': expected}
+                self.assertEqual(owner_hook.decide(pretool), denied)
+                decision = owner_hook.decide(dict(payload, hook_event_name='PreToolUse'))
+                self.assertEqual(decision['hookSpecificOutput'], {'hookEventName': 'PreToolUse',
+                    'permissionDecision': 'deny', 'permissionDecisionReason': expected})
+                converted = gate.adapt_result(pretool, decision)
+                self.assertEqual(converted, denied)
+                self.assertEqual(gate.adapt_result(pretool, converted), denied)

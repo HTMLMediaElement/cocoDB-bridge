@@ -556,6 +556,26 @@ def _probe_error(exc, call_site):
     return code, detail
 
 
+def _probe_interval():
+    try:
+        return float(os.environ.get('COCODB_QUOTA_PROBE_INTERVAL_SECONDS', '1800'))
+    except ValueError:
+        return float('nan')
+
+
+def _probe_cooling_down(conn, pool, now, interval):
+    if not math.isfinite(interval) or interval < 0:
+        return True  # Invalid configuration is not a probe attempt.
+    state = conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone()
+    if not state:
+        return False
+    return now - state['last_probe_at'] < interval
+
+
+def probe_due(conn, pool, now=None):
+    return not _probe_cooling_down(conn, pool, timestamp(now), _probe_interval())
+
+
 def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None, model=None,
                          now=None, force=False, poll_interval=1.0, timeout_seconds=None,
                          sleep_fn=time.sleep):
@@ -566,16 +586,15 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
     snapshot = _evaluate_pool(path, pool, now)
     with journal.connect(path) as conn:
         exhausted = exhausted_until(conn, pool, now, window='all') is not None
-    if not exhausted and not (pool == 'agy' and snapshot['probe_failed']):
-        return dict(status='not_exhausted', pool=pool, quota=snapshot)
-    try:
-        interval = float(os.environ.get('COCODB_QUOTA_PROBE_INTERVAL_SECONDS', '1800'))
-    except ValueError:
-        interval = float('nan')
-    with journal.connect(path) as conn:
-        state = conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone()
-    if not force and state and now-state['last_probe_at'] < interval:
-        return dict(status='cooldown', pool=pool, quota=snapshot)
+        if not exhausted and not (pool == 'agy' and snapshot['probe_failed']):
+            return dict(status='not_exhausted', pool=pool, quota=snapshot)
+        interval = _probe_interval()
+        if not math.isfinite(interval) or interval < 0:
+            # Reject even a forced probe without consuming the previous cooldown.
+            return dict(status='probe_failed', pool=pool, session_id=None, error_code='operation_failed',
+                        error_detail='invalid_probe_config', quota=snapshot)
+        if not force and _probe_cooling_down(conn, pool, now, interval):
+            return dict(status='cooldown', pool=pool, quota=snapshot)
     machine_id = (machine_id or os.environ.get('COCODB_QUOTA_PROBE_MACHINE_ID')
                   or os.environ.get('COCODB_SA_HAPI_MACHINE_ID'))
     directory = (directory or os.environ.get('COCODB_QUOTA_PROBE_DIR')
@@ -588,7 +607,7 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
         timeout = float(timeout_seconds if timeout_seconds is not None else
                         os.environ.get('COCODB_QUOTA_PROBE_TIMEOUT_SECONDS', '60'))
         if (not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(poll_interval)
-                or poll_interval <= 0 or not math.isfinite(interval) or interval < 0):
+                or poll_interval <= 0):
             raise ValueError('invalid_probe_config')
         model = model or os.environ.get('COCODB_' + pool.upper() + '_PROBE_MODEL') or (
             'gemini-4-neon-high' if pool == 'agy' else 'haiku')
@@ -634,10 +653,16 @@ def probe_exhausted_pool(path, pool, client, *, machine_id=None, directory=None,
             messages = result.get('messages') if isinstance(result, dict) else None
             if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
                 raise ValueError('probe_messages_invalid')
-            events = [row for row in messages if not _is_user_message(row)]
+            events = []
             signal = _agy_signals if pool == 'agy' else _signals
-            for row in events:
-                signal(path, 'hapi:' + sid, row, timestamp(row.get('createdAt', row.get('timestamp')), now))
+            for row in messages:
+                if _is_user_message(row):
+                    continue
+                at = timestamp(row.get('createdAt', row.get('timestamp')), now)
+                if at <= now and _message_limited(pool, row):
+                    continue  # Historical or undated limits are not this probe's response.
+                events.append(row)
+                signal(path, 'hapi:' + sid, row, at)
             if any(_message_limited(pool, row) for row in events):
                 status = 'still_exhausted'
                 break
@@ -720,12 +745,78 @@ def _message_limited(pool, message):
     return False
 
 
+_LEGACY_HOOK_BLOCK_PREFIXES = (
+    '受管 Owner', '副 Owner 无权执行当前操作', 'Owner 输入格式错误', 'Owner 身份已绑定',
+    '任务已 park', '托管会话状态不可读取', 'Owner hook 不可用', 'Owner quota state unavailable',
+    'cocodb-core bridge daemon unavailable', 'cocodb-core bridge daemon rejected gate request',
+    'circuit breaker', 'stale owner epoch', 'dispatch_only：', 'Owner invocation blocked',
+)
+
+
+def _hook_block_text(value):
+    if isinstance(value, list):
+        return any(_hook_block_text(child) for child in value)
+    if not isinstance(value, str):
+        return False
+    text = value.lstrip('⚠\ufe0f \t\r\n')
+    if text.startswith(gate.HOOK_BLOCK_MARKER):
+        return True
+    # Only historical, unmarked hook reasons need prose matching.
+    if text.startswith(_LEGACY_HOOK_BLOCK_PREFIXES):
+        return True
+    if text.startswith(('[', '"')):
+        try:
+            return _hook_block_text(json.loads(text))
+        except ValueError:
+            pass
+    return False
+
+
+_NON_RESPONSE_TYPES = {'tool_use', 'tool_result', 'tool-call', 'tool-call-result', 'thinking', 'reasoning'}
+
+
+def _failure_objects(value, *, root=True):
+    """Inspect message envelopes, not quoted text or tool output."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return
+    if isinstance(value, list):
+        for child in value:
+            if isinstance(child, (dict, list)):
+                yield from _failure_objects(child, root=root)
+    elif isinstance(value, dict) and value.get('type') not in _NON_RESPONSE_TYPES:
+        yield value
+        wire = (value.get('type') in ('output', 'codex', 'event', 'error', 'system')
+                or value.get('type') is None and (root or value.get('role') != 'assistant'))
+        for key in ('content', 'data', 'message', 'injectSteps', 'hookSpecificOutput'):
+            child = value.get(key)
+            if isinstance(child, (dict, list)) or wire and key in ('content', 'data') and isinstance(child, str):
+                yield from _failure_objects(child, root=False)
+
+
+def _hook_block_object(obj):
+    if any(_hook_block_text(obj.get(key)) for key in ('reason', 'permissionDecisionReason', 'error')):
+        return True
+    error_message, error = obj.get('errorMessage'), obj.get('error')
+    if isinstance(error_message, dict) and _hook_block_text(error_message.get('userMessage')):
+        return True
+    if isinstance(error, dict) and any(_hook_block_text(error.get(key)) for key in ('message', 'text', 'userMessage', 'reason')):
+        return True
+    if obj.get('type') in ('error', 'system', 'event') or obj.get('role') == 'system' or obj.get('is_error'):
+        return any(_hook_block_text(obj.get(key)) for key in ('text', 'message', 'content', 'data'))
+    return False
+
+
 def _message_failed(pool, message):
     if _is_user_message(message):
         return False
     if _message_limited(pool, message):
         return True
-    for obj in _objects(message):
+    for obj in _failure_objects(message):
+        if _hook_block_object(obj):
+            return True
         if (obj.get('is_error') or obj.get('error') or obj.get('type') == 'error'
                 or any(isinstance(obj.get(key), int) and obj[key] >= 400 for key in ('status', 'code'))):
             return True
@@ -739,7 +830,7 @@ def _message_failed(pool, message):
 def _assistant_reply(pool, message):
     if _is_user_message(message) or _message_failed(pool, message):
         return False
-    ignored = {'tool_use', 'tool_result', 'tool-call', 'tool-call-result', 'thinking', 'reasoning', 'result'}
+    ignored = _NON_RESPONSE_TYPES | {'result'}
 
     def walk(value, agent=False, reply=False):
         if isinstance(value, str):
@@ -794,7 +885,11 @@ def _recover_hapi_success(conn, pool, signal_events, complete_sessions, now, hos
         sid = source.removeprefix('hapi:')
         identity = message.get('uuid', message.get('id'))
         if _message_failed(pool, message):
-            failures[sid] = max(failures.get(sid, -1), observed)
+            # A local refusal is not a provider failure and cannot invalidate
+            # a separate real reply. Exclude its own identity even with usage.
+            if not any(_hook_block_object(obj) for obj in _failure_objects(message)):
+                failures[sid] = max(failures.get(sid, -1), observed)
+            continue
         if not identity or message.get('createdAt', message.get('timestamp')) is None:
             continue
         if sid in managed or (sid in host_sessions and _assistant_reply(pool, message)):

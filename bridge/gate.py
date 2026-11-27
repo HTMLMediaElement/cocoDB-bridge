@@ -7,6 +7,14 @@ import sys
 from bridge import daemon_client, journal, journal_guard
 
 READ_ONLY = {"Read", "Grep", "Glob", "LS", "TodoWrite", "WebSearch", "WebFetch", "read_file", "search_web"}
+HOOK_BLOCK_MARKER = "[cocodb-hook-block]"
+
+
+def _block_reason(reason):
+    # Preserve already-marked reasons, including the existing warning prefix.
+    if reason.lstrip("⚠\ufe0f \t\r\n").startswith(HOOK_BLOCK_MARKER):
+        return reason
+    return f"{HOOK_BLOCK_MARKER} {reason}"
 
 def normalize_payload(payload):
     result = dict(payload)
@@ -36,15 +44,28 @@ def normalize_payload(payload):
 
 
 def adapt_result(payload, result):
-    if result is None or "hookEventName" not in payload:
+    if result is None:
+        return result
+    # A broker may already have adapted the result. Preserve the full reason
+    # and make the marker idempotent across both hook wire formats.
+    detail = result.get("hookSpecificOutput", {})
+    if result.get("terminationBehavior") == "terminate":
+        for step in result.get("injectSteps", []):
+            error = step.get("errorMessage", {})
+            if isinstance(error.get("userMessage"), str):
+                error["userMessage"] = _block_reason(error["userMessage"])
+    elif result.get("decision") in ("block", "deny"):
+        result["reason"] = _block_reason(result.get("reason") or "Owner invocation blocked")
+    elif detail.get("permissionDecision") == "deny":
+        detail["permissionDecisionReason"] = _block_reason(detail.get("permissionDecisionReason") or "Owner invocation blocked")
+    if "hookEventName" not in payload:
         return result
     event = payload.get("hookEventName")
     if "terminationBehavior" in result or result.get("decision") == "deny":
         return result
-    detail = result.get("hookSpecificOutput", {})
     if detail.get('additionalContext') or result.get('systemMessage'):
         return result
-    reason = result.get("reason") or detail.get("permissionDecisionReason") or "Owner invocation blocked"
+    reason = _block_reason(result.get("reason") or detail.get("permissionDecisionReason") or "Owner invocation blocked")
     if event == "PreToolUse":
         return {"decision": "deny", "reason": reason}
     return {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": {"userMessage": reason}}]}
@@ -58,6 +79,7 @@ def denied_tool(tool):
     return tool not in READ_ONLY and tool not in allowed
 
 def block(event, reason):
+    reason = _block_reason(reason)
     if event == "PreToolUse":
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                 "permissionDecision": "deny", "permissionDecisionReason": reason}}

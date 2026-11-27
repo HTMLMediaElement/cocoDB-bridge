@@ -9,17 +9,29 @@ import sys
 import unittest
 from unittest import mock
 
-from bridge import bridge_daemon as daemon, journal, owner, task_lifecycle
+from bridge import bridge_daemon as daemon, core_admin, hapi, journal, owner, task_lifecycle
 from test_managed_git import ManagedGitTests, TASK
 
 
 class TerminalWorktreeCleanupTests(unittest.TestCase):
-    setUp = ManagedGitTests.setUp
+    def setUp(self):
+        self.enterContext(mock.patch.object(journal, '_wake_owner'))
+        ManagedGitTests.setUp(self)
+        # These tests exercise Git cleanup, not live HAPI session archival.
+        self.enterContext(mock.patch.object(hapi, 'Client', side_effect=ValueError('no fixture HAPI client')))
+
     git = ManagedGitTests.git
     helper = ManagedGitTests.helper
     request = ManagedGitTests.request
     acquire = ManagedGitTests.acquire
     commit_params = ManagedGitTests.commit_params
+
+    def fixture_operator(self):
+        def fixture_identity(path):
+            self.assertEqual(Path(path), self.path)
+            # Temporary-journal stub only, not an authenticated OS principal.
+            return {'source': 'fixture_journal'}
+        return mock.patch.object(core_admin, 'require_operator', side_effect=fixture_identity)
 
     def cleanup(self, terminal=True):
         if terminal:
@@ -29,7 +41,7 @@ class TerminalWorktreeCleanupTests(unittest.TestCase):
             if response['status'] != 'ok':
                 raise daemon.Error(response['error_code'])
             return response['result']
-        with mock.patch.object(daemon, '_git_helper', side_effect=helper_call):
+        with self.fixture_operator(), mock.patch.object(daemon, '_git_helper', side_effect=helper_call):
             return owner.cleanup_terminal(self.path, {'task_refs': [TASK]})['tasks'][0]
 
     def changed(self, branch='agent/task'):
@@ -167,7 +179,7 @@ class TerminalWorktreeCleanupTests(unittest.TestCase):
             if response['status'] != 'ok':
                 raise daemon.Error(response['error_code'])
             return response['result']
-        with mock.patch('bridge.issue_tree.api', return_value={'state': 'closed'}), \
+        with self.fixture_operator(), mock.patch('bridge.issue_tree.api', return_value={'state': 'closed'}), \
                 mock.patch.object(daemon, '_git_helper', side_effect=helper_call):
             result = owner.terminal(self.path, {'task_ref': TASK})
         self.assertEqual(result['worktree_cleanup']['warnings'], [])
@@ -176,7 +188,7 @@ class TerminalWorktreeCleanupTests(unittest.TestCase):
     def test_helper_failure_never_rolls_back_terminal_or_fence(self):
         self.acquire()
         task_lifecycle.observe(self.path, TASK, 'closed')
-        with mock.patch.object(daemon, '_git_helper', side_effect=daemon.Error('helper_unavailable')):
+        with self.fixture_operator(), mock.patch.object(daemon, '_git_helper', side_effect=daemon.Error('helper_unavailable')):
             result = owner.cleanup_terminal(self.path, {'task_refs': [TASK]})['tasks'][0]
         self.assertEqual(result['status'], 'stopped')
         self.assertEqual(result['worktree_cleanup']['warnings'][0]['reason'], 'helper_unavailable')
@@ -343,7 +355,7 @@ print(json.dumps(result), flush=True)
                 raise daemon.Error(responses['cleanup']['error_code'])
             return responses['cleanup']['result']
 
-        with mock.patch.object(daemon, '_git_helper', side_effect=after_snapshot), \
+        with self.fixture_operator(), mock.patch.object(daemon, '_git_helper', side_effect=after_snapshot), \
                 mock.patch.object(subprocess, 'run', wraps=subprocess.run) as run:
             result = daemon.cleanup_terminal_worktrees(self.path, TASK)
         lease_b = responses['lease_b']
@@ -381,7 +393,7 @@ print(json.dumps(result), flush=True)
                                  ('branch_mismatch', 'current owner'),
                                  ('cas_conflict', 'HEAD changed'),
                                  ('worktree_mismatch', 'repository configuration')):
-            with self.subTest(reason=reason), \
+            with self.subTest(reason=reason), self.fixture_operator(), \
                     mock.patch.object(daemon, '_git_helper', side_effect=daemon.Error(reason)):
                 warning = daemon.cleanup_terminal_worktrees(self.path, TASK)['warnings'][0]
                 self.assertEqual(warning['reason'], reason)
