@@ -286,7 +286,70 @@ def queued_state(client, op):
         return "delivering"
     return "delivery_unknown"
 
-def _send(path, client, op, prompt, handoff=False):
+WORKER_RESULT_MARKER = "COCODB_WORKER_RESULT "
+
+
+def worker_notice_prompt(prompt):
+    return (prompt + "\n\n" + (Path(__file__).resolve().parents[1] /
+                             "deploy/worker-notice.md").read_text(encoding="utf-8") + "\n")
+
+
+def _worker_result_prompt(prompt, operation_id):
+    example = json.dumps({"operation_id": operation_id, "outcome": "result_received", "summary": "实际结果摘要",
+                          "evidence_refs": []}, ensure_ascii=False, separators=(",", ":"))
+    return (prompt.rstrip('\n') + '\n' + "【结果回报】任务结束时，最后一条 agent 回复必须包含且仅包含一行独立结果标记（非引用/代码块），"
+            "outcome 取 " + "/".join(journal.RESULT_STATES) + "，summary 填实际非空摘要，"
+            "evidence_refs 填证据引用列表；格式为：" + WORKER_RESULT_MARKER + example + '\n')
+
+
+def result_notice_record(conn, operation_id):
+    return conn.execute("SELECT * FROM owner_events WHERE event_id=? AND kind IN ('worker_result_notice_intent','worker_result_notice')",
+                        ('worker-result-notice:' + operation_id,)).fetchone()
+
+
+def _notice_identity(op):
+    return {key: op[key] for key in ('operation_id', 'hapi_session_id', 'local_id')}
+
+
+def result_notice_bound(conn, op):
+    record = result_notice_record(conn, op['operation_id'])
+    sid = op['hapi_session_id']
+    if (not record or record['kind'] != 'worker_result_notice' or not sid or not op['local_id']
+            or record['task_ref'] != op['task_ref']
+            or record['owner_epoch'] != (op['caller_owner_epoch'] or op['owner_epoch'] or 0)):
+        return False
+    try:
+        if json.loads(record['payload_json']) != _notice_identity(op):
+            return False
+    except (ValueError, TypeError):
+        return False
+    if conn.execute('SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?',
+                    (sid, op['operation_id'])).fetchone():
+        return False
+    binding = conn.execute('SELECT * FROM bindings WHERE session_id=?',
+                           (op['native_session_id'] or sid,)).fetchone()
+    return bool(binding and binding['mode'] == 'managed' and not journal.is_stale(conn, binding)
+                and all(binding[key] == op[key] for key in ('task_ref', 'work_item_id', 'owner_epoch')))
+
+
+def _delivery_state(path, op, state, *, result_notice=False, accepted=False, **fields):
+    if not result_notice:
+        journal.update_operation(path, op['operation_id'], state, **fields)
+        return
+    # Reuse the localId and notice intent; a concurrent formal result wins.
+    with journal.transaction(path) as conn:
+        current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+        if current and current['state'] in journal.LIVE_STATES and _notice_identity(current) == _notice_identity(op):
+            if current['state'] in ('delivering', op['state']):
+                journal._update_operation(conn, op['operation_id'], state, **fields)
+            if accepted:
+                conn.execute("UPDATE owner_events SET kind='worker_result_notice' WHERE event_id=? "
+                    "AND kind='worker_result_notice_intent' AND task_ref=? AND payload_json=?",
+                    ('worker-result-notice:' + op['operation_id'], op['task_ref'],
+                     json.dumps(_notice_identity(op), ensure_ascii=False)))
+
+
+def _send(path, client, op, prompt, handoff=False, *, result_notice=False):
     endpoint = session_path(op["hapi_session_id"]) + "/messages"
     if handoff:
         try:
@@ -295,23 +358,36 @@ def _send(path, client, op, prompt, handoff=False):
         except Exception:
             return "unknown"
     journal.check_operation_epoch(path, op["operation_id"])
-    journal.update_operation(path, op["operation_id"], "delivering")
+    if result_notice:
+        # Journal the assigned contract before attempting network delivery.
+        with journal.transaction(path) as conn:
+            current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+            if not current or _notice_identity(current) != _notice_identity(op):
+                raise ValueError('session_conflict')
+            if current and current['state'] not in journal.LIVE_STATES:
+                return dict(current)
+            if not result_notice_record(conn, op['operation_id']):
+                journal._operation_audit(conn, 'worker-result-notice:' + op['operation_id'], op['task_ref'],
+                    op['caller_owner_epoch'] or op['owner_epoch'], 'worker_result_notice_intent', _notice_identity(op), time.time())
+            journal._update_operation(conn, op['operation_id'], 'delivering')
+    else:
+        journal.update_operation(path, op["operation_id"], "delivering")
     try:
         response = client.post(endpoint, {"text": prompt, "localId": op["local_id"]})
         if not isinstance(response, dict) or response.get("ok") is not True:
-            journal.update_operation(path, op["operation_id"], "delivery_failed",
-                                     last_error=client.safe(response))
+            _delivery_state(path, op, "delivery_failed", result_notice=result_notice,
+                            last_error=client.safe(response))
             return journal.operation(path, op["operation_id"])
     except HapiError as exc:
         state = "delivery_unknown" if exc.unknown else "delivery_failed"
-        journal.update_operation(path, op["operation_id"], state, last_error=str(exc))
+        _delivery_state(path, op, state, result_notice=result_notice, last_error=str(exc))
         return journal.operation(path, op["operation_id"])
     try:
         state = queued_state(client, op)
-        journal.update_operation(path, op["operation_id"], state, last_error=None)
+        error = None
     except HapiError as exc:
-        journal.update_operation(path, op["operation_id"], "delivery_unknown",
-                                 last_error=str(exc))
+        state, error = "delivery_unknown", str(exc)
+    _delivery_state(path, op, state, result_notice=result_notice, accepted=True, last_error=error)
     return journal.operation(path, op["operation_id"])
 
 def spawn_body(directory, agent, model, permission_mode, effort=None):
@@ -341,19 +417,19 @@ def dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
              client, parent_operation_id=None, session_name_override=None,
              allowed=(), caller=None, effort=None, requested_tier=None,
-             resolver_evidence=None, prompt_text=None):
+             resolver_evidence=None, prompt_text=None, *, result_notice=False):
     breaker.dispatch_guard(path, task_ref, work_item_id)
     result = _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
                        permission_mode, directory, prompt_file, contract_revision, role,
                        client, parent_operation_id, session_name_override, allowed, caller,
-                       effort, requested_tier, resolver_evidence, prompt_text)
+                       effort, requested_tier, resolver_evidence, prompt_text, result_notice=result_notice)
     return breaker.dispatch_result(path, task_ref, work_item_id, result, caller)
 
 def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
              permission_mode, directory, prompt_file, contract_revision, role,
              client, parent_operation_id=None, session_name_override=None,
              allowed=(), caller=None, effort=None, requested_tier=None,
-             resolver_evidence=None, prompt_text=None):
+             resolver_evidence=None, prompt_text=None, *, result_notice=False):
     from bridge import tool_roles
     if role in tool_roles.REGISTRY:
         tool_roles.validate_dispatch(path, task_ref, work_item_id, role, agent, model,
@@ -371,7 +447,10 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     required(prompt, "prompt")
     if role in tool_roles.REGISTRY:
         prompt = tool_roles.compose_prompt(role, prompt)
+        result_notice = False
     operation_id = str(uuid.uuid4())
+    if result_notice:
+        prompt = _worker_result_prompt(prompt, operation_id)
     values = {"operation_id": operation_id, "slot_id": slot_id(task_ref, work_item_id),
               "worktree": directory,
               "task_ref": task_ref, "work_item_id": work_item_id, "machine_id": machine_id,
@@ -381,7 +460,7 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     values.update(resolved_model=model, requested_tier=requested_tier, effort=effort,
                   resolver_evidence_json=json.dumps(resolver_evidence) if resolver_evidence else None,
                   permission_mode_effective=permission_mode,
-                  spawn_request_key=values["request_fingerprint"])
+                  spawn_request_key=digest(values["request_fingerprint"] + '\0' + prompt) if result_notice else values["request_fingerprint"])
     if role in tool_roles.REGISTRY:
         values["kind"] = "tool"
     op, created = journal.start_operation(path, values, parent_operation_id, caller=caller)
@@ -427,7 +506,7 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
                                  last_error=str(exc) + "; spawned session was not sent a prompt", **extra)
         raise
     warning = name_warning(client, session_id, task_ref, work_item_id, session_name_override)
-    _send(path, client, journal.operation(path, operation_id), prompt)
+    _send(path, client, journal.operation(path, operation_id), prompt, result_notice=result_notice)
     return record_warning(path, operation_id, warning)
 
 def adopt(path, hapi_session_id, task_ref, work_item_id, machine_id, client,
@@ -841,6 +920,7 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, zombie_idle_seco
         detail["age_seconds"] = clock_now - op["updated_at"]
         with journal.connect(path) as conn:
             held = _delivery_held(conn, op)
+            strict_result = op['state'] == 'delivering' and result_notice_record(conn, op['operation_id'])
         if held:
             receipt["skipped_held"].append(dict(detail, stage="initial"))
             continue
@@ -848,6 +928,8 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, zombie_idle_seco
             receipt["skipped_error"].append(dict(detail, error_code="no_session"))
             _reconcile_alert(receipt, 'no_session', detail, 'unresolved')
             continue
+        if strict_result:
+            continue  # S1 waits for a strict result, not timeout inference.
         evidence = None
         try:
             evidence = _reconcile_evidence(client, op, clock_now, timeout, idle)
@@ -869,6 +951,8 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, zombie_idle_seco
                 continue
             if not current or dict(current) != op:
                 receipt['skipped_changed'].append(detail)
+                continue
+            if current['state'] == 'delivering' and result_notice_record(conn, op['operation_id']):
                 continue
             if (evidence and evidence[1] != 'absent' and current['kind'] == 'owner'
                     and current['state'] == 'running' and _owner_work_pending(conn, current['task_ref'], current['work_item_id'])):
@@ -951,6 +1035,7 @@ def reconcile(path, operation_id, client):
     with journal.connect(path) as conn:
         if journal.root_held(conn, op['task_ref']):
             return op
+        result_notice = bool(result_notice_record(conn, operation_id))
     if op["state"] == "spawn_unknown" and op["hapi_session_id"]:
         try:
             sessions = client.get("/api/sessions")
@@ -962,7 +1047,8 @@ def reconcile(path, operation_id, client):
             pass
     elif op["state"] in ("delivery_unknown", "delivering"):
         try:
-            journal.update_operation(path, operation_id, queued_state(client, op))
+            state = queued_state(client, op)
+            _delivery_state(path, op, state, result_notice=result_notice, accepted=state in ('delivering', 'running'))
         except HapiError:
             pass
     return journal.operation(path, operation_id)
@@ -973,21 +1059,32 @@ def redeliver(path, operation_id, prompt_file, client):
         raise ValueError("redeliver requires delivery_unknown with a session ID")
     prompt = Path(prompt_file).read_text(encoding="utf-8")
     required(prompt, "prompt")
-    # Retry uses the original file; only its hash lives in the multi-field fingerprint.
+    with journal.connect(path) as conn:
+        result_notice = bool(result_notice_record(conn, operation_id))
+    # S1 reuses the exact authorized prompt; caller-supplied notice text is not authority.
+    if result_notice and digest(op['request_fingerprint'] + '\0' + prompt) != op['spawn_request_key']:
+        sent = _worker_result_prompt(prompt, operation_id)
+        prompt = (sent if digest(op['request_fingerprint'] + '\0' + sent) == op['spawn_request_key'] else
+                  _worker_result_prompt(worker_notice_prompt(prompt), operation_id))
+        if digest(op['request_fingerprint'] + '\0' + prompt) != op['spawn_request_key']:
+            raise ValueError('invalid_prompt')
     try:
         state = queued_state(client, op)
         if state != "delivery_unknown":
-            journal.update_operation(path, operation_id, state)
+            _delivery_state(path, op, state, result_notice=result_notice, accepted=True)
             return journal.operation(path, operation_id)
     except HapiError:
         pass
-    return _send(path, client, op, prompt)
+    return _send(path, client, op, prompt, result_notice=result_notice)
 def finalize_worker_exit(path, operation_id, result, session):
     """Only a positively inactive session can be finalized by exit reconciliation."""
     op = journal.operation(path, operation_id)
     if (op['kind'] != 'worker' or op['state'] not in journal.LIVE_STATES or
             session.get('active') is not False):
         return op
+    with journal.connect(path) as conn:
+        if op['state'] == 'delivering' and result_notice_record(conn, operation_id):
+            return op  # Only the S1 observation may collect a chat result.
     if result.get('completed') is True and result.get('assistant_text'):
         try:
             return journal.finish_operation(path, operation_id, 'result_received',
@@ -1045,6 +1142,89 @@ def unwrap_dsh(data):
     if isinstance(data, dict) and data.get("type") == "codex":
         data = data.get("data", {})
     return data
+
+
+def _last_result_agent_text(messages, session_id):
+    # Examine only the newest real agent message on the latest page. Never
+    # replace an empty/malformed latest reply with an earlier result.
+    if (not isinstance(messages, list) or any(not isinstance(item, dict) or
+            type(item.get('seq')) is not int or item.get('sessionId', session_id) != session_id
+            for item in messages) or len({item['seq'] for item in messages}) != len(messages)):
+        return None
+    for item in sorted(messages, key=lambda value: value['seq'], reverse=True):
+        content = item.get('content')
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                content = None
+        if not isinstance(content, dict):
+            if item.get('role') in ('agent', 'user'):
+                return None
+            continue
+        roles = [role for role in (item.get('role'), content.get('role')) if role is not None]
+        if 'user' in roles or len(roles) == 2 and roles[0] != roles[1]:
+            return None
+        envelope = content.get('content', content)
+        data = unwrap_dsh(envelope)
+        if not isinstance(data, dict) or not data.get('type') or data.get('type') == 'text':
+            if roles and roles[0] == 'agent':
+                return None
+            continue
+        if data.get('type') not in ('assistant', 'message'):
+            if roles and roles[0] == 'agent' and data.get('type') not in (
+                    'ready', 'result', 'tool_use', 'tool_result', 'tool-call', 'tool-call-result',
+                    'reasoning', 'thinking', 'system', 'error', 'round-summary'):
+                return None
+            continue
+        # A plain event/output message can be a runner diagnostic, not an agent reply.
+        if (envelope.get('type') in ('event', 'output') and isinstance(envelope.get('data'), dict)
+                and envelope['data'].get('type') == 'message'):
+            return None  # Ambiguous source: do not fall back to an older reply either.
+        if not roles or roles[0] != 'agent' or data.get('role', 'agent') not in ('agent', 'assistant'):
+            return None
+        message = data.get('message')
+        if data['type'] == 'assistant':
+            if not isinstance(message, dict) or message.get('role', 'assistant') != 'assistant':
+                return None
+            message = message.get('content')
+        elif isinstance(message, str):
+            return message
+        if isinstance(message, list):
+            if any(isinstance(block, dict) and block.get('type') == 'text'
+                   and not isinstance(block.get('text'), str) for block in message):
+                return None
+            return '\n'.join(block['text'] for block in message if isinstance(block, dict)
+                             and block.get('type') == 'text' and isinstance(block.get('text'), str))
+        return None
+    return None
+
+
+def observe_worker_result(client, op):
+    """Read a stable explicit idle session and its latest message page."""
+    sid = op['hapi_session_id']
+    endpoint = session_path(sid)
+
+    def read_session():
+        body = client.get(endpoint)
+        return body.get('session', body) if isinstance(body, dict) else None
+
+    session = read_session()
+    if not isinstance(session, dict) or session.get('id') != sid:
+        return True, None
+    bg = session.get('backgroundTaskCount')
+    if session.get('thinking') is not False or (bg is not None and (type(bg) is not int or bg != 0)):
+        return False, None
+    progress = _session_progress(session, sid)
+    body = client.get(endpoint + '/messages')
+    final = read_session()
+    if not isinstance(final, dict) or final.get('id') != sid:
+        return True, None
+    if _session_progress(final, sid) != progress:
+        return False, None
+    if not isinstance(body, dict) or body.get('sessionId', sid) != sid:
+        return True, None
+    return True, _last_result_agent_text(body.get('messages'), sid)
 
 
 def inspect(path, operation_id, client):
@@ -1128,7 +1308,10 @@ def sync_native(path, operation_id, client):
         # Binding happened after delivery: re-read the queued state so the journal
         # reflects the session instead of the last known transitional state.
         try:
-            journal.update_operation(path, operation_id, queued_state(client, bound))
+            state = queued_state(client, bound)
+            with journal.connect(path) as conn:
+                result_notice = bool(result_notice_record(conn, operation_id))
+            _delivery_state(path, bound, state, result_notice=result_notice, accepted=state in ('delivering', 'running'))
         except HapiError:
             pass
         return journal.operation(path, operation_id)

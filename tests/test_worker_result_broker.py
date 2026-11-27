@@ -1,6 +1,7 @@
 """Worker result authorization, durable receipts, and the sandbox client."""
 
 from contextlib import closing, redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -220,6 +222,304 @@ class WorkerResultBrokerTests(unittest.TestCase):
         flush.assert_called_once_with(self.path, "worker-a", self.hapi)
         self.assertEqual(response["status"], "ok")
         self.assertEqual(response["result"]["owner_delivery"]["local_id"], "[REDACTED]")
+
+
+class WorkerResultNoticeTests(unittest.TestCase):
+    worker = WorkerResultBrokerTests.worker
+    request = WorkerResultBrokerTests.request
+    snapshot = WorkerResultBrokerTests.snapshot
+    outbox = WorkerResultBrokerTests.outbox
+
+    def dispatch(self, item):
+        self.hapi.base, self.hapi.jwt = 'http://fixture', 'fixture-jwt'
+        self.hapi.post_with_raw.return_value = ({'type': 'success', 'sessionId': 'new-session'}, '{}')
+        def post(endpoint, body):
+            if endpoint.endswith('/queued-state'):
+                return {'queuedLocalIds': body['localIds']}
+            with journal.connect(self.path) as conn:
+                receipt = hapi.result_notice_record(conn, body['localId'].removeprefix('cocodb-'))
+                self.assertEqual(receipt['kind'], 'worker_result_notice_intent')
+            return {'ok': True}
+        self.hapi.post.side_effect = post
+        resolution = {'runtime': 'codex', 'execution_target': 'model', 'provider': 'openai', 'effort': 'high'}
+        with mock.patch.dict(os.environ, {'COCODB_BROKER_MACHINE_ID': 'fixture'}), \
+                mock.patch.object(owner, 'resolve', return_value=resolution), \
+                mock.patch.object(daemon.owner_broker.cli, 'operation_project', return_value={}), \
+                mock.patch.object(daemon.owner_broker.autoreg, 'worker_operation', return_value={}), \
+                mock.patch.object(daemon.owner_broker.subprocess, 'run'):
+            response = self.request({'work_item': item, 'dir': str(self.path.parent), 'role': 'code',
+                'prompt': 'bounded task', 'contract_revision': 'r1'}, auth=self.owner_auth, action='worker.dispatch')
+        self.assertEqual(response['status'], 'ok', response)
+        return response['result']
+
+    def setUp(self):
+        WorkerResultBrokerTests.setUp(self)
+        self.op = self.dispatch('issue:2')
+        self.ident, self.sid = self.op['operation_id'], self.op['hapi_session_id']
+        self.endpoint = hapi.session_path(self.sid)
+        self.prompt, = [call.args[1] for call in self.hapi.post.call_args_list
+                        if call.args[0] == self.endpoint + '/messages']
+        self.hapi.post.side_effect = None
+        self.hapi.post.reset_mock()
+        self.session = {'id': self.sid, 'active': True, 'thinking': False, 'backgroundTaskCount': 0}
+        self.user = {'seq': 1, 'role': 'user', 'localId': self.op['local_id'],
+                     'content': {'type': 'text', 'text': self.prompt['text']}}
+        self.messages = [self.user]
+        def get(endpoint):
+            self.assertIn(endpoint, (self.endpoint, self.endpoint + '/messages'))  # No legacy session reads.
+            return {'messages': self.messages} if endpoint.endswith('/messages') else {'session': self.session}
+        self.hapi.get.side_effect = get
+        self.payload = {'operation_id': self.ident, 'outcome': 'result_received',
+                        'summary': '结果 verified', 'evidence_refs': ['src/main.py:8']}
+
+    @staticmethod
+    def marker(payload):
+        return 'COCODB_WORKER_RESULT ' + json.dumps(payload)
+
+    @staticmethod
+    def reply(seq, text, role='agent', codex=False):
+        if codex:
+            data = {'type': 'event', 'data': {'type': 'codex', 'data': {'type': 'message', 'message': text}}}
+        else:
+            data = {'type': 'output', 'data': {'type': 'assistant', 'message': {
+                'role': 'assistant', 'content': [{'type': 'text', 'text': text}]}}}
+        return {'seq': seq, 'content': {'role': role, 'content': data}}
+
+    def frames(self, *items):
+        ready = {'seq': 100, 'content': {'role': 'agent', 'content': {'type': 'event', 'data': {'type': 'ready'}}}}
+        self.messages = [ready, *reversed(items), self.user]  # HAPI is not assumed to return chronological order.
+
+    def tick(self):
+        with mock.patch.object(owner, 'drain_quota_queue'), mock.patch.object(owner, 'sweep_ready_inputs'):
+            daemon._owner_maintenance_tick(self.path, self.hapi)
+
+    def idle_events(self):
+        return [row for row in self.snapshot()[2] if row['kind'] == 'idle_without_result']
+
+    def assert_ignored(self, *items):
+        with journal.transaction(self.path) as conn:
+            conn.execute("DELETE FROM owner_events WHERE kind='idle_without_result'")
+        self.frames(*items)
+        before = self.snapshot()[:2]
+        self.hapi.post.reset_mock()
+        with mock.patch.object(journal, '_finish_operation', wraps=journal._finish_operation) as finish, \
+                mock.patch.object(owner, 'flush_worker', wraps=owner.flush_worker) as flush:
+            self.tick()
+            events = self.idle_events()
+            self.tick()
+            finish.assert_not_called()
+            flush.assert_not_called()
+        self.assertEqual((self.snapshot()[:2], journal.operation(self.path, self.ident)['state']), (before, 'delivering'))
+        self.assertEqual((len(events), events), (1, self.idle_events()))
+        self.assertEqual(events[0]['event_id'], 'idle-without-result:' + self.ident)
+        self.hapi.post.assert_not_called()
+
+    def test_dispatch_notice_and_last_valid_reply_finish_and_notify_once(self):
+        self.assertEqual(self.op['state'], 'delivering')
+        *prefix, line = self.prompt['text'].splitlines()
+        self.assertEqual(prefix, ('bounded task\n\n' + (ROOT / 'deploy/worker-notice.md').read_text().rstrip('\n')).splitlines())
+        for required in ('最后一条 agent 回复', '"operation_id":"' + self.ident + '"', 'COCODB_WORKER_RESULT '):
+            self.assertIn(required, line)
+        with journal.connect(self.path) as conn:
+            record = hapi.result_notice_record(conn, self.ident)
+            self.assertEqual(json.loads(record['payload_json']), {
+                'operation_id': self.ident, 'hapi_session_id': self.sid, 'local_id': self.op['local_id']})
+            self.assertIsNone(hapi.result_notice_record(conn, 'worker-a'))
+        before_old = [journal.operation(self.path, f'worker-{key}') for key in ('a', 'b')]
+        last = self.reply(3, '完成\n' + self.marker(self.payload), codex=True)
+        last['content'] = json.dumps(last['content'])
+        self.frames(self.reply(2, 'not the last result'), last)
+        with mock.patch.object(daemon, '_worker_result_params', wraps=daemon._worker_result_params) as validate, \
+                mock.patch.object(journal, '_finish_operation', wraps=journal._finish_operation) as finish, \
+                mock.patch.object(owner, 'flush_worker', wraps=owner.flush_worker) as flush, \
+                mock.patch.object(owner, 'require_worker') as auth:
+            for _ in range(3):
+                self.tick()
+            validate.assert_called_once_with(self.payload, self.ident)
+            finish.assert_called_once()
+            flush.assert_called_once_with(self.path, self.ident, self.hapi)
+            auth.assert_not_called()
+        result = journal.operation(self.path, self.ident)
+        self.assertEqual((result['state'], result['outcome']), ('completed', 'result_received'))
+        self.assertEqual(result['result_summary_sha'], hashlib.sha256(self.payload['summary'].encode()).hexdigest())
+        self.assertEqual(json.loads(result['evidence_refs']), self.payload['evidence_refs'])
+        outbox = self.outbox(self.ident)
+        self.assertEqual(json.loads(outbox['payload_json']), dict(operation_id=self.ident, state='completed',
+            summary=self.payload['summary'], evidence_refs=self.payload['evidence_refs']))
+        self.hapi.post.assert_called_once_with('/api/sessions/owner-session/messages',
+            {'text': outbox['payload_json'], 'localId': outbox['local_id']})
+        self.assertEqual((len(self.snapshot()[1]), self.idle_events()), (1, []))
+        self.assertEqual([journal.operation(self.path, f'worker-{key}') for key in ('a', 'b')], before_old)
+
+    def test_redeliver_reuses_dispatched_prompt_and_notice(self):
+        self.hapi.post.side_effect = lambda endpoint, body: {} if endpoint.endswith('/queued-state') else {'ok': True}
+        hapi.reconcile(self.path, self.ident, self.hapi)
+        text, notice, _ = self.prompt['text'].rsplit('\n', 2)
+        def retry(text):
+            self.hapi.post.reset_mock()
+            return self.request({'operation_id': self.ident, 'redeliver_prompt': text},
+                                auth=self.owner_auth, action='worker.redeliver')
+        for source in ('undecorated', 'decorated', 'raw broker prompt'):
+            with self.subTest(source=source):
+                self.assertEqual(retry('bounded task' if source == 'raw broker prompt' else text)['status'], 'alert')
+                sent, = [call.args[1] for call in self.hapi.post.call_args_list if call.args[0] == self.endpoint + '/messages']
+                text = sent['text']
+                self.assertEqual(sent, self.prompt)
+        before = self.snapshot()
+        for text in ('different\n' + notice, 'x' * 2501 + '\n' + notice,
+                     self.prompt['text'].replace(self.ident, 'worker-a'), self.prompt['text'] + notice + '\n'):
+            with self.subTest(source=text[:40]):
+                self.assertEqual(retry(text).get('error_code'), 'invalid_prompt')
+                self.hapi.post.assert_not_called()
+                self.assertEqual(self.snapshot(), before)
+
+    def test_missing_wrong_duplicate_quoted_and_bare_markers(self):
+        marker = self.marker(self.payload)
+        for text in ('', 'done', json.dumps(self.payload), self.marker(dict(self.payload, operation_id='worker-a')),
+                     marker + '\n' + marker, '> ' + marker, '    ' + marker, '`' + marker + '`',
+                     '```json\n' + marker + '\n```', '~~~\n' + marker + '\n~~~',
+                     marker + ' trailing', 'prefix ' + marker, marker.replace('"summary":', '"summary":"x", "summary":')):
+            with self.subTest(text=text):
+                self.assert_ignored(self.reply(2, text))
+        self.assert_ignored()  # A ready frame alone is not a result.
+        self.frames(self.reply(2, marker))
+        self.tick()
+        self.assertEqual((journal.operation(self.path, self.ident)['state'], len(self.idle_events())), ('completed', 1))
+
+    def test_no_fallback_to_earlier_valid_reply(self):
+        early = self.reply(2, self.marker(self.payload))
+        for last in (self.reply(3, 'later invalid reply'), self.reply(3, ''),
+                     {'seq': 3, 'role': 'agent', 'content': {'text': 'unsupported bare text'}},
+                     {'seq': 3, 'role': 'agent', 'content': {'type': 'unknown-reply', 'text': 'not proven'}},
+                     {'seq': 3, 'role': 'user', 'content': {'type': 'text', 'text': 'another turn'}}):
+            with self.subTest(last=last):
+                self.assert_ignored(early, last)
+
+    def test_non_agent_output_never_supplies_result(self):
+        marker = self.marker(self.payload)
+        tool = self.reply(2, marker)
+        tool['content']['content']['data']['message']['content'][0]['type'] = 'tool_result'
+        for frame in (self.reply(2, marker, role='user'), self.reply(2, marker, role='tool'), tool,
+                      {'seq': 2, 'content': self.reply(2, marker)['content']['content']},
+                      {'seq': 2, 'role': 'agent', 'content': marker},
+                      {'seq': 2, 'role': 'agent', 'content': {'type': 'result', 'result': marker}},
+                      *({'seq': 2, 'role': 'agent', 'content': {'type': kind, 'data': {'type': 'message', 'message': marker}}}
+                        for kind in ('event', 'output')),
+                      dict(self.reply(2, marker), role='user'), dict(self.reply(2, marker), sessionId='foreign')):
+            with self.subTest(frame=frame):
+                self.assert_ignored(frame)
+
+    def test_payload_checks_are_the_existing_worker_result_checks(self):
+        for field, values in (
+                ('operation_id', ('', None, 1)), ('outcome', ('failed', None, [])),
+                ('summary', (' ', None, 1, '\ud800', 'x' * (daemon.MAX_WORKER_RESULT_SUMMARY_BYTES + 1))),
+                ('evidence_refs', ('ref', [1], [{}], ['\ud800'], ['x'] * (daemon.MAX_WORKER_RESULT_EVIDENCE_REFS + 1),
+                                   ['x' * (daemon.MAX_WORKER_RESULT_EVIDENCE_REF_BYTES + 1)]))):
+            for value in values:
+                with self.subTest(field=field, value=str(value)[:30]):
+                    self.assert_ignored(self.reply(2, self.marker(dict(self.payload, **{field: value}))))
+        for key in ('operation_id', 'outcome', 'summary'):
+            self.assert_ignored(self.reply(2, self.marker({k: v for k, v in self.payload.items() if k != key})))
+        self.assert_ignored(self.reply(2, self.marker(dict(self.payload, nonce='extra'))))
+
+    def test_binding_and_legacy_isolation(self):
+        marker = self.reply(2, self.marker(self.payload))
+        self.session['id'] = 'wrong-session'
+        self.hapi.get.reset_mock()
+        self.assert_ignored(marker)
+        self.assertTrue(all(call.args == (self.endpoint,) for call in self.hapi.get.call_args_list))
+        self.session['id'] = self.sid
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE bindings SET work_item_id='wrong-item' WHERE session_id=?", (self.sid,))
+        self.hapi.get.reset_mock()
+        self.assert_ignored(marker)
+        self.hapi.get.assert_not_called()
+        journal.update_operation(self.path, self.ident, 'running')
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE operations SET slot_id=? WHERE operation_id=?', (hapi.slot_id(TASK, 'worker-a'), 'worker-a'))
+        journal.update_operation(self.path, 'worker-a')
+        self.assertEqual(self.dispatch('worker-a')['operation_id'], 'worker-a')
+        self.hapi.post.assert_not_called()  # Attaching a live legacy operation does not enroll it.
+        self.tick()
+        self.hapi.get.assert_not_called()
+        self.assertEqual(journal.operation(self.path, 'worker-a')['state'], 'delivering')
+
+    def test_busy_resumed_and_changed_operation_are_not_finalized(self):
+        self.frames(self.reply(2, self.marker(self.payload)))
+        get = self.hapi.get.side_effect
+        for phase in ('busy', 'resumed', 'changed'):
+            with self.subTest(phase=phase):
+                self.session['thinking'] = phase == 'busy'
+                def raced(endpoint):
+                    if endpoint.endswith('/messages') and phase == 'resumed':
+                        self.session['thinking'] = True
+                    if endpoint.endswith('/messages') and phase == 'changed':
+                        journal.update_operation(self.path, self.ident, 'running')
+                    return get(endpoint)
+                self.hapi.get.side_effect = raced
+                self.tick()
+                self.assertEqual((journal.operation(self.path, self.ident)['state'], self.snapshot()[1], self.idle_events()),
+                                 ('running' if phase == 'changed' else 'delivering', [], []))
+                self.hapi.post.assert_not_called()
+
+    def test_existing_exit_and_timeout_paths_cannot_complete_new_delivering_bare_text(self):
+        self.frames(self.reply(2, 'bare result'))
+        before = journal.operation(self.path, self.ident)
+        self.assertEqual(hapi.finalize_worker_exit(self.path, self.ident,
+            {'completed': True, 'assistant_text': 'bare result'}, {'active': False}), before)
+        with journal.transaction(self.path) as conn:
+            self.assertIsNotNone(conn.execute('SELECT 1 FROM bindings WHERE session_id=?', (self.sid,)).fetchone())
+            conn.execute("UPDATE operations SET updated_at=? WHERE operation_id!=?", (before['updated_at'] + 100, self.ident))
+        for sid in (self.sid, None):
+            with journal.transaction(self.path) as conn:
+                conn.execute('UPDATE operations SET hapi_session_id=? WHERE operation_id=?', (sid, self.ident))
+            with mock.patch.object(hapi, '_delivery_held', wraps=hapi._delivery_held) as held:
+                receipt = hapi.reconcile_delivering(self.path, self.hapi, now=before['updated_at'] + 10,
+                    timeout_seconds=1, zombie_idle_seconds=1, stale_ready_seconds=10 ** 12)
+                held.assert_called_once()
+            self.assertEqual((receipt['converged'], receipt['skipped_held'], receipt['pending_confirmation']), ([], [], []))
+            self.assertEqual([(r['operation_id'], r['error_code']) for r in receipt['skipped_error']],
+                             [] if sid else [(self.ident, 'no_session')])
+            self.assertEqual(receipt['alerts']['no_session']['operation_ids'], [] if sid else [self.ident])
+            self.assertEqual(journal.operation(self.path, self.ident), dict(before, hapi_session_id=sid))
+        self.assertEqual(self.snapshot()[1], [])
+        self.hapi.get.assert_not_called()
+
+    def test_intent_requires_delivery_evidence_then_idle_without_ready_can_finish(self):
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_events SET kind='worker_result_notice_intent' WHERE kind='worker_result_notice'")
+        self.messages = [self.reply(2, self.marker(self.payload)), self.user]  # Explicit idle, no ready frame.
+        self.tick()
+        self.hapi.get.assert_not_called()
+        self.assertEqual(journal.operation(self.path, self.ident)['state'], 'delivering')
+        self.hapi.post.return_value = {'queuedLocalIds': [self.op['local_id']]}
+        hapi.reconcile(self.path, self.ident, self.hapi)
+        hapi.bind_native(self.path, self.ident, 'native-worker')
+        self.hapi.post.reset_mock()
+        self.hapi.post.return_value = {'ok': True}
+        self.tick()
+        self.assertEqual(journal.operation(self.path, self.ident)['state'], 'completed')
+        self.hapi.post.assert_called_once()
+
+    def test_concurrent_idle_observations_finish_and_flush_once(self):
+        self.frames(self.reply(2, self.marker(self.payload)))
+        get, barrier = self.hapi.get.side_effect, threading.Barrier(2, timeout=5)
+        def simultaneous(endpoint):
+            if endpoint.endswith('/messages'):
+                barrier.wait()
+            return get(endpoint)
+
+        self.hapi.get.side_effect = simultaneous
+        with mock.patch.object(journal, '_finish_operation', wraps=journal._finish_operation) as finish, \
+                mock.patch.object(owner, 'flush_worker', wraps=owner.flush_worker) as flush, \
+                ThreadPoolExecutor(max_workers=2) as threads:
+            futures = [threads.submit(daemon._sweep_worker_results, self.path, self.hapi) for _ in range(2)]
+            for future in futures:
+                future.result(timeout=10)
+            finish.assert_called_once()
+            flush.assert_called_once()
+        self.assertEqual((journal.operation(self.path, self.ident)['state'], len(self.snapshot()[1])), ('completed', 1))
+        self.hapi.post.assert_called_once()
 
 
 class WorkerResultClientTests(unittest.TestCase):
