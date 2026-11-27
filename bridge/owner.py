@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 import uuid
@@ -2128,6 +2129,8 @@ def _quota_resume_instance(conn, slot, role, pool, limit_at, turn_local_id=None)
     identity = (task_ref, slot['owner_epoch'], role)
     instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
                             identity).fetchone()
+    if instance is None:
+        return None
     if (not _authenticated_slot(slot, instance) or instance['ended_at'] is not None
             or instance['superseded_by_epoch'] is not None or instance['runtime'] != pool
             or instance['started_at'] > limit_at):
@@ -2152,9 +2155,68 @@ def _quota_resume_instance(conn, slot, role, pool, limit_at, turn_local_id=None)
     return instance
 
 
+_QUOTA_RESUME_CHECK_LOCK = threading.Lock()
+
+
+def _check_quota_resume(path, client, slot, role, edge):
+    """Persist a completed check and, if needed, the wake input atomically."""
+    from bridge import quota
+    recovered_at = quota.timestamp(edge['created_at'])
+    sid = slot['current_hapi_session_id']
+    check_id = 'quota-resume-checked:' + hapi.digest(json.dumps(
+        (slot['task_ref'], role, slot['owner_epoch'], sid, edge['event_id'])))
+    # Overlapping sweeps share the check; never hold a journal write lock
+    # during HAPI reads, or this lock during the subsequent delivery POST.
+    with _QUOTA_RESUME_CHECK_LOCK:
+        with journal.connect(path) as conn:
+            if conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (check_id,)).fetchone():
+                return None
+            instance = _quota_resume_instance(conn, slot, role, edge['pool'], recovered_at)
+        if instance is None:
+            return None
+        definitive, interruption = quota.interrupted_turn_limit(client, sid, edge['pool'], instance['started_at'])
+        if not definitive:
+            return None
+        with journal.transaction(path) as conn:
+            current = _slot(conn, slot['task_ref'], role)
+            if (not current or current['owner_epoch'] != slot['owner_epoch']
+                    or current['current_hapi_session_id'] != sid
+                    or conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (check_id,)).fetchone()):
+                return None
+            row = None
+            if interruption is None:
+                result = 'not_interrupted'
+            elif interruption[0] > recovered_at:
+                result = 'after_recovery'
+            else:
+                # A concurrent hold, quota change or pending delivery may
+                # invalidate the decision. Retry when eligibility returns.
+                if _quota_resume_instance(conn, current, role, edge['pool'], recovered_at) is None:
+                    return None
+                limited_at, turn_local_id = interruption
+                if _quota_resume_instance(conn, current, role, edge['pool'], limited_at, turn_local_id) is None:
+                    # Durable newer activity already replaced the interrupted turn.
+                    result = 'superseded_turn'
+                else:
+                    event_id = 'quota-resume:' + hapi.digest(json.dumps(
+                        (slot['task_ref'], role, slot['owner_epoch'], edge['event_id'])))
+                    text = '额度已恢复，请从中断处继续当前工作，先检查待处理的 Worker 结果。'
+                    row = _input(conn, slot['task_ref'], slot['owner_epoch'], None, None,
+                                 {'input_id': event_id, 'source': 'control', 'source_event_id': event_id,
+                                  'text': text, 'payload_sha256': hashlib.sha256(text.encode()).hexdigest()},
+                                 False, role)
+                    result = 'wake_accepted'
+            _event(conn, slot['task_ref'], slot['owner_epoch'], 'quota_resume_checked',
+                   payload={'slot_role': role, 'hapi_session_id': sid, 'recovery_event_id': edge['event_id'],
+                            'pool': edge['pool'], 'result': result}, event_id=check_id)
+            return (row, dict(current)) if row is not None else None
+
+
 def sweep_quota_recovery(path, client):
     """Consume the latest pool recovery edge without a volatile cursor or new scheduler."""
-    from bridge import quota
+    # The latest recovery edge is the cursor: coalescing multiple edges
+    # between ticks only delays a wake to a later tick, never loses it.
+    logged_errors = set()
     for role in ('owner', 'secondary_owner'):
         with journal.connect(path) as conn:
             edges = {pool: _latest_quota_recovery(conn, pool) for pool in ('claude', 'agy')}
@@ -2164,32 +2226,15 @@ def sweep_quota_recovery(path, client):
                 WHERE s.status='ready' AND n.runtime IN ('claude','agy')''', (role,)) if edges[row['runtime']]]
         for slot, edge in candidates:
             try:
-                recovered_at = quota.timestamp(edge['created_at'])
-                with journal.connect(path) as conn:
-                    instance = _quota_resume_instance(conn, slot, role, edge['pool'], recovered_at)
-                if not instance:
-                    continue
-                interruption = quota.interrupted_turn_limit(client, slot['current_hapi_session_id'], edge['pool'],
-                                                            instance['started_at'])
-                if interruption is None or interruption[0] > recovered_at:
-                    continue
-                limited_at, turn_local_id = interruption
-                with journal.transaction(path) as conn:
-                    current = _slot(conn, slot['task_ref'], role)
-                    if (not current or current['owner_epoch'] != slot['owner_epoch']
-                            or current['current_hapi_session_id'] != slot['current_hapi_session_id']
-                            or not _quota_resume_instance(conn, current, role, edge['pool'], limited_at, turn_local_id)):
-                        continue
-                    event_id = 'quota-resume:' + hapi.digest(json.dumps(
-                        (slot['task_ref'], role, slot['owner_epoch'], edge['event_id'])))
-                    text = '额度已恢复，请从中断处继续当前工作，先检查待处理的 Worker 结果。'
-                    row = _input(conn, slot['task_ref'], slot['owner_epoch'], None, None,
-                                 {'input_id': event_id, 'source': 'control', 'source_event_id': event_id,
-                                  'text': text, 'payload_sha256': hashlib.sha256(text.encode()).hexdigest()},
-                                 False, role)
-                _deliver_one(path, row, dict(current), client, recovery=True)
-            except (hapi.HapiError, ValueError, KeyError, TypeError):
-                continue
+                wake = _check_quota_resume(path, client, slot, role, edge)
+                if wake is not None:
+                    row, current = wake
+                    _deliver_one(path, row, current, client, recovery=True)
+            except (hapi.HapiError, ValueError, KeyError, TypeError) as exc:
+                error_type = type(exc)
+                if error_type not in logged_errors:
+                    logged_errors.add(error_type)
+                    logging.getLogger(__name__).warning('quota recovery check failed: %s', error_type.__name__)
 
 
 def _advance_epoch(conn, task_ref, slot_role, epoch):

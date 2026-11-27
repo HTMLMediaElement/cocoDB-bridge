@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
+import json
 import threading
 import unittest
 from unittest import mock
@@ -27,7 +28,6 @@ class OwnerQuotaResumeTests(unittest.TestCase):
         # Pool edges use UTC wall time, while signals and inputs use Unix time.
         utc = stack.enter_context(mock.patch.object(journal, 'datetime', wraps=datetime))
         utc.now.side_effect = lambda tz: datetime.fromtimestamp(self.clock.return_value, tz)
-        stack.enter_context(mock.patch.dict('os.environ', COCODB_QUOTA_PROBE_ENABLED='1'))
         self.client = hotfix.RecordingHapi()
 
     def message(self, sid, content, *, user=False, local_id=None):
@@ -37,18 +37,19 @@ class OwnerQuotaResumeTests(unittest.TestCase):
                'localId': local_id, 'content': {'role': 'user' if user else 'agent', 'content': content}}
         messages.append(row)
 
-    def limit(self, sid, pool='claude', *, window='five_hour'):
+    def limit(self, sid, pool='claude', *, window='five_hour', warning=False):
         if pool == 'agy':
             content = {'type': 'message', 'message': '⚠ Individual quota reached. Resets in 60s.'}
         else:
             banner = '⚠️ ' if window == 'seven_day' else ''
+            severity, pct = ('warning', 76) if warning else ('reached', 100)
             content = {'type': 'event', 'data': {'type': 'message',
-                        'message': f'{banner}Claude AI usage limit reached|{int(self.clock.return_value+60)}|100|{window}'}}
+                        'message': f'{banner}Claude AI usage limit {severity}|{int(self.clock.return_value+60)}|{pct}|{window}'}}
         self.message(sid, content)
         # HAPI may emit ready/result after the provider failure.
         self.message(sid, {'type': 'event', 'data': {'type': 'ready'}})
 
-    def interrupted(self, number=58, role='owner', epoch=1, *, window='five_hour'):
+    def interrupted(self, number=58, role='owner', epoch=1, *, window='five_hour', warning=False):
         self.ready_slot(number, epoch, self.NOW-60, self.NOW-59, role=role)
         sid = f'hapi-{number}-e{epoch}-{role}'
         identity = number*10+epoch
@@ -63,7 +64,7 @@ class OwnerQuotaResumeTests(unittest.TestCase):
         self.message(sid, {'type': 'output', 'data': {'type': 'assistant',
                      'message': {'content': [{'type': 'text', 'text': '部分结果'}]}}})
         self.clock.return_value = self.NOW
-        self.limit(sid, 'agy' if role == 'secondary_owner' else 'claude', window=window)
+        self.limit(sid, 'agy' if role == 'secondary_owner' else 'claude', window=window, warning=warning)
         return sid
 
     def tick(self):
@@ -73,6 +74,16 @@ class OwnerQuotaResumeTests(unittest.TestCase):
         with journal.connect(self.path) as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM owner_control_events "
                 "WHERE kind='quota_recovered' AND pool=? ORDER BY seq", (pool,))]
+
+    def recovery_edge(self, pool='claude'):
+        with journal.transaction(self.path) as conn:
+            journal.owner_control_event(conn, 'pool', 'quota_recovered', pool=pool, reason='operator')
+        return self.edges(pool)[-1]
+
+    def checks(self):
+        with journal.connect(self.path) as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM owner_events "
+                "WHERE kind='quota_resume_checked' ORDER BY seq")]
 
     def reset(self, pool='claude'):
         self.clock.return_value += 61
@@ -136,6 +147,189 @@ class OwnerQuotaResumeTests(unittest.TestCase):
         self.assertEqual(self.client.input_posts, [])
         self.reset()
         self.assert_resume(sid)
+
+    def test_weekly_warning_is_not_an_interrupted_turn(self):
+        sid = self.interrupted(window='seven_day', warning=True)
+        self.tick()
+        with journal.connect(self.path) as conn:
+            signals = conn.execute("SELECT utilization_pct,limited FROM claude_quota_signals "
+                "WHERE source=? AND note='seven_day'", ('hapi:'+sid,)).fetchall()
+            self.assertEqual([tuple(row) for row in signals], [(76, 0)])
+        self.clock.return_value += 61
+        self.recovery_edge()
+        self.tick()
+        self.assertEqual(self.client.input_posts, [])
+        self.assertEqual(len(self.inputs()), 1)
+        self.assertEqual(json.loads(self.checks()[0]['payload_json'])['result'], 'not_interrupted')
+
+    def test_idle_owner_checked_once_per_edge_across_ticks_and_restart(self):
+        self.ready_slot(58, 1, self.NOW-60, self.NOW-59)
+        sid = 'hapi-58-e1-owner'
+        detail = hapi.session_path(sid)
+        edge = self.recovery_edge()
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            for _ in range(3):
+                owner.sweep_quota_recovery(self.path, self.client)
+                self.clock.return_value += 30
+            self.assertEqual(reads.call_args_list, [mock.call(detail), mock.call(detail+'/messages')])
+        check, = self.checks()
+        self.assertEqual(check['event_id'], 'quota-resume-checked:' + hapi.digest(json.dumps(
+            (self.ref(58), 'owner', 1, sid, edge['event_id']))))
+        self.assertEqual(json.loads(check['payload_json'])['result'], 'not_interrupted')
+        self.restart()
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            owner.sweep_quota_recovery(self.path, self.client)
+            reads.assert_not_called()
+            self.recovery_edge()
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_args_list, [mock.call(detail), mock.call(detail+'/messages')])
+        self.assertEqual(len(self.checks()), 2)
+        self.assertEqual(self.client.input_posts, [])
+
+    def test_overlapping_idle_checks_share_one_marker(self):
+        self.ready_slot(58, 1, self.NOW-60, self.NOW-59)
+        self.recovery_edge()
+        detail = hapi.session_path('hapi-58-e1-owner')
+        read = self.client.get
+        entered, release = threading.Event(), threading.Event()
+
+        def pause_read(endpoint):
+            if endpoint == detail:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError('test did not release HAPI read')
+            return read(endpoint)
+
+        with mock.patch.object(self.client, 'get', side_effect=pause_read) as reads:
+            with ThreadPoolExecutor(max_workers=2) as threads:
+                first = threads.submit(owner.sweep_quota_recovery, self.path, self.client)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    second = threads.submit(owner.sweep_quota_recovery, self.path, self.client)
+                finally:
+                    release.set()
+                first.result(timeout=5)
+                second.result(timeout=5)
+            self.assertEqual(reads.call_args_list, [mock.call(detail), mock.call(detail+'/messages')])
+        self.assertEqual(len(self.checks()), 1)
+
+    def test_idle_check_is_scoped_to_the_current_hapi_session(self):
+        self.ready_slot(58, 1, self.NOW-60, self.NOW-59)
+        self.recovery_edge()
+        owner.sweep_quota_recovery(self.path, self.client)
+        old, new = 'hapi-58-e1-owner', 'reconnected-session'
+        self.client.sessions[new] = self.client.sessions.pop(old)
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_slots SET current_hapi_session_id=?', (new,))
+            conn.execute('UPDATE owner_instances SET hapi_session_id=?', (new,))
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            owner.sweep_quota_recovery(self.path, self.client)
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_args_list, [mock.call(hapi.session_path(new)),
+                                                   mock.call(hapi.session_path(new)+'/messages')])
+        checks = self.checks()
+        self.assertEqual([json.loads(row['payload_json'])['hapi_session_id'] for row in checks], [old, new])
+        self.assertEqual(len({row['event_id'] for row in checks}), 2)
+
+    def test_late_interruption_is_checked_until_a_new_recovery_edge(self):
+        sid = self.interrupted()
+        self.clock.return_value -= 10
+        self.recovery_edge()
+        self.clock.return_value += 11
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            for _ in range(3):
+                owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_count, 2)
+        self.assertEqual(self.client.input_posts, [])
+        self.assertEqual(json.loads(self.checks()[0]['payload_json'])['result'], 'after_recovery')
+        self.clock.return_value += 61
+        self.recovery_edge()
+        self.clock.return_value += 1
+        latest = self.recovery_edge()
+        owner.sweep_quota_recovery(self.path, self.client)
+        self.assert_resume(sid)
+        self.assertEqual(len(self.checks()), 2)
+        self.assertEqual(json.loads(self.checks()[-1]['payload_json'])['recovery_event_id'], latest['event_id'])
+
+    def test_newer_delivered_input_supersedes_stale_interrupted_transcript(self):
+        self.interrupted()
+        self.clock.return_value += 1
+        self.input_row(58, 900, 1, self.clock.return_value, state='invoked')
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_inputs SET invoked_at=? WHERE id=900', (self.clock.return_value,))
+        self.clock.return_value += 61
+        self.recovery_edge()
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            for _ in range(3):
+                owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_count, 2)
+        self.assertEqual(self.client.input_posts, [])
+        self.assertEqual(json.loads(self.checks()[0]['payload_json'])['result'], 'superseded_turn')
+
+    def test_hapi_errors_retry_and_log_once_per_type_per_tick(self):
+        for number, role in ((58, 'owner'), (59, 'owner'), (70, 'secondary_owner')):
+            self.ready_slot(number, 1, self.NOW-60, self.NOW-59, role=role)
+        self.recovery_edge()
+        self.recovery_edge('agy')
+
+        def fail(endpoint):
+            if '-59-' in endpoint:
+                raise ValueError('invalid session response')
+            raise hapi.HapiError('unavailable')
+
+        with mock.patch.object(self.client, 'get', side_effect=fail) as reads:
+            for _ in range(2):
+                with self.assertLogs('bridge.owner', level='WARNING') as logs:
+                    owner.sweep_quota_recovery(self.path, self.client)
+                self.assertCountEqual([record.getMessage() for record in logs.records],
+                    ['quota recovery check failed: HapiError', 'quota recovery check failed: ValueError'])
+            self.assertEqual(reads.call_count, 6)
+        self.assertEqual(self.checks(), [])
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_count, 6)
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_count, 6)
+        self.assertEqual(len(self.checks()), 3)
+
+    def test_page_limit_retries_without_marking_or_waking(self):
+        sid = self.interrupted()
+        self.clock.return_value += 61
+        self.recovery_edge()
+        detail = hapi.session_path(sid)
+        read = self.client.get
+        transcript = self.client.sessions[sid]['messages']
+
+        def paged_read(groups):
+            endpoint = detail+'/messages'
+            responses = {}
+            for index, messages in enumerate(groups):
+                last = messages[0]
+                page = dict(hasMore=index+1 < len(groups), nextBeforeAt=last['createdAt'], nextBeforeSeq=last['seq'])
+                responses[endpoint] = {'messages': messages, 'page': page}
+                endpoint = (detail+'/messages?limit=200&beforeAt='+str(page['nextBeforeAt'])
+                            +'&beforeSeq='+str(page['nextBeforeSeq']))
+            return responses
+
+        pages = paged_read([[row] for row in reversed(transcript)])
+        with mock.patch.object(self.client, 'get', side_effect=lambda endpoint: pages[endpoint] if endpoint in pages
+                               else read(endpoint)) as reads:
+            for _ in range(2):
+                with self.assertLogs('bridge.owner', level='WARNING'):
+                    owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_args_list, [mock.call(detail),
+                *(mock.call(endpoint) for endpoint in list(pages)[:3])]*2)
+        self.assertEqual(self.checks(), [])
+        self.assertEqual(self.client.input_posts, [])
+        # A definitive result on the third page is allowed, but not a
+        # fourth-page read just to identify the interrupted prompt.
+        pages = paged_read([transcript[3:], transcript[1:3], transcript[:1]])
+        with mock.patch.object(self.client, 'get', side_effect=lambda endpoint: pages[endpoint] if endpoint in pages
+                               else read(endpoint)) as reads:
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_count, 4)
+        self.assert_resume(sid)
+        self.assertEqual(len(self.checks()), 1)
 
     def test_separate_tasks_do_not_share_a_recovery_input_identity(self):
         for number in (58, 70):
@@ -310,6 +504,18 @@ class OwnerQuotaResumeTests(unittest.TestCase):
         self.reset()
         self.assertEqual(self.client.input_posts, [])
         self.assertEqual(len(self.inputs()), 1)
+        self.assertEqual(self.checks(), [])
+        detail = hapi.session_path(sid)
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as reads:
+            # A missing/unknown thinking value is not evidence of idleness.
+            self.client.sessions[sid]['thinking'] = None
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_args_list, [mock.call(detail)])
+            self.assertEqual(self.checks(), [])
+            self.client.sessions[sid]['thinking'] = False
+            owner.sweep_quota_recovery(self.path, self.client)
+            self.assertEqual(reads.call_args_list, [mock.call(detail), mock.call(detail), mock.call(detail+'/messages')])
+        self.assert_resume(sid)
 
     def test_normal_last_turn_not_resumed(self):
         sid = self.interrupted()
@@ -362,6 +568,31 @@ class OwnerQuotaResumeTests(unittest.TestCase):
         self.assertEqual(self.inputs()[1]['state'], 'invoked')
         self.assertEqual(self.inputs()[1]['local_id'], held['local_id'])
         self.assertEqual(self.client.spawns, [])
+
+    def test_same_tick_prefers_held_input_even_with_uncertain_post_and_stale_transcript(self):
+        sid = self.interrupted()
+        self.tick()
+        self.clock.return_value += 1
+        held = self.hold_input()
+        self.assertEqual(held['state'], 'held')
+        transcript = list(self.client.sessions[sid]['messages'])
+
+        def lost_ack(_path, _body):
+            raise hapi.HapiError('response lost', unknown=True)
+
+        self.client.before_message = lost_ack
+        # This one maintenance tick creates the recovery edge, attempts the
+        # real held input, and sees its uncertain claim before deciding to wake.
+        self.reset()
+        self.assertEqual(self.client.sessions[sid]['messages'], transcript)
+        self.assertEqual(self.client.input_posts, [(hapi.session_path(sid)+'/messages', held['local_id'])])
+        original, recovered = self.inputs()
+        self.assertEqual((original['state'], recovered['state']), ('turn_ended', 'unknown'))
+        self.assertEqual(recovered['local_id'], held['local_id'])
+        self.assertEqual(self.checks(), [])
+        self.tick()
+        self.assertEqual(self.client.input_posts, [(hapi.session_path(sid)+'/messages', held['local_id'])])
+        self.assertEqual(len(self.inputs()), 2)
 
     def test_pending_worker_result_uses_existing_delivery_path_not_synthetic_wake(self):
         sid = self.interrupted()
