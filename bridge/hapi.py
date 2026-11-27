@@ -599,7 +599,7 @@ def _reconcile_evidence(client, op, now, timeout, idle):
     return category, confirmation, signature, result
 
 
-def _confirmed_observation(conn, row, evidence, now, interval):
+def _confirmed_observation(conn, row, evidence, now, interval, *, previous_row=None):
     """Bounded durable observation in the v21 event ledger, across CLI invocations."""
     event_id = 'reconcile-observation:' + row['operation_id']
     previous = conn.execute('SELECT payload_json FROM owner_events WHERE event_id=?', (event_id,)).fetchone()
@@ -612,7 +612,14 @@ def _confirmed_observation(conn, row, evidence, now, interval):
             'WHERE task_ref=? AND work_item_id IN (?,?) ORDER BY work_item_id',
             (row['task_ref'], 'owner', row['work_item_id']))]
         fingerprint = digest(json.dumps([dict(row), holds, evidence[:3]], sort_keys=True, ensure_ascii=False))
-        if sample and sample.get('fingerprint') == fingerprint and now >= sample['sampled_at']:
+        fingerprints = {fingerprint}
+        if previous_row is not None:
+            # A diagnostic-only write must not invalidate an already durable sample.
+            fingerprints.add(digest(json.dumps([dict(previous_row), holds, evidence[:3]], sort_keys=True, ensure_ascii=False)))
+        if sample and sample.get('fingerprint') in fingerprints and now >= sample['sampled_at']:
+            if sample['fingerprint'] != fingerprint:
+                conn.execute('UPDATE owner_events SET payload_json=? WHERE event_id=?',
+                             (json.dumps(dict(sample, fingerprint=fingerprint)), event_id))
             return now - sample['sampled_at'] >= interval
     if sample and sample.get('fingerprint') is None and fingerprint is None:
         return False
@@ -632,9 +639,9 @@ def _outbox_diverged(conn, op, outbox):
     if outbox['state'] == 'stale_evidence':
         # Historical evidence is never automatically retargeted. Its result
         # payload can nevertheless be repaired when the authoritative text exists.
-        return (journal._has_worker_result(op) and outbox['task_ref'] == op['task_ref']
+        return (journal._has_worker_result(op, outbox) and outbox['task_ref'] == op['task_ref']
                 and not journal._worker_result_payload(op, outbox))
-    return (not journal._has_worker_result(op) or not journal._worker_target_current(conn, op, outbox)
+    return (not journal._has_worker_result(op, outbox) or not journal._worker_target_current(conn, op, outbox)
             or not journal._worker_result_payload(op, outbox)
             or outbox['state'] not in ('pending', 'queued', 'unknown', 'failed', 'invoked'))
 
@@ -674,10 +681,10 @@ def _reconcile_operation_links(path, client, now, receipt):
                 if _delivery_held(conn, row) or (outbox and journal.root_held(conn, outbox['task_ref'])):
                     _reconcile_alert(receipt, 'cross_table_divergence', detail, 'held')
                     continue
-                summary = journal._worker_summary(conn, row, outbox) if journal._has_worker_result(row) else None
+                summary = journal._worker_summary(conn, row, outbox) if journal._has_worker_result(row, outbox) else None
                 candidates.append((dict(row), dict(outbox) if outbox else None, summary, detail))
     for op, outbox, summary, detail in candidates:
-        if (journal._has_worker_result(op) and op['result_summary_sha'] and summary is None
+        if (journal._has_worker_result(op, outbox) and op['result_summary_sha'] and summary is None
                 and op['hapi_session_id']):
             try:
                 evidence = inspect(path, op['operation_id'], client)
@@ -697,11 +704,11 @@ def _reconcile_operation_links(path, client, now, receipt):
             changes = journal._retire_operation_links(conn, current, now)
             unresolved = False
             if _outbox_diverged(conn, current, delivery):
-                if journal._has_worker_result(current) and journal._queue_worker_result(
+                if journal._has_worker_result(current, delivery) and journal._queue_worker_result(
                         conn, current, summary, json.loads(current['evidence_refs'] or '[]')):
                     changes.append('worker_outbox_repaired')
                 else:
-                    unresolved = journal._has_worker_result(current)
+                    unresolved = journal._has_worker_result(current, delivery)
                     if delivery and delivery['state'] != 'stale_evidence':
                         conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?",
                                      (op['operation_id'],))
@@ -880,17 +887,25 @@ def reconcile_delivering(path, client, *, timeout_seconds=None, zombie_idle_seco
                             {'operation_id': op['operation_id'], 'assistant_text_sha256': digest(result['assistant_text']),
                              'completed': False, 'frame': result.get('frame', 'message'), 'observed_at': sampled_at},
                             sampled_at)
-            if not _confirmed_observation(conn, current, evidence, sampled_at, interval):
+            previous_row = None
+            if evidence:
+                category, confirmation, _, result = evidence
+                reason = (op['state'] + ' timeout: HAPI confirmed ' + confirmation if category == 'no_session'
+                          else 'zombie_active: HAPI idle across confirmed samples')
+                if not current['last_error']:
+                    diagnostic = reason if category == 'no_session' else 'zombie_active: HAPI idle observation'
+                    conn.execute('UPDATE operations SET last_error=? WHERE operation_id=?', (diagnostic, op['operation_id']))
+                    previous_row, current = current, dict(current, last_error=diagnostic)
+            if not _confirmed_observation(conn, current, evidence, sampled_at, interval, previous_row=previous_row):
                 if evidence:
                     receipt['pending_confirmation'].append(dict(detail, category=evidence[0], confirmation=evidence[1]))
                 continue
-            category, confirmation, _, result = evidence
-            reason = (op['state'] + ' timeout: HAPI confirmed ' + confirmation if category == 'no_session'
-                      else 'zombie_active: HAPI idle across confirmed samples')
             if (confirmation != 'absent' and result.get("completed") is True and
                     result.get("assistant_text") and current["kind"] == "worker"):
                 finished = journal._finish_operation(conn, op["operation_id"], "result_received",
                     result["assistant_text"], json.loads(current["evidence_refs"] or "[]"), now=sampled_at)
+                conn.execute('UPDATE operations SET last_error=? WHERE operation_id=?',
+                             (current['last_error'], op['operation_id']))
                 state = finished["state"]
             else:
                 state = journal._mark_unknown(conn, op['operation_id'], reason=reason, now=sampled_at)['state']

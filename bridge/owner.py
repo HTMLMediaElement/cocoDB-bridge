@@ -1554,7 +1554,7 @@ def flush_worker(path, operation_id, client=None):
             return {"status": "absent"}
         row = dict(row)
         op = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
-        if (not journal._has_worker_result(op) or op['task_ref'] != row['task_ref']
+        if (not journal._has_worker_result(op, row) or op['task_ref'] != row['task_ref']
                 or not journal._worker_result_payload(op, row)):
             if not journal.root_held(conn, row['task_ref']) and not (op and journal.operation_held(conn, op)):
                 conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?", (operation_id,))
@@ -1565,6 +1565,13 @@ def flush_worker(path, operation_id, client=None):
         slot = _slot(conn, row["task_ref"], slot_role)
         if row["state"] in ("stale_evidence", "invoked"):
             return {"status": row["state"], "local_id": row["local_id"]}
+        if (row['state'] == 'pending' and row['target_hapi_session_id'] is None
+                and journal._operator_result_payload(op, row) and journal._worker_target_current(conn, op, row)):
+            if not slot['current_hapi_session_id']:
+                return {'status': 'held', 'local_id': row['local_id']}
+            row['target_hapi_session_id'] = slot['current_hapi_session_id']
+            conn.execute('UPDATE worker_outbox SET target_hapi_session_id=? WHERE operation_id=?',
+                         (row['target_hapi_session_id'], operation_id))
         if slot_role == 'secondary_owner' and _fallback_mode(conn, row['task_ref']):
             if (not slot or slot['owner_epoch'] != row['owner_epoch'] or
                     slot['current_hapi_session_id'] != row['target_hapi_session_id']):
@@ -1611,6 +1618,15 @@ def flush_worker(path, operation_id, client=None):
         conn.execute("UPDATE worker_outbox SET state=?,delivered_at=? WHERE operation_id=?",
                      (status, time.time() if status == "invoked" else None, operation_id))
     return {"status": status, "local_id": row["local_id"]}
+
+
+def flush_operator_termination(path, receipt):
+    if receipt.get('mutated') and receipt.get('owner_notification') == 'queued':
+        try:
+            receipt['owner_delivery'] = flush_worker(path, receipt['operation_id'])
+        except Exception as exc:
+            receipt['owner_delivery'] = {'status': 'pending', 'reason': type(exc).__name__}
+    return receipt
 
 
 def _runner_marker(session):
@@ -1765,6 +1781,19 @@ def session_role(path, session):
     return row[0] if row else "owner"
 
 
+def safe_held_detail(detail):
+    allowed = {'root_held', 'agy_quota_limited', 'upgrade_queued', 'agy_fallback_mode'}
+    if isinstance(detail, str) and re.fullmatch(r'[a-z0-9_,]+', detail) and set(detail.split(',')) <= allowed:
+        return detail
+    return None
+
+
+class OwnerHeldError(ValueError):
+    def __init__(self, detail):
+        super().__init__('owner_held')
+        self.error_detail = safe_held_detail(detail)
+
+
 def require_owner(path, task_ref, action, credential=None, session=None, native=None,
                   expected_epoch=None, required_role=None):
     credential = credential or os.environ.get("COCODB_OWNER_CREDENTIAL")
@@ -1794,9 +1823,14 @@ def require_owner(path, task_ref, action, credential=None, session=None, native=
         if action not in ("hook", "bind-native") and not slot["current_native_session_id"]:
             raise ValueError("owner_native_unbound")
         if journal.root_held(conn, task_ref) and action not in ("inspect", "bind-native", "hook"):
-            raise ValueError("owner_held")
+            raise OwnerHeldError('root_held')
         if instance['runtime'] == 'agy' and _quota_exhausted(conn, slot, slot_role):
-            raise ValueError('owner_held')
+            from bridge import quota
+            details = ['agy_quota_limited'] if quota.exhausted_until(conn, 'agy') else []
+            if _fallback_mode(conn, slot['task_ref']):
+                mode = conn.execute('SELECT upgrade_state FROM owner_modes WHERE task_ref=?', (task_ref,)).fetchone()
+                details.append('upgrade_queued' if mode and mode[0] == 'quota_queued' else 'agy_fallback_mode')
+            raise OwnerHeldError(','.join(details))
         return {"kind": "owner", "slot_role": slot_role, "task_ref": task_ref, "owner_epoch": slot["owner_epoch"],
                 "hapi_session_id": session, "native_session_id": slot["current_native_session_id"], "credential": credential}
 

@@ -263,6 +263,7 @@ class OpsHygieneTests(unittest.TestCase):
             'backgroundTaskCount': 0, 'updatedAt': (now-86400)*1000}
         first = hapi.reconcile_delivering(self.path, self.client, now=now)
         self.assertEqual(first['converged'], [])
+        before['last_error'] = 'zombie_active: HAPI idle observation'
         self.assert_unchanged(before)
         early = hapi.reconcile_delivering(self.path, self.client, now=now+59)
         self.assertEqual(early['converged'], [])
@@ -315,6 +316,7 @@ class OpsHygieneTests(unittest.TestCase):
             return hapi.reconcile_delivering(self.path, self.client, now=now+offset, timeout_seconds=1)
         with mock.patch.dict(os.environ, COCODB_ZOMBIE_IDLE_SECONDS='10', COCODB_RECONCILE_SAMPLE_SECONDS='3'):
             self.assertEqual(len(tick(0)['pending_confirmation']), 1)
+            before['last_error'] = 'zombie_active: HAPI idle observation'
             session['backgroundTaskCount'] = 1
             self.assertEqual(tick(3)['pending_confirmation'], [])
             self.assert_unchanged(before)
