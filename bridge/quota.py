@@ -19,6 +19,8 @@ CLAUDE_STATUSLINE_SOURCE = 'claude-statusline'
 _CLAUDE_SNAPSHOT_FUTURE_SKEW_SECONDS = 5.0
 _CLAUDE_RECENT_RESET_SECONDS = 1800.0
 _CLAUDE_REFRESH_EVENT_PREFIX = 'quota-refresh:claude:'
+_CLAUDE_WEEKLY_USAGE_LIMIT_RE = re.compile(
+    r'(?:⚠\ufe0f?\s*)?Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|seven_day(?:$|\s)')
 
 
 @dataclass(frozen=True)
@@ -715,7 +717,8 @@ def _message_limited(pool, message):
               or _CLAUDE_LIMIT_TEXT_RE.search(text) and
               (_CLAUDE_BANNER_RE.match(text.strip()) or obj.get('type') in ('error', 'event', 'system', 'rate_limit_event')
                or obj.get('is_error') or 'error' in obj)
-              or re.match(r'Claude AI usage limit reached\|', text.strip())):
+              or re.match(r'Claude AI usage limit reached\|', text.strip())
+              or ((banner := _CLAUDE_WEEKLY_USAGE_LIMIT_RE.match(text.strip())) and banner[1] == 'reached')):
             return True
     return False
 
@@ -758,6 +761,41 @@ def _assistant_reply(pool, message):
         return any(walk(value[key], agent, reply) for key in ('text', 'message', 'content', 'data') if key in value)
 
     return walk(message)
+
+
+def interrupted_turn_limit(client, session_id, pool, since):
+    """Return (definitive, interruption), where interruption is (limit time, prompt local ID) or None."""
+    details = client.get(hapi.session_path(session_id))
+    if not isinstance(details, dict):
+        raise ValueError('session_details_unavailable')
+    session = details.get('session', details)
+    if not isinstance(session, dict):
+        raise ValueError('session_details_unavailable')
+    if session.get('thinking') is not False:
+        return False, None
+    # HAPI pages start with the most recent messages. Walk back through ready /
+    # result envelopes, but never through a newer prompt or successful reply.
+    # Bound the resume check, not the full-catalogue quota accounting reads.
+    limited_at = None
+    for messages in _message_pages(client, session_id, since, max_pages=3):
+        for message in reversed(sorted(messages, key=lambda row: row.get('seq', 0))):
+            if _is_user_message(message):
+                if limited_at is None:
+                    return True, None
+                local_id = message.get('localId')
+                return True, (limited_at, local_id if isinstance(local_id, str) else None)
+            if limited_at is not None:
+                continue  # Identify the interrupted prompt, ignoring earlier partial output.
+            if _assistant_reply(pool, message):
+                return True, None
+            if _message_limited(pool, message):
+                observed = message.get('createdAt', message.get('timestamp'))
+                if observed is None:
+                    return False, None
+                limited_at = timestamp(observed)
+                if limited_at < since:
+                    return True, None
+    return True, (limited_at, None) if limited_at is not None else None
 
 
 def _recover_hapi_success(conn, pool, signal_events, complete_sessions, now, host_sessions=(),
@@ -863,8 +901,7 @@ def _signals(path, source, value, observed):
     for obj, window in _claude_signal_objects(value):
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         # Weekly text has its own parser; it never passes through the 5h parser.
-        weekly = re.match(r'(?:⚠\ufe0f?\s*)?Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|seven_day(?:$|\s)',
-                          text.strip()) if isinstance(text, str) else None
+        weekly = _CLAUDE_WEEKLY_USAGE_LIMIT_RE.match(text.strip()) if isinstance(text, str) else None
         if weekly:
             record_signal(path, source, int(weekly[3]) if weekly[3] else None,
                           float(weekly[2]), weekly[1] == 'reached', observed, 'seven_day')
@@ -975,9 +1012,10 @@ def record_messages(path, session_id, task_ref, messages, model='claude', signal
     return found
 
 
-def _message_pages(client, session_id, cutoff):
+def _message_pages(client, session_id, cutoff, *, max_pages=None):
     endpoint = hapi.session_path(session_id) + '/messages'
     seen = set()
+    pages = 0
     while True:
         result = client.get(endpoint)
         if not isinstance(result, dict):
@@ -985,6 +1023,7 @@ def _message_pages(client, session_id, cutoff):
         messages = result.get('messages')
         if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
             raise ValueError('session_messages_unavailable')
+        pages += 1
         yield messages
         if 'page' in result and result['page'] is not None and not isinstance(result['page'], dict):
             raise ValueError('session_messages_page_invalid')
@@ -995,6 +1034,8 @@ def _message_pages(client, session_id, cutoff):
             return
         if messages and all(timestamp(row.get('createdAt')) < cutoff for row in messages):
             return
+        if max_pages is not None and pages >= max_pages:
+            raise ValueError('session_messages_page_limit')
         cursor = (page.get('nextBeforeAt'), page.get('nextBeforeSeq'))
         if None in cursor or cursor in seen:
             raise ValueError('session_messages_cursor_invalid')

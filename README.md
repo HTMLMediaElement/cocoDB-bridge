@@ -50,6 +50,9 @@ Claude 无实时限额 banner 时，准入预算为 `max(COCODB_CLAUDE_5H_TOKEN_
 真实未过期 banner 始终阻止准入，35% 预留、Owner 并发 2、B 串行及 root hold 继续生效。
 AGY 配额策略保持原样。
 
+当前 Owner 的 turn 若因限流截断，所属池恢复额度后会自动续跑一次；正常结束或仍在 thinking 的 turn 不会被额外唤醒。
+因 quota 被 held 的输入在同池恢复边之后按原 `local_id` 重投，优先于合成续跑提示；任务终态、root hold 与 epoch 校验仍生效。
+
 状态行（statusline）额度文件注入已废弃，默认不启用；仅在显式设置 `COCODB_CLAUDE_RATE_LIMITS_FILE` 时读取。
 
 完整 catalogue/page 采样并处理全部 banner 后，服务才记录无 banner 的带时间实耗观测。
