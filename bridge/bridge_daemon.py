@@ -1293,7 +1293,7 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 def _owner_maintenance_tick(path, client):
-    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs):
+    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, owner.sweep_quota_recovery):
         try:
             action(path, client)
         except (ValueError, hapi.HapiError, journal.sqlite3.Error):

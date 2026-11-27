@@ -19,6 +19,8 @@ CLAUDE_STATUSLINE_SOURCE = 'claude-statusline'
 _CLAUDE_SNAPSHOT_FUTURE_SKEW_SECONDS = 5.0
 _CLAUDE_RECENT_RESET_SECONDS = 1800.0
 _CLAUDE_REFRESH_EVENT_PREFIX = 'quota-refresh:claude:'
+_CLAUDE_WEEKLY_USAGE_LIMIT_RE = re.compile(
+    r'(?:⚠\ufe0f?\s*)?Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|seven_day(?:$|\s)')
 
 
 @dataclass(frozen=True)
@@ -715,7 +717,8 @@ def _message_limited(pool, message):
               or _CLAUDE_LIMIT_TEXT_RE.search(text) and
               (_CLAUDE_BANNER_RE.match(text.strip()) or obj.get('type') in ('error', 'event', 'system', 'rate_limit_event')
                or obj.get('is_error') or 'error' in obj)
-              or re.match(r'Claude AI usage limit reached\|', text.strip())):
+              or re.match(r'Claude AI usage limit reached\|', text.strip())
+              or ((banner := _CLAUDE_WEEKLY_USAGE_LIMIT_RE.match(text.strip())) and banner[1] == 'reached')):
             return True
     return False
 
@@ -758,6 +761,33 @@ def _assistant_reply(pool, message):
         return any(walk(value[key], agent, reply) for key in ('text', 'message', 'content', 'data') if key in value)
 
     return walk(message)
+
+
+def interrupted_turn_limit(client, session_id, pool, since):
+    """Return (limit time, prompt local ID) for the latest interrupted turn."""
+    details = client.get(hapi.session_path(session_id))
+    if not isinstance(details, dict):
+        return None
+    session = details.get('session', details)
+    if not isinstance(session, dict) or session.get('thinking') is not False:
+        return None
+    # HAPI pages start with the most recent messages. Walk back through ready /
+    # result envelopes, but never through a newer prompt or successful reply.
+    limited_at = None
+    for messages in _message_pages(client, session_id, since):
+        for message in reversed(sorted(messages, key=lambda row: row.get('seq', 0))):
+            if _is_user_message(message):
+                local_id = message.get('localId')
+                return (limited_at, local_id if isinstance(local_id, str) else None) if limited_at is not None else None
+            if limited_at is not None:
+                continue  # Identify the interrupted prompt, ignoring earlier partial output.
+            if _assistant_reply(pool, message):
+                return None
+            if _message_limited(pool, message):
+                observed = message.get('createdAt', message.get('timestamp'))
+                if observed is None or (limited_at := timestamp(observed)) < since:
+                    return None
+    return (limited_at, None) if limited_at is not None else None
 
 
 def _recover_hapi_success(conn, pool, signal_events, complete_sessions, now, host_sessions=(),
@@ -863,8 +893,7 @@ def _signals(path, source, value, observed):
     for obj, window in _claude_signal_objects(value):
         text = obj.get('text', obj.get('message', obj.get('error', '')))
         # Weekly text has its own parser; it never passes through the 5h parser.
-        weekly = re.match(r'(?:⚠\ufe0f?\s*)?Claude AI usage limit (warning|reached)\|(\d+)(?:\|(\d+))?\|seven_day(?:$|\s)',
-                          text.strip()) if isinstance(text, str) else None
+        weekly = _CLAUDE_WEEKLY_USAGE_LIMIT_RE.match(text.strip()) if isinstance(text, str) else None
         if weekly:
             record_signal(path, source, int(weekly[3]) if weekly[3] else None,
                           float(weekly[2]), weekly[1] == 'reached', observed, 'seven_day')

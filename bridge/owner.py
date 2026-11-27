@@ -237,7 +237,7 @@ def _event(conn, task_ref, epoch, kind, input_id=None, assignment_id=None, paylo
     return event_id
 
 
-def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held, slot_role="owner"):
+def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held, slot_role="owner", *, hold_reason=None):
     input_id = field(item, "input_id")
     source = field(item, "source")
     if source not in SOURCES:
@@ -263,7 +263,12 @@ def _input(conn, task_ref, epoch, ticket_id, assignment_id, item, held, slot_rol
     conn.execute("UPDATE owner_inputs SET local_id=? WHERE id=?", (local_id, cursor.lastrowid))
     _event(conn, task_ref, epoch, "accepted", input_id, assignment_id,
            {"local_id": local_id, "state": "held" if held else "accepted"})
-    return dict(conn.execute("SELECT * FROM owner_inputs WHERE id=?", (cursor.lastrowid,)).fetchone())
+    row = dict(conn.execute("SELECT * FROM owner_inputs WHERE id=?", (cursor.lastrowid,)).fetchone())
+    if held and hold_reason == 'quota_exhausted':
+        # Persist the cause with the input, including ingest paths that return
+        # held without calling _deliver_one at all.
+        _delivery_blocked(conn, row, hold_reason)
+    return row
 
 
 def _receipt(row):
@@ -421,6 +426,16 @@ def _quota_exhausted(conn, slot, slot_role='owner'):
         instance[0] == 'agy' and _fallback_mode(conn, slot['task_ref'])))
 
 
+def _input_hold_reason(conn, slot, slot_role):
+    if task_lifecycle.terminal(conn, slot['task_ref']):
+        return 'task_terminal'
+    if journal.root_held(conn, slot['task_ref']):
+        return 'root_held'
+    if slot['status'] == 'held':
+        return 'slot_not_ready'
+    return 'quota_exhausted' if _quota_exhausted(conn, slot, slot_role) else None
+
+
 AGY_FALLBACK_REASON = 'agy_long_exhausted'
 OPERATOR_UPGRADE_REASON = 'operator_upgrade'
 
@@ -508,10 +523,14 @@ def _delivery_key(row):
             row['owner_epoch'], row['slot_role'])
 
 
+def _delivery_blocked_id(row, reason):
+    return 'delivery-blocked:' + hapi.digest(json.dumps((*_delivery_key(row), reason)))
+
+
 def _delivery_blocked(conn, row, reason):
     # At most one audit row per input identity, epoch and guard reason, even
     # across daemon restarts and arbitrarily many blocked ticks.
-    event_id = 'delivery-blocked:' + hapi.digest(json.dumps((*_delivery_key(row), reason)))
+    event_id = _delivery_blocked_id(row, reason)
     if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (event_id,)).fetchone():
         _event(conn, row['task_ref'], row['owner_epoch'], 'delivery_blocked',
                row['input_id'], row['assignment_id'],
@@ -528,6 +547,23 @@ def _current_input_instance(row, instance):
                 and row['local_id'] == 'cocodb-owner-input-' + str(row['id']))
 
 
+def _latest_quota_recovery(conn, pool):
+    return conn.execute("""SELECT * FROM owner_control_events
+        WHERE pool=? AND scope='pool' AND kind='quota_recovered' ORDER BY seq DESC LIMIT 1""", (pool,)).fetchone()
+
+
+def _quota_held_recovered(conn, row):
+    from bridge import quota
+    blocked = conn.execute('SELECT created_at FROM owner_events WHERE event_id=?',
+                           (_delivery_blocked_id(row, 'quota_exhausted'),)).fetchone()
+    if not blocked:
+        return False
+    instance = conn.execute('SELECT runtime FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                            (row['task_ref'], row['owner_epoch'], row['slot_role'])).fetchone()
+    edge = _latest_quota_recovery(conn, instance['runtime']) if instance else None
+    return bool(edge and quota.timestamp(edge['created_at']) >= blocked['created_at'])
+
+
 def _deliver_one(path, row, slot, client, *, recovery=False):
     slot_role = row['slot_role']
     key = _delivery_key(row)
@@ -537,7 +573,7 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
             return _receipt(row)
         row = dict(fresh)
         if (row['invoked_at'] is not None or row['state'] in ('invoked', 'turn_ended', 'failed')
-                or recovery and row['state'] == 'held'):
+                or recovery and row['state'] == 'held' and not _quota_held_recovered(conn, row)):
             return _receipt(row)
         if task_lifecycle.terminal(conn, row['task_ref']):
             return dict(_delivery_blocked(conn, row, 'task_terminal'), status='held', reason='task_terminal')
@@ -563,6 +599,12 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
                 return _delivery_blocked(conn, row, 'historical_input')
             if recovery and not _authenticated_slot(current, instance):
                 return _delivery_blocked(conn, row, 'slot_not_authenticated')
+            if recovery and row['source'] == 'control' and row['source_event_id'].startswith('quota-resume:'):
+                # Unlike ordinary in-flight delivery, a recovery wake must
+                # wait when either Claude window is still hard-limited.
+                from bridge import quota
+                if quota.exhausted_until(conn, instance['runtime'], window='all'):
+                    return _delivery_blocked(conn, row, 'quota_exhausted')
             if recovery and row['assignment_id'] is not None and not conn.execute('''SELECT 1 FROM owner_assignments
                 WHERE task_ref=? AND owner_epoch=? AND slot_role=? AND assignment_id=? AND ticket_id=? AND state!='ended' ''',
                 (row['task_ref'], row['owner_epoch'], slot_role, row['assignment_id'], row['ticket_id'])).fetchone():
@@ -713,10 +755,11 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
         if old and old["status"] not in ("stopped", "replacing"):
             epoch = old["owner_epoch"]
             _assign(conn, data, epoch)
-            held = journal.root_held(conn, task_ref) or old["status"] == "held" or _quota_exhausted(conn, old, slot_role)
+            hold_reason = _input_hold_reason(conn, old, slot_role)
+            held = hold_reason is not None
             row = _input(conn, task_ref, epoch, ticket_id, assignment_id,
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
-                          "text": text, "payload_sha256": digest}, held, slot_role)
+                          "text": text, "payload_sha256": digest}, held, slot_role, hold_reason=hold_reason)
             slot = dict(old)
             attached = True
             operation = conn.execute('SELECT state FROM operations WHERE operation_id=?',
@@ -1006,9 +1049,11 @@ def deliver(path, data, client=None):
         if not slot:
             return {"status": "unrelated", "owner_epoch": None, "receipts": []}
         _assign(conn, data, slot["owner_epoch"])
-        terminal = task_lifecycle.terminal(conn, task_ref)
-        held = terminal or journal.root_held(conn, task_ref) or slot["status"] == "held" or _quota_exhausted(conn, slot, slot_role)
-        rows = [_input(conn, task_ref, slot["owner_epoch"], ticket_id, assignment_id, item, held, slot_role)
+        hold_reason = _input_hold_reason(conn, slot, slot_role)
+        terminal = hold_reason == 'task_terminal'
+        held = hold_reason is not None
+        rows = [_input(conn, task_ref, slot["owner_epoch"], ticket_id, assignment_id, item, held, slot_role,
+                       hold_reason=hold_reason)
                 for item in items]
         slot = dict(slot)
     receipts = [_deliver_one(path, row, slot, client) for row in rows]
@@ -1846,12 +1891,13 @@ def ingest(path, task_ref, source, source_event_id, text, client=None):
             slot = _slot(conn, task_ref, slot_role)
         if not slot:
             return {"status": "unrelated"}
-        terminal = task_lifecycle.terminal(conn, task_ref)
-        held = terminal or journal.root_held(conn, task_ref) or slot["status"] == "held" or _quota_exhausted(conn, slot, slot_role)
+        hold_reason = _input_hold_reason(conn, slot, slot_role)
+        terminal = hold_reason == 'task_terminal'
+        held = hold_reason is not None
         item = {"input_id": source + ":" + source_event_id, "source": source,
                 "source_event_id": source_event_id, "text": text,
                 "payload_sha256": hashlib.sha256(text.encode()).hexdigest()}
-        row = _input(conn, task_ref, slot["owner_epoch"], None, None, item, held, slot_role)
+        row = _input(conn, task_ref, slot["owner_epoch"], None, None, item, held, slot_role, hold_reason=hold_reason)
         slot = dict(slot)
     if slot["status"] != "ready" or held:
         if terminal:
@@ -2056,7 +2102,7 @@ def sweep_ready_inputs(path, client):
                 JOIN {journal.slot_table(role)} s ON s.task_ref=i.task_ref AND s.owner_epoch=i.owner_epoch
                 JOIN owner_instances n ON n.task_ref=i.task_ref AND n.owner_epoch=i.owner_epoch AND n.slot_role=i.slot_role
                 WHERE i.slot_role=? AND s.status='ready' AND i.invoked_at IS NULL
-                AND i.state IN ('accepted','queued','unknown') AND n.ended_at IS NULL AND n.superseded_by_epoch IS NULL
+                AND i.state IN ('accepted','held','queued','unknown') AND n.ended_at IS NULL AND n.superseded_by_epoch IS NULL
                 AND i.received_at>=n.started_at AND i.local_id='cocodb-owner-input-' || i.id ORDER BY i.id''', (role,))]
         for row in rows:
             with journal.connect(path) as conn:
@@ -2066,6 +2112,84 @@ def sweep_ready_inputs(path, client):
                     _deliver_one(path, row, slot, client, recovery=True)
                 except (hapi.HapiError, ValueError, KeyError, TypeError):
                     continue
+
+
+def _quota_resume_instance(conn, slot, role, pool, limit_at, turn_local_id=None):
+    """Recheck all durable delivery gates before creating a recovery control input."""
+    from bridge import quota
+    task_ref = slot['task_ref']
+    if (slot['status'] != 'ready' or task_lifecycle.terminal(conn, task_ref) or journal.root_held(conn, task_ref)
+            or journal.current_epoch(conn, task_ref, role) > slot['owner_epoch']):
+        return None
+    if role == 'secondary_owner':
+        primary = _slot(conn, task_ref)
+        if primary and primary['status'] == 'held':
+            return None
+    identity = (task_ref, slot['owner_epoch'], role)
+    instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                            identity).fetchone()
+    if (not _authenticated_slot(slot, instance) or instance['ended_at'] is not None
+            or instance['superseded_by_epoch'] is not None or instance['runtime'] != pool
+            or instance['started_at'] > limit_at):
+        return None
+    if _quota_exhausted(conn, slot, role) or quota.exhausted_until(conn, pool, window='all'):
+        return None
+    # Prefer real pending inputs (including worker results) over a synthetic
+    # wake. A later input or a persisted wake also supersedes this interruption,
+    # even when HAPI has not yet reflected that input in its message history.
+    if conn.execute("""SELECT 1 FROM owner_inputs WHERE task_ref=? AND owner_epoch=? AND slot_role=? AND (
+        (invoked_at IS NULL AND state IN ('accepted','held','queued','unknown'))
+        OR (local_id IS NOT ? AND (received_at>? AND state IN ('invoked','turn_ended')
+            OR (? IS NOT NULL AND invoked_at>?)
+            OR (source='control' AND source_event_id LIKE 'quota-resume:%' AND received_at>=?))))""",
+        (*identity, turn_local_id, limit_at, turn_local_id, limit_at, limit_at)).fetchone():
+        return None
+    if conn.execute("""SELECT 1 FROM worker_outbox WHERE task_ref=? AND owner_epoch=? AND slot_role=?
+        AND target_hapi_session_id=? AND (state IN ('pending','queued','unknown')
+            OR (? IS NOT NULL AND local_id IS NOT ? AND state='invoked' AND delivered_at>?))""",
+        (*identity, slot['current_hapi_session_id'], turn_local_id, turn_local_id, limit_at)).fetchone():
+        return None
+    return instance
+
+
+def sweep_quota_recovery(path, client):
+    """Consume the latest pool recovery edge without a volatile cursor or new scheduler."""
+    from bridge import quota
+    for role in ('owner', 'secondary_owner'):
+        with journal.connect(path) as conn:
+            edges = {pool: _latest_quota_recovery(conn, pool) for pool in ('claude', 'agy')}
+            candidates = [(dict(row), edges[row['runtime']]) for row in conn.execute(f'''SELECT s.*,n.runtime
+                FROM {journal.slot_table(role)} s JOIN owner_instances n
+                ON n.task_ref=s.task_ref AND n.owner_epoch=s.owner_epoch AND n.slot_role=?
+                WHERE s.status='ready' AND n.runtime IN ('claude','agy')''', (role,)) if edges[row['runtime']]]
+        for slot, edge in candidates:
+            try:
+                recovered_at = quota.timestamp(edge['created_at'])
+                with journal.connect(path) as conn:
+                    instance = _quota_resume_instance(conn, slot, role, edge['pool'], recovered_at)
+                if not instance:
+                    continue
+                interruption = quota.interrupted_turn_limit(client, slot['current_hapi_session_id'], edge['pool'],
+                                                            instance['started_at'])
+                if interruption is None or interruption[0] > recovered_at:
+                    continue
+                limited_at, turn_local_id = interruption
+                with journal.transaction(path) as conn:
+                    current = _slot(conn, slot['task_ref'], role)
+                    if (not current or current['owner_epoch'] != slot['owner_epoch']
+                            or current['current_hapi_session_id'] != slot['current_hapi_session_id']
+                            or not _quota_resume_instance(conn, current, role, edge['pool'], limited_at, turn_local_id)):
+                        continue
+                    event_id = 'quota-resume:' + hapi.digest(json.dumps(
+                        (slot['task_ref'], role, slot['owner_epoch'], edge['event_id'])))
+                    text = '额度已恢复，请从中断处继续当前工作，先检查待处理的 Worker 结果。'
+                    row = _input(conn, slot['task_ref'], slot['owner_epoch'], None, None,
+                                 {'input_id': event_id, 'source': 'control', 'source_event_id': event_id,
+                                  'text': text, 'payload_sha256': hashlib.sha256(text.encode()).hexdigest()},
+                                 False, role)
+                _deliver_one(path, row, dict(current), client, recovery=True)
+            except (hapi.HapiError, ValueError, KeyError, TypeError):
+                continue
 
 
 def _advance_epoch(conn, task_ref, slot_role, epoch):
