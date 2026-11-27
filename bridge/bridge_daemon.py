@@ -1060,6 +1060,101 @@ def _bounded_utf8(value, maximum):
         return False
 
 
+def _worker_result_params(params, operation_id):
+    owner_broker._object(params, {"operation_id", "outcome", "summary", "evidence_refs"},
+                         {"outcome", "summary"})
+    selected = params.get("operation_id", operation_id)
+    if not owner_broker._string(selected) or selected != operation_id:
+        raise Error("worker_scope_denied")
+    outcome = params["outcome"]
+    if not isinstance(outcome, str) or outcome not in journal.RESULT_STATES:
+        raise Error("invalid_outcome")
+    summary = params["summary"]
+    if not owner_broker._string(summary) or not _bounded_utf8(summary, MAX_WORKER_RESULT_SUMMARY_BYTES):
+        raise Error("invalid_summary")
+    refs = params.get("evidence_refs", [])
+    if (not isinstance(refs, list) or len(refs) > MAX_WORKER_RESULT_EVIDENCE_REFS
+            or not all(_bounded_utf8(ref, MAX_WORKER_RESULT_EVIDENCE_REF_BYTES) for ref in refs)):
+        raise Error("invalid_evidence_refs")
+    return outcome, summary, refs
+
+
+def _result_marker(text, operation_id):
+    if not isinstance(text, str):
+        return None
+    marker, fence = None, None
+    for line in text.splitlines():
+        match = re.match(r'^[ \t]{0,3}(`{3,}|~{3,})(.*)$', line)
+        if match:
+            delimiter, rest = match.groups()
+            if fence is None:
+                fence = delimiter
+            elif delimiter.startswith(fence) and not rest.strip():
+                fence = None
+        if line.startswith(hapi.WORKER_RESULT_MARKER.rstrip()):
+            if fence is not None or marker is not None or not line.startswith(hapi.WORKER_RESULT_MARKER):
+                return None
+            marker = line[len(hapi.WORKER_RESULT_MARKER):]
+    if (not marker or not marker.startswith('{') or not marker.endswith('}')
+            or not _bounded_utf8(marker, MAX_REQUEST_BYTES)):
+        return None
+
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError('duplicate result field')
+        return value
+
+    try:
+        params = json.loads(marker, object_pairs_hook=unique_object)
+        if not isinstance(params, dict) or 'operation_id' not in params:
+            return None
+        return _worker_result_params(params, operation_id)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _sweep_worker_results(path, client):
+    """Host-side observation only; never synthesize worker RPC authentication."""
+    with journal.connect(path) as conn:
+        candidates = [dict(row) for row in conn.execute("""SELECT o.* FROM operations o
+            JOIN owner_events e ON e.event_id='worker-result-notice:' || o.operation_id
+            AND e.kind='worker_result_notice' WHERE o.kind='worker' AND o.state='delivering'
+            AND o.work_item_id NOT IN ('owner','secondary_owner') ORDER BY o.operation_id""")]
+    for op in candidates:
+        operation_id = op['operation_id']
+        try:
+            with journal.connect(path) as conn:
+                if journal.operation_held(conn, op):
+                    continue
+                bound = hapi.result_notice_bound(conn, op)
+            idle, text = hapi.observe_worker_result(client, op) if bound else (True, None)
+            if not idle:
+                continue
+            result = _result_marker(text, operation_id)
+            completed = False
+            with journal.transaction(path) as conn:
+                current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+                if not current or dict(current) != op or journal.operation_held(conn, current):
+                    continue
+                if result is not None and hapi.result_notice_bound(conn, current):
+                    journal._finish_operation(conn, operation_id, *result)
+                    completed = True
+                else:
+                    event_id = 'idle-without-result:' + operation_id
+                    if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (event_id,)).fetchone():
+                        journal._operation_audit(conn, event_id, op['task_ref'],
+                            op['caller_owner_epoch'] or op['owner_epoch'], 'idle_without_result',
+                            {'operation_id': operation_id, 'completed': False}, time.time())
+            if completed:
+                try:
+                    owner.flush_worker(path, operation_id, client)
+                except Exception:
+                    pass  # The normal durable outbox recovery handles delivery failures.
+        except (hapi.HapiError, ValueError, KeyError, TypeError, journal.sqlite3.Error):
+            continue
+
+
 def handle_request(raw, plane, *, path=None, client_factory=None):
     client = None
     credential = None
@@ -1137,21 +1232,7 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 raise Error("invalid_auth")
             actor = owner.require_worker(path, auth["operation_id"], credential=credential,
                                          session=auth["hapi_session_id"])
-            owner_broker._object(params, {"operation_id", "outcome", "summary", "evidence_refs"},
-                                 {"outcome", "summary"})
-            operation_id = params.get("operation_id", actor["operation_id"])
-            if not owner_broker._string(operation_id) or operation_id != actor["operation_id"]:
-                raise Error("worker_scope_denied")
-            outcome = params["outcome"]
-            if not isinstance(outcome, str) or outcome not in journal.RESULT_STATES:
-                raise Error("invalid_outcome")
-            summary = params["summary"]
-            if not owner_broker._string(summary) or not _bounded_utf8(summary, MAX_WORKER_RESULT_SUMMARY_BYTES):
-                raise Error("invalid_summary")
-            refs = params.get("evidence_refs", [])
-            if (not isinstance(refs, list) or len(refs) > MAX_WORKER_RESULT_EVIDENCE_REFS
-                    or not all(_bounded_utf8(ref, MAX_WORKER_RESULT_EVIDENCE_REF_BYTES) for ref in refs)):
-                raise Error("invalid_evidence_refs")
+            outcome, summary, refs = _worker_result_params(params, actor["operation_id"])
             completed = journal.finish_operation(path, actor["operation_id"], outcome, summary, refs)
             value = {key: completed[key] for key in ("operation_id", "state", "outcome")}
             # The result and outbox are durable before attempting delivery.
@@ -1343,7 +1424,7 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 def _owner_maintenance_tick(path, client):
-    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs):
+    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, _sweep_worker_results):
         try:
             action(path, client)
         except (ValueError, hapi.HapiError, journal.sqlite3.Error):

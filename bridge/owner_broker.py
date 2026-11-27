@@ -76,8 +76,7 @@ def _private_prompt(text, notice=False):
         raise BrokerError("invalid_prompt")
     if notice:
         validate_prompt(text)
-        text += "\n\n" + (Path(__file__).resolve().parents[1] /
-                            "deploy/worker-notice.md").read_text(encoding="utf-8") + "\n"
+        text = hapi.worker_notice_prompt(text)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="cocodb-broker-",
                                      suffix=".md", delete=False) as stream:
         stream.write(text)
@@ -219,7 +218,7 @@ def _dispatch(path, auth, params, caller, client):
                                None if previous is None else previous["operation_id"],
                                params.get("session_name"), caller=caller,
                                effort=evidence["effort"], requested_tier=tier,
-                               resolver_evidence=evidence)
+                               resolver_evidence=evidence, result_notice=params["role"] not in tool_roles.REGISTRY)
     finally:
         Path(prompt_path).unlink(missing_ok=True)
     if result["state"] in ("running", "delivering"):
