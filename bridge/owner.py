@@ -2857,8 +2857,17 @@ def drain_quota_queue(path, client=None, resolver=resolve, pool="both"):
         snapshot = quota_status(path, client, name)
         with journal.connect(path) as conn:
             hard_exhausted = quota.exhausted_until(conn, name, window='all') is not None
-        if ((snapshot['exhausted'] or hard_exhausted) and os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1'
-                and any(eligible(ref) for ref in dict.fromkeys(row['task_ref'] for row in pending_requests(name)))):
+            should_probe = ((snapshot['exhausted'] or hard_exhausted)
+                            and os.environ.get('COCODB_QUOTA_PROBE_ENABLED') == '1'
+                            and quota.probe_due(conn, name))
+            # Automatic quota fallback moves the request to Claude but still
+            # needs agy recovery checks. Operator upgrades alone are not demand.
+            agy_quota_fallback = should_probe and name == 'agy' and any(
+                not task_lifecycle.terminal(conn, row[0]) and not journal.root_held(conn, row[0])
+                for row in conn.execute('SELECT task_ref FROM owner_modes WHERE upgraded=1 AND upgrade_reason=?',
+                                        (AGY_FALLBACK_REASON,)))
+        if should_probe and (any(eligible(ref) for ref in dict.fromkeys(row['task_ref'] for row in pending_requests(name)))
+                             or agy_quota_fallback):
             if quota.probe_exhausted_pool(path, name, client)['status'] == 'recovered':
                 snapshot = quota._evaluate_pool(path, name, time.time())
                 with journal.connect(path) as conn:

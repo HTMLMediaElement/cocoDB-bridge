@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from bridge import bridge_daemon, cli, daemon_client, hapi, journal, message, owner, owner_hook, quota, usage
+from bridge import bridge_daemon, cli, daemon_client, gate, hapi, journal, message, owner, owner_hook, quota, usage
 from test_p10_f2_neon_owner import FakeHapi as NeonHapi
 from test_owner_e3 import start_input, resolution
 
@@ -854,10 +854,10 @@ class IncrementalRecoveryTests(unittest.TestCase):
     setUp = QuotaTests.setUp
     NOW = 2_000_000_000.0
 
-    def limit(self, pool, *, at=None, source='provider', window='five_hour'):
+    def limit(self, pool, *, at=None, source='provider', window='five_hour', reset=None):
         record = quota.record_agy_signal if pool == 'agy' else quota.record_signal
         record(self.path, source, limited=True, recorded_at=self.NOW-10 if at is None else at,
-               reset_at=self.NOW+7200, note=window)
+               reset_at=self.NOW+7200 if reset is None else reset, note=window)
 
     def snapshot(self, pool, now=None):
         return quota._evaluate_pool(self.path, pool, self.NOW if now is None else now)
@@ -1205,6 +1205,77 @@ class IncrementalRecoveryTests(unittest.TestCase):
                 'content': {'type': 'error', 'message': 'unrelated error'}}], sid='other')
             self.assertFalse(self.sync(pool)['exhausted'])
 
+    def test_local_hook_blocks_never_attest_recovery_even_with_usage(self):
+        texts = (f'⚠️ {gate.HOOK_BLOCK_MARKER} an arbitrary blocked reason',
+                 '⚠ 受管 Owner 当前处于挂起状态（owner_held: agy_quota_limited）',
+                 '⚠ cocodb-core bridge daemon unavailable; action blocked (fail-closed)',
+                 '⚠ circuit breaker backoff; retry_after=2.000 seconds')
+        blocks = ({'injectSteps': [{'errorMessage': {'userMessage': texts[0]}}]},
+                  {'decision': 'block', 'reason': texts[1]},
+                  {'type': 'error', 'message': texts[2]},
+                  {'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': texts[3]}},
+                  {'error': {'message': '任务已 park，等待 continue'}})
+        for pool in ('agy', 'claude'):
+            self.limit(pool, reset=self.NOW+142*3600)
+            for index, block in enumerate(blocks):
+                with self.subTest(pool=pool, block=block):
+                    reply = self.reply(pool, identity=f'block-{index}')
+                    reply['content'].update(block)
+                    self.session(pool, [reply])
+                    self.assertTrue(self.sync(pool)['exhausted'])
+            reply = self.reply(pool, identity='serialized-block')
+            reply['role'] = 'assistant'
+            reply['content'] = json.dumps(dict(reply['content'], **blocks[0]))
+            self.session(pool, [reply])
+            self.assertTrue(self.sync(pool)['exhausted'])
+            if pool == 'agy':
+                # ACP can report a hook message without any token-usage object.
+                reply = self.reply(pool, identity='acp-block', usage=False)
+                reply['content'] = {'role': 'agent', 'content': {'type': 'error', 'message': texts[0]}}
+                self.session(pool, [reply])
+                self.assertTrue(self.sync(pool)['exhausted'])
+                reply['id'] = 'acp-data-block'
+                reply['content']['content'] = {'type': 'error', 'data': json.dumps([texts[0]])}
+                self.session(pool, [reply])
+                self.assertTrue(self.sync(pool)['exhausted'])
+            with journal.connect(self.path) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries WHERE pool=?', (pool,)).fetchone()[0], 0)
+            reply = self.reply(pool, identity='verified', at=self.NOW-2)
+            reply['content']['text'] = texts[0] + ' is quoted from a README.'
+            reply['content']['content'] = [{'type': 'tool_result', 'content': texts[0]},
+                                           {'type': 'tool-call-result', 'data': {'reason': texts[1], 'error': {'message': texts[2]}}}]
+            blocked = self.reply(pool, identity='late-block')
+            blocked['content'].update(blocks[0])
+            self.session(pool, [reply, blocked])
+            self.assertFalse(self.sync(pool)['exhausted'])
+            with journal.connect(self.path) as conn:
+                row = conn.execute('SELECT source,request_json FROM quota_recoveries WHERE pool=?', (pool,)).fetchone()
+                self.assertEqual((row['source'], json.loads(row['request_json'])['msg_id']), ('hapi_success', 'verified'))
+
+    def test_probe_reply_quoting_hook_reason_can_recover(self):
+        for pool in ('agy', 'claude'):
+            self.limit(pool)
+            reply = self.reply(pool, usage=False)
+            reply['content']['text'] = f'任务已 park 是文档中的示例，{gate.HOOK_BLOCK_MARKER} 是引用。'
+            result = self.probe(pool, self.probe_client([reply]))
+            self.assertEqual(result['status'], 'recovered')
+            self.assertFalse(result['quota']['exhausted'])
+            self.assertIsNone(result['quota']['exhausted_until'])
+            with journal.connect(self.path) as conn:
+                self.assertEqual([row[0] for row in conn.execute('SELECT source FROM quota_recoveries WHERE pool=?', (pool,))],
+                                 ['hapi_probe'])
+
+    def test_probe_hook_block_is_not_recovery_evidence(self):
+        for pool in ('agy', 'claude'):
+            self.limit(pool)
+            reply = self.reply(pool, usage=False)
+            reply['content']['errorMessage'] = {'userMessage': gate.HOOK_BLOCK_MARKER + ' locally refused'}
+            result = self.probe(pool, self.probe_client([reply]))
+            self.assertEqual(result['status'], 'probe_failed')
+            self.assertTrue(result['quota']['exhausted'])
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
+
     def test_non_success_future_and_missing_timestamp_never_recover(self):
         for pool in ('agy', 'claude'):
             for kind in ('old', 'future', 'zero', 'user', 'error'):
@@ -1303,6 +1374,16 @@ class IncrementalRecoveryTests(unittest.TestCase):
             with journal.transaction(self.path) as conn:
                 conn.execute('INSERT OR REPLACE INTO quota_probe_state VALUES (?,?,?,?,?)', (pool, self.NOW-1799, 'probe_failed', None, 'error'))
             self.assertEqual(self.probe(pool, client)['status'], 'cooldown')
+            with journal.connect(self.path) as conn:
+                state = tuple(conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone())
+                self.assertFalse(quota.probe_due(conn, pool, self.NOW))
+                self.assertTrue(quota.probe_due(conn, pool, self.NOW+1))
+                with mock.patch.dict(os.environ, COCODB_QUOTA_PROBE_INTERVAL_SECONDS='nan'):
+                    self.assertFalse(quota.probe_due(conn, pool, self.NOW+1))
+                    for force in (False, True):
+                        result = self.probe(pool, client, force=force)
+                        self.assertEqual((result['status'], result['error_detail']), ('probe_failed', 'invalid_probe_config'))
+                self.assertEqual(tuple(conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone()), state)
             self.assertEqual(client.mock_calls, [])
 
     def test_probe_success_force_and_environment_configuration_stop_without_owner_state(self):
@@ -1340,7 +1421,7 @@ class IncrementalRecoveryTests(unittest.TestCase):
         for pool in ('agy', 'claude'):
             for content in ({'code': 429}, {'window': 'five_hour', 'limited': True, 'reset_at': self.NOW+7000}):
                 self.limit(pool)
-                client = self.probe_client([{'id': 'limit', 'createdAt': self.NOW*1000, 'content': content}, self.reply(pool)])
+                client = self.probe_client([{'id': 'limit', 'createdAt': (self.NOW+1)*1000, 'content': content}, self.reply(pool)])
                 result = self.probe(pool, client, force=True)
                 self.assertEqual(result['status'], 'still_exhausted')
                 self.assertTrue(result['quota']['exhausted'])
@@ -1348,6 +1429,34 @@ class IncrementalRecoveryTests(unittest.TestCase):
                 with journal.connect(self.path) as conn:
                     self.assertTrue(conn.execute(f'SELECT 1 FROM {pool}_quota_signals WHERE source=? AND limited=1', ('hapi:probe-session',)).fetchone())
                     self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
+
+    def test_probe_ignores_historical_limits_until_current_reply(self):
+        history = [{'content': {'code': 429}},
+                   {'createdAt': (self.NOW-1)*1000, 'content': {'code': 429}},
+                   {'createdAt': self.NOW*1000, 'content': {'code': 429}}]
+        for pool in ('agy', 'claude'):
+            self.limit(pool)
+            client = self.probe_client()
+            client.get.side_effect = [{'session': {'active': True}}, {'messages': history},
+                                      {'messages': history + [self.reply(pool, at=self.NOW+1, usage=False)]}]
+            result = self.probe(pool, client)
+            self.assertEqual(result['status'], 'recovered')
+            self.assertFalse(result['quota']['exhausted'])
+            with journal.connect(self.path) as conn:
+                self.assertIsNone(conn.execute(f'SELECT 1 FROM {pool}_quota_signals WHERE source=?', ('hapi:probe-session',)).fetchone())
+
+    def test_probe_stale_or_undated_429_alone_is_not_current_evidence(self):
+        for pool in ('agy', 'claude'):
+            self.limit(pool)
+            for fields in ({}, {'createdAt': (self.NOW-1)*1000}, {'createdAt': self.NOW*1000}):
+                with self.subTest(pool=pool, timestamp=fields):
+                    client = self.probe_client([dict(fields, content={'code': 429})])
+                    result = self.probe(pool, client, force=True)
+                    self.assertEqual((result['status'], result['error_code']), ('probe_failed', 'probe_timeout'))
+                    self.assertTrue(result['quota']['exhausted'])
+                    with journal.connect(self.path) as conn:
+                        self.assertIsNone(conn.execute(f'SELECT 1 FROM {pool}_quota_signals WHERE source=?', ('hapi:probe-session',)).fetchone())
+                        self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
 
     def test_probe_failures_timeout_redaction_and_finally_stop(self):
         for pool in ('agy', 'claude'):
@@ -1374,6 +1483,9 @@ class IncrementalRecoveryTests(unittest.TestCase):
                 with journal.connect(self.path) as conn:
                     state = conn.execute('SELECT * FROM quota_probe_state WHERE pool=?', (pool,)).fetchone()
                     self.assertEqual(state['last_outcome'], 'probe_failed')
+                    self.assertEqual(state['last_probe_at'], self.NOW)
+                    if pool == 'agy':
+                        self.assertTrue(result['quota']['probe_failed'])
                     self.assertIsNotNone(state['last_error'])
                     self.assertNotIn('secret', state['last_error'])
                     self.assertEqual(conn.execute('SELECT COUNT(*) FROM quota_recoveries').fetchone()[0], 0)
@@ -1451,6 +1563,54 @@ class IncrementalRecoveryTests(unittest.TestCase):
                     probing.assert_not_called()
                 with journal.transaction(self.path) as conn:
                     conn.execute('DELETE FROM owner_quota_queue')
+
+    def test_tick_probes_upgraded_agy_without_pending_requests_only_when_due(self):
+        task = 'org/repo#1'
+        self.limit('agy', at=self.NOW-2000, reset=self.NOW+142*3600)
+        with journal.transaction(self.path) as conn:
+            conn.execute("""INSERT INTO owner_modes (task_ref,owner_mode,upgraded,upgrade_reason,start_json)
+                VALUES (?,'dual_opus_neon',1,'agy_long_exhausted','{}')""", (task,))
+            conn.execute("INSERT INTO quota_probe_state VALUES ('agy',?,'still_exhausted',NULL,NULL)", (self.NOW-1799,))
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_quota_queue').fetchone()[0], 0)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_admission_intents').fetchone()[0], 0)
+        probe_client = self.probe_client([{'content': {'code': 429}}])
+        original = quota.probe_exhausted_pool
+
+        def probe(path, name, client):
+            probe_client.get.return_value['messages'][0]['createdAt'] = (time.time()+1)*1000
+            return original(path, name, probe_client, machine_id='m', directory='/work')
+
+        with mock.patch.dict(os.environ, COCODB_QUOTA_PROBE_ENABLED='1'), \
+             mock.patch('time.time', return_value=self.NOW) as clock, \
+             mock.patch.object(quota, 'probe_exhausted_pool', side_effect=probe) as probing:
+            for elapsed, calls in ((0, 0), (1, 1), (31, 1), (1801, 2)):
+                clock.return_value = self.NOW+elapsed
+                bridge_daemon._owner_maintenance_tick(self.path, self.client)
+                self.assertEqual(probing.call_count, calls)
+                self.assertEqual(probe_client.post_with_raw.call_count, calls)
+            clock.return_value = self.NOW+3601
+            with journal.transaction(self.path) as conn:
+                conn.execute('UPDATE owner_modes SET upgrade_reason=? WHERE task_ref=?', (owner.OPERATOR_UPGRADE_REASON, task))
+                self.assertTrue(owner._fallback_mode(conn, task))
+                self.assertTrue(quota.probe_due(conn, 'agy'))
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_quota_queue').fetchone()[0], 0)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_admission_intents').fetchone()[0], 0)
+            result = owner.drain_quota_queue(self.path, self.client, pool='agy')
+            self.assertTrue(result['quota']['exhausted'])
+            self.assertEqual((result['promoted'], result['held']), ([], []))
+            self.assertEqual(probing.call_count, 2)
+            self.assertEqual(probe_client.post_with_raw.call_count, 2)
+            with journal.transaction(self.path) as conn:
+                conn.execute('UPDATE owner_modes SET upgrade_reason=? WHERE task_ref=?', (owner.AGY_FALLBACK_REASON, task))
+            journal.set_hold(self.path, task, 'owner', True, 1, 'park')
+            bridge_daemon._owner_maintenance_tick(self.path, self.client)
+            self.assertEqual(probing.call_count, 2)
+            journal.set_hold(self.path, task, 'owner', False, 2, 'continue')
+            for terminal in ('closed', 'completed', 'cancelled'):
+                with journal.transaction(self.path) as conn:
+                    conn.execute('INSERT OR REPLACE INTO task_lifecycle (task_ref,terminal_state) VALUES (?,?)', (task, terminal))
+                bridge_daemon._owner_maintenance_tick(self.path, self.client)
+                self.assertEqual(probing.call_count, 2)
 
     def test_probe_cli_private_operator_only_and_recovery_claude_window(self):
         from bridge import core_admin

@@ -546,7 +546,7 @@ class WeeklyQuotaTests(unittest.TestCase):
 
     def test_weekly_probe_banner_stays_exhausted_without_five_hour_pollution(self):
         self.weekly(100, limited=True, at=self.NOW-10)
-        message = {'id': 'blocked', 'createdAt': self.NOW*1000, 'content': {
+        message = {'id': 'blocked', 'createdAt': (self.NOW+1)*1000, 'content': {
             'seven_day': {'status': 'blocked', 'utilization_pct': 100}}}
         result = self.probe('claude', self.probe_client([message]))
         self.assertEqual(result['status'], 'still_exhausted')

@@ -266,6 +266,7 @@ class BreakerTests(unittest.TestCase):
              mock.patch.object(owner_hook.daemon_client, "send", side_effect=owner_hook.daemon_client.DaemonUnavailableError("offline")):
             result = owner_hook.decide(self.payload())
             self.assertEqual(result["terminationBehavior"], "terminate")
+            self.assertTrue(result["injectSteps"][0]["errorMessage"]["userMessage"].startswith(gate.HOOK_BLOCK_MARKER + " "))
             os.environ.pop("COCODB_OWNER_TASK_REF")
             self.assertIsNotNone(owner_hook.decide(self.payload()))
 

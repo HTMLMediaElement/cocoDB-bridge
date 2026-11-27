@@ -475,9 +475,9 @@ class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
         self.stop_daemon()
         with self.local(), mock.patch.object(journal, "connect", side_effect=AssertionError("host SQLite")):
             reply = owner_hook.decide({"hook_event_name": "PreToolUse", "session_id": "native"})
-            self.assertEqual(reply["hookSpecificOutput"]["permissionDecisionReason"], client.UNAVAILABLE)
+            self.assertEqual(reply["hookSpecificOutput"]["permissionDecisionReason"], f"{gate.HOOK_BLOCK_MARKER} {client.UNAVAILABLE}")
             self.assertEqual(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "native"})["reason"],
-                             client.UNAVAILABLE)
+                             f"{gate.HOOK_BLOCK_MARKER} {client.UNAVAILABLE}")
         output = subprocess.run([str(ROOT / "bin/cocodb-owner-env-probe")],
                                 env={**self.env, "PATH": str(ROOT / "bin") + os.pathsep + self.env.get("PATH", "")},
                                 cwd=self.work, capture_output=True, text=True)
@@ -582,7 +582,7 @@ class BridgeDaemonTests(WorkerCredentialContract, unittest.TestCase):
         with mock.patch.dict(os.environ, {**env, "COCODB_WORKER_CREDENTIAL": "worker-secret"}, clear=True), \
                 mock.patch("os.getcwd", return_value=str(self.outside)):
             self.assertEqual(gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "ordinary"})["reason"],
-                             client.UNAVAILABLE)
+                             f"{gate.HOOK_BLOCK_MARKER} {client.UNAVAILABLE}")
         # Runner socket directory is always auto-hidden in bwrap even if omitted from sandbox config.
         h_dir = self.outside / "h"
         t_dir = self.outside / "t"
@@ -767,7 +767,7 @@ class WorkerCredentialUnitTests(WorkerCredentialContract, unittest.TestCase):
                 mock.patch.object(client, "send", side_effect=client.DaemonUnavailableError(client.UNAVAILABLE)):
             decision = gate.decide({"hook_event_name": "UserPromptSubmit", "session_id": "worker",
                                     "cwd": str(self.outside)})
-        self.assertEqual(decision["reason"], client.UNAVAILABLE)
+        self.assertEqual(decision["reason"], f"{gate.HOOK_BLOCK_MARKER} {client.UNAVAILABLE}")
 
     def test_worker_shims_claim_and_preserve_unmanaged_environment(self):
         config = self.root / "sandbox.json"

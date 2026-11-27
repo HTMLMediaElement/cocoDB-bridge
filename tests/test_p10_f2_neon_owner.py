@@ -545,8 +545,24 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         self.assertIsNone(gate.adapt_result({"hookEventName": "PreToolUse"}, None))
         self.assertIsNone(gate.adapt_result({"hookEventName": "PreInvocation"}, None))
         self.assertEqual(gate.adapt_result({"hookEventName": "PreToolUse"}, {"decision": "allow"})["decision"], "deny")
-        blocked = gate.adapt_result({"hookEventName": "PreInvocation"}, gate.block("UserPromptSubmit", "nope"))
-        self.assertEqual(blocked, {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": {"userMessage": "nope"}}]})
+        payload = {"hookEventName": "PreInvocation"}
+        blocked = gate.adapt_result(payload, {"decision": "block", "reason": "nope"})
+        expected = {"terminationBehavior": "terminate", "injectSteps": [{"errorMessage": {"userMessage": f"{gate.HOOK_BLOCK_MARKER} nope"}}]}
+        self.assertEqual(blocked, expected)
+        self.assertEqual(gate.adapt_result(payload, blocked), expected)
+        payload = {"hookEventName": "PreToolUse"}
+        denied = gate.adapt_result(payload, {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "nope"}})
+        self.assertEqual(gate.adapt_result(payload, denied), {"decision": "deny", "reason": f"{gate.HOOK_BLOCK_MARKER} nope"})
+        marked = f"{gate.HOOK_BLOCK_MARKER} nope"
+        for reason, expected_reason in (("nope", marked), (marked, marked), ("⚠️ " + marked, "⚠️ " + marked)):
+            with self.subTest(reason=reason):
+                native = gate.block("PreToolUse", reason)
+                self.assertEqual(native["hookSpecificOutput"], {"hookEventName": "PreToolUse",
+                    "permissionDecision": "deny", "permissionDecisionReason": expected_reason})
+                adapted = gate.adapt_result(payload, native)
+                expected_deny = {"decision": "deny", "reason": expected_reason}
+                self.assertEqual(adapted, expected_deny)
+                self.assertEqual(gate.adapt_result(payload, adapted), expected_deny)
         self.assertEqual(owner.AGY_ACP_READY_SECONDS, 25)
 
     def test_controlled_agy_prompt_bootstrap_and_stale_refusal(self):
