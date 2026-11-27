@@ -10,6 +10,26 @@ import uuid
 from bridge import breaker, daemon_client, gate, journal, owner, quota
 
 
+def _failure_reason(exc):
+    if isinstance(exc, daemon_client.DaemonUnavailableError):
+        return daemon_client.UNAVAILABLE
+    if isinstance(exc, ValueError):
+        code = str(exc)
+        if code == 'owner_held':
+            detail = owner.safe_held_detail(getattr(exc, 'error_detail', None) or getattr(exc, 'detail', None))
+            return '受管 Owner 当前处于挂起状态（owner_held' + (': ' + detail if detail else '') + '）'
+        messages = {'stale_owner': '受管 Owner 会话已过期或被替换',
+                    'owner_not_ready': '受管 Owner 尚未就绪',
+                    'owner_native_unbound': '受管 Owner 尚未绑定原生会话',
+                    'owner_credential_invalid': '受管 Owner 身份凭据无效',
+                    'owner_credential_required': '受管 Owner 缺少身份凭据',
+                    'secondary_owner_forbidden': '副 Owner 无权执行当前操作',
+                    'native_session_mismatch': '受管 Owner 原生会话不匹配'}
+        if code in messages:
+            return f'{messages[code]}（{code}）'
+    return '受管 Owner 身份或 journal 不可用'
+
+
 def _decide_unprotected(payload):
     if os.environ.get("COCODB_OWNER_BROKER_SOCKET") and (
             not os.environ.get("COCODB_JOURNAL") or
@@ -26,8 +46,8 @@ def _decide_unprotected(payload):
         except daemon_client.DaemonUnavailableError:
             _daemon_backoff()
             return gate.block(event, daemon_client.UNAVAILABLE)
-        except (ValueError, KeyError):
-            return gate.block(event, "受管 Owner 身份或 journal 不可用")
+        except (ValueError, KeyError) as exc:
+            return gate.block(event, _failure_reason(exc))
     path = journal.journal_path()
     task_ref = os.environ.get("COCODB_OWNER_TASK_REF")
     session = os.environ.get("HAPI_SESSION_ID")
@@ -150,7 +170,7 @@ def _decide(payload):
             return _decide_unprotected(payload)
         except Exception as exc:
             print("owner hook: " + type(exc).__name__, file=sys.stderr)
-            return gate.block(event, "受管 Owner 身份或 journal 不可用") if event in ("UserPromptSubmit", "PreToolUse") else None
+            return gate.block(event, _failure_reason(exc)) if event in ("UserPromptSubmit", "PreToolUse") else None
     scope = subject = None
     parked = False
     try:
@@ -189,7 +209,7 @@ def _decide(payload):
                     return gate.block(event, "circuit breaker is open; Owner slot held")
             except Exception as breaker_exc:
                 print("owner hook breaker: " + type(breaker_exc).__name__, file=sys.stderr)
-        return gate.block(event, "受管 Owner 身份或 journal 不可用")
+        return gate.block(event, _failure_reason(exc))
 
 
 def main():

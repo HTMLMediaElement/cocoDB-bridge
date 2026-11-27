@@ -1300,6 +1300,9 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "invalid_work_item", "secondary_owner_forbidden", "agy_model_forbidden", "owner_session_mismatch", "owner_hook_failed"}
         code = str(exc) if isinstance(exc, ValueError) and str(exc) in safe | MANAGED_ERRORS | tool_roles.ERRORS else hapi.error_code(exc)
         response = {"status": "failed", "error_code": code, "exit_code": 1}
+        detail = owner.safe_held_detail(getattr(exc, 'error_detail', None))
+        if detail:
+            response['error_detail'] = detail
     secrets = [credential, *(os.environ.get(name) for name in
                ("HAPI_ACCESS_TOKEN", "CLI_API_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))]
     # Preserve claim credentials only on the host-only runner plane.

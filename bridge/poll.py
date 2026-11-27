@@ -176,6 +176,20 @@ def poll_commands(path, repo, issue, task=None, work_item=None, hold_file=None,
                     event.update(status=routed["status"], owner_input=routed.get("receipt"))
                 else:
                     event["status"] = "ignored"
+            elif command['action'] == 'cancel-run':
+                op_id = command['target']
+                event['action'] = 'cancel-run'
+                try:
+                    row = journal.operation(path, op_id)
+                    if row['task_ref'] not in {item['task_ref'] for item in items}:
+                        raise ValueError('operation_task_mismatch')
+                    result = journal.operator_terminate_delivering(path, op_id, target_state='cancelled',
+                        reason=f"cancel-run by {author['login']}", idempotency_key=f'gh-comment:{comment_id}:{op_id}',
+                        expected_task_ref=row['task_ref'])
+                except ValueError as exc:
+                    event.update(status='rejected', reason=str(exc))
+                else:
+                    event.update(owner.flush_operator_termination(path, result))
             elif command["action"] not in ("park", "continue"):
                 event["status"] = "not implemented in W3-a"
             else:

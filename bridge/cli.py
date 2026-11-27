@@ -57,6 +57,15 @@ def parser(*, managed_only=False):
     if managed_only:
         return root
     from bridge import journal, message, labels
+    operator = commands.add_parser('operator').add_subparsers(dest='operator_action', required=True)
+    terminate = operator.add_parser('terminate-worker', help='terminate one worker/tool operation')
+    terminate.add_argument('--operation-id', required=True)
+    terminate.add_argument('--state', choices=('cancelled', 'failed', 'completed'), required=True)
+    terminate.add_argument('--reason', required=True)
+    for name in ('summary', 'idempotency-key', 'expected-task-ref'):
+        terminate.add_argument('--' + name)
+    for name in ('release-clean-lease', 'allow-held', 'dry-run', 'no-flush'):
+        terminate.add_argument('--' + name, action='store_true')
     owner_command = commands.add_parser("owner", help="Owner JSON v1 local command")
     owner_actions = owner_command.add_subparsers(dest="owner_action", required=True)
     for action in ("start", "deliver", "stop", "inspect", "events", "snapshot",
@@ -558,7 +567,21 @@ def main(argv=None):
             result = journal_guard.init_journal(path, force=args.force_empty, reason=args.reason)
             print(json.dumps(result, ensure_ascii=False))
             return 1 if result["status"] == "refused" else 0
-        if args.command == "bind":
+        if args.command == 'operator':
+            from bridge.core_admin import require_operator
+            require_operator(path)
+            options = dict(target_state=args.state, reason=args.reason, summary=args.summary,
+                           expected_task_ref=args.expected_task_ref)
+            if args.dry_run:
+                result = journal.preview_operator_termination(path, args.operation_id, **options)
+            else:
+                result = journal.operator_terminate_delivering(path, args.operation_id, **options,
+                    idempotency_key=args.idempotency_key, allow_held=args.allow_held,
+                    release_clean_lease=args.release_clean_lease)
+                if not args.no_flush:
+                    owner.flush_operator_termination(path, result)
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "bind":
             journal.bind(path, args.session_id, args.task_ref, args.work_item_id,
                          args.mode, args.owner_epoch)
         elif args.command == "unbind":

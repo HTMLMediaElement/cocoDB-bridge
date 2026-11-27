@@ -58,6 +58,9 @@ class WorkerResultObservedTests(unittest.TestCase):
         self.assertEqual(samples, [expected_sample] if expected_sample else [])
         if expected_sample is None:
             self.assertEqual(len(receipt['skipped_active']), 1)
+        else:
+            before['last_error'] = ('delivering timeout: HAPI confirmed ' + expected_sample[1]
+                                    if expected_sample[0] == 'no_session' else 'zombie_active: HAPI idle observation')
         self.assertEqual(self.observations(), [])
         self.assertEqual(journal.operation(self.path, 'op'), before)
         self.assert_outbox_empty()
@@ -79,6 +82,7 @@ class WorkerResultObservedTests(unittest.TestCase):
             'completed': False, 'frame': 'message', 'observed_at': self.NOW,
         })
         self.assertNotIn(self.TEXT, event['payload_json'])
+        before['last_error'] = 'zombie_active: HAPI idle observation'
         self.assertEqual(journal.operation(self.path, 'op'), before)
         self.assert_outbox_empty()
 

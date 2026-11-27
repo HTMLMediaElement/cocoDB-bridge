@@ -17,6 +17,11 @@ class DaemonUnavailableError(OSError):
 class DaemonError(ValueError):
     """The daemon rejected a request."""
 
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.error_code = code
+        self.detail = detail
+
 
 def send(sock_path, action, params, *, auth=None, timeout=30.0):
     frame = {"schema_version": SCHEMA, "action": action, "params": params}
@@ -47,7 +52,7 @@ def send(sock_path, action, params, *, auth=None, timeout=30.0):
 
 def result(response):
     if response.get("status") not in ("ok", "alert"):
-        raise DaemonError(response.get("error_code", "operation_failed"))
+        raise DaemonError(response.get("error_code", "operation_failed"), detail=response.get("error_detail"))
     return response.get("result")
 
 
