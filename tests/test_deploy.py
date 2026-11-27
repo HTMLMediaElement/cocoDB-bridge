@@ -28,8 +28,12 @@ class FakeService:
     def __init__(self, fixture):
         self.fixture = fixture
         self.held = False
+        self.running = True
         self.calls = []
+        self.fail_quiesce = False
         self.fail_new_health = False
+        self.fail_health = False
+        self.fail_verify = False
         self.mutate_new_state = False
         self.fail_new_restart = False
         self.new_schema = None
@@ -44,9 +48,13 @@ class FakeService:
 
     def quiesce(self):
         self.calls.append("quiesce")
+        self.running = False
+        if self.fail_quiesce:
+            raise deploy.DeployError("fake quiesce failed")
 
     def stop(self):
         self.calls.append("stop")
+        self.running = False
         self.stop_receipts.append(json.loads((self.fixture.backup_root / "new/receipt.json").read_text()))
         if self.open_connection is not None:
             self.open_connection.close()
@@ -76,14 +84,16 @@ class FakeService:
                 conn.execute("CREATE TABLE IF NOT EXISTS changed (x INTEGER)")
                 conn.execute("INSERT INTO changed VALUES (1)")
             self.fixture.sa_hold.write_text('{"held":false}')
+        self.running = True
 
     def healthy(self):
         self.calls.append("health")
-        return not (self.fail_new_health and self.fixture.current.resolve().name == "new")
+        return self.running and not self.fail_health and not (
+            self.fail_new_health and self.fixture.current.resolve().name == "new")
 
     def verify(self, release_id):
         self.calls.append("verify")
-        return self.fixture.current.resolve().name == release_id
+        return not self.fail_verify and self.fixture.current.resolve().name == release_id
 
     def inspect(self):
         self.calls.append("status")
@@ -433,6 +443,7 @@ else:
     def test_success_switches_to_immutable_release(self):
         receipt = self.deployer().apply("old")
         self.assertEqual(receipt["phase"], "committed")
+        self.assertTrue(receipt["backup_complete"])
         self.assertEqual(self.current.resolve().name, "new")
         self.assertFalse(self.service.held)
         self.assertIn("release", self.service.calls)
@@ -480,15 +491,18 @@ else:
         manager = self.deployer()
         manager.apply("old")
         self.service.fail_old_restart_once = True
-        with self.assertRaisesRegex(deploy.DeployError, "fake old restart failed"):
+        with self.assertRaisesRegex(deploy.DeployError, "service_down: .*fake old restart failed"):
             manager.rollback()
         pending = json.loads(manager.receipt_path.read_text())
         self.assertEqual(pending["phase"], "rollback_pending")
         self.assertEqual(pending["rollback_stage"], "restart")
+        self.assertTrue(pending["service_down"])
         self.assertTrue(pending["dispatch_held"])
         self.assertTrue(pending["manual_confirmation_required"])
         self.assertEqual(self.current.resolve().name, "old")
-        self.assertEqual(manager.rollback()["phase"], "rolled_back")
+        restored = manager.rollback()
+        self.assertEqual(restored["phase"], "rolled_back")
+        self.assertFalse(restored.get("service_down"))
         self.assertTrue(self.service.held)
 
     def test_rollback_stops_wal_owner_before_restoring(self):
@@ -723,9 +737,247 @@ else:
                 self.deployer().apply("old")
         self.assertEqual(self.current.resolve().name, "old")
         self.assertTrue(self.service.held)
+        self.assertTrue(self.service.running)
+        self.assertFalse((self.release_root / "releases/new").exists())
+        self.assertTrue((self.backup_root / "new/journal.sqlite").is_file())
         with sqlite3.connect(self.journal) as conn:
             self.assertEqual(conn.execute("SELECT owner_epoch FROM owner_epochs").fetchone()[0], 2)
-        self.assertEqual(json.loads((self.backup_root / "new/receipt.json").read_text())["phase"], "rolled_back")
+        receipt = json.loads((self.backup_root / "new/receipt.json").read_text())
+        self.assertEqual(receipt["phase"], "rolled_back")
+        self.assertFalse(receipt["backup_complete"])
+        self.assertEqual(receipt["rollback_service_identity"]["fake.service"]["start_marker"], "old")
+        self.assertTrue(receipt["manual_confirmation_required"])
+        self.assertTrue(receipt["dispatch_held"])
+        self.assertFalse(receipt.get("service_down"))
+        self.assertEqual(self.service.calls, ["hold", "quiesce", "hold", "quiesce", "restart", "health", "verify", "status"])
+
+    def pending_incomplete_backup(self):
+        manager = self.deployer()
+        with mock.patch.object(self.service, "fail_quiesce", True):
+            with self.assertRaisesRegex(deploy.DeployError, "fake quiesce failed"):
+                manager.apply("old")
+        pending = json.loads(manager.receipt_path.read_text())
+        self.assertEqual(pending["phase"], "rollback_pending")
+        self.assertEqual(pending["old_release"], "old")
+        self.assertFalse(pending["backup_complete"])
+        self.assertEqual(pending["rollback_stage"], "quiesce")
+        self.assertIn("fake quiesce failed", pending["error"])
+        self.assertIn("fake quiesce failed", pending["rollback_error"])
+        self.assertTrue(pending["manual_confirmation_required"])
+        self.assertTrue(pending["dispatch_held"])
+        self.assertEqual(pending["unknown_external"], ["delivery", "job", "pr", "hapi_session"])
+        self.assertTrue(self.service.held)
+        self.assertEqual(self.service.calls, ["hold", "quiesce", "hold", "quiesce"])
+        self.assertEqual({path.name for path in manager.backup.iterdir()}, {"receipt.json"})
+        self.assertFalse(manager.release.exists())
+        self.service.calls.clear()
+        return manager
+
+    def assert_incomplete_backup_resume_rejected(self, manager, error, expected="old"):
+        self.service.calls.clear()
+        before_receipt = manager.receipt_path.read_bytes()
+        current = self.current.readlink() if self.current.is_symlink() else None
+        releases = set((self.release_root / "releases").iterdir())
+        paths = (self.journal, self.sa_state / "orchestrator.sqlite", self.sa_hold)
+        before = [deploy._sha(path) for path in paths]
+        with self.assertRaisesRegex(deploy.DeployError, error):
+            self.deployer().apply(expected)
+        self.assertEqual(manager.receipt_path.read_bytes(), before_receipt)
+        self.assertEqual(self.service.calls, [])
+        self.assertEqual(self.current.readlink() if self.current.is_symlink() else None, current)
+        self.assertEqual(set((self.release_root / "releases").iterdir()), releases)
+        self.assertEqual({path.name for path in manager.backup.iterdir()}, {"receipt.json"})
+        self.assertEqual([deploy._sha(path) for path in paths], before)
+
+    def test_incomplete_backup_resume_rejects_unexpected_current(self):
+        manager = self.pending_incomplete_backup()
+        for release_id in ("other", "new", None):
+            with self.subTest(current=release_id):
+                self.current.unlink()
+                if release_id is not None:
+                    (self.release_root / "releases" / release_id).mkdir()
+                    self.current.symlink_to(Path("releases") / release_id)
+                self.assert_incomplete_backup_resume_rejected(manager, "incomplete backup")
+        self.current.symlink_to("releases/old")
+        self.assert_incomplete_backup_resume_rejected(manager, "release id already exists")
+        manager.release.rmdir()
+        self.assert_incomplete_backup_resume_rejected(manager, "current release mismatch", expected="other")
+        with mock.patch.dict(self.manifest["config"], version="different"):
+            self.assert_incomplete_backup_resume_rejected(manager, "different manifest")
+        Path(self.manifest["runtime"]["hapi"]["path"]).write_text("changed fixture")
+        self.assert_incomplete_backup_resume_rejected(manager, "hapi runtime digest mismatch")
+
+    def test_incomplete_backup_resume_requires_old_release(self):
+        manager = self.pending_incomplete_backup()
+        pending = json.loads(manager.receipt_path.read_text())
+        del pending["old_release"]
+        deploy._atomic_json(manager.receipt_path, pending)
+        self.assert_incomplete_backup_resume_rejected(manager, "incomplete backup")
+
+    def test_incomplete_backup_rollback_restarts_old_release_without_restoring_state(self):
+        paths = (self.journal, self.sa_state / "orchestrator.sqlite", self.sa_hold)
+
+        def live_state():
+            return {path: (path.stat().st_ino, path.stat().st_mtime_ns, deploy._sha(path)) for path in paths}
+
+        before = live_state()
+        current = (self.current.lstat().st_ino, self.current.readlink())
+        manager = self.pending_incomplete_backup()
+        pending = json.loads(manager.receipt_path.read_text())
+        self.assertEqual(live_state(), before)
+
+        receipt = manager.rollback()
+        self.assertEqual(self.service.calls, ["hold", "quiesce", "restart", "health", "verify", "status"])
+        self.assertTrue(self.service.running)
+        self.assertTrue(self.service.held)
+        self.assertEqual(receipt["phase"], "rolled_back")
+        self.assertFalse(receipt["backup_complete"])
+        self.assertTrue(receipt["manual_confirmation_required"])
+        self.assertTrue(receipt["dispatch_held"])
+        self.assertEqual(receipt["unknown_external"], pending["unknown_external"])
+        self.assertEqual(receipt["error"], pending["error"])
+        self.assertNotIn("rollback_error", receipt)
+        self.assertNotIn("rollback_stage", receipt)
+        self.assertFalse(receipt.get("service_down"))
+        self.assertEqual(receipt["rollback_service_identity"]["fake.service"]["start_marker"], "old")
+        self.assertEqual(json.loads(manager.receipt_path.read_text()), receipt)
+        self.assertEqual((self.current.lstat().st_ino, self.current.readlink()), current)
+        self.assertFalse(manager.release.exists())
+        self.assertEqual({path.name for path in manager.backup.iterdir()}, {"receipt.json"})
+        self.assertEqual(live_state(), before)
+        with contextlib.closing(sqlite3.connect(self.journal)) as conn:
+            self.assertEqual(conn.execute("SELECT owner_epoch FROM owner_epochs").fetchone()[0], 2)
+
+        calls = list(self.service.calls)
+        self.assertEqual(manager.rollback(), receipt)
+        self.assertEqual(self.service.calls, calls)
+
+    def assert_incomplete_backup_rollback_fails(self, error, calls):
+        manager = self.deployer()
+        manifest = self.root / "reviewed.json"
+        manifest.write_text(json.dumps(self.manifest))
+        argv = ["apply", "--manifest", str(manifest), "--expect-current", "old",
+                "--release-root", str(self.release_root), "--current", str(self.current),
+                "--journal", str(self.journal), "--sa-state", str(self.sa_state),
+                "--backup-root", str(self.backup_root), "--service-control", "fixture-only",
+                "--service", "fake.service"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        paths = (self.journal, self.sa_state / "orchestrator.sqlite", self.sa_hold)
+        before = [deploy._sha(path) for path in paths]
+        with mock.patch.object(deploy, "CommandService", return_value=self.service), \
+                mock.patch.object(deploy, "Deployer", return_value=manager), \
+                mock.patch.object(deploy, "_copy_state", side_effect=deploy.DeployError("fake snapshot failed")), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(deploy.main(argv), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("service_down", stderr.getvalue())
+        self.assertIn(error, stderr.getvalue())
+        pending = json.loads(manager.receipt_path.read_text())
+        self.assertEqual(pending["phase"], "rollback_pending")
+        self.assertFalse(pending["backup_complete"])
+        self.assertTrue(pending["service_down"])
+        self.assertEqual(pending["rollback_stage"], "restart")
+        self.assertIn(error, pending["rollback_error"])
+        self.assertIn("fake snapshot failed", pending["error"])
+        self.assertTrue(pending["dispatch_held"])
+        self.assertTrue(pending["manual_confirmation_required"])
+        self.assertEqual(pending["unknown_external"], ["delivery", "job", "pr", "hapi_session"])
+        self.assertTrue(self.service.held)
+        self.assertEqual(self.service.calls, ["hold", "quiesce", "hold", "quiesce", *calls])
+        self.assertEqual(self.current.resolve().name, "old")
+        self.assertFalse(manager.release.exists())
+        self.assertEqual([deploy._sha(path) for path in paths], before)
+
+    def test_incomplete_backup_rollback_restart_failure_stays_pending(self):
+        self.service.fail_old_restart_once = True
+        self.assert_incomplete_backup_rollback_fails("fake old restart failed", ["restart"])
+        self.assertFalse(self.service.running)
+
+    def test_incomplete_backup_rollback_health_failure_stays_pending(self):
+        self.service.fail_health = True
+        self.assert_incomplete_backup_rollback_fails("previous release unhealthy after rollback", ["restart", "health"])
+
+    def test_incomplete_backup_rollback_identity_failure_stays_pending(self):
+        self.service.fail_verify = True
+        self.assert_incomplete_backup_rollback_fails("previous release identity mismatch", ["restart", "health", "verify"])
+
+    def test_incomplete_backup_rollback_unsealed_release_stays_pending(self):
+        self.current.resolve().chmod(0o755)
+        self.assert_incomplete_backup_rollback_fails("writable release root", ["restart", "health", "verify", "status"])
+
+    def assert_incomplete_backup_resumes(self, phase):
+        manager = self.deployer()
+        copy_state = deploy._copy_state
+
+        def incomplete_copy(source, target):
+            copy_state(source, target)
+            (target / "stale").write_text("incomplete backup")
+            raise deploy.DeployError("fake snapshot failed")
+
+        self.service.fail_old_restart_once = phase == "rollback_pending"
+        with mock.patch.object(deploy, "_copy_state", side_effect=incomplete_copy):
+            with self.assertRaises(deploy.DeployError):
+                manager.apply("old")
+        initial = json.loads(manager.receipt_path.read_text())
+        self.assertEqual(initial["phase"], phase)
+        self.assertFalse(initial["backup_complete"])
+        self.assertTrue((manager.backup / "sa-state/stale").is_file())
+        with sqlite3.connect(self.journal) as conn:
+            conn.execute("UPDATE owner_epochs SET owner_epoch=3")
+        with sqlite3.connect(self.sa_state / "orchestrator.sqlite") as conn:
+            conn.execute("UPDATE settings SET value='latest'")
+        self.service.calls.clear()
+
+        def preview(kind, database, target, source):
+            receipt = json.loads(manager.receipt_path.read_text())
+            self.assertEqual(receipt["phase"], "backup")
+            self.assertTrue(receipt["backup_complete"])
+            self.assertFalse(self.service.running)
+            self.assertEqual(self.current.resolve().name, "old")
+            self.assertFalse(manager.release.exists())
+            self.assertTrue(database.is_relative_to(manager.backup))
+            self.assertEqual(deploy._sqlite_version(database, kind=kind), target)
+            with sqlite3.connect(database) as conn:
+                query, expected = ("SELECT owner_epoch FROM owner_epochs", 3) if kind == "journal" else ("SELECT value FROM settings", "latest")
+                self.assertEqual(conn.execute(query).fetchone()[0], expected)
+            self.service.calls.append("preview:" + kind)
+
+        manager = self.deployer(migration_check=preview)
+        validate, build, switch = manager._validate_schema, manager._build_release, manager._switch
+
+        def record(event, method):
+            def call(*args, **kwargs):
+                self.service.calls.append(event)
+                return method(*args, **kwargs)
+            return call
+
+        with mock.patch.object(manager, "_validate_schema", side_effect=record("schema", validate)), \
+                mock.patch.object(manager, "_build_release", side_effect=record("build", build)), \
+                mock.patch.object(manager, "_switch", side_effect=record("switch", switch)):
+            receipt = manager.apply("old")
+        self.assertEqual(self.service.calls, ["schema", "hold", "quiesce", "schema", "preview:journal",
+                                             "preview:sa", "build", "switch", "restart", "health", "verify", "status"])
+        self.assertEqual(receipt["phase"], "committed")
+        self.assertTrue(receipt["backup_complete"])
+        self.assertEqual(receipt["manifest_sha256"], initial["manifest_sha256"])
+        self.assertFalse((manager.backup / "sa-state/stale").exists())
+        self.assertEqual(receipt["backup_journal_sha256"], deploy._sha(manager.backup / "journal.sqlite"))
+        self.assertEqual(receipt["backup_sa_sha256"], deploy.tree_digest(manager.backup / "sa-state"))
+        self.assertEqual(receipt["unknown_external"], initial["unknown_external"])
+        self.assertTrue(receipt["manual_confirmation_required"])
+        self.assertTrue(receipt["dispatch_held"])
+        self.assertTrue(self.service.held)
+        self.assertTrue(self.service.running)
+        self.assertFalse(receipt.get("service_down"))
+        self.assertNotIn("rollback_error", receipt)
+        self.assertEqual(self.current.resolve().name, "new")
+        self.assertEqual(json.loads(manager.receipt_path.read_text()), receipt)
+
+    def test_apply_resumes_pending_incomplete_backup(self):
+        self.assert_incomplete_backup_resumes("rollback_pending")
+
+    def test_apply_resumes_rolled_back_incomplete_backup(self):
+        self.assert_incomplete_backup_resumes("rolled_back")
 
     def test_restart_failure_rolls_back_after_pointer_switch(self):
         self.service.fail_new_restart = True

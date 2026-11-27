@@ -742,6 +742,7 @@ class Deployer:
         self.backup_root.mkdir(parents=True, exist_ok=True)
         with (self.release_root / ".deploy.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            resume_backup = False
             if self.receipt_path.is_file():
                 receipt = json.loads(self.receipt_path.read_text())
                 digest = hashlib.sha256(json.dumps(self.manifest, sort_keys=True).encode()).hexdigest()
@@ -749,24 +750,51 @@ class Deployer:
                     raise DeployError("deployment id has a different manifest")
                 if receipt["phase"] == "committed" and self._current() != self.release_id:
                     raise DeployError("committed deployment is no longer current")
-                if receipt["phase"] not in ("committed", "rolled_back"):
-                    self._restore(receipt, switched=self._current() == self.release_id)
-                return receipt
-            plan = self.preflight(expected)
-            if plan["old_release"] is None:
-                raise DeployError("apply requires a previous release for rollback")
-            if self.backup.exists() or self.release.exists():
-                raise DeployError("deployment id already used; inspect receipt before retry")
-            self.backup.mkdir(mode=0o700)
-            receipt = {**plan, "phase": "preflight", "unknown_external": [],
-                       "dispatch_held": False, "backup_complete": False,
-                       "manual_confirmation_required": False}
+                if receipt.get("backup_complete") is False:
+                    if receipt["phase"] not in ("preflight", "rollback_pending", "rolled_back"):
+                        raise DeployError("cannot resume incomplete backup in this phase")
+                    if self.backup.is_symlink() or self.receipt_path.is_symlink():
+                        raise DeployError("cannot resume incomplete backup through a symlink")
+                    old_release = receipt.get("old_release")
+                    if (receipt.get("new_release") != self.release_id or not old_release or
+                            old_release == self.release_id or self._current() != old_release):
+                        raise DeployError("cannot resume incomplete backup: unchanged previous release required")
+                    if self.release.exists() or self.release.is_symlink():
+                        raise DeployError("release id already exists")
+                    plan = self.preflight(expected)
+                    if plan["old_release"] != old_release:
+                        raise DeployError("cannot resume incomplete backup: unchanged previous release required")
+                    _verify_frozen(self.current.resolve())
+                    receipt.update(plan)
+                    receipt["phase"] = "preflight"
+                    resume_backup = True
+                else:
+                    if receipt["phase"] not in ("committed", "rolled_back"):
+                        self._restore(receipt, switched=self._current() == self.release_id)
+                    return receipt
+            else:
+                plan = self.preflight(expected)
+                if plan["old_release"] is None:
+                    raise DeployError("apply requires a previous release for rollback")
+                if self.backup.exists() or self.release.exists():
+                    raise DeployError("deployment id already used; inspect receipt before retry")
+                self.backup.mkdir(mode=0o700)
+                receipt = {**plan, "phase": "preflight", "unknown_external": [],
+                           "dispatch_held": False, "backup_complete": False,
+                           "manual_confirmation_required": False}
             _atomic_json(self.receipt_path, receipt)
             switched = False
             try:
                 self.service.hold()
                 receipt["dispatch_held"] = True
                 self.service.quiesce()
+                if resume_backup:
+                    # Replace only the incomplete backup payload, never the receipt or live state.
+                    for name in ("journal.sqlite", "journal.sqlite-wal", "journal.sqlite-shm",
+                                 "journal.sqlite-journal", "sa-hold.json"):
+                        (self.backup / name).unlink(missing_ok=True)
+                    if (self.backup / "sa-state").exists():
+                        shutil.rmtree(self.backup / "sa-state")
                 _sqlite_backup(self.journal_path, self.backup / "journal.sqlite")
                 _copy_state(self.sa_state, self.backup / "sa-state")
                 if self.sa_hold.is_symlink():
@@ -824,10 +852,14 @@ class Deployer:
                     raise DeployError("SA build manifest changed after release seal")
                 if tree_digest(self.release) != receipt["release_sha256"]:
                     raise DeployError("release digest changed after switch")
+                for key in ("error", "rollback_error", "rollback_stage", "service_down"):
+                    receipt.pop(key, None)
                 receipt["phase"] = "verified"
                 _atomic_json(self.receipt_path, receipt)
-                self.service.release()
-                receipt["dispatch_held"] = False
+                # Re-applying does not confirm unknown external effects from an earlier rollback.
+                if not receipt["manual_confirmation_required"]:
+                    self.service.release()
+                    receipt["dispatch_held"] = False
                 receipt["phase"] = "committed"
                 _atomic_json(self.receipt_path, receipt)
                 return receipt
@@ -837,11 +869,7 @@ class Deployer:
                 receipt["error"] = type(exc).__name__ + ": " + str(exc)
                 _atomic_json(self.receipt_path, receipt)
                 if receipt["dispatch_held"]:
-                    try:
-                        self._restore(receipt, switched=switched)
-                    except BaseException as rollback_exc:
-                        receipt["rollback_error"] = type(rollback_exc).__name__ + ": " + str(rollback_exc)
-                        _atomic_json(self.receipt_path, receipt)
+                    self._restore(receipt, switched=switched)
                 raise
 
     def _restore(self, receipt: dict, *, switched: bool) -> None:
@@ -853,8 +881,16 @@ class Deployer:
         try:
             self._restore_steps(receipt, switched=switched)
         except BaseException as exc:
+            receipt["phase"] = "rollback_pending"
             receipt["rollback_error"] = type(exc).__name__ + ": " + str(exc)
+            # Once services may be quiesced, failed recovery cannot certify a live old release.
+            if receipt.get("dispatch_held") or receipt.get("rollback_stage") != "hold":
+                receipt["service_down"] = True
+            if receipt.get("service_down"):
+                receipt["rollback_error"] = "service_down: " + receipt["rollback_error"]
             _atomic_json(self.receipt_path, receipt)
+            if receipt.get("service_down"):
+                raise DeployError(receipt["rollback_error"]) from exc
             raise
 
     def _restore_steps(self, receipt: dict, *, switched: bool) -> None:
@@ -865,11 +901,11 @@ class Deployer:
         self.service.quiesce()
         snapshot = self.backup / "journal.sqlite"
         if not receipt.get("backup_complete"):
-            # Failure before a complete backup: live state has not been touched.
-            receipt["phase"] = "rolled_back"
-            receipt.pop("rollback_error", None)
-            receipt.pop("rollback_stage", None)
-            _atomic_json(self.receipt_path, receipt)
+            old_release = receipt.get("old_release")
+            if switched or not old_release or old_release == self.release_id or self._current() != old_release:
+                raise DeployError("cannot roll back incomplete backup: unchanged previous release required")
+            # Failure before a complete backup and switch: live state has not been touched.
+            self._finish_rollback(receipt)
             return
         if _sha(snapshot) != receipt.get("backup_journal_sha256") or tree_digest(self.backup / "sa-state") != receipt.get("backup_sa_sha256"):
             raise DeployError("backup digest mismatch")
@@ -902,18 +938,26 @@ class Deployer:
             shutil.copy2(self.backup / "sa-hold.json", temporary_hold)
             os.replace(temporary_hold, self.sa_hold)
         _invalidate_epochs(self.journal_path, before, observed)
+        self._finish_rollback(receipt)
+
+    def _finish_rollback(self, receipt: dict) -> None:
         receipt["rollback_stage"] = "restart"
         _atomic_json(self.receipt_path, receipt)
+        if self._current() != receipt["old_release"]:
+            raise DeployError("previous release identity mismatch")
         self.service.restart()
         if not self.service.healthy():
             raise DeployError("previous release unhealthy after rollback")
         if not self.service.verify(receipt["old_release"]):
             raise DeployError("previous release identity mismatch")
         receipt["rollback_service_identity"] = self.service.inspect()
+        if self._current() != receipt["old_release"]:
+            raise DeployError("previous release identity mismatch")
         _verify_frozen(self.current.resolve())
         receipt["phase"] = "rolled_back"
         receipt.pop("rollback_error", None)
         receipt.pop("rollback_stage", None)
+        receipt.pop("service_down", None)
         _atomic_json(self.receipt_path, receipt)
 
     def rollback(self) -> dict:
