@@ -717,6 +717,19 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         self.assertEqual(self.prompt(auth, text=text)['result']['decision'], 'block')
         self.assert_unbound(auth)
 
+    def test_owner_hook_unexpected_exception_policy(self):
+        with mock.patch.dict(os.environ, COCODB_OWNER_BROKER_SOCKET='unused', COCODB_BRIDGE_DAEMON_MODE='1'), \
+             mock.patch.object(daemon_client, 'send', side_effect=RuntimeError('unexpected hook error')):
+            for event in ('SessionStart', 'UserPromptSubmit', 'PreToolUse'):
+                with self.subTest(event=event):
+                    result = owner_hook.decide({'hook_event_name': event, 'session_id': 'fixture-native'})
+                    if event == 'SessionStart':
+                        self.assertIsNone(result)
+                    elif event == 'UserPromptSubmit':
+                        self.assertEqual(result['decision'], 'block')
+                    else:
+                        self.assertEqual(result['hookSpecificOutput']['permissionDecision'], 'deny')
+
     def test_lifecycle_identity_and_environment_probe_are_required(self):
         started, auth = self.unbound('single_opus')
         session = auth['hapi_session_id']
@@ -755,17 +768,21 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         self.assertEqual(self.liveness_events('bootstrap_hook_block'), [])
         self.assertEqual(self.liveness_events(), [])
 
-    def test_acp_lifecycle_alias_rejects_failed_probe_and_native_mismatch(self):
+    def test_acp_lifecycle_alias_stays_unbound_on_failed_probe_and_native_mismatch(self):
         _, auth = self.unbound('single_neon')
         session = auth['hapi_session_id']
         metadata = self.fake.sessions[session]['metadata']
         native = metadata.pop('agySessionId')
         payload = {'hookEventName': 'SessionStart', 'session_id': native}
         with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
-            self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'failed')
+            reply = self.request('hook.session_start', {'payload': payload}, auth)
+            self.assertEqual(reply['status'], 'ok')
+            self.assertIsNone(reply['result'])
         self.assert_unbound(auth)
         metadata['agySessionId'] = 'wrong-native'
-        self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'failed')
+        reply = self.request('hook.session_start', {'payload': payload}, auth)
+        self.assertEqual(reply['status'], 'ok')
+        self.assertIsNone(reply['result'])
         self.assert_unbound(auth)
         metadata['agySessionId'] = native
         self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'ok')

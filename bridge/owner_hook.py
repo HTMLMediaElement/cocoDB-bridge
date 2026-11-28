@@ -173,7 +173,7 @@ def _decide(payload):
             return _decide_unprotected(payload)
         except Exception as exc:
             print("owner hook: " + type(exc).__name__, file=sys.stderr)
-            return gate.block(event, _failure_reason(exc)) if event in ("SessionStart", "UserPromptSubmit", "PreToolUse") else None
+            return gate.block(event, _failure_reason(exc)) if event in ("UserPromptSubmit", "PreToolUse") else None
     scope = subject = None
     parked = False
     try:
