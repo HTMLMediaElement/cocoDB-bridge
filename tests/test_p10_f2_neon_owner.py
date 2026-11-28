@@ -1,6 +1,6 @@
 """P10-f2 vertical contracts: the same flows through core and real daemon sockets."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -376,6 +376,298 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             self.assertEqual(tuple(instance), (None, 0))
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_inputs WHERE invoked_at IS NOT NULL').fetchone()[0], 0)
 
+    def liveness_tick(self, count=1):
+        def business():
+            with closing(journal.connect(self.path)) as conn:
+                return tuple(line for line in conn.iterdump() if not line.startswith(
+                    ('INSERT INTO "owner_events"', 'INSERT INTO "messages_out"')))
+
+        before = business()
+        # Isolate the new observer from PR85's existing maintenance actions.
+        client = mock.Mock()
+        with ExitStack() as stack:
+            for name in ('drain_quota_queue', 'sweep_ready_inputs', 'sweep_worker_outbox'):
+                stack.enter_context(mock.patch.object(owner, name))
+            stack.enter_context(mock.patch.object(bridge_daemon, '_sweep_worker_results'))
+            factory = stack.enter_context(mock.patch.object(hapi, 'Client'))
+            for _ in range(count):
+                bridge_daemon._owner_maintenance_tick(self.path, client)
+            factory.assert_not_called()
+        self.assertEqual(client.mock_calls, [])
+        self.assertEqual(business(), before)
+
+    def liveness_events(self, kind='owner_liveness_alert'):
+        with closing(journal.connect(self.path)) as conn:
+            return [dict(row, payload=json.loads(row['payload_json'])) for row in conn.execute(
+                'SELECT * FROM owner_events WHERE kind=? ORDER BY seq', (kind,))]
+
+    def liveness_comments(self):
+        log = self.root / 'gh-log'
+        bodies = [json.loads(line).get('body', '') for line in log.read_text().splitlines()] if log.exists() else []
+        return [body for body in bodies if body.startswith('cocoDB-bot: needs-human')]
+
+    def age_provisioning(self):
+        then = time.time() - owner.ADMISSION_LEASE_SECONDS - 10
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_slots SET updated_at=?', (then,))
+            conn.execute('UPDATE owner_instances SET started_at=?', (then,))
+            conn.execute('UPDATE operations SET updated_at=? WHERE kind=\'owner\'', (then,))
+
+    def assert_liveness(self, reason, expected_count=1, epoch=1):
+        events, comments = self.liveness_events(), self.liveness_comments()
+        self.assertEqual((len(events), len(comments)), (expected_count, expected_count))
+        event = events[-1]
+        self.assertEqual((event['task_ref'], event['owner_epoch'], event['payload']['reason'], event['payload']['status']),
+                         (TASK, epoch, reason, 'needs-human'))
+        self.assertGreater(event['created_at'], 0)
+        self.assertTrue(message.verify(comments[-1])['valid'])
+        self.assertEqual(message.verify(comments[-1])['op'], event['event_id'])
+        self.assertIn(reason, comments[-1])
+        return event['payload']['unknown_external']
+
+    def test_liveness_maintenance_failures_are_independent(self):
+        with mock.patch.multiple(owner, drain_quota_queue=mock.DEFAULT, sweep_ready_inputs=mock.DEFAULT,
+                                 sweep_worker_outbox=mock.DEFAULT, sweep_liveness=mock.DEFAULT) as actions, \
+                mock.patch.object(bridge_daemon, '_sweep_worker_results') as results, \
+                mock.patch.object(bridge_daemon.owner_broker, '_client',
+                                  side_effect=[ValueError('fixture'), self.fake] + [ValueError('fixture')]*5) as factory:
+            actions['sweep_ready_inputs'].side_effect = sqlite3.OperationalError('fixture')
+            for _ in range(2): bridge_daemon._owner_maintenance_tick(self.path)
+            self.assertEqual(factory.call_count, 7)
+            for action in (actions['drain_quota_queue'], actions['sweep_ready_inputs'], actions['sweep_worker_outbox'], results):
+                action.assert_called_once_with(self.path, self.fake)
+            self.assertEqual(actions['sweep_liveness'].call_args_list, [mock.call(self.path)]*2)
+
+    def test_liveness_old_provisioning_once_even_after_other_comment(self):
+        started, auth = self.unbound('single_opus')
+        self.assertEqual(journal.operation(self.path, started['operation_id'])['state'], 'delivering')
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events(), [])
+        self.age_provisioning()
+        self.liveness_tick(2)
+        self.assertEqual(self.assert_liveness('provisioning_native_unbound'),
+                         dict.fromkeys(('delivery', 'job', 'pr', 'hapi_session'), 'unknown'))
+        message.send(self.path, 'org/repo', 42, 'control', 'brief', 'other fixture notice', 'fixture-other')
+        self.liveness_tick(2)  # New connections; the alert is no longer the last message.
+        self.assert_liveness('provisioning_native_unbound')
+        self.assert_unbound(auth)
+        self.assertNotIn(auth['credential'], self.liveness_comments()[0])
+        self.assertNotIn(auth['hapi_session_id'], self.liveness_comments()[0])
+        text = self.fake.sessions[auth['hapi_session_id']]['messages'][0]['content']['content']['text']
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
+            self.assertIn('owner_environment_probe_failed', self.prompt(auth, text=text)['result']['reason'])
+        self.liveness_tick(2)
+        self.assert_liveness('bootstrap_hook_rejected', 2)
+
+    def test_liveness_external_attested_states(self):
+        _, auth = self.unbound('single_opus')
+        self.age_provisioning()
+        now = time.time()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_inputs SET state='queued'")
+            conn.execute('''INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,attempt_no,state,
+                request_fingerprint,machine_id,created_at,updated_at,outcome,finished_at,kind,caller_owner_epoch)
+                VALUES ('worker-fixture','worker-fixture',?,'worker',1,'completed','fp','machine',?,?,'result_received',?,'worker',1)''',
+                (TASK, now, now, now))
+            conn.execute('''INSERT INTO reviews(repo,pr,task_ref,state,round,blocked,created_at,updated_at,merged_sha)
+                VALUES ('org/repo',43,?,'merged',1,0,?,?,?)''', (TASK, now, now, 'a'*40))
+            conn.execute('INSERT INTO claude_session_activity VALUES (?,1,?)', (auth['hapi_session_id'], now))
+        self.liveness_tick()
+        evidence = self.assert_liveness('provisioning_native_unbound')
+        self.assertEqual(evidence, dict(delivery='queued', job='operation:completed', pr='merged', hapi_session=f'active@{now:.0f}'))
+        for key, value in evidence.items():
+            self.assertIn(f'{key}={value}', self.liveness_comments()[0])
+
+    def test_liveness_ambiguous_bot_post_reuses_signed_receipt(self):
+        _, auth = self.unbound('single_opus')
+        self.age_provisioning()
+        posts = []
+
+        def accepted_but_lost(_repo, _issue, body, **_kwargs):
+            posts.append({'id': 123, 'body': body})
+            raise OSError('fixture lost response')
+
+        with mock.patch.object(message, 'gh_send', side_effect=accepted_but_lost), \
+                mock.patch('bridge.issue_tree.api', side_effect=lambda *_a, **_k: posts):
+            def failed_after_send(*args, send=message.send, **kwargs):
+                send(*args, **kwargs)
+                raise sqlite3.OperationalError('fixture receipt write failed')
+            with mock.patch.object(message, 'send', side_effect=failed_after_send):
+                self.liveness_tick()
+            self.assertEqual(len(self.liveness_events()), 1)
+            with closing(journal.connect(self.path)) as conn:
+                self.assertIsNone(conn.execute('SELECT comment_id FROM messages_out').fetchone()[0])
+            text = self.fake.sessions[auth['hapi_session_id']]['messages'][0]['content']['content']['text']
+            self.assertIn('Owner 身份已绑定', self.prompt(auth, text=text)['result']['reason'])
+            self.liveness_tick(2)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(self.liveness_events()), 1)
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual(conn.execute('SELECT comment_id FROM messages_out').fetchone()[0], '123')
+
+    def test_liveness_unconfirmed_external_records_remain_unknown(self):
+        _, auth = self.unbound('single_opus')
+        self.age_provisioning()
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_inputs SET state='unknown'")
+            conn.execute('''INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,attempt_no,state,
+                request_fingerprint,machine_id,created_at,updated_at,kind,caller_owner_epoch)
+                VALUES ('unconfirmed','unconfirmed',?,'worker',1,'spawn_unknown','fp','machine',1,1,'worker',1)''', (TASK,))
+            conn.execute('''INSERT INTO reviews(repo,pr,task_ref,state,round,blocked,created_at,updated_at)
+                VALUES ('org/repo',43,?,'approved',1,0,1,1)''', (TASK,))
+            conn.execute('INSERT INTO claude_session_activity VALUES (?,0,1)', (auth['hapi_session_id'],))
+        self.liveness_tick()
+        self.assertEqual(self.assert_liveness('provisioning_native_unbound'),
+                         dict.fromkeys(('delivery', 'job', 'pr', 'hapi_session'), 'unknown'))
+
+    def test_liveness_provisioning_excludes_nonpending_or_terminal(self):
+        _, auth = self.unbound('single_opus')
+        self.age_provisioning()
+        for change, restore in (
+            ("UPDATE owner_slots SET status='held'", "UPDATE owner_slots SET status='provisioning'"),
+            ("INSERT INTO holds VALUES ('org/repo#42','owner',1,1,1,'park')", 'DELETE FROM holds'),
+            ("INSERT OR REPLACE INTO task_lifecycle(task_ref,terminal_state) VALUES ('org/repo#42','closed')",
+             'DELETE FROM task_lifecycle'),
+            ("UPDATE owner_assignments SET state='ended'", "UPDATE owner_assignments SET state='authorized'"),
+            ("UPDATE owner_inputs SET state='turn_ended'", "UPDATE owner_inputs SET state='accepted'"),
+            ("UPDATE owner_instances SET superseded_by_epoch=2", 'UPDATE owner_instances SET superseded_by_epoch=NULL'),
+            ("UPDATE operations SET state='cancelled'", "UPDATE operations SET state='delivering'"),
+        ):
+            with self.subTest(change=change):
+                with journal.transaction(self.path) as conn:
+                    conn.execute(change)
+                self.liveness_tick()
+                self.assertEqual(self.liveness_events(), [])
+                with journal.transaction(self.path) as conn:
+                    conn.execute(restore)
+        self.assert_unbound(auth)
+
+    def test_liveness_authenticated_bootstrap_rejection_and_recovery(self):
+        _, auth = self.unbound('single_opus')
+        text = self.fake.sessions[auth['hapi_session_id']]['messages'][0]['content']['content']['text']
+        self.assertEqual(self.prompt(dict(auth, credential='wrong'), text=text)['status'], 'failed')
+        self.assertIn(gate.HOOK_BLOCK_MARKER, self.prompt(auth, text='ordinary input')['result']['reason'])
+        self.assertEqual(self.liveness_events('bootstrap_hook_block'), [])
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM circuit_breakers')
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
+            rejected = self.prompt(auth, text=text)['result']['reason']
+        self.assertIn('owner_environment_probe_failed', rejected)
+        self.assertIn(gate.HOOK_BLOCK_MARKER, rejected)
+        self.assertEqual(len(self.liveness_events('bootstrap_hook_block')), 1)
+        self.liveness_tick(2)  # Explicit denial is actionable even before the age threshold.
+        self.assert_liveness('bootstrap_hook_rejected')
+        with journal.transaction(self.path) as conn:
+            self.assertLess(self.liveness_events()[0]['payload']['detected_at'], owner._slot(conn, TASK)['updated_at'] + owner.ADMISSION_LEASE_SECONDS)
+            conn.execute('DELETE FROM circuit_breakers')
+        self.assertIn('Owner 身份已绑定', self.prompt(auth, text=text)['result']['reason'])
+        self.liveness_tick()
+        self.assert_liveness('bootstrap_hook_rejected')
+
+    def test_liveness_acp_verified_bootstrap_denial(self):
+        _, auth = self.unbound('single_neon')
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
+            reply = self.prompt(auth)['result']
+        self.assertEqual(reply['terminationBehavior'], 'terminate')
+        self.assertEqual(len(self.liveness_events('bootstrap_hook_block')), 1)
+        self.liveness_tick(2)
+        self.assert_liveness('bootstrap_hook_rejected')
+
+    def test_liveness_naturally_recovered_before_tick_is_not_alerted(self):
+        _, auth = self.unbound('single_opus')
+        text = self.fake.sessions[auth['hapi_session_id']]['messages'][0]['content']['content']['text']
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
+            self.assertIn('owner_environment_probe_failed', self.prompt(auth, text=text)['result']['reason'])
+        self.assertEqual(len(self.liveness_events('bootstrap_hook_block')), 1)
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM circuit_breakers')
+        self.assertIn('Owner 身份已绑定', self.prompt(auth, text=text)['result']['reason'])
+        self.assertEqual(self.liveness_events('bootstrap_hook_block'), [])
+        self.assertEqual([row['payload'] for row in self.liveness_events('bootstrap_hook_recovered')], [{'reason': 'bootstrap_hook_rejected'}])
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events(), [])
+        self.assertEqual(self.liveness_comments(), [])
+
+    def sa_wait_fixture(self, *, wait=None, assignment=None, ticket=None, budget=None, missing_due=False):
+        # These are the existing schema-11 KV/ticket rows at sa-pin.json, not a second scheduler.
+        state = self.root / 'sa-state'
+        state.mkdir(exist_ok=True)
+        db = state / 'orchestrator.sqlite'
+        os.environ['COCODB_SA_PROD_DIR'] = str(self.root)
+        record = dict(taskRef=TASK, assignmentId='assignment', inputId='input', ownerEpoch=None,
+                      kind='reconciling', reason='provisioning', since=1000, nextDue=None,
+                      alert='error', reconcileAttempts=6)
+        record.update(wait or {})
+        if missing_due:
+            del record['nextDue']
+        active = dict(id='assignment', state='pending', execution={'turn': 'unknown'})
+        active.update(assignment or {})
+        current = dict(id='ticket', assignments=[active], inputs=[{'id': 'input'}], undelivered=['input'])
+        current.update(ticket or {})
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+            conn.execute('CREATE TABLE IF NOT EXISTS ticket (id TEXT PRIMARY KEY,value TEXT NOT NULL)')
+            conn.executemany('INSERT OR REPLACE INTO kv VALUES (?,?)', [
+                ('schema', '11'), ('owner-wait:ticket', json.dumps(record)),
+                ('owner-reconcile-budget:assignment', json.dumps(budget if budget is not None else {'day': 1, 'checks': 6, 'launches': 0}))])
+            conn.execute('INSERT OR REPLACE INTO ticket VALUES (?,?)', ('ticket', json.dumps(current)))
+        return db
+
+    def test_liveness_reconcile_budget_missing_or_null_due(self):
+        for missing, since, attempts, launches in ((False, 1000, 6, 0), (True, 2000, 1, 6)):
+            with self.subTest(missing=missing):
+                if missing:
+                    self.unbound('single_opus')
+                db = self.sa_wait_fixture(wait={'since': since, 'reconcileAttempts': attempts,
+                                               'ownerEpoch': 1 if missing else None}, missing_due=missing,
+                                          budget={'day': 1, 'checks': attempts, 'launches': launches})
+                before = db.read_bytes()
+                self.liveness_tick(2)
+                self.assertEqual(db.read_bytes(), before)
+                self.assert_liveness('budget_exhausted', 2 if missing else 1, epoch=int(missing))
+        self.sa_wait_fixture(wait={'since': 3000, 'ownerEpoch': 1, 'reason': 'no_progress', 'reconcileAttempts': 2},
+                             budget={'checks': 2, 'launches': 1})
+        self.liveness_tick(2)
+        self.assert_liveness('budget_exhausted', 3)
+
+    def test_liveness_budget_excludes_scheduled_held_stale_and_finished_waits(self):
+        for changes in (
+            {'wait': {'nextDue': 123456}}, {'wait': {'kind': 'held'}}, {'wait': {'alert': 'warn'}},
+            {'wait': {'reason': 'no_progress', 'nextDue': 123456}},
+            {'wait': {'reconcileAttempts': 5}, 'budget': {'checks': 5, 'launches': 5}},
+            {'assignment': {'id': 'replacement'}}, {'assignment': {'state': 'ended'}},
+            {'ticket': {'ended': {'outcome': 'completed'}}}, {'ticket': {'undelivered': []}},
+            {'ticket': {'inputs': []}}, {'wait': {'ownerEpoch': 2}},
+        ):
+            with self.subTest(changes=changes):
+                self.sa_wait_fixture(**changes)
+                self.liveness_tick()
+                self.assertEqual(self.liveness_events(), [])
+        db = self.sa_wait_fixture()
+        with journal.transaction(self.path) as conn:
+            conn.execute('INSERT INTO task_lifecycle(task_ref,terminal_state) VALUES (?,?)', (TASK, 'closed'))
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events(), [])
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM task_lifecycle')
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('INSERT INTO kv VALUES (?,?)', ('owner-root-hold:' + TASK, '{"held":true}'))
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events(), [])
+        self.assertEqual(self.liveness_comments(), [])
+
+        with mock.patch.object(owner, '_LIVENESS_SA_WARNED', set()), self.assertLogs('bridge.owner', 'WARNING') as logs:
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute('BEGIN EXCLUSIVE')
+                for _ in range(2): self.assertEqual(owner._liveness_budget_waits(), [])
+                conn.rollback()
+                with conn: conn.execute("UPDATE kv SET value='12' WHERE key='schema'")
+            for _ in range(2): self.assertEqual(owner._liveness_budget_waits(), [])
+            db.unlink()
+            for _ in range(2): self.assertEqual(owner._liveness_budget_waits(), [])
+        self.assertEqual([record.args[0] for record in logs.records],
+                         ['database_unreadable', 'schema_mismatch', 'database_missing'])
+
     def test_claude_official_bootstrap_binds_without_executing_business_prompt(self):
         started, auth = self.unbound('single_opus')
         session = auth['hapi_session_id']
@@ -389,6 +681,9 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             self.assertEqual(owner._slot(conn, TASK)['current_native_session_id'], 'native-' + session)
             self.assertEqual(conn.execute('SELECT environment_probe_passed FROM owner_instances').fetchone()[0], 1)
             self.assertEqual(conn.execute('SELECT state FROM owner_inputs').fetchone()[0], 'accepted')
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events('bootstrap_hook_block'), [])
+        self.assertEqual(self.liveness_events(), [])
         owner.resume(self.path, TASK, self.fake)
         self.assertIsNone(self.prompt(auth, text=messages[-1]['content']['content']['text'])['result'])
 
@@ -456,6 +751,9 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
                        {'localId': 'ordinary-fixture', 'text': 'not controlled'})
         self.assertEqual(self.prompt(auth)['result']['terminationBehavior'], 'terminate')
         self.assert_unbound(auth)
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events('bootstrap_hook_block'), [])
+        self.assertEqual(self.liveness_events(), [])
 
     def test_acp_lifecycle_alias_rejects_failed_probe_and_native_mismatch(self):
         _, auth = self.unbound('single_neon')

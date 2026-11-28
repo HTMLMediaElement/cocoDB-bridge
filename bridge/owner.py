@@ -1,5 +1,7 @@
 """Owner JSON v1 journal and HAPI delivery. All input identities are durable."""
 
+from contextlib import closing
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -1076,6 +1078,10 @@ def bind_native(path, data):
                 live['native_session_id'] not in (None, native) or
                 slot['current_native_session_id'] not in (None, native)):
             raise ValueError("stale_owner")
+        if slot_role == 'owner':
+            # Withdraw the active block on committed binding, retaining its audit identity and sequence.
+            conn.execute("UPDATE owner_events SET kind='bootstrap_hook_recovered' WHERE event_id=? AND kind='bootstrap_hook_block'",
+                         (_liveness_key(task_ref, slot['owner_epoch'], 'bootstrap_hook_block', slot['current_operation_id']),))
         if slot['current_native_session_id'] == native:
             binding = conn.execute("SELECT * FROM bindings WHERE session_id=?", (native,)).fetchone()
             if (not _authenticated_slot(slot, live) or not binding or
@@ -1404,6 +1410,232 @@ def _authenticated_slot(slot, instance):
                 instance['hapi_session_id'] == slot['current_hapi_session_id'] and
                 instance['native_session_id'] == slot['current_native_session_id'] and
                 instance['credential_hash'] and instance['environment_probe_passed'])
+
+
+def _liveness_key(task_ref, epoch, reason, identity):
+    return 'sa-liveness:' + hashlib.sha256(json.dumps([task_ref, epoch, reason, identity]).encode()).hexdigest()
+
+
+def _liveness_provisioning(conn, task_ref=None):
+    """Only current, live primary epochs with work not yet taken up."""
+    return conn.execute(f'''SELECT s.*, MAX(s.updated_at,n.started_at,o.updated_at) AS progress_at
+        FROM owner_slots s JOIN owner_instances n ON n.task_ref=s.task_ref AND n.owner_epoch=s.owner_epoch
+            AND n.slot_role='owner' AND n.operation_id=s.current_operation_id
+        JOIN operations o ON o.operation_id=s.current_operation_id AND o.task_ref=s.task_ref
+            AND o.owner_epoch=s.owner_epoch AND o.kind='owner' AND o.work_item_id='owner'
+        WHERE s.status='provisioning' AND s.current_native_session_id IS NULL
+        AND (? IS NULL OR s.task_ref=?) AND n.hapi_session_id IS s.current_hapi_session_id
+        AND o.hapi_session_id IS s.current_hapi_session_id
+        AND n.ended_at IS NULL AND n.superseded_by_epoch IS NULL
+        AND o.state IN ({','.join('?' for _ in journal.LIVE_STATES)})
+        AND (EXISTS (SELECT 1 FROM owner_inputs i WHERE i.task_ref=s.task_ref AND i.owner_epoch=s.owner_epoch
+            AND i.slot_role='owner' AND i.invoked_at IS NULL AND i.state IN ('accepted','queued','unknown','held')
+            AND (i.assignment_id IS NULL OR EXISTS (SELECT 1 FROM owner_assignments a
+                WHERE a.assignment_id=i.assignment_id AND a.task_ref=i.task_ref AND a.owner_epoch=i.owner_epoch
+                AND a.slot_role='owner' AND a.state!='ended')))
+            OR EXISTS (SELECT 1 FROM worker_outbox w JOIN operations j ON j.operation_id=w.operation_id
+                AND j.task_ref=w.task_ref AND j.kind IN ('worker','tool') AND j.state IN ('completed','failed','cancelled')
+                WHERE w.task_ref=s.task_ref AND w.owner_epoch=s.owner_epoch AND w.slot_role='owner'
+                AND w.target_hapi_session_id IS s.current_hapi_session_id AND w.state IN ('pending','queued','unknown')))''',
+        (task_ref, task_ref, *journal.LIVE_STATES))
+
+
+def _liveness_eligible(conn, task_ref):
+    return (TASK.fullmatch(task_ref) and not task_lifecycle.terminal(conn, task_ref)
+            and not journal.root_held(conn, task_ref))
+
+
+def note_bootstrap_refusal(path, actor, prompt=None):
+    """Authenticated refusal; prompt-less calls are lifecycle or verified ACP bootstrap."""
+    if actor['slot_role'] != 'owner' or actor.get('native_session_id'):
+        return
+    try:
+        with closing(journal.connect(path, writable=True)) as conn, conn:
+            conn.execute('PRAGMA busy_timeout=200')
+            conn.execute('BEGIN IMMEDIATE')
+            for slot in _liveness_provisioning(conn, actor['task_ref']):
+                ref, epoch, op = slot['task_ref'], slot['owner_epoch'], slot['current_operation_id']
+                if (ref, epoch, slot['current_hapi_session_id']) != (
+                        actor['task_ref'], actor['owner_epoch'], actor['hapi_session_id']):
+                    continue
+                if not _liveness_eligible(conn, ref) or _quota_exhausted(conn, slot):
+                    return
+                if prompt is not None and (not isinstance(prompt, str) or
+                        prompt.split('\n', 1)[0] != 'cocodb-owner-bootstrap:' + op):
+                    return
+                key = _liveness_key(ref, epoch, 'bootstrap_hook_block', op)
+                if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (key,)).fetchone():
+                    _event(conn, ref, epoch, 'bootstrap_hook_block', payload={'reason': 'bootstrap_hook_rejected'}, event_id=key)
+                return
+    except Exception:
+        # Observing a refusal must not alter the hook's existing decision.
+        pass
+
+
+_LIVENESS_SA_WARNED = set()
+
+
+def _liveness_budget_waits():
+    """Read only the pinned SA schema-11 wait/ticket projection from the shared state volume."""
+    def unavailable(reason):
+        if reason not in _LIVENESS_SA_WARNED:
+            _LIVENESS_SA_WARNED.add(reason)
+            logging.getLogger(__name__).warning('SA liveness budget evidence unavailable: %s', reason)
+        return []  # Lack of SA evidence is not budget exhaustion.
+
+    root = os.environ.get('COCODB_SA_PROD_DIR')
+    if not root:
+        return unavailable('not_configured')
+    state = Path(root) / 'sa-state/orchestrator.sqlite'
+    try:
+        if not state.is_file():
+            return unavailable('database_missing')
+        with closing(journal.sqlite3.connect(state.absolute().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+            conn.row_factory = journal.sqlite3.Row
+            conn.execute('BEGIN')
+            schema = conn.execute("SELECT value FROM kv WHERE key='schema'").fetchone()
+            if not schema or schema[0] != '11':
+                return unavailable('schema_mismatch')
+            paused = conn.execute('''SELECT json_extract(s.value,'$.settings.paused') FROM kv r JOIN kv s
+                ON s.key='settings-version:' || r.value WHERE r.key='settings-revision' ''').fetchone()
+            if paused and paused[0]:
+                return []
+            # Each counter arm requires both JSON integer type and >=6, not merely a typed value.
+            # Pinned SA also exhausts observedAbsent/no_progress before DAILY_ATTEMPTS=6.
+            # A normal quota wait or ongoing reconciliation has a nextDue.
+            return conn.execute('''SELECT t.id AS ticket_id, json_extract(w.value,'$.taskRef') AS task_ref,
+                COALESCE(json_extract(w.value,'$.ownerEpoch'),
+                         json_extract(t.value,'$.assignments[#-1].execution.owner.epoch')) AS owner_epoch,
+                json_extract(w.value,'$.assignmentId') AS assignment_id,
+                json_extract(w.value,'$.inputId') AS input_id, json_extract(w.value,'$.since') AS since
+                FROM kv w JOIN ticket t ON w.key='owner-wait:' || t.id
+                LEFT JOIN kv b ON b.key='owner-reconcile-budget:' || json_extract(w.value,'$.assignmentId')
+                LEFT JOIN kv h ON h.key='owner-root-hold:' || json_extract(w.value,'$.taskRef')
+                WHERE json_extract(w.value,'$.kind') IN ('quota_queued','reconciling')
+                AND json_extract(w.value,'$.alert')='error' AND json_extract(w.value,'$.nextDue') IS NULL
+                AND ((json_type(w.value,'$.reconcileAttempts')='integer' AND json_extract(w.value,'$.reconcileAttempts')>=6)
+                     OR (json_type(b.value,'$.checks')='integer' AND json_extract(b.value,'$.checks')>=6)
+                     OR (json_type(b.value,'$.launches')='integer' AND json_extract(b.value,'$.launches')>=6)
+                     OR json_extract(w.value,'$.reason')='no_progress')
+                AND COALESCE(json_extract(h.value,'$.held'),0)=0 AND json_extract(t.value,'$.ended') IS NULL
+                AND json_extract(t.value,'$.assignments[#-1].id')=json_extract(w.value,'$.assignmentId')
+                AND json_extract(t.value,'$.assignments[#-1].state') IN ('pending','running')
+                AND (json_extract(w.value,'$.ownerEpoch') IS NULL OR
+                    json_extract(t.value,'$.assignments[#-1].execution.owner.epoch') IS NULL OR
+                    json_extract(w.value,'$.ownerEpoch')=json_extract(t.value,'$.assignments[#-1].execution.owner.epoch'))
+                AND COALESCE(json_extract(t.value,'$.assignments[#-1].execution.owner.taskRef'),
+                             json_extract(w.value,'$.taskRef'))=json_extract(w.value,'$.taskRef')
+                AND EXISTS (SELECT 1 FROM json_each(t.value,'$.inputs') i
+                    WHERE json_extract(i.value,'$.id')=json_extract(w.value,'$.inputId'))
+                AND (EXISTS (SELECT 1 FROM json_each(t.value,'$.undelivered') i
+                    WHERE i.value=json_extract(w.value,'$.inputId')) OR
+                    EXISTS (SELECT 1 FROM json_each(t.value,'$.assignments[#-1].execution.pendingAction') a
+                    WHERE json_extract(a.value,'$.kind')='reconcile' AND json_extract(a.value,'$.state')='pending'
+                    AND json_extract(a.value,'$.id')=json_extract(w.value,'$.inputId')))''').fetchall()
+    except (OSError, journal.sqlite3.Error):
+        return unavailable('database_unreadable')
+
+
+def _liveness_external(conn, ref, epoch):
+    def states(rows, confirmed):
+        return '/'.join(sorted({row[0] if row[0] in confirmed else 'unknown' for row in rows})) or 'unknown'
+
+    delivery = states(conn.execute('''SELECT state FROM owner_inputs WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'
+        UNION SELECT state FROM worker_outbox WHERE task_ref=? AND owner_epoch=? AND slot_role='owner' ''',
+        (ref, epoch, ref, epoch)), {'queued', 'invoked', 'turn_ended', 'failed'})
+    job = states(conn.execute('''SELECT state FROM operations WHERE task_ref=? AND kind IN ('worker','tool')
+        AND caller_slot_role='owner' AND caller_owner_epoch=?''', (ref, epoch)),
+        {'running', 'completed', 'failed', 'cancelled', 'spawn_failed', 'delivery_failed', 'incompatible'})
+    pr = states(conn.execute("SELECT CASE WHEN state='merged' AND COALESCE(merged_sha,'')!='' THEN 'merged' ELSE 'unknown' END "
+                             'FROM reviews WHERE task_ref=?', (ref,)), {'merged'})
+    instance = conn.execute('''SELECT runtime,hapi_session_id,started_at FROM owner_instances
+        WHERE task_ref=? AND owner_epoch=? AND slot_role='owner' ''', (ref, epoch)).fetchone()
+    session = 'unknown'
+    if instance and instance['runtime'] in ('claude', 'agy') and instance['hapi_session_id']:
+        sample = conn.execute(f"SELECT active,sampled_at FROM {instance['runtime']}_session_activity "
+                              'WHERE hapi_session_id=? AND sampled_at>=?',
+                              (instance['hapi_session_id'], instance['started_at'])).fetchone()
+        if sample and sample['active'] in (0, 1):
+            session = ('active' if sample['active'] else 'inactive') + f"@{sample['sampled_at']:.0f}"
+    # A worker/tool operation receipt is not a receipt for an external build/BTM job.
+    return dict(delivery=delivery, job='operation:' + job if job != 'unknown' else job,
+                pr=pr, hapi_session=session)
+
+
+def sweep_liveness(path):
+    """Detect and hand off; never advance an assignment, deliver work or change an epoch."""
+    from bridge import message
+    waits, now = _liveness_budget_waits(), time.time()
+    alerts = {}
+    with closing(journal.connect(path, writable=True)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+
+        def alert(ref, epoch, reason, identity):
+            key = _liveness_key(ref, epoch, reason, identity)
+            previous = conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (key,)).fetchone()
+            if not previous:
+                payload = dict(status='needs-human', reason=reason, detected_at=now,
+                               unknown_external=_liveness_external(conn, ref, epoch))
+                _event(conn, ref, epoch, 'owner_liveness_alert', payload=payload, event_id=key)
+            if not conn.execute('SELECT 1 FROM messages_out WHERE op=? AND comment_id IS NOT NULL', (key,)).fetchone():
+                alerts.setdefault(key, previous is None)
+
+        for slot in _liveness_provisioning(conn):
+            ref, epoch, op = slot['task_ref'], slot['owner_epoch'], slot['current_operation_id']
+            if not _liveness_eligible(conn, ref) or _quota_exhausted(conn, slot):
+                continue
+            refused = conn.execute("SELECT 1 FROM owner_events WHERE event_id=? AND kind='bootstrap_hook_block'",
+                                   (_liveness_key(ref, epoch, 'bootstrap_hook_block', op),)).fetchone()
+            if refused or now - slot['progress_at'] > ADMISSION_LEASE_SECONDS:
+                alert(ref, epoch, 'bootstrap_hook_rejected' if refused else 'provisioning_native_unbound', op)
+
+        for wait in waits:
+            ref = wait['task_ref']
+            if not isinstance(ref, str) or not TASK.fullmatch(ref):
+                continue
+            slot = _slot(conn, ref)
+            epoch = slot['owner_epoch'] if slot else journal.current_epoch(conn, ref, 'owner')
+            if (not _liveness_eligible(conn, ref) or wait['owner_epoch'] not in (None, epoch)
+                    or slot and slot['status'] in ('held', 'stopped', 'replacing')):
+                continue
+            assignment = conn.execute('''SELECT owner_epoch,state FROM owner_assignments
+                WHERE task_ref=? AND slot_role='owner' AND ticket_id=? AND assignment_id=?''',
+                (ref, wait['ticket_id'], wait['assignment_id'])).fetchone()
+            if (assignment and (assignment['owner_epoch'] != epoch or assignment['state'] == 'ended')
+                    or slot and wait['owner_epoch'] is None and not assignment):
+                continue
+            alert(ref, epoch, 'budget_exhausted', [wait[k] for k in ('ticket_id', 'assignment_id', 'input_id', 'since')])
+
+        # Finish an already attempted signed send even if the observed state
+        # recovered meanwhile; leaving its pending sequence would block later issue replies.
+        # This bypass relies on message.send reusing a matching latest nonempty comment_id without a POST.
+        for (key,) in conn.execute('''SELECT e.event_id FROM owner_events e JOIN messages_out m ON m.op=e.event_id
+            WHERE e.kind='owner_liveness_alert' AND m.comment_id IS NULL'''):
+            alerts.setdefault(key, False)
+
+    # Same durable event key and signed message ledger across ticks/restarts. Never
+    # repost a confirmed comment; unresolved sends use the existing reconciliation.
+    runner = partial(subprocess.run, timeout=2)
+    for key, fresh in alerts.items():
+        with closing(journal.connect(path)) as conn:
+            ref, epoch, raw = conn.execute('SELECT task_ref,owner_epoch,payload_json FROM owner_events WHERE event_id=?',
+                                           (key,)).fetchone()
+        payload = json.loads(raw)
+        if fresh:
+            print('cocodb-bridge: owner_liveness_alert ' + json.dumps(dict(task_ref=ref, owner_epoch=epoch, **payload)), file=sys.stderr)
+        if not os.environ.get('COCODB_HMAC_KEY_FILE'):
+            continue
+        repo, issue = ref.rsplit('#', 1)
+        evidence = ', '.join(f'{k}={v}' for k, v in payload['unknown_external'].items())
+        detected = datetime.fromtimestamp(payload['detected_at'], timezone.utc).isoformat(timespec='seconds')
+        body = (f"cocoDB-bot: needs-human {ref} epoch={epoch}, {payload['reason']} observed {detected}; "
+                f"journal evidence: {evidence}. Unrecorded external effects remain unknown; "
+                "please reconcile manually if still pending.")
+        try:
+            message.send(path, repo, int(issue), 'control', 'brief', body, key,
+                         runner=runner, sender=partial(message.gh_send, runner=runner))
+        except Exception:
+            pass
 
 
 def snapshot(path, data):
@@ -2809,8 +3041,15 @@ def bind_bootstrap(path, actor, native, prompt):
         raise ValueError('native_session_mismatch')
     if controlled_agy_prompt(path, task_ref, session, actor, client=client) != 'cocodb-owner-bootstrap:' + operation_id:
         raise ValueError('owner_bootstrap_unverified')
-    return bind_native(path, {'task_ref': task_ref, 'hapi_session_id': session,
-                             'native_session_id': native, 'owner_epoch': actor['owner_epoch']})
+    try:
+        return bind_native(path, {'task_ref': task_ref, 'hapi_session_id': session,
+                                 'native_session_id': native, 'owner_epoch': actor['owner_epoch']})
+    except Exception:
+        # ACP PreInvocation has no prompt. Only the already verified official
+        # HAPI input above establishes that this was the bootstrap, not a direct input.
+        if prompt is None:
+            note_bootstrap_refusal(path, actor)
+        raise
 
 
 def controlled_agy_prompt(path, task_ref, session_id, actor, *, client=None):
