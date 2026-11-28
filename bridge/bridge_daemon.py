@@ -98,6 +98,20 @@ def _hook(path, payload, auth=None):
     return json.loads(child.stdout)
 
 
+def _marked_hook_refusal(result):
+    if not isinstance(result, dict):
+        return False
+    if result.get('decision') in ('block', 'deny'):
+        reasons = [result.get('reason')]
+    elif result.get('terminationBehavior') == 'terminate':
+        reasons = [step['errorMessage'].get('userMessage') for step in result.get('injectSteps') or []
+                   if isinstance(step, dict) and isinstance(step.get('errorMessage'), dict)]
+    else:
+        return False
+    return any(isinstance(reason, str) and reason.lstrip('⚠\ufe0f \t\r\n').startswith(gate.HOOK_BLOCK_MARKER)
+               for reason in reasons)
+
+
 def _parse(argv):
     parser = cli.parser()
     def invalid(*_args, **_kwargs):
@@ -1310,6 +1324,9 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 if params.get("hapi_session_id", auth["hapi_session_id"]) != auth["hapi_session_id"]:
                     raise Error("task_mismatch")
                 value = _hook(path, payload, auth)
+                if (event == 'SessionStart' or event == 'UserPromptSubmit' and isinstance(payload.get('prompt'), str)) \
+                        and _marked_hook_refusal(value):
+                    owner.note_bootstrap_refusal(path, actor, payload.get('prompt') if event == 'UserPromptSubmit' else None)
                 if action == "hook.session_start":
                     with closing(journal.connect(path)) as conn:
                         slot = owner._slot(conn, auth["task_ref"], actor["slot_role"])
@@ -1431,11 +1448,30 @@ class _Handler(socketserver.StreamRequestHandler):
             return
 
 
-def _owner_maintenance_tick(path, client):
-    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, owner.sweep_worker_outbox, _sweep_worker_results):
+def _owner_maintenance_tick(path, client=None):
+    try:
         try:
-            action(path, client)
+            client = client if client is not None else owner_broker._client()
         except (ValueError, hapi.HapiError, journal.sqlite3.Error):
+            pass
+        for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, owner.sweep_worker_outbox, _sweep_worker_results):
+            try:
+                # Retry the same factory rather than pass an absent client into a delivery claim.
+                client = client if client is not None else owner_broker._client()
+                action(path, client)
+            except (ValueError, hapi.HapiError, journal.sqlite3.Error):
+                pass
+    finally:
+        # At most one credential-free signal per tick, not one per factory attempt.
+        if client is None:
+            try:
+                print('cocodb-bridge: owner_maintenance_client_unavailable', file=sys.stderr)
+            except (OSError, ValueError):
+                pass
+        # Local evidence remains available even when the HAPI client cannot be created.
+        try:
+            owner.sweep_liveness(path)
+        except Exception:
             pass
 
 
@@ -1475,10 +1511,7 @@ def serve(owner_socket, runner_socket, pid_file=None):
             Path(pid_file).parent.mkdir(parents=True, exist_ok=True)
             Path(pid_file).write_text(str(os.getpid()) + "\n", encoding="ascii")
         while not stopped.wait(30):
-            try:
-                _owner_maintenance_tick(journal.journal_path(), owner_broker._client())
-            except (ValueError, hapi.HapiError, journal.sqlite3.Error):
-                pass
+            _owner_maintenance_tick(journal.journal_path())
     finally:
         for server in servers:
             server.shutdown()
