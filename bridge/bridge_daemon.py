@@ -88,8 +88,12 @@ def _hook(path, payload, auth=None):
         env.setdefault("HAPI_PUBLIC_URL", os.environ.get("COCODB_BROKER_HAPI_URL", "http://127.0.0.1:3006"))
         if not env.get("HAPI_ACCESS_TOKEN"):
             env["HAPI_ACCESS_TOKEN"] = owner_broker._token()
-    child = subprocess.run([sys.executable, "-c", code], input=json.dumps(payload),
-                           text=True, capture_output=True, cwd=ROOT, env=env, timeout=10)
+    # The release root is read-only in production; the hook (and the bind-time
+    # environment probe it runs) gets a private writable working directory.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
+    with tempfile.TemporaryDirectory(prefix="cocodb-hook-") as workdir:
+        child = subprocess.run([sys.executable, "-c", code], input=json.dumps(payload),
+                               text=True, capture_output=True, cwd=workdir, env=env, timeout=10)
     for line in child.stderr.splitlines():
         if line.startswith("cocodb-bridge: circuit_breaker_tripped "):
             print(line, file=sys.stderr)
