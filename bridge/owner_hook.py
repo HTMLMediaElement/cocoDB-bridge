@@ -21,6 +21,8 @@ def _failure_reason(exc):
         messages = {'stale_owner': '受管 Owner 会话已过期或被替换',
                     'owner_not_ready': '受管 Owner 尚未就绪',
                     'owner_native_unbound': '受管 Owner 尚未绑定原生会话',
+                    'owner_bootstrap_unverified': '受管 Owner 初始化证据不匹配',
+                    'owner_environment_probe_failed': '受管 Owner 环境探针未通过',
                     'owner_credential_invalid': '受管 Owner 身份凭据无效',
                     'owner_credential_required': '受管 Owner 缺少身份凭据',
                     'secondary_owner_forbidden': '副 Owner 无权执行当前操作',
@@ -75,12 +77,13 @@ def _decide_unprotected(payload):
         return None
     if not native:
         raise ValueError("owner_native_unbound")
-    if "hookEventName" in payload and event == "UserPromptSubmit":
-        with journal.connect(path) as conn:
-            pending = owner._slot(conn, task_ref, actor["slot_role"])
-        if pending and not pending["current_native_session_id"]:
-            owner.bind_native(path, {"task_ref": task_ref, "hapi_session_id": session,
-                "conversationId": native, "owner_epoch": actor["owner_epoch"]})
+    if event == "UserPromptSubmit" and not actor["native_session_id"]:
+        prompt = payload.get("prompt")
+        if prompt is None and payload.get("hookEventName") != "PreInvocation":
+            raise ValueError("owner_native_unbound")
+        owner.bind_bootstrap(path, actor, native, prompt)
+        # Initialization is not a business invocation, even on a valid bind.
+        return gate.block(event, "Owner 身份已绑定，等待受控输入")
     owner.require_owner(path, task_ref, "hook", native=native)
     if event == "UserPromptSubmit":
         prompt = payload.get("prompt")
@@ -170,7 +173,7 @@ def _decide(payload):
             return _decide_unprotected(payload)
         except Exception as exc:
             print("owner hook: " + type(exc).__name__, file=sys.stderr)
-            return gate.block(event, _failure_reason(exc)) if event in ("UserPromptSubmit", "PreToolUse") else None
+            return gate.block(event, _failure_reason(exc)) if event in ("SessionStart", "UserPromptSubmit", "PreToolUse") else None
     scope = subject = None
     parked = False
     try:

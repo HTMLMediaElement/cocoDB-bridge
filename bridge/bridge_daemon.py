@@ -81,7 +81,10 @@ def _hook(path, payload, auth=None):
     code = ("import json,sys; from bridge import " + module +
             "; print(json.dumps(" + module + ".decide(json.load(sys.stdin)),ensure_ascii=False))")
     env = _env(path, auth)
-    if auth and "hookEventName" in payload:
+    prompt = payload.get("prompt")
+    if auth and ("hookEventName" in payload or
+                 (payload.get("hook_event_name") == "UserPromptSubmit" and
+                  isinstance(prompt, str) and prompt.startswith("cocodb-owner-bootstrap:"))):
         env.setdefault("HAPI_PUBLIC_URL", os.environ.get("COCODB_BROKER_HAPI_URL", "http://127.0.0.1:3006"))
         if not env.get("HAPI_ACCESS_TOKEN"):
             env["HAPI_ACCESS_TOKEN"] = owner_broker._token()
@@ -1293,20 +1296,25 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 payload = dict(params.get("payload", {}))
                 event = {"hook.session_start": "SessionStart", "hook.user_prompt_submit": "UserPromptSubmit",
                          "hook.pre_tool_use": "PreToolUse"}[action]
+                normalized = gate.normalize_payload(payload)
+                if normalized.get("hook_event_name", event) != event or payload.get("hook_event_name", event) != event:
+                    raise Error("invalid_request")
                 if "hookEventName" in payload:
                     payload["hookEventName"] = "PreInvocation" if event == "UserPromptSubmit" else event
                 else:
                     payload["hook_event_name"] = event
                 if "native_session_id" in params:
-                    payload["session_id"] = params["native_session_id"]
+                    if normalized.get("session_id") and normalized["session_id"] != params["native_session_id"]:
+                        raise Error("owner_session_mismatch")
+                    payload["conversationId" if "hookEventName" in payload else "session_id"] = params["native_session_id"]
                 if params.get("hapi_session_id", auth["hapi_session_id"]) != auth["hapi_session_id"]:
                     raise Error("task_mismatch")
                 value = _hook(path, payload, auth)
                 if action == "hook.session_start":
                     with closing(journal.connect(path)) as conn:
                         slot = owner._slot(conn, auth["task_ref"], actor["slot_role"])
-                        native = payload.get("conversationId", payload.get("session_id"))
-                        pending_acp = bool(slot and "hookEventName" in payload and native and
+                        native = gate.normalize_payload(payload).get("session_id")
+                        pending_acp = bool(value is None and slot and "hookEventName" in payload and native and
                             slot["current_native_session_id"] is None and slot["status"] in ("provisioning", "held"))
                         if not pending_acp and (not slot or not native or slot["current_native_session_id"] != native or slot["status"] not in ("ready", "held")):
                             raise Error("owner_session_mismatch")
@@ -1424,7 +1432,7 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 def _owner_maintenance_tick(path, client):
-    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, _sweep_worker_results):
+    for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, owner.sweep_worker_outbox, _sweep_worker_results):
         try:
             action(path, client)
         except (ValueError, hapi.HapiError, journal.sqlite3.Error):

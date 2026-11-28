@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import urllib.parse
 import uuid
@@ -627,6 +628,11 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
 AGY_ACP_READY_SECONDS = 25
 
 
+def _bootstrap_text(operation_id):
+    return ("cocodb-owner-bootstrap:" + operation_id +
+            "\n等待身份绑定；此消息不得执行工具或业务动作。")
+
+
 def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
     _validate_start_fields(data)
     slot_role = data.get("slot_role", "owner")
@@ -930,8 +936,7 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
             else:
                 raise hapi.HapiError("agy_acp_not_ready", unknown=True)
         ack = client.post(hapi.session_path(session) + "/messages", {
-            "text": "cocodb-owner-bootstrap:" + slot["current_operation_id"] +
-                    "\n等待身份绑定；此消息不得执行工具或业务动作。",
+            "text": _bootstrap_text(slot["current_operation_id"]),
             "localId": "cocodb-owner-bootstrap-" + slot["current_operation_id"]})
         if not isinstance(ack, dict) or ack.get("ok") is not True:
             raise hapi.HapiError("bootstrap rejected", unknown=True)
@@ -1025,22 +1030,34 @@ def bind_native(path, data):
     task_ref = task(data)
     session = field(data, "hapi_session_id")
     native = field(data, "native_session_id" if data.get("native_session_id") else "conversationId")
-    require_owner(path, task_ref, "bind-native", session=session, native=None)
+    require_owner(path, task_ref, "bind-native", session=session, native=None,
+                  expected_epoch=data.get("owner_epoch"))
+    with journal.connect(path) as conn:
+        instance = conn.execute("SELECT * FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
+        current = _slot(conn, task_ref, slot_role)
+        if (not current or (current['owner_epoch'], current['current_hapi_session_id']) != (data.get('owner_epoch'), session)
+                or not instance or (instance['task_ref'], instance['owner_epoch'], instance['slot_role']) !=
+                (task_ref, current['owner_epoch'], slot_role) or
+                instance['ended_at'] is not None or instance['superseded_by_epoch'] is not None or
+                instance['operation_id'] != current['current_operation_id']):
+            raise ValueError("stale_owner")
+        if (current['current_native_session_id'] not in (None, native) or
+                instance['native_session_id'] not in (None, native)):
+            raise ValueError("stale_owner")
+        if task_lifecycle.terminal(conn, task_ref):
+            raise ValueError('task_terminal')
     if not probe_environment():
         raise ValueError("owner_environment_probe_failed")
-    with journal.connect(path) as conn:
-        instance = conn.execute("SELECT runtime FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
-        if instance and instance[0] == "agy":
-            info = hapi.Client().get(hapi.session_path(session))
-            metadata = info.get("session", {}).get("metadata", {})
-            if metadata.get("agyProtocol") != "acp" or not metadata.get("agySessionId"):
-                raise ValueError("agy_native_not_ready")
-            if metadata["agySessionId"] != native:
-                raise ValueError("agy_native_session_mismatch")
-        current = _slot(conn, task_ref, slot_role)
-        if not current or current["owner_epoch"] != data.get("owner_epoch"):
-            raise ValueError("stale_owner")
-    journal.bind(path, native, task_ref, slot_role, "managed", data["owner_epoch"])
+    if instance['runtime'] == "agy":
+        info = hapi.Client().get(hapi.session_path(session))
+        metadata = info.get("session", {}).get("metadata", {})
+        if metadata.get("agyProtocol") != "acp" or not metadata.get("agySessionId"):
+            raise ValueError("agy_native_not_ready")
+        if metadata["agySessionId"] != native:
+            raise ValueError("agy_native_session_mismatch")
+    # A repeat must not rewrite the existing native binding.
+    if current['current_native_session_id'] is None:
+        journal.bind(path, native, task_ref, slot_role, "managed", data["owner_epoch"])
     with journal.transaction(path) as conn:
         if task_lifecycle.terminal(conn, task_ref):
             raise ValueError('task_terminal')
@@ -1049,8 +1066,25 @@ def bind_native(path, data):
             raise ValueError("stale_owner")
         if slot["owner_epoch"] != data.get("owner_epoch"):
             raise ValueError("stale_owner")
-        if slot["current_native_session_id"] and slot["current_native_session_id"] != native:
-            raise ValueError("native_session_conflict")
+        live = conn.execute("SELECT * FROM owner_instances WHERE hapi_session_id=?", (session,)).fetchone()
+        if (slot['status'] not in ('ready', 'held', 'provisioning') or not live or
+                (live['task_ref'], live['owner_epoch'], live['slot_role'], live['role']) !=
+                (task_ref, slot['owner_epoch'], slot_role, slot_role) or
+                live['ended_at'] is not None or live['superseded_by_epoch'] is not None or
+                live['operation_id'] != slot['current_operation_id'] or live['operation_id'] != instance['operation_id'] or
+                live['runtime'] != instance['runtime'] or live['credential_hash'] != instance['credential_hash'] or
+                live['native_session_id'] not in (None, native) or
+                slot['current_native_session_id'] not in (None, native)):
+            raise ValueError("stale_owner")
+        if slot['current_native_session_id'] == native:
+            binding = conn.execute("SELECT * FROM bindings WHERE session_id=?", (native,)).fetchone()
+            if (not _authenticated_slot(slot, live) or not binding or
+                    (binding['task_ref'], binding['work_item_id'], binding['mode'], binding['owner_epoch']) !=
+                    (task_ref, slot_role, 'managed', slot['owner_epoch']) or journal.is_stale(conn, binding)):
+                raise ValueError("stale_owner")
+            return {"status": "ready", "owner_epoch": slot["owner_epoch"]}
+        if current['current_native_session_id'] is not None:
+            raise ValueError("stale_owner")
         conn.execute(f"UPDATE {journal.slot_table(slot_role)} SET current_native_session_id=?,status=?,updated_at=? WHERE task_ref=?",
                      (native, "held" if journal.root_held(conn, task_ref) else "ready", time.time(), task_ref))
         conn.execute(f"""UPDATE owner_instances SET native_session_id=?,environment_probe_passed=1
@@ -1060,7 +1094,7 @@ def bind_native(path, data):
         _event(conn, task_ref, slot["owner_epoch"], "accepted", payload={"native_session_id": native})
         if not slot['current_native_session_id']:
             journal.owner_control_event(conn, 'task', 'owner_ready', task_ref=task_ref,
-                                        pool=instance[0] if instance else None, owner_epoch=slot['owner_epoch'])
+                                        pool=instance['runtime'], owner_epoch=slot['owner_epoch'])
         if slot_role == "owner":
             conn.execute("UPDATE owner_modes SET upgrade_state='ready' WHERE task_ref=? AND upgraded=1", (task_ref,))
     return {"status": "ready", "owner_epoch": slot["owner_epoch"]}
@@ -1077,6 +1111,14 @@ def probe_environment():
             return False
         if not os.path.isabs(argv[0]):
             return False
+        # The container's official probe name is also used by host launchers.
+        # Invoke the installed copy of that exact command, not a PATH lookup or
+        # a substitute for any of its capability checks.
+        if argv == ["/opt/cocodb/bin/cocodb-owner-env-probe"]:
+            probe = Path(__file__).resolve().parents[1] / "bin/cocodb-owner-env-probe"
+            if not probe.is_file() or not os.access(probe, os.X_OK):
+                return False
+            argv = [sys.executable, str(probe)]
         result = subprocess.run(argv, capture_output=True, timeout=10, check=False)
         return result.returncode == 0
     except (ValueError, OSError, subprocess.TimeoutExpired):
@@ -1539,7 +1581,6 @@ def inspect(path, data, client=None):
 
 
 def flush_worker(path, operation_id, client=None):
-    slot_role = "owner"
     """Deliver one completed worker result to its own current Owner, idempotently."""
     with journal.connect(path) as conn:
         task_row = conn.execute('''SELECT w.task_ref FROM worker_outbox w JOIN operations o
@@ -1592,19 +1633,35 @@ def flush_worker(path, operation_id, client=None):
             return {"status": "stale_evidence", "local_id": row["local_id"]}
         if journal.root_held(conn, row["task_ref"]) or slot["status"] != "ready" or _quota_exhausted(conn, slot, slot_role):
             return {"status": "held", "local_id": row["local_id"]}
+        sending = row['state'] in ('pending', 'failed')
+        if sending:
+            # Only one unconsumed result for this exact Owner identity. Claim
+            # durably before POST so concurrent finish/inspect/tick calls
+            # cannot both send (or resend an ambiguous HTTP request).
+            if conn.execute("""SELECT 1 FROM worker_outbox WHERE task_ref=? AND slot_role=?
+                    AND owner_epoch=? AND target_hapi_session_id=? AND operation_id!=?
+                    AND state IN ('queued','unknown') LIMIT 1""",
+                    (row['task_ref'], slot_role, row['owner_epoch'], row['target_hapi_session_id'], operation_id)).fetchone():
+                return {'status': row['state'], 'local_id': row['local_id']}
+            client = client or hapi.Client()  # Constructor validates config; no I/O before the claim.
+            conn.execute("UPDATE worker_outbox SET state='unknown' WHERE operation_id=?", (operation_id,))
+            row['state'] = 'unknown'
+        elif row['state'] not in ('queued', 'unknown'):
+            return {'status': row['state'], 'local_id': row['local_id']}
     client = client or hapi.Client()
     endpoint = hapi.session_path(row["target_hapi_session_id"])
     lookup = {"local_id": row["local_id"], "hapi_session_id": row["target_hapi_session_id"]}
     try:
-        if row["state"] in ("queued", "unknown"):
+        if not sending:
             state = hapi.queued_state(client, lookup)
             status = "invoked" if state == "running" else "queued" if state == "delivering" else "unknown"
         else:
             response = client.post(endpoint + "/messages", {"text": row["payload_json"],
                                                            "localId": row["local_id"]})
-            status = "queued" if isinstance(response, dict) and response.get("ok") is True else "failed"
+            ack = response.get('ok') if isinstance(response, dict) else None
+            status = 'queued' if ack is True else 'failed' if ack is False else 'unknown'
     except hapi.HapiError as exc:
-        status = "unknown" if exc.unknown else "failed"
+        status = ("unknown" if exc.unknown else "failed") if sending else row['state']
     with journal.transaction(path) as conn:
         current = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()
         if not current:
@@ -1618,6 +1675,18 @@ def flush_worker(path, operation_id, client=None):
         conn.execute("UPDATE worker_outbox SET state=?,delivered_at=? WHERE operation_id=?",
                      (status, time.time() if status == "invoked" else None, operation_id))
     return {"status": status, "local_id": row["local_id"]}
+
+
+def sweep_worker_outbox(path, client):
+    """Advance formal results on the existing daemon tick, not on queue ACK."""
+    with journal.connect(path) as conn:
+        pending = [row[0] for row in conn.execute("SELECT operation_id FROM worker_outbox "
+                   "WHERE state IN ('pending','queued','unknown') ORDER BY rowid")]
+    for operation_id in pending:
+        try:
+            flush_worker(path, operation_id, client)
+        except (ValueError, hapi.HapiError, KeyError, TypeError, journal.sqlite3.Error):
+            continue
 
 
 def flush_operator_termination(path, receipt):
@@ -2706,7 +2775,45 @@ def report(path, data, client=None, actor=None):
     return record_report(path, task(data), data, actor=actor, client=client)
 
 
-def controlled_agy_prompt(path, task_ref, session_id, actor):
+def bind_bootstrap(path, actor, native, prompt):
+    """Recover an omitted lifecycle bind only from the current official bootstrap."""
+    task_ref, role, session = actor['task_ref'], actor['slot_role'], actor['hapi_session_id']
+    with journal.connect(path) as conn:
+        slot = _slot(conn, task_ref, role)
+        instance = conn.execute('SELECT * FROM owner_instances WHERE hapi_session_id=?', (session,)).fetchone()
+        op = conn.execute('SELECT * FROM operations WHERE operation_id=?',
+                          (slot['current_operation_id'],)).fetchone() if slot else None
+        if (not slot or not instance or not op or slot['current_native_session_id'] or
+                instance['ended_at'] is not None or instance['superseded_by_epoch'] is not None or
+                (instance['task_ref'], instance['owner_epoch'], instance['slot_role']) != (task_ref, actor['owner_epoch'], role) or
+                instance['native_session_id'] not in (None, native) or
+                not instance['process_marker'] or instance['operation_id'] != op['operation_id'] or
+                (slot['current_hapi_session_id'], slot['owner_epoch']) != (session, actor['owner_epoch']) or
+                (op['task_ref'], op['work_item_id'], op['hapi_session_id'], op['owner_epoch'], op['kind']) !=
+                (task_ref, role, session, actor['owner_epoch'], 'owner') or
+                op['state'] not in ('delivering', 'running', 'delivery_unknown')):
+            raise ValueError('owner_bootstrap_unverified')
+    operation_id = op['operation_id']
+    runtime = instance['runtime']
+    if (runtime not in hapi.NATIVE_ID_FIELDS or
+            (prompt is None and runtime != 'agy') or
+            (prompt is not None and prompt != _bootstrap_text(operation_id))):
+        raise ValueError('owner_native_unbound')
+    client = hapi.Client()
+    info = client.get(hapi.session_path(session)).get('session', {})
+    meta = info.get('metadata', {})
+    if (info.get('id', session) != session or info.get('active') is not True or
+            meta.get(hapi.NATIVE_ID_FIELDS[runtime]) != native or meta.get('startedBy') != 'runner' or
+            meta.get('machineId') != op['machine_id'] or
+            f"{meta.get('hostPid')}:{meta.get('hostStartMarker')}" != instance['process_marker']):
+        raise ValueError('native_session_mismatch')
+    if controlled_agy_prompt(path, task_ref, session, actor, client=client) != 'cocodb-owner-bootstrap:' + operation_id:
+        raise ValueError('owner_bootstrap_unverified')
+    return bind_native(path, {'task_ref': task_ref, 'hapi_session_id': session,
+                             'native_session_id': native, 'owner_epoch': actor['owner_epoch']})
+
+
+def controlled_agy_prompt(path, task_ref, session_id, actor, *, client=None):
     """PreInvocation has no prompt field: authorize the newest HAPI user input.
 
     Read it in core, never from a hook-supplied transcript filename. A direct or
@@ -2718,7 +2825,7 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
     and background-task wakeups fire PreInvocation after the first turn ends;
     any newer uncontrolled user message still has a higher seq and is refused.
     """
-    client = hapi.Client()
+    client = client or hapi.Client()
     base = hapi.session_path(session_id) + "/messages"
     endpoint = base
     seen = set()
@@ -2729,11 +2836,17 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
         messages = response.get("messages", [])
         if not isinstance(messages, list) or not messages:
             break
+        if (any(not isinstance(item, dict) or type(item.get('seq')) is not int or
+                item.get('sessionId', session_id) != session_id for item in messages) or
+                len({item['seq'] for item in messages}) != len(messages)):
+            raise ValueError('agy_input_evidence_unavailable')
         ordered = sorted(messages, key=lambda value: value.get("seq", 0), reverse=True)
         for message in ordered:
             content = message.get("content", {})
             if isinstance(content, str):
                 content = json.loads(content)
+            if message.get('role') == 'user' and not isinstance(content, dict):
+                raise ValueError('agy_input_evidence_unavailable')
             if not isinstance(content, dict) or message.get("role", content.get("role")) != "user":
                 continue
             local = message.get("localId")
@@ -2741,10 +2854,17 @@ def controlled_agy_prompt(path, task_ref, session_id, actor):
                 slot = _slot(conn, task_ref, actor["slot_role"])
                 op = conn.execute(
                     "SELECT operation_id FROM operations WHERE operation_id=? AND task_ref=? AND owner_epoch=? "
-                    "AND local_id=? AND state IN ('delivering','running','delivery_unknown')",
-                    (slot["current_operation_id"], task_ref, actor["owner_epoch"], local),
-                ).fetchone() if slot and slot["owner_epoch"] == actor["owner_epoch"] and slot["current_operation_id"] else None
+                    "AND local_id=? AND kind='owner' AND work_item_id=? AND hapi_session_id=? "
+                    "AND state IN ('delivering','running','delivery_unknown')",
+                    (slot["current_operation_id"], task_ref, actor["owner_epoch"], local, actor["slot_role"], session_id),
+                ).fetchone() if slot and slot["owner_epoch"] == actor["owner_epoch"] and slot["current_hapi_session_id"] == session_id else None
                 if op:
+                    body = content.get('content', content)
+                    if (message.get('sessionId', session_id) != session_id or
+                            local != 'cocodb-owner-bootstrap-' + op['operation_id'] or
+                            not isinstance(body, dict) or body.get('type', 'text') != 'text' or
+                            body.get('text') != _bootstrap_text(op['operation_id'])):
+                        raise ValueError('agy_uncontrolled_input')
                     return "cocodb-owner-bootstrap:" + op["operation_id"]
                 row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
                     (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()

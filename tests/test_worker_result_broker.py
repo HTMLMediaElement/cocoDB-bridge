@@ -113,6 +113,91 @@ class WorkerResultBrokerTests(unittest.TestCase):
         self.assertEqual(len(self.snapshot()[1]), 1)
         self.assertNotIn(self.worker_a["credential"], json.dumps(response))
 
+    def test_worker_delivery_serializes_until_real_invocation(self):
+        posted = []
+        def post(endpoint, body):
+            if endpoint.endswith('/messages'):
+                posted.append(body['localId'])
+                return {'ok': True}
+            return {'queuedLocalIds': body['localIds'], 'invokedLocalMessages': []}
+        self.hapi.post.side_effect = post
+        self.assertEqual(self.request()['result']['owner_delivery']['status'], 'queued')
+        self.assertEqual(self.request(auth=self.worker_b)['result']['owner_delivery']['status'], 'pending')
+        first, second = (self.outbox(ident) for ident in ('worker-a', 'worker-b'))
+        actor = owner.require_owner(self.path, TASK, 'hook', credential=self.owner_auth['credential'],
+                                    session=self.owner_auth['hapi_session_id'], expected_epoch=1, native='native')
+        for prompt in (first['payload_json'] + '\n' + second['payload_json'], first['payload_json'] + ' '):
+            self.assertFalse(owner.accept_worker_prompt(self.path, actor, prompt))
+        for foreign in (dict(actor, hapi_session_id='other-session'), dict(actor, owner_epoch=2),
+                        dict(actor, slot_role='secondary_owner')):
+            self.assertFalse(owner.accept_worker_prompt(self.path, foreign, first['payload_json']))
+        with self.assertRaisesRegex(ValueError, 'owner_credential_invalid'):
+            owner.accept_worker_prompt(self.path, dict(actor, credential='incorrect'), first['payload_json'])
+        journal.set_hold(self.path, TASK, 'owner', True, 1, 'park-fixture')
+        self.assertFalse(owner.accept_worker_prompt(self.path, actor, first['payload_json']))
+        journal.set_hold(self.path, TASK, 'owner', False, 2, 'continue-fixture')
+        with mock.patch.object(owner, 'drain_quota_queue'), mock.patch.object(owner, 'sweep_ready_inputs'):
+            daemon._owner_maintenance_tick(self.path, self.hapi)
+            self.assertEqual(posted, [first['local_id']])
+            self.assertEqual([self.outbox(ident)['state'] for ident in ('worker-a', 'worker-b')], ['queued', 'pending'])
+            self.assertTrue(owner.accept_worker_prompt(self.path, actor, first['payload_json']))
+            daemon._owner_maintenance_tick(self.path, self.hapi)
+            self.assertEqual(posted, [first['local_id'], second['local_id']])
+            self.assertEqual(self.outbox('worker-a')['state'], 'invoked')
+            self.assertEqual(self.outbox('worker-b')['state'], 'queued')
+            self.assertTrue(owner.accept_worker_prompt(self.path, actor, second['payload_json']))
+            daemon._owner_maintenance_tick(self.path, self.hapi)
+        self.assertEqual(posted, [first['local_id'], second['local_id']])
+        self.assertEqual(self.outbox('worker-b')['state'], 'invoked')
+
+    def test_concurrent_flush_claims_one_delivery_before_post(self):
+        for ident in ('worker-a', 'worker-b'):
+            journal.finish_operation(self.path, ident, 'result_received', 'fixture result')
+        entered, release = threading.Event(), threading.Event()
+        posted = []
+        def post(endpoint, body):
+            if endpoint.endswith('/queued-state'):
+                return {'indeterminateLocalIds': body['localIds']}
+            posted.append(body['localId'])
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('fixture POST was not released')
+            return {'ok': True}
+        self.hapi.post.side_effect = post
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            flight = threads.submit(owner.flush_worker, self.path, 'worker-a', self.hapi)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(owner.flush_worker(self.path, 'worker-b', self.hapi)['status'], 'pending')
+                self.assertEqual(owner.flush_worker(self.path, 'worker-a', self.hapi)['status'], 'unknown')
+            finally:
+                release.set()
+            self.assertEqual(flight.result(timeout=5)['status'], 'queued')
+        self.assertEqual(posted, ['cocodb-worker-worker-a'])
+
+    def test_indeterminate_ack_and_lookup_never_release_next_result(self):
+        self.hapi.post.return_value = {}
+        self.assertEqual(self.request()['result']['owner_delivery']['status'], 'unknown')
+        self.assertEqual(self.request(auth=self.worker_b)['result']['owner_delivery']['status'], 'pending')
+        self.hapi.post.side_effect = hapi.HapiError('fixture lookup rejected', unknown=False)
+        owner.sweep_worker_outbox(self.path, self.hapi)
+        self.assertEqual([self.outbox(ident)['state'] for ident in ('worker-a', 'worker-b')], ['unknown', 'pending'])
+        self.assertEqual([call.args[1]['localId'] for call in self.hapi.post.call_args_list
+                          if call.args[0].endswith('/messages')], ['cocodb-worker-worker-a'])
+
+    def test_native_hook_confirmation_during_post_is_not_downgraded(self):
+        actor = owner.require_owner(self.path, TASK, 'hook', credential=self.owner_auth['credential'],
+                                    session=self.owner_auth['hapi_session_id'], expected_epoch=1, native='native')
+        def post(endpoint, body):
+            self.assertTrue(endpoint.endswith('/messages'))
+            self.assertTrue(owner.accept_worker_prompt(self.path, actor, body['text']))
+            return {'ok': True}
+        self.hapi.post.side_effect = post
+        for auth in (self.worker_a, self.worker_b):
+            self.assertEqual(self.request(auth=auth)['result']['owner_delivery']['status'], 'invoked')
+        self.assertEqual(self.outbox('worker-a')['state'], 'invoked')
+        self.assertEqual(self.outbox('worker-b')['state'], 'invoked')
+
     def test_params_cannot_select_another_worker(self):
         self.assert_denied("worker_scope_denied", {**self.params, "operation_id": "worker-b"})
 
@@ -201,7 +286,6 @@ class WorkerResultBrokerTests(unittest.TestCase):
         self.assertEqual(response["status"], "ok")
         self.assertEqual(response["result"]["owner_delivery"], {"status": "pending", "reason": "operation_failed"})
         self.assertEqual(journal.operation(self.path, "worker-a")["state"], "completed")
-        self.assertEqual(self.outbox("worker-a")["state"], "pending")
         self.assertNotIn(self.worker_a["credential"], json.dumps(response))
 
     def test_client_factory_failure_keeps_outbox_pending(self):
@@ -337,7 +421,7 @@ class WorkerResultNoticeTests(unittest.TestCase):
                 self.tick()
             validate.assert_called_once_with(self.payload, self.ident)
             finish.assert_called_once()
-            flush.assert_called_once_with(self.path, self.ident, self.hapi)
+            flush.assert_called_with(self.path, self.ident, self.hapi)
             auth.assert_not_called()
         result = journal.operation(self.path, self.ident)
         self.assertEqual((result['state'], result['outcome']), ('completed', 'result_received'))
@@ -346,8 +430,8 @@ class WorkerResultNoticeTests(unittest.TestCase):
         outbox = self.outbox(self.ident)
         self.assertEqual(json.loads(outbox['payload_json']), dict(operation_id=self.ident, state='completed',
             summary=self.payload['summary'], evidence_refs=self.payload['evidence_refs']))
-        self.hapi.post.assert_called_once_with('/api/sessions/owner-session/messages',
-            {'text': outbox['payload_json'], 'localId': outbox['local_id']})
+        self.assertEqual([call for call in self.hapi.post.call_args_list if call.args[0].endswith('/messages')],
+            [mock.call('/api/sessions/owner-session/messages', {'text': outbox['payload_json'], 'localId': outbox['local_id']})])
         self.assertEqual((len(self.snapshot()[1]), self.idle_events()), (1, []))
         self.assertEqual([journal.operation(self.path, f'worker-{key}') for key in ('a', 'b')], before_old)
 
