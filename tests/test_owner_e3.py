@@ -95,19 +95,74 @@ class OwnerContractTests(unittest.TestCase):
             return owner.require_owner(self.path, TASK, "dispatch",
                 credential=claimed["credential"], session=started["hapi_session_id"])
 
+    def replacement_history(self, epoch, assignment):
+        with journal.connect(self.path) as conn:
+            return {table: [dict(row) for row in conn.execute(f'SELECT * FROM {table} WHERE {where}', args)]
+                    for table, where, args in (
+                        ('owner_inputs', 'owner_epoch=? ORDER BY id', (epoch,)),
+                        ('owner_admission_intents', 'assignment_id=? ORDER BY input_id', (assignment,)),
+                        ('owner_assignments', 'owner_epoch=? ORDER BY assignment_id', (epoch,)),
+                        ('owner_slots', 'owner_epoch=?', (epoch,)),
+                        ('owner_instances', 'owner_epoch=?', (epoch,)),
+                        ('operations', 'owner_epoch=?', (epoch,)),
+                        ('owner_events', 'owner_epoch=? ORDER BY seq', (epoch,)))}
+
     def test_operator_replace_same_assignment_generates_epoch_identity_atomically_and_replays(self):
         first = self.start()
+        self.start(input_id='input-other', source_event_id='gh:other', text='unrelated input')
         stop = dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
                     scope='owner', reason='operator_replace')
         owner.stop(self.path, stop)
         self.assertEqual(owner.stop(self.path, stop)['owner_epoch'], 2)
+        # The persisted fence predates recovery: stop did not retire the input.
+        before = self.replacement_history(1, 'assignment-1')
+        original, unrelated = before['owner_inputs']
+        intent, other_intent = before['owner_admission_intents']
+        self.assertEqual((original['state'], original['invoked_at'], original['finished_at']), ('accepted', None, None))
+        self.assertEqual((intent['state'], intent['operation_id']), ('reserved', first['operation_id']))
+        self.assertEqual(before['operations'][0]['state'], 'cancelled')
+        self.assertIsNotNone(before['operations'][0]['finished_at'])
+        self.assertIsNotNone(before['owner_instances'][0]['ended_at'])
+        self.assertEqual(before['owner_instances'][0]['superseded_by_epoch'], 2)
         self.client.session_id = 'owner-session-2'
         replacement = self.start()
         self.assertEqual(replacement['owner_epoch'], 2)
         self.assertEqual(replacement['assignment_id'], 'assignment-1:e2')
+        closed = self.replacement_history(1, 'assignment-1')
+        retired, still_unrelated = closed['owner_inputs']
+        self.assertIsNotNone(retired['finished_at'])
+        self.assertGreaterEqual(retired['finished_at'], before['operations'][0]['finished_at'])
+        self.assertEqual(retired, dict(original, state='failed', finished_at=retired['finished_at']))
+        self.assertEqual(still_unrelated, unrelated)
+        alias, still_other = closed['owner_admission_intents']
+        self.assertEqual((alias['state'], alias['reason'], alias['lease_until']), ('cancelled', 'operator_replace', None))
+        for field in ('start_json', 'request_sha256', 'operation_id', 'queued_at'):
+            self.assertEqual(alias[field], intent[field])
+        self.assertEqual(still_other, other_intent)
+        for table in ('operations', 'owner_instances'):
+            self.assertEqual(closed[table], before[table])
+        audit = closed['owner_events'][-1]
+        self.assertEqual(closed['owner_events'][:-1], before['owner_events'])
+        self.assertEqual((audit['kind'], audit['assignment_id'], audit['input_id']), ('failed', 'assignment-1', 'input-1'))
+        self.assertEqual(json.loads(audit['payload_json']), dict(state='failed', local_id=original['local_id'],
+            reason='operator_replace', replacement_assignment_id='assignment-1:e2', replacement_input_id='input-1:e2'))
+        canonical = dict(assignment_id='assignment-1:e2', input_id='input-1:e2', source_event_id='gh:1:e2')
+        successor = self.replacement_history(2, canonical['assignment_id'])
+        new_input, = successor['owner_inputs']
+        new_intent, = successor['owner_admission_intents']
+        self.assertEqual({key: new_input[key] for key in canonical}, canonical)
+        self.assertEqual((new_input['state'], new_input['invoked_at'], new_input['finished_at']), ('accepted', None, None))
+        self.assertEqual((new_input['text'], new_input['payload_sha256']), (original['text'], original['payload_sha256']))
+        self.assertEqual((new_intent['input_id'], new_intent['state'], new_intent['operation_id'], new_intent['queued_at']),
+                         ('input-1:e2', 'reserved', replacement['operation_id'], intent['queued_at']))
+        self.assertEqual({key: json.loads(new_intent['start_json'])[key] for key in canonical}, canonical)
         again = self.start()
         self.assertEqual(again['assignment_id'], replacement['assignment_id'])
         self.assertEqual(again['input']['local_id'], replacement['input']['local_id'])
+        self.assertEqual(self.start(**canonical)['input']['local_id'], replacement['input']['local_id'])
+        with self.assertRaisesRegex(ValueError, 'quota_queue_request_conflict'):
+            self.start(text='changed payload')
+        self.assertEqual(self.replacement_history(1, 'assignment-1'), closed)
         self.assertEqual(len(self.client.spawns), 2)
         # An old stop replay cannot fence the new session or delete its queued work.
         with journal.transaction(self.path) as conn:
@@ -127,26 +182,94 @@ class OwnerContractTests(unittest.TestCase):
         # A second genuine replacement advances once and keeps every predecessor ended.
         owner.stop(self.path, dict(stop, assignment_id=replacement['assignment_id']))
         self.client.session_id = 'owner-session-3'
-        third = self.start(assignment_id=replacement['assignment_id'])
+        third = self.start(**canonical)
         self.assertEqual(third['owner_epoch'], 3)
         self.assertNotIn(third['assignment_id'], ('assignment-1', 'assignment-1:e2'))
+        current = self.replacement_history(3, third['assignment_id'])
+        self.assertEqual(self.start()['error_code'], 'assignment_ended')
+        self.assertEqual(self.replacement_history(3, third['assignment_id']), current)
+        self.assertEqual(self.replacement_history(1, 'assignment-1'), closed)
+        owner.stop(self.path, dict(stop, scope='assignment', reason='ticket_ended', assignment_id=third['assignment_id']))
+        ended = self.replacement_history(3, third['assignment_id'])
+        self.assertEqual(ended['owner_admission_intents'][0]['state'], 'cancelled')
+        self.assertEqual(self.start(**canonical)['error_code'], 'assignment_ended')
+        self.assertEqual(self.replacement_history(3, third['assignment_id']), ended)
+        self.assertEqual(len(self.client.spawns), 3)
+
+    def test_replacement_replay_closes_legacy_attached_admission(self):
+        self.start(input_id='input-bootstrap', source_event_id='gh:bootstrap')
+        journal.set_hold(self.path, TASK, 'owner', True, 1, 'park')
+        self.assertEqual(self.start()['input']['state'], 'held')
+        owner.stop(self.path, dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
+                                  scope='owner', reason='operator_replace'))
+        before = self.replacement_history(1, 'assignment-1')
+        self.assertEqual(self.start()['status'], 'held')
+        self.assertEqual(self.replacement_history(1, 'assignment-1')['owner_inputs'], before['owner_inputs'])
+        self.assertEqual(len(self.client.spawns), 1)
+        journal.set_hold(self.path, TASK, 'owner', False, 2, 'continue')
+        self.client.session_id = 'owner-session-2'
+        canonical = dict(assignment_id='assignment-1:e2', input_id='input-1:e2', source_event_id='gh:1:e2')
+        replacement = self.start(**canonical)
+        # Reproduce the previous implementation's persisted admission layout in the test journal.
+        with journal.transaction(self.path) as conn:
+            conn.execute("DELETE FROM owner_admission_intents WHERE assignment_id='assignment-1:e2'")
+            conn.execute("UPDATE owner_admission_intents SET operation_id=?,state='reserved',reason=NULL "
+                         "WHERE assignment_id='assignment-1' AND input_id='input-1'", (replacement['operation_id'],))
+        old = self.replacement_history(1, 'assignment-1')
+        original = old['owner_inputs'][-1]
+        self.assertEqual((original['state'], original['invoked_at'], original['finished_at']), ('held', None, None))
+        replay = self.start()
+        self.assertEqual((replay['status'], replay['operation_id'], replay['input']['local_id']),
+                         ('attached', replacement['operation_id'], replacement['input']['local_id']))
+        closed = self.replacement_history(1, 'assignment-1')
+        retired = closed['owner_inputs'][-1]
+        self.assertIsNotNone(retired['finished_at'])
+        self.assertEqual(retired, dict(original, state='failed', finished_at=retired['finished_at']))
+        self.assertEqual(closed['owner_inputs'][0], old['owner_inputs'][0])
+        self.assertEqual(closed['owner_admission_intents'][0]['state'], 'cancelled')
+        self.assertEqual(closed['owner_admission_intents'][1], old['owner_admission_intents'][1])
+        successor = self.replacement_history(2, canonical['assignment_id'])
+        self.assertEqual((successor['owner_admission_intents'][0]['state'],
+                          successor['owner_admission_intents'][0]['operation_id']), ('reserved', replacement['operation_id']))
+        self.assertEqual(self.start()['input']['local_id'], replacement['input']['local_id'])
+        self.assertEqual(self.replacement_history(1, 'assignment-1'), closed)
+        self.assertEqual(len(self.client.spawns), 2)
+
+    def test_replacement_alias_uses_actual_epoch_after_rollback(self):
+        self.start()
+        owner.stop(self.path, dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
+                                  scope='owner', reason='operator_replace'))
+        deploy._invalidate_epochs(self.path, {(TASK, 'owner'): 1}, {(TASK, 'owner'): 3})
+        self.client.session_id = 'owner-session-2'
+        replacement = self.start()
+        self.assertEqual((replacement['owner_epoch'], replacement['assignment_id']), (5, 'assignment-1:e5'))
+        closed = self.replacement_history(1, 'assignment-1')
+        self.assertEqual(closed['owner_inputs'][0]['state'], 'failed')
+        self.assertEqual(closed['owner_instances'][0]['superseded_by_epoch'], 5)
+        self.assertEqual(self.start()['input']['local_id'], replacement['input']['local_id'])
+        self.assertEqual(self.replacement_history(1, 'assignment-1'), closed)
+        self.assertEqual(len(self.client.spawns), 2)
 
     def test_replacement_assignment_creation_rolls_back_with_journal_transaction(self):
         self.start()
         owner.stop(self.path, dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
                                   scope='owner', reason='operator_replace'))
         self.client.session_id = 'owner-session-2'
+        before = self.replacement_history(1, 'assignment-1')
         actual = owner._event
         def fail_audit(conn, task_ref, epoch, kind, *args, **kwargs):
-            if kind == 'assignment_replaced':
+            if kind == fail_kind:
                 raise RuntimeError('simulated transaction failure')
             return actual(conn, task_ref, epoch, kind, *args, **kwargs)
-        with mock.patch('bridge.owner._event', side_effect=fail_audit):
-            with self.assertRaisesRegex(RuntimeError, 'simulated'):
-                self.start()
-        with journal.connect(self.path) as conn:
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_assignments').fetchone()[0], 1)
-            self.assertEqual(conn.execute('SELECT status FROM owner_slots').fetchone()[0], 'replacing')
+        for fail_kind in ('assignment_replaced', 'failed'):
+            with self.subTest(fail_kind=fail_kind), mock.patch('bridge.owner._event', side_effect=fail_audit):
+                with self.assertRaisesRegex(RuntimeError, 'simulated'):
+                    self.start()
+            self.assertEqual(self.replacement_history(1, 'assignment-1'), before)
+            with journal.connect(self.path) as conn:
+                for table in ('owner_assignments', 'owner_inputs', 'owner_admission_intents', 'owner_instances', 'operations'):
+                    self.assertEqual(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 1)
+                self.assertEqual(conn.execute('SELECT status FROM owner_slots').fetchone()[0], 'replacing')
         self.assertEqual(self.start()['assignment_id'], 'assignment-1:e2')
 
     def test_start_replay_and_second_ticket_share_one_session(self):

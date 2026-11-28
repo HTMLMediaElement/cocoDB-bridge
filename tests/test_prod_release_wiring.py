@@ -314,6 +314,6 @@ class PinTests(unittest.TestCase):
     def test_e4_sa_pin(self):
         self.assertEqual(json.loads((SOURCE / "sa-pin.json").read_text()), {
             "repo": "deepseek-ai/dsh-superagent-prototype",
-            "commit": "eedfc9be6da7dcee345e53be725a2deb3f06abff",
-            "tree": "69783f8edb07e0299d2475a05f62e2afb514b3b4",
+            "commit": "2dc7cfe42608edc0dca373d42c26db9949955b7f",
+            "tree": "f8e37df63751086a7617c29d9346111fe8580191",
         })
