@@ -91,6 +91,19 @@ class OwnerEnvProbeTests(unittest.TestCase):
         result = self.probe()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_official_bootstrap_probe_resolves_installed_copy_and_keeps_checks(self):
+        env = dict(self.env, PYTHONPATH=str(SOURCE), PYTHONDONTWRITEBYTECODE='1',
+                   COCODB_OWNER_PROBE_COMMAND='["/opt/cocodb/bin/cocodb-owner-env-probe"]')
+        command = [sys.executable, '-B', '-c',
+                   'from bridge.owner import probe_environment; raise SystemExit(0 if probe_environment() else 1)']
+        for overrides, expected in (({}, 0), ({'COCODB_AGENTS_RULES': str(self.root / 'missing')}, 1),
+                                    ({'PATH': str(self.tmp)}, 1),
+                                    ({'COCODB_OWNER_PROBE_COMMAND': '["/missing/cocodb-owner-env-probe"]'}, 1)):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(command, env=dict(env, **overrides), cwd=self.root,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_daemon_probe_keeps_path_checks_and_does_not_touch_legacy_journal(self):
         env = {**self.env, "COCODB_OWNER_BROKER_SOCKET": str(self.root / "owner.sock"),
                "COCODB_BRIDGE_DAEMON_MODE": "1", "COCODB_JOURNAL": str(self.root / "absent/journal.db")}

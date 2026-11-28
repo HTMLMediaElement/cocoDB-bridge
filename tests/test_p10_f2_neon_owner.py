@@ -358,6 +358,122 @@ requested_tier:neon?'neon':code?'sol':'opus',resolved_id:model,execution_target:
 
 
 class NeonCoreTests(NeonFlows, unittest.TestCase):
+    def unbound(self, mode):
+        started = self.start_owner(mode)
+        session = started['hapi_session_id']
+        claim = daemon_client.result(self.request('wrapper.claim_owner', {
+            'hapi_session_id': session, 'runner_marker': '123:' + session,
+            'cwd': str(self.work)}, plane='runner'))
+        return started, dict(task_ref=TASK, owner_epoch=claim['owner_epoch'],
+                             hapi_session_id=session, credential=claim['credential'])
+
+    def assert_unbound(self, auth):
+        with journal.connect(self.path) as conn:
+            slot = owner._slot(conn, TASK)
+            self.assertEqual((slot['status'], slot['current_native_session_id']), ('provisioning', None))
+            instance = conn.execute('SELECT native_session_id,environment_probe_passed FROM owner_instances '
+                                    'WHERE hapi_session_id=?', (auth['hapi_session_id'],)).fetchone()
+            self.assertEqual(tuple(instance), (None, 0))
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_inputs WHERE invoked_at IS NOT NULL').fetchone()[0], 0)
+
+    def test_claude_official_bootstrap_binds_without_executing_business_prompt(self):
+        started, auth = self.unbound('single_opus')
+        session = auth['hapi_session_id']
+        messages = self.fake.sessions[session]['messages']
+        bootstrap = messages[-1]['content']['content']['text']
+        self.assertTrue(bootstrap.startswith('cocodb-owner-bootstrap:' + started['operation_id']))
+        self.assert_unbound(auth)
+        reply = self.prompt(auth, text=bootstrap)
+        self.assertEqual(reply['result']['decision'], 'block')
+        with journal.connect(self.path) as conn:
+            self.assertEqual(owner._slot(conn, TASK)['current_native_session_id'], 'native-' + session)
+            self.assertEqual(conn.execute('SELECT environment_probe_passed FROM owner_instances').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT state FROM owner_inputs').fetchone()[0], 'accepted')
+        owner.resume(self.path, TASK, self.fake)
+        self.assertIsNone(self.prompt(auth, text=messages[-1]['content']['content']['text'])['result'])
+
+    def test_unbound_owner_denies_ordinary_and_unverified_bootstrap_prompts(self):
+        started, auth = self.unbound('single_opus')
+        session = self.fake.sessions[auth['hapi_session_id']]
+        # A generic operation/native binding cannot establish Owner readiness.
+        hapi.bind_native(self.path, started['operation_id'], 'native-' + auth['hapi_session_id'])
+        self.assert_unbound(auth)
+        message = session['messages'][0]
+        body = message['content']['content']
+        text = body['text']
+        for prompt, actual, active, native, marker in (
+                ('ordinary task', text, True, 'native-session-1', 'session-1'),
+                ('cocodb-owner-bootstrap:' + started['operation_id'], text, True, 'native-session-1', 'session-1'),
+                (text, 'not the official bootstrap', True, 'native-session-1', 'session-1'),
+                (text, text, False, 'native-session-1', 'session-1'),
+                (text, text, True, 'wrong-native', 'session-1'),
+                (text, text, True, 'native-session-1', 'wrong-process')):
+            with self.subTest(active=active, native=native, marker=marker, exact=prompt == text):
+                body['text'] = actual
+                session['active'] = active
+                session['metadata'].update(claudeSessionId=native, hostStartMarker=marker)
+                self.assertEqual(self.prompt(auth, text=prompt)['result']['decision'], 'block')
+                self.assert_unbound(auth)
+                # Each independent denial must reach the hook, not a prior backoff.
+                with journal.transaction(self.path) as conn:
+                    conn.execute('DELETE FROM circuit_breakers')
+        session['metadata'].update(claudeSessionId='native-session-1', hostStartMarker='session-1')
+        session['messages'].append(dict(message, localId='ambiguous-fixture'))
+        self.assertEqual(self.prompt(auth, text=text)['result']['decision'], 'block')
+        self.assert_unbound(auth)
+
+    def test_lifecycle_identity_and_environment_probe_are_required(self):
+        started, auth = self.unbound('single_opus')
+        session = auth['hapi_session_id']
+        payload = {'hook_event_name': 'SessionStart', 'session_id': 'native-' + session}
+        for bad_auth, code in ((dict(auth, credential='wrong'), 'owner_credential_invalid'),
+                               (dict(auth, owner_epoch=2), 'stale_owner'),
+                               (dict(auth, hapi_session_id='foreign-session'), 'stale_owner')):
+            self.assertEqual(self.request('hook.session_start', {'payload': payload}, bad_auth)['error_code'], code)
+        self.assertEqual(self.request('hook.session_start', {'payload': payload})['status'], 'failed')
+        self.assertEqual(self.request('hook.session_start', {'payload': dict(payload, hook_event_name='UserPromptSubmit')}, auth)['error_code'], 'invalid_request')
+        self.assertEqual(self.request('hook.session_start', {'payload': dict(payload, session_id='')}, auth)['status'], 'failed')
+        self.assertEqual(self.request('owner.probe', {}, auth)['status'], 'ok')
+        self.assert_unbound(auth)
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
+            self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'failed')
+            text = self.fake.sessions[session]['messages'][0]['content']['content']['text']
+            self.assertIn('owner_environment_probe_failed', self.prompt(auth, text=text)['result']['reason'])
+            self.assert_unbound(auth)
+        self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'ok')
+        self.assertNotEqual(self.request('hook.session_start', {'payload': dict(payload, session_id='other-native')}, auth)['status'], 'ok')
+        with journal.connect(self.path) as conn:
+            self.assertEqual(owner._slot(conn, TASK)['status'], 'ready')
+            self.assertIsNone(conn.execute("SELECT 1 FROM bindings WHERE session_id='other-native'").fetchone())
+
+    def test_acp_pending_lifecycle_does_not_bind_uncontrolled_preinvocation(self):
+        started = self.start_owner('single_neon')
+        session = self.fake.sessions[started['hapi_session_id']]
+        native = session['metadata'].pop('agySessionId')
+        auth = self.bind(started)
+        session['metadata']['agySessionId'] = native
+        self.fake.post(hapi.session_path(auth['hapi_session_id']) + '/messages',
+                       {'localId': 'ordinary-fixture', 'text': 'not controlled'})
+        self.assertEqual(self.prompt(auth)['result']['terminationBehavior'], 'terminate')
+        self.assert_unbound(auth)
+
+    def test_acp_lifecycle_alias_rejects_failed_probe_and_native_mismatch(self):
+        _, auth = self.unbound('single_neon')
+        session = auth['hapi_session_id']
+        metadata = self.fake.sessions[session]['metadata']
+        native = metadata.pop('agySessionId')
+        payload = {'hookEventName': 'SessionStart', 'session_id': native}
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/false"]'):
+            self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'failed')
+        self.assert_unbound(auth)
+        metadata['agySessionId'] = 'wrong-native'
+        self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'failed')
+        self.assert_unbound(auth)
+        metadata['agySessionId'] = native
+        self.assertEqual(self.request('hook.session_start', {'payload': payload}, auth)['status'], 'ok')
+        with journal.connect(self.path) as conn:
+            self.assertEqual(owner._slot(conn, TASK)['current_native_session_id'], native)
+
     def test_all_daemon_actions_authenticate_before_parameter_parsing(self):
         auth = self.bind(self.start_owner("single_opus"))
         for action in bridge_daemon.OWNER_ACTIONS:
@@ -541,6 +657,7 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
                                        "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "ls"}}})
         self.assertEqual(norm["tool_name"], "Bash")
         self.assertEqual(norm["tool_input"]["command"], "ls")
+        self.assertEqual(gate.normalize_payload({'hookEventName': 'SessionStart', 'session_id': 'fixture-native'})['session_id'], 'fixture-native')
         # No opinion stays None (never fail-open allow); agent/unknown "allow" is never promoted.
         self.assertIsNone(gate.adapt_result({"hookEventName": "PreToolUse"}, None))
         self.assertIsNone(gate.adapt_result({"hookEventName": "PreInvocation"}, None))

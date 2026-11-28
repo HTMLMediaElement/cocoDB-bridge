@@ -21,7 +21,7 @@ def normalize_payload(payload):
     if "hookEventName" in payload:
         event = payload["hookEventName"]
         result["hook_event_name"] = "UserPromptSubmit" if event == "PreInvocation" else event
-        result["session_id"] = payload.get("conversationId", "")
+        result["session_id"] = payload.get("conversationId", payload.get("session_id", ""))
         tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         result["tool_name"] = tool_call.get("name") or payload.get("toolName", payload.get("tool_name", ""))
         args = tool_call.get("args")
