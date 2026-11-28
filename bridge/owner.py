@@ -635,6 +635,87 @@ def _bootstrap_text(operation_id):
             "\n等待身份绑定；此消息不得执行工具或业务动作。")
 
 
+def _replacement_request(conn, data, slot):
+    if not slot:
+        return data, None
+    role = data.get('slot_role', 'owner')
+    event = conn.execute("""SELECT payload_json FROM owner_events
+        WHERE task_ref=? AND owner_epoch=? AND assignment_id=?
+        AND kind='assignment_replacement_pending' ORDER BY seq DESC LIMIT 1""",
+        (data['task_ref'], slot['owner_epoch'], data['assignment_id'])).fetchone()
+    if not event:
+        return data, None
+    pending = json.loads(event['payload_json'])
+    if (pending['ticket_id'] != data['ticket_id'] or pending['slot_role'] != role or
+            pending['reason'] != 'operator_replace' or pending['previous_epoch'] >= slot['owner_epoch']):
+        raise ValueError('assignment identity conflict')
+    # A rollback may invalidate the epoch reserved by stop.
+    epoch = (max(slot['owner_epoch'], journal.current_epoch(conn, data['task_ref'], role) + 1)
+             if slot['status'] == 'replacing' else slot['owner_epoch'])
+    return dict(data, **{key: data[key] + ':e' + str(epoch) for key in
+                         ('assignment_id', 'input_id', 'source_event_id')}), pending
+
+
+def _replacement_alias(conn, intent, data, pending):
+    # A cancelled predecessor may replay only its current, non-cancelled successor.
+    return pending and intent['reason'] == 'operator_replace' and conn.execute(
+        "SELECT 1 FROM owner_admission_intents WHERE state!='cancelled' AND " + ADMISSION_KEY,
+        _admission_key(data)).fetchone()
+
+
+def _complete_replacement(conn, intent, data, row, epoch, pending):
+    if row['owner_epoch'] != epoch or _admission_key(row) != _admission_key(data):
+        raise ValueError('input identity conflict')
+    if _admission_key(intent) == _admission_key(data):
+        return intent
+    # A private mode reset deliberately reopens the original admission key and
+    # preserves its historical input. Recognize the audit between this fence
+    # and replacement creation, not a sticky mode label or a later reset.
+    if conn.execute("""WITH fence AS (SELECT task_ref,seq FROM owner_events
+        WHERE task_ref=? AND assignment_id=? AND kind='assignment_replacement_pending'
+        ORDER BY seq LIMIT 1)
+        SELECT 1 FROM fence f JOIN owner_events e ON e.task_ref=f.task_ref AND e.seq>f.seq
+        JOIN owner_control_events c ON c.event_id=e.event_id
+        WHERE e.kind='owner_mode_changed' AND c.reason='operator_reset'
+        AND NOT EXISTS (SELECT 1 FROM owner_events r WHERE r.task_ref=f.task_ref
+            AND r.kind='assignment_replaced' AND r.seq>f.seq AND r.seq<e.seq
+            AND json_extract(r.payload_json,'$.slot_role')=?) LIMIT 1""",
+        (intent['task_ref'], intent['assignment_id'], intent['slot_role'])).fetchone():
+        return intent
+    # Preserve the old key and its request evidence as a cancelled alias; carry
+    # admission age and any outstanding claim to the canonical lifecycle key.
+    config = _admission_config(data)
+    conn.execute("""INSERT INTO owner_admission_intents
+        (task_ref,slot_role,ticket_id,assignment_id,input_id,request_sha256,start_json,
+         mode,pool,state,queued_at,updated_at,reason,operation_id,lease_until,claim_version)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+        (*_admission_key(config), _admission_digest(config), json.dumps(config, ensure_ascii=False),
+         *(intent[key] for key in ('mode','pool','state','queued_at','updated_at','reason',
+                                  'operation_id','lease_until','claim_version'))))
+    successor = _admission_intent(conn, data)
+    if successor['state'] == 'cancelled':
+        raise ValueError('assignment_ended')
+    _set_admission_state(conn, intent, 'cancelled', reason='operator_replace')
+    previous = conn.execute("SELECT * FROM owner_inputs WHERE " + ADMISSION_KEY + """
+        AND owner_epoch=? AND source='control' AND source_event_id=? AND payload_sha256=? AND text=?
+        AND state IN ('accepted','held') AND invoked_at IS NULL AND finished_at IS NULL
+        AND EXISTS (SELECT 1 FROM owner_assignments a WHERE a.assignment_id=owner_inputs.assignment_id
+            AND a.task_ref=owner_inputs.task_ref AND a.ticket_id=owner_inputs.ticket_id
+            AND a.slot_role=owner_inputs.slot_role AND a.owner_epoch=owner_inputs.owner_epoch AND a.state='ended')""",
+        (*_admission_key(intent), pending['previous_epoch'], json.loads(intent['start_json'])['source_event_id'],
+         row['payload_sha256'], row['text'])).fetchone()
+    if previous:
+        conn.execute("UPDATE owner_inputs SET state='failed',finished_at=? WHERE id=?", (time.time(), previous['id']))
+        _event(conn, previous['task_ref'], previous['owner_epoch'], 'failed', previous['input_id'],
+               previous['assignment_id'], {'state': 'failed', 'local_id': previous['local_id'],
+               'reason': 'operator_replace', 'replacement_assignment_id': row['assignment_id'],
+               'replacement_input_id': row['input_id']})
+    queued = _queued_request(conn, intent['task_ref'], intent['slot_role'], key=_admission_key(intent))
+    if queued:
+        conn.execute('DELETE FROM owner_quota_queue WHERE pool=? AND task_ref=?', (queued['pool'], intent['task_ref']))
+    return successor
+
+
 def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
     _validate_start_fields(data)
     slot_role = data.get("slot_role", "owner")
@@ -683,28 +764,15 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
             raise ValueError('owner_mode_conflict')
         admission_data = data
         intent = _admission_intent(conn, admission_data)
-        if intent['state'] == 'cancelled':
-            return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
         held = journal.root_held(conn, task_ref)
         old = _slot(conn, task_ref, slot_role)
         requested_assignment = assignment_id
-        replacement = None
-        if old:
-            replacement = conn.execute("""SELECT payload_json FROM owner_events
-                WHERE task_ref=? AND owner_epoch=? AND assignment_id=?
-                AND kind='assignment_replacement_pending' ORDER BY seq DESC LIMIT 1""",
-                (task_ref, old['owner_epoch'], requested_assignment)).fetchone()
-        if replacement:
-            pending = json.loads(replacement['payload_json'])
-            if pending['ticket_id'] != ticket_id or pending['slot_role'] != slot_role:
-                raise ValueError('assignment identity conflict')
-            # A rollback may invalidate the epoch reserved by stop.
-            target_epoch = (max(old['owner_epoch'], journal.current_epoch(conn, task_ref, slot_role) + 1)
-                            if old['status'] == 'replacing' else old['owner_epoch'])
-            assignment_id = requested_assignment + ':e' + str(target_epoch)
-            data = dict(data, assignment_id=assignment_id)
-            input_id += ':e' + str(target_epoch)
-            data['source_event_id'] += ':e' + str(target_epoch)
+        data, replacement = _replacement_request(conn, data, old)
+        if intent['state'] == 'cancelled':
+            if not _replacement_alias(conn, intent, data, replacement):
+                return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
+            admission_data, intent = data, _admission_intent(conn, data)
+        assignment_id, input_id = data['assignment_id'], data['input_id']
         if old and migration_id:
             current_migration = conn.execute(f"SELECT migration_id FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                                              (task_ref, old["owner_epoch"])).fetchone()
@@ -725,6 +793,9 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
             row = _input(conn, task_ref, epoch, ticket_id, assignment_id,
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
                           "text": text, "payload_sha256": digest}, held, slot_role)
+            if replacement:
+                intent = _complete_replacement(conn, intent, data, row, epoch, replacement)
+                admission_data = json.loads(intent['start_json'])
             slot = dict(old)
             attached = True
             operation = conn.execute('SELECT state FROM operations WHERE operation_id=?',
@@ -803,7 +874,7 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
                                 'assignment_id': assignment_id, 'ticket_id': ticket_id, 'slot_role': slot_role})
                 if replacement and epoch != old['owner_epoch']:
                     _event(conn, task_ref, epoch, 'assignment_replacement_pending', assignment_id=requested_assignment,
-                           payload=json.loads(replacement['payload_json']))
+                           payload=replacement)
             for legacy in data.get("legacy_assignments", []):
                 if not isinstance(legacy, dict):
                     raise ValueError("invalid legacy assignment")
@@ -812,6 +883,9 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
             row = _input(conn, task_ref, epoch, ticket_id, assignment_id,
                          {"input_id": input_id, "source": "control", "source_event_id": data["source_event_id"],
                           "text": text, "payload_sha256": digest}, held, slot_role)
+            if replacement:
+                intent = _complete_replacement(conn, intent, data, row, epoch, replacement)
+                admission_data = json.loads(intent['start_json'])
             slot = dict(_slot(conn, task_ref, slot_role))
             claim = _set_admission_state(conn, intent, 'reserved', lease=time.time()+ADMISSION_LEASE_SECONDS,
                                          operation_id=operation_id)
@@ -2615,7 +2689,9 @@ def start(path, data, client=None, resolver=resolve, *, drain_claim=None, replay
         if intent['state'] == 'cancelled':
             if changed_mode or rebuilt_from:
                 raise ValueError('assignment_ended')
-            return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
+            successor, pending = _replacement_request(conn, data, current_slot)
+            if not _replacement_alias(conn, intent, successor, pending):
+                return {'status': 'failed', 'error_code': 'assignment_ended', 'task_ref': task_ref}
         if not fallback or rebuilt_from:
             _refresh_quota_request(conn, queued_request, queued_config, data,
                                    _legacy_directory(queued_config.get('directory'), Path(data['directory']))
