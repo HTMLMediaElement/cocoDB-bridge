@@ -45,10 +45,17 @@ def _decide_unprotected(payload):
             return daemon_client.result(daemon_client.send(
                 os.environ["COCODB_OWNER_BROKER_SOCKET"], "hook." + actions[event],
                 {"payload": payload}, auth=daemon_client.owner_auth_from_env(), timeout=10))
-        except daemon_client.DaemonUnavailableError:
+        except daemon_client.DaemonUnavailableError as exc:
+            if event == "SessionStart":
+                # Advisory only: the slot stays unbound; prompts and tools enforce identity.
+                print("owner hook: " + type(exc).__name__, file=sys.stderr)
+                return None
             _daemon_backoff()
             return gate.block(event, daemon_client.UNAVAILABLE)
         except (ValueError, KeyError) as exc:
+            if event == "SessionStart":
+                print("owner hook: " + type(exc).__name__, file=sys.stderr)
+                return None
             return gate.block(event, _failure_reason(exc))
     path = journal.journal_path()
     task_ref = os.environ.get("COCODB_OWNER_TASK_REF")

@@ -127,6 +127,7 @@ path.chmod(0o600)
 
 class NeonFlows:
     real_sockets = False
+    probe_command = '["/bin/true"]'
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -139,7 +140,7 @@ class NeonFlows:
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.env = {key: value for key, value in os.environ.items() if not key.startswith(("COCODB_", "HAPI_"))}
-        self.env.update(COCODB_JOURNAL=str(self.path), COCODB_OWNER_PROBE_COMMAND='["/bin/true"]',
+        self.env.update(COCODB_JOURNAL=str(self.path), COCODB_OWNER_PROBE_COMMAND=self.probe_command,
             HAPI_PUBLIC_URL=self.fake.base, HAPI_ACCESS_TOKEN="fixture-access", COCODB_BROKER_MACHINE_ID="machine-1",
             COCODB_JOURNAL_REGISTRY=str(self.root / "registry.json"), PYTHONDONTWRITEBYTECODE="1",
             COCODB_SYNC_ON_FINISH="0", TMPDIR=str(self.root), HOME=str(self.root))
@@ -730,6 +731,24 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
                     else:
                         self.assertEqual(result['hookSpecificOutput']['permissionDecision'], 'deny')
 
+    def test_owner_hook_daemon_failures_keep_session_start_advisory(self):
+        failures = (daemon_client.DaemonError('owner_session_mismatch'),
+                    daemon_client.DaemonError('owner_environment_probe_failed'),
+                    daemon_client.DaemonUnavailableError('daemon gone'))
+        for failure in failures:
+            with mock.patch.dict(os.environ, COCODB_OWNER_BROKER_SOCKET='unused', COCODB_BRIDGE_DAEMON_MODE='1'), \
+                 mock.patch.object(daemon_client, 'send', side_effect=failure), \
+                 mock.patch.object(owner_hook, '_daemon_backoff'):
+                for event in ('SessionStart', 'UserPromptSubmit', 'PreToolUse'):
+                    with self.subTest(failure=type(failure).__name__, code=str(failure), event=event):
+                        result = owner_hook.decide({'hook_event_name': event, 'session_id': 'fixture-native'})
+                        if event == 'SessionStart':
+                            self.assertIsNone(result)
+                        elif event == 'UserPromptSubmit':
+                            self.assertEqual(result['decision'], 'block')
+                        else:
+                            self.assertEqual(result['hookSpecificOutput']['permissionDecision'], 'deny')
+
     def test_lifecycle_identity_and_environment_probe_are_required(self):
         started, auth = self.unbound('single_opus')
         session = auth['hapi_session_id']
@@ -1062,6 +1081,91 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
 
 class NeonDaemonTests(NeonFlows, unittest.TestCase):
     real_sockets = True
+
+
+READ_ONLY_ROOT_PROBE = """import os, pathlib, sys
+log = pathlib.Path(sys.argv[1])
+with log.open("a") as stream:
+    stream.write(os.path.realpath(os.getcwd()) + "\\n")
+# Production release roots are read-only: fail exactly like the deployed probe's cwd check.
+failed = os.path.realpath(os.getcwd()) == sys.argv[2] or pathlib.Path(sys.argv[3]).exists()
+sys.exit(1 if failed else 0)
+"""
+
+
+class NeonDaemonReadOnlyRootTests(NeonFlows, unittest.TestCase):
+    """Real daemon process and real hook subprocess with a probe that rejects the release root as cwd."""
+    real_sockets = True
+
+    @classmethod
+    def setUpClass(cls):
+        cls.probe_dir = tempfile.TemporaryDirectory()
+        base = Path(cls.probe_dir.name)
+        cls.probe_log, cls.probe_flag = base / "probe.log", base / "probe.fail"
+        script = base / "probe.py"
+        script.write_text(READ_ONLY_ROOT_PROBE)
+        cls.probe_command = json.dumps([sys.executable, str(script), str(cls.probe_log),
+                                        os.path.realpath(ROOT), str(cls.probe_flag)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.probe_dir.cleanup()
+
+    def setUp(self):
+        self.probe_log.unlink(missing_ok=True)
+        self.probe_flag.unlink(missing_ok=True)
+        super().setUp()
+
+    def test_session_start_binds_when_release_root_is_read_only(self):
+        started = self.start_owner("single_opus")
+        auth = self.bind(started)
+        with journal.connect(self.path) as conn:
+            slot = owner._slot(conn, TASK)
+            self.assertEqual((slot["status"], slot["current_native_session_id"]),
+                             ("ready", "native-" + auth["hapi_session_id"]))
+            probe = conn.execute("SELECT environment_probe_passed FROM owner_instances WHERE hapi_session_id=?",
+                                 (auth["hapi_session_id"],)).fetchone()[0]
+        self.assertEqual(probe, 1)
+        cwds = self.probe_log.read_text().splitlines()
+        self.assertTrue(cwds)
+        self.assertNotIn(os.path.realpath(ROOT), cwds)
+
+    def test_session_start_value_error_reply_is_advisory_and_prompts_stay_blocked(self):
+        self.probe_flag.write_text("fail")
+        started = self.start_owner("single_opus")
+        session = started["hapi_session_id"]
+        claim = daemon_client.result(self.request("wrapper.claim_owner", {
+            "hapi_session_id": session, "runner_marker": "123:" + session, "cwd": str(self.work)}, plane="runner"))
+        auth = dict(task_ref=TASK, owner_epoch=claim["owner_epoch"], hapi_session_id=session,
+                    credential=claim["credential"])
+        env = {"COCODB_OWNER_BROKER_SOCKET": self.owner_sock, "COCODB_BRIDGE_DAEMON_MODE": "1",
+               "COCODB_OWNER_TASK_REF": auth["task_ref"], "COCODB_OWNER_EPOCH": str(auth["owner_epoch"]),
+               "COCODB_OWNER_CREDENTIAL": auth["credential"], "HAPI_SESSION_ID": auth["hapi_session_id"]}
+        native = "native-" + auth["hapi_session_id"]
+        # The real daemon answers with a failed status, which the client receives as a ValueError.
+        raw = daemon_client.send(self.owner_sock, "hook.session_start",
+                                 {"payload": {"hook_event_name": "SessionStart", "session_id": native}}, auth=auth)
+        self.assertEqual(raw["status"], "failed")
+        with self.assertRaises(ValueError):
+            daemon_client.result(raw)
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNone(owner_hook.decide({"hook_event_name": "SessionStart", "session_id": native}))
+            self.assert_slot_unbound(auth)
+            prompt = owner_hook.decide({"hook_event_name": "UserPromptSubmit", "session_id": native,
+                                        "prompt": "business work"})
+            self.assertEqual(prompt["decision"], "block")
+            tool = owner_hook.decide({"hook_event_name": "PreToolUse", "session_id": native, "tool_name": "Bash"})
+            self.assertEqual(tool["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assert_slot_unbound(auth)
+
+    def assert_slot_unbound(self, auth):
+        with journal.connect(self.path) as conn:
+            slot = owner._slot(conn, TASK)
+            self.assertEqual((slot["status"], slot["current_native_session_id"]), ("provisioning", None))
+            instance = conn.execute("SELECT native_session_id,environment_probe_passed FROM owner_instances "
+                                    "WHERE hapi_session_id=?", (auth["hapi_session_id"],)).fetchone()
+            self.assertEqual(tuple(instance), (None, 0))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM owner_inputs WHERE invoked_at IS NOT NULL").fetchone()[0], 0)
 
 
 if __name__ == "__main__":
