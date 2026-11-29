@@ -147,7 +147,7 @@ def already_sent(path, repo, issue, role, kind, body, op=None):
             AND role=? AND kind=? AND op=? AND body_sha=? AND comment_id IS NOT NULL""",
             (repo, issue, role, kind, op or "-", body_hash(body))).fetchone() is not None
 
-def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None):
+def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None, *, retry_unknown=True, guard=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("repo must be OWNER/NAME")
     if int(issue) <= 0 or role not in ROLES or kind not in KINDS:
@@ -195,6 +195,8 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
     with journal.transaction(path) as conn:
         if actor:
             journal.require_caller(conn, actor, task_ref, "task-message")
+        if guard:
+            guard(conn)  # Check the original caller in the same durable send reservation.
         pending = conn.execute("""SELECT * FROM messages_out WHERE repo=? AND issue=?
             ORDER BY seq DESC LIMIT 1""", (repo, issue)).fetchone()
         if pending:
@@ -204,6 +206,12 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
             row = pending if same else None
         else:
             row = None
+        if not retry_unknown and row is None:
+            # A formal result owns one issue receipt for its exact body even
+            # after other messages have been sent on the same issue.
+            row = conn.execute('SELECT * FROM messages_out WHERE repo=? AND issue=? AND role=? '
+                               'AND kind=? AND op=? AND body_sha=? ORDER BY seq DESC LIMIT 1',
+                               (repo, issue, role, kind, op, sha)).fetchone()
         recovering = row is not None
         if row is None:
             seq = conn.execute("SELECT COALESCE(MAX(seq),0)+1 FROM messages_out WHERE repo=? AND issue=?",
@@ -233,6 +241,8 @@ def send(path, repo, issue, role, kind, body, op=None, sender=None, runner=None)
             if actor:
                 owner.require_owner(path, task_ref, "task-message", expected_epoch=actor["owner_epoch"])
             return reconciled
+        if not retry_unknown:
+            return reconciled  # Unknown is not authority to repeat an external effect.
     if actor:
         owner.require_owner(path, task_ref, "task-message", expected_epoch=actor["owner_epoch"])
     signed = sign(body, role, kind, op, data["seq"], int(data["created_at"]), key)

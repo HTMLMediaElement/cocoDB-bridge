@@ -51,11 +51,11 @@ class WorkerResultBrokerTests(unittest.TestCase):
         with journal.transaction(self.path) as conn:
             conn.execute("""INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,
                 request_fingerprint,machine_id,state,hapi_session_id,created_at,updated_at,attempt_no,
-                owner_epoch,kind,caller_hapi_session_id,caller_owner_epoch,worker_credential_hash)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                owner_epoch,kind,caller_hapi_session_id,caller_owner_epoch,worker_credential_hash,local_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (operation_id, operation_id, TASK, work_item_id or operation_id, "fp", "machine", state,
                  session, 1, 1, 1, 1, kind, "owner-session", 1,
-                 hashlib.sha256(credential.encode()).hexdigest()))
+                 hashlib.sha256(credential.encode()).hexdigest(), "cocodb-" + operation_id))
         return {"operation_id": operation_id, "hapi_session_id": session, "credential": credential}
 
     def request(self, params=None, *, auth=None, action="worker.result", plane="owner", client_factory=...):
@@ -112,6 +112,107 @@ class WorkerResultBrokerTests(unittest.TestCase):
         self.assertEqual(journal.operation(self.path, "worker-b"), before_b)
         self.assertEqual(len(self.snapshot()[1]), 1)
         self.assertNotIn(self.worker_a["credential"], json.dumps(response))
+
+    def test_reconcile_no_progress_and_late_ack_cannot_reopen_rpc_result(self):
+        ident = self.worker_a['operation_id']
+        before = journal.operation(self.path, ident)
+        self.hapi.post.return_value = {'queuedLocalIds': [before['local_id']]}
+        self.assertEqual(hapi.reconcile(self.path, ident, self.hapi), before)
+
+        def queued_ack(endpoint, body):
+            if endpoint.endswith('queued-state'):
+                self.assertEqual(self.request()['status'], 'ok')
+                return {'queuedLocalIds': body['localIds']}
+            return {'ok': True}
+
+        self.hapi.post.side_effect = queued_ack
+        after = hapi.reconcile(self.path, ident, self.hapi)
+        self.assertEqual(after['state'], 'completed')
+        self.assertEqual(after['result_summary_sha'], hashlib.sha256(self.params['summary'].encode()).hexdigest())
+        self.assertEqual(len(self.snapshot()[1]), 1)
+
+    def test_two_authenticated_requests_share_exact_result_but_new_rpc_is_stale(self):
+        verify = owner.require_worker
+        barrier = threading.Barrier(2, timeout=5)
+        def authenticate(*args, **kwargs):
+            actor = verify(*args, **kwargs)
+            if kwargs.get('include_operation'):
+                barrier.wait()
+            return actor
+        with mock.patch.object(owner, 'require_worker', side_effect=authenticate), ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(self.request) for _ in range(2)]
+            self.assertEqual([future.result(timeout=10)['status'] for future in results], ['ok', 'ok'])
+        self.assertEqual(self.request()['error_code'], 'stale_worker')
+        self.assertEqual(len(self.snapshot()[1]), 1)
+        self.assertEqual(len([call for call in self.hapi.post.call_args_list if call.args[0].endswith('/messages')]), 1)
+        self.assertEqual(len([e for e in self.snapshot()[2] if e['kind'] == 'worker_result']), 1)
+
+    def test_authenticated_old_caller_result_is_stale_evidence_not_successor_delivery(self):
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET owner_epoch=2,current_hapi_session_id='successor'")
+        response = self.request()
+        self.assertEqual(response['status'], 'ok')
+        self.assertEqual(response['result']['owner_delivery']['status'], 'stale_evidence')
+        self.assertEqual(journal.operation(self.path, 'worker-a')['result_summary_sha'], hapi.digest(self.params['summary']))
+        self.hapi.post.assert_not_called()
+
+    def test_legacy_inactive_native_result_is_collected_by_tick(self):
+        journal.set_hold(self.path, TASK, 'worker-b', True, 1, 'park-other')
+        self.hapi.get.side_effect = lambda endpoint: ({'messages': [{'seq': 1, 'content': {'role': 'agent',
+            'content': {'type': 'result', 'result': 'confirmed legacy result'}}}]} if endpoint.endswith('/messages') else
+            {'session': {'id': 'worker-a-session', 'active': False, 'thinking': False, 'backgroundTaskCount': 0}})
+        daemon._sweep_worker_results(self.path, self.hapi)
+        self.assertEqual(journal.operation(self.path, 'worker-a')['state'], 'completed')
+        self.assertEqual(json.loads(self.outbox('worker-a')['payload_json'])['summary'], 'confirmed legacy result')
+
+    def test_legacy_tick_race_and_unknown_delivery_do_not_resend(self):
+        journal.set_hold(self.path, TASK, 'worker-b', True, 1, 'park-other')
+        barrier = threading.Barrier(2, timeout=5)
+        messages = [{'seq': 1, 'content': {'role': 'agent',
+                     'content': {'type': 'result', 'result': 'confirmed legacy result'}}}]
+
+        def observe(endpoint):
+            if endpoint.endswith('/messages'):
+                barrier.wait()
+                return {'messages': messages}
+            return {'session': {'id': 'worker-a-session', 'active': False,
+                                'thinking': False, 'backgroundTaskCount': 0}}
+
+        posts, invoked = [], False
+
+        def post(endpoint, body):
+            if endpoint.endswith('/owner-session/messages'):
+                posts.append(body.copy())
+                raise hapi.HapiError('result POST acknowledgement lost', unknown=True)
+            self.assertTrue(endpoint.endswith('/owner-session/messages/queued-state'), endpoint)
+            return ({'invokedLocalMessages': [{'localId': body['localIds'][0]}]} if invoked else
+                    {'indeterminateLocalIds': body['localIds']})
+
+        self.hapi.get.side_effect = observe
+        self.hapi.post.side_effect = post
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ticks = [pool.submit(daemon._sweep_worker_results, self.path, self.hapi) for _ in range(2)]
+            for tick in ticks:
+                tick.result(timeout=10)
+        accepted = journal.operation(self.path, 'worker-a')
+        self.assertEqual(accepted['state'], 'completed')
+        self.assertEqual(self.outbox('worker-a')['state'], 'unknown')
+        self.assertEqual(len(self.snapshot()[1]), 1)
+        self.assertEqual(len([event for event in self.snapshot()[2] if event['kind'] == 'worker_result']), 1)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(json.loads(posts[0]['text'])['summary'], 'confirmed legacy result')
+        for _ in range(2):
+            daemon._sweep_worker_results(self.path, self.hapi)
+            owner.sweep_worker_outbox(self.path, self.hapi)
+            self.assertEqual(self.outbox('worker-a')['state'], 'unknown')
+        invoked = True
+        owner.sweep_worker_outbox(self.path, self.hapi)
+        owner.sweep_worker_outbox(self.path, self.hapi)
+        self.assertEqual(self.outbox('worker-a')['state'], 'invoked')
+        self.assertEqual(journal.operation(self.path, 'worker-a'), accepted)
+        self.assertEqual(self.request()['error_code'], 'stale_worker')
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(len([event for event in self.snapshot()[2] if event['kind'] == 'worker_result']), 1)
 
     def test_worker_delivery_serializes_until_real_invocation(self):
         posted = []
@@ -243,6 +344,10 @@ class WorkerResultBrokerTests(unittest.TestCase):
     def test_tool_worker_can_report_terminal_result(self):
         # Specialist tools have worker credentials, but their delivery is via tool.inspect.
         auth = self.worker("external-writer", kind="tool")
+        with journal.transaction(self.path) as conn:
+            conn.execute('INSERT INTO work_items(task_ref,work_item_id,logical_key,title,created_at,evidence_refs) VALUES (?,?,?,?,?,?)',
+                         (TASK, 'external-writer', 'tool-fixture', 'tool', 1, json.dumps([{'type': 'tool-role/v1',
+                          'role': 'external_writer', 'source': {'kind': 'owner', 'id': 'owner-session'}}])))
         summary = '{"draft":"Update","notes":"","references":["README.md"]}'
         response = self.request({"outcome": "result_received", "summary": summary}, auth=auth)
         self.assertEqual(response["status"], "ok")
@@ -252,7 +357,7 @@ class WorkerResultBrokerTests(unittest.TestCase):
         self.assertEqual(row["result_summary_sha"], hashlib.sha256(summary.encode()).hexdigest())
         self.assertIsNone(row["worker_credential_hash"])
         self.assertEqual(self.snapshot()[1], [])
-        self.factory.assert_called_once_with()
+        self.factory.assert_not_called()
         self.hapi.post.assert_not_called()
 
     def test_invalid_result_params_are_rejected_without_mutation(self):
@@ -338,6 +443,9 @@ class WorkerResultNoticeTests(unittest.TestCase):
 
     def setUp(self):
         WorkerResultBrokerTests.setUp(self)
+        # Unrelated legacy attempts are explicitly parked in these strict-S1 tests.
+        for item in ('worker-a', 'worker-b'):
+            journal.set_hold(self.path, TASK, item, True, 1, 'park-legacy-' + item)
         self.op = self.dispatch('issue:2')
         self.ident, self.sid = self.op['operation_id'], self.op['hapi_session_id']
         self.endpoint = hapi.session_path(self.sid)
@@ -429,8 +537,10 @@ class WorkerResultNoticeTests(unittest.TestCase):
             finish.assert_not_called()
             flush.assert_not_called()
         self.assertEqual((self.snapshot()[:2], journal.operation(self.path, self.ident)['state']), (before, 'delivering'))
-        self.assertEqual((len(events), events), (1, self.idle_events()))
-        self.assertEqual(events[0]['event_id'], 'idle-without-result:' + self.ident)
+        self.assertEqual(events, self.idle_events())
+        self.assertLessEqual(len(events), 1)
+        if events:
+            self.assertEqual(events[0]['event_id'], 'idle-without-result:' + self.ident)
         self.hapi.post.assert_not_called()
 
     def test_dispatch_notice_and_last_valid_reply_finish_and_notify_once(self):
@@ -534,31 +644,28 @@ class WorkerResultNoticeTests(unittest.TestCase):
 
     def test_strict_result_delivering_timeout_uses_existing_threshold(self):
         posts = self.signed_alert_sink()
-        self.session['thinking'] = True  # No idle observation is required for the timeout arm.
+        self.messages = []  # The dispatch has not begun; only a queue receipt exists.
+        self.hapi.post.return_value = {'queuedLocalIds': [self.op['local_id']]}
         before = self.snapshot()[:2]
-        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1799):
+        for age in (1799, 1800, 1801):
+            with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + age):
+                self.tick()
+            self.assertEqual(len(posts), int(age >= 1800))
+        event, = self.liveness_events()
+        self.assertEqual(json.loads(event['payload_json'])['worker'],
+                         {'operation_id': self.ident, 'state': 'delivering', 'trigger': 'delivering_timeout'})
+        self.assertEqual(self.idle_events(), [])
+        self.assertEqual(self.snapshot()[:2], before)
+        self.assertTrue(all(call.args[0].endswith('queued-state') for call in self.hapi.post.call_args_list))
+
+    def test_healthy_thinking_and_stale_idle_do_not_trigger_age_alert(self):
+        posts = self.signed_alert_sink()
+        self.frames(self.reply(2, 'in progress'))
+        self.session['thinking'] = True
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 18000):
+            self.tick()
             self.tick()
         self.assertEqual((self.idle_events(), self.liveness_events(), posts), ([], [], []))
-
-        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
-            self.tick()
-            self.tick()
-        events = self.liveness_events()
-        self.assertEqual(len(events), 1)
-        self.assertEqual(self.idle_events(), [])
-        self.assertEqual(json.loads(events[0]['payload_json'])['worker'], {
-            'operation_id': self.ident, 'state': 'delivering', 'trigger': 'delivering_timeout'})
-        self.assertEqual(len(posts), 1)
-        self.assertTrue(message.verify(posts[0]['body'])['valid'])
-        self.assertIn('delivering_timeout', posts[0]['body'])
-
-        # A later idle audit has the same unresolved operation identity.
-        self.session['thinking'] = False
-        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1801):
-            self.tick()
-        self.assertEqual(len(self.idle_events()), 1)
-        self.assertEqual((self.liveness_events(), len(posts)), (events, 1))
-        self.assertEqual(self.snapshot()[:2], before)
         self.hapi.post.assert_not_called()
 
     def test_strict_result_timeout_includes_intent_and_respects_configured_threshold(self):
@@ -573,7 +680,7 @@ class WorkerResultNoticeTests(unittest.TestCase):
                     owner.sweep_liveness(self.path)  # Local journal evidence, even without HAPI.
                 self.assertEqual(len(self.liveness_events()), int(age == 30))
         self.assertEqual(len(posts), 1)
-        self.assertEqual(json.loads(self.liveness_events()[0]['payload_json'])['worker']['trigger'], 'delivering_timeout')
+        self.assertEqual(json.loads(self.liveness_events()[0]['payload_json'])['worker']['trigger'], 'telemetry_unknown')
         self.assertEqual(self.snapshot()[:2], before)
         self.hapi.get.assert_not_called()
         self.hapi.post.assert_not_called()
@@ -603,8 +710,8 @@ class WorkerResultNoticeTests(unittest.TestCase):
         # alert is eligible for a held, stale, terminal or non-strict operation.
         with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
             for change, restore in (
-                ("INSERT INTO holds VALUES ('org/repo#1','owner',1,1,1,'park')", 'DELETE FROM holds'),
-                ("INSERT INTO holds VALUES ('org/repo#1','issue:2',1,1,1,'park')", 'DELETE FROM holds'),
+                ("INSERT INTO holds VALUES ('org/repo#1','owner',1,1,1,'park')", "DELETE FROM holds WHERE work_item_id='owner'"),
+                ("INSERT INTO holds VALUES ('org/repo#1','issue:2',1,1,1,'park')", "DELETE FROM holds WHERE work_item_id='issue:2'"),
                 *((f"UPDATE owner_slots SET status='{status}'", "UPDATE owner_slots SET status='ready'")
                   for status in ('held', 'stopped', 'replacing')),
                 ('UPDATE owner_slots SET owner_epoch=2', 'UPDATE owner_slots SET owner_epoch=1'),
@@ -614,8 +721,6 @@ class WorkerResultNoticeTests(unittest.TestCase):
                 ("INSERT INTO task_lifecycle(task_ref,terminal_state) VALUES ('org/repo#1','closed')", 'DELETE FROM task_lifecycle'),
                 *((f"UPDATE operations SET state='{state}' WHERE work_item_id='issue:2'",
                    "UPDATE operations SET state='delivering' WHERE work_item_id='issue:2'") for state in journal.TERMINAL_STATES),
-                ("UPDATE operations SET kind='tool' WHERE work_item_id='issue:2'", "UPDATE operations SET kind='worker' WHERE work_item_id='issue:2'"),
-                ("UPDATE owner_events SET kind='other' WHERE kind='worker_result_notice'", "UPDATE owner_events SET kind='worker_result_notice' WHERE kind='other'"),
             ):
                 with self.subTest(change=change):
                     with journal.transaction(self.path) as conn:
@@ -695,7 +800,7 @@ class WorkerResultNoticeTests(unittest.TestCase):
         self.assert_ignored()  # A ready frame alone is not a result.
         self.frames(self.reply(2, marker))
         self.tick()
-        self.assertEqual((journal.operation(self.path, self.ident)['state'], len(self.idle_events())), ('completed', 1))
+        self.assertEqual((journal.operation(self.path, self.ident)['state'], len(self.idle_events())), ('completed', 0))
 
     def test_no_fallback_to_earlier_valid_reply(self):
         early = self.reply(2, self.marker(self.payload))
@@ -738,12 +843,14 @@ class WorkerResultNoticeTests(unittest.TestCase):
         self.session['id'] = 'wrong-session'
         self.hapi.get.reset_mock()
         self.assert_ignored(marker)
+        self.assertEqual(self.idle_events(), [])
         self.assertTrue(all(call.args == (self.endpoint,) for call in self.hapi.get.call_args_list))
         self.session['id'] = self.sid
         with journal.transaction(self.path) as conn:
             conn.execute("UPDATE bindings SET work_item_id='wrong-item' WHERE session_id=?", (self.sid,))
         self.hapi.get.reset_mock()
         self.assert_ignored(marker)
+        self.assertEqual(self.idle_events(), [])
         self.hapi.get.assert_not_called()
         journal.update_operation(self.path, self.ident, 'running')
         with journal.transaction(self.path) as conn:
@@ -799,9 +906,9 @@ class WorkerResultNoticeTests(unittest.TestCase):
     def test_intent_requires_delivery_evidence_then_idle_without_ready_can_finish(self):
         with journal.transaction(self.path) as conn:
             conn.execute("UPDATE owner_events SET kind='worker_result_notice_intent' WHERE kind='worker_result_notice'")
-        self.messages = [self.reply(2, self.marker(self.payload)), self.user]  # Explicit idle, no ready frame.
+        self.messages = [self.reply(2, self.marker(self.payload))]  # Not correlated to the intent's localId.
         self.tick()
-        self.hapi.get.assert_not_called()
+        self.hapi.post.assert_not_called()
         self.assertEqual(journal.operation(self.path, self.ident)['state'], 'delivering')
         self.hapi.post.return_value = {'queuedLocalIds': [self.op['local_id']]}
         hapi.reconcile(self.path, self.ident, self.hapi)

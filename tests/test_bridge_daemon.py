@@ -643,6 +643,52 @@ class WorkerCredentialUnitTests(WorkerCredentialContract, unittest.TestCase):
     def runner(self, action, params=None):
         return client.result(self.request(action, params, plane="runner"))
 
+    def test_hook_bind_existing_managed_owner_without_launch(self):
+        # Same retained Owner/native identity as the socket hook regression,
+        # exercised through the real hook subprocess without a socket.
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET current_native_session_id=NULL,status='provisioning'")
+        params = {"native_session_id": "native", "hapi_session_id": "owner-session"}
+        tool = {"payload": {"session_id": "native", "tool_name": "Bash"}}
+        with mock.patch.dict(os.environ, COCODB_OWNER_PROBE_COMMAND='["/bin/true"]',
+                             COCODB_JOURNAL_REGISTRY=str(self.root / "registry.json"),
+                             HOME=str(self.root), PYTHONDONTWRITEBYTECODE="1"):
+            self.assertEqual(self.request("hook.session_start", params)["error_code"], "owner_session_mismatch")
+            journal.bind(self.path, "native", TASK, "owner", "managed", 1)
+            self.assertEqual(self.request("hook.session_start", {**params, "native_session_id": "other-native"})["error_code"],
+                             "owner_session_mismatch")
+            self.assertEqual(client.result(self.request("hook.pre_tool_use", tool))["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIsNone(client.result(self.request("hook.session_start", params)))
+            self.assertIsNone(client.result(self.request("hook.session_start", params)))
+            self.assertIsNone(client.result(self.request("hook.pre_tool_use", tool)))
+            journal.set_hold(self.path, TASK, "owner", True, 1, "park")
+            self.assertEqual(client.result(self.request("hook.pre_tool_use", tool))["hookSpecificOutput"]["permissionDecision"], "deny")
+        with closing(journal.connect(self.path)) as conn:
+            slot = owner._slot(conn, TASK)
+            self.assertEqual((slot["current_native_session_id"], slot["status"]), ("native", "ready"))
+            self.assertEqual(tuple(conn.execute("SELECT native_session_id,environment_probe_passed FROM owner_instances").fetchone()),
+                             ("native", 1))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 0)
+            self.assertIsNone(conn.execute("SELECT 1 FROM bindings WHERE session_id='other-native'").fetchone())
+
+    def test_owner_bind_existing_native_does_not_bypass_terminal_launch(self):
+        journal.bind(self.path, "native", TASK, "owner", "managed", 1)
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_slots SET current_native_session_id=NULL,status='provisioning'")
+            conn.execute("""INSERT INTO operations(operation_id,slot_id,task_ref,work_item_id,
+                         request_fingerprint,machine_id,state,hapi_session_id,created_at,updated_at,attempt_no,owner_epoch,kind)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         ("owner-op", "owner-op", TASK, "owner", "fp", "m", "completed", "owner-session", 1, 1, 1, 1, "owner"))
+        with mock.patch.dict(os.environ, COCODB_OWNER_CREDENTIAL=self.auth["credential"]), \
+                mock.patch.object(owner, "probe_environment", return_value=True):
+            with self.assertRaisesRegex(ValueError, "stale_owner"):
+                owner.bind_native(self.path, {"task_ref": TASK, "owner_epoch": 1,
+                    "hapi_session_id": "owner-session", "native_session_id": "native"})
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual(tuple(conn.execute("SELECT state,native_session_id,updated_at FROM operations").fetchone()),
+                             ("completed", None, 1))
+            self.assertIsNone(owner._slot(conn, TASK)["current_native_session_id"])
+
     def test_worker_marker_rejection_is_observable(self):
         self.worker_operation()
         with journal.transaction(self.path) as conn:

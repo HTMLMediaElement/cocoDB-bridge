@@ -306,7 +306,7 @@ def snapshot(repo_dir, ref, destination):
 
 def build_prompt(repo, pr, family, reviewer, workdir):
     return PROMPT.format(name=repo.rsplit("/", 1)[-1], repo=repo, pr=pr, family=family,
-                         label=reviewer["label"], sha=pr["head_sha"][:8],
+                         label=reviewer["label"], sha=pr["head_sha"],
                          base=Path(workdir) / "base", head=Path(workdir) / "head",
                          body=Path(workdir) / "pr-body.md",
                          review=Path(workdir) / "review.md")
@@ -591,10 +591,17 @@ def dispatch_review(path, repo, pr, client, contract_revision, *, caller=None, a
         str(directory / "prompt.md"), contract_revision, "reviewer", client,
         session_name_override=f"[{repo.rsplit('/', 1)[-1]}#{pr}] 跨族审阅：{reviewer['label']}",
         effort=current["effort"], requested_tier=current["requested_tier"],
-        resolver_evidence=json.loads(current["resolver_evidence_json"]), caller=caller,
+        resolver_evidence=json.loads(current["resolver_evidence_json"]), caller=caller, review_plan=current,
         **({"prompt_text": prompt} if artifacts else {}))
-    _update(path, repo, pr, operation_id=result["operation_id"],
-            state="dispatch_failed" if result["state"] in journal.TERMINAL_STATES else "dispatched")
+    # start_operation reserved the association before spawn. An acceptance
+    # racing the dispatch ACK must not be overwritten by this return path.
+    with journal.transaction(path) as conn:
+        latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (repo, pr)).fetchone()
+        if not journal.same_review(latest, current) or latest['operation_id'] != result['operation_id']:
+            raise ValueError('review_identity_changed')
+        if latest['state'] == 'dispatched' and result['state'] in journal.TERMINAL_STATES and result['state'] != 'completed':
+            conn.execute("UPDATE reviews SET state='dispatch_failed',updated_at=? WHERE repo=? AND pr=?",
+                         (time.time(), repo, pr))
     return {"status": "dispatched", "operation_id": result["operation_id"],
             "operation_state": result["state"], "hapi_url": result.get("hapi_url"),
             "announcement": announce_session(path, current, result, caller)}
@@ -631,38 +638,202 @@ def review_operation(path, current):
     return op
 
 
-def await_review(path, repo, pr, client, deadline, interval=10, *, caller=None, artifacts=None):
-    """Wait for the reviewer session, then require the review file it was asked for."""
-    current = _plan(path, repo, pr)
-    authorize(path, current["task_ref"], "review await", caller)
-    if current["state"] in ("approved", "merged", "blocked", "changes_requested",
-                            "needs_review", "dispatch_failed"):
-        return current
+def artifact_head(text, head):
+    """The reviewed commit must be explicitly named in the artifact itself."""
+    if not isinstance(text, str) or not isinstance(head, str) or not head:
+        return False
+    heads = [match.group(1) for line in text.splitlines()
+             if (match := re.match(r'^\s*[-*]?\s*审阅对象[：:]\s*`?([0-9A-Fa-f]{40,64})`?(?=\s|$)', line))]
+    return heads == [head]
+
+
+def complete_artifact(text, head):
+    # These sections are already part of the prepared review prompt. A
+    # terminal frame cannot turn a header-only file into a complete review.
+    if not artifact_head(text, head) or parse_verdict(text) is None:
+        return False
+    sections = re.split(r'^##[ \t]+([^\r\n]+)[ \t]*\r?$', text, flags=re.M)
+    bodies = {sections[i].strip(): sections[i+1].strip() for i in range(1, len(sections)-1, 2)}
+    # A section containing only another Markdown heading is still empty.
+    return all(any(line.strip() and not re.match(r'^\s*#{1,6}(?:\s|$)', line)
+                   for line in bodies.get(title, '').splitlines())
+               for title in ('验证执行情况', '发现', '风险与遗留'))
+
+
+def _associated_review(conn, current, op):
+    if (not current or not op or current['operation_id'] != op['operation_id'] or op['kind'] != 'worker'
+            or (current['task_ref'], current['work_item_id'], current['machine']) !=
+               (op['task_ref'], op['work_item_id'], op['machine_id'])
+            or op['slot_id'] != hapi.slot_id(op['task_ref'], op['work_item_id'])
+            or op['local_id'] != 'cocodb-' + op['operation_id']):
+        return False
+    if op['caller_owner_epoch'] is not None:
+        author_id = json.loads(current['resolver_evidence_json'] or '{}').get('review_author_operation_id')
+        author = conn.execute('SELECT * FROM operations WHERE operation_id=?', (author_id,)).fetchone()
+        if not author or author['kind'] != 'worker' or author['state'] not in journal.TERMINAL_STATES or author['task_ref'] != op['task_ref']:
+            return False
+        lease = conn.execute('SELECT * FROM worktree_leases WHERE lease_id=?', (author['lease_id'],)).fetchone()
+        if (not lease or lease['operation_id'] != author_id or lease['task_ref'] != op['task_ref']
+                or lease['work_item_id'] != author['work_item_id'] or lease['status'] not in ('active', 'released')):
+            return False
+    reservation = conn.execute('SELECT * FROM owner_events WHERE event_id=?',
+                               ('review-dispatch:' + op['operation_id'],)).fetchone()
+    return not reservation or (reservation['kind'] == 'review_dispatch' and reservation['task_ref'] == op['task_ref']
+        and reservation['owner_epoch'] == (op['caller_owner_epoch'] or 0)
+        and json.loads(reservation['payload_json']) == journal.review_dispatch_identity(current, op))
+
+
+def _accepted_ref(current, op, terminal, text):
+    return {'type': 'review-result/v1', **{key: op[key] for key in journal.REVIEW_CALLER_IDENTITY},
+            **{key: current[key] for key in ('repo', 'pr', 'task_ref', 'work_item_id', 'reviewed_head', 'round', 'review_path')},
+            'hapi_session_id': op['hapi_session_id'], 'native_session_id': op['native_session_id'],
+            'local_id': op['local_id'], 'artifact_sha256': hapi.digest(text),
+            'terminal_seq': terminal['terminal_seq'], 'terminal_sha256': terminal['terminal_sha256']}
+
+
+def accepted_artifact(current, op):
+    accepted = journal.review_result_ref(op)
+    if (not accepted or not re.fullmatch(r'[0-9a-f]{64}', accepted.get('artifact_sha256', '')) or
+            not re.fullmatch(r'[0-9a-f]{64}', accepted.get('terminal_sha256', '')) or
+            type(accepted.get('terminal_seq')) is not int or any(accepted.get(key) != current[key] for key in
+                           ('repo', 'pr', 'task_ref', 'work_item_id', 'reviewed_head', 'round', 'review_path'))):
+        return None
+    if any(accepted.get(key) != op[key] for key in (*journal.REVIEW_CALLER_IDENTITY, 'hapi_session_id', 'native_session_id')):
+        return None
+    return accepted
+
+
+def _accepted_receipt(conn, current, op):
+    """The result event must retain the same terminal/artifact association.
+
+    The outbox may still be pending or unknown. Its delivery state is not
+    a substitute for the immutable result event written at acceptance.
+    """
+    accepted = accepted_artifact(current, op)
+    if not accepted or op['state'] != 'completed':
+        return None
+    event = conn.execute('SELECT * FROM owner_events WHERE event_id=?',
+                         ('worker:' + op['operation_id'],)).fetchone()
+    if (not event or event['kind'] != 'worker_result' or event['task_ref'] != op['task_ref']
+            or event['owner_epoch'] != (op['caller_owner_epoch'] or 0)):
+        return None
+    try:
+        payload = json.loads(event['payload_json'])
+        if (not isinstance(payload, dict) or payload.get('operation_id') != op['operation_id']
+                or payload.get('state') != 'completed'
+                or payload.get('evidence_refs') != json.loads(op['evidence_refs'] or '[]')):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return accepted
+
+
+def collect_result(path, current, client, *, artifacts=None, caller=None, sample=None, expected=None):
+    """One observation/acceptance contract for tick, await, and authenticated RPC.
+
+    No network effects inside the journal transaction. A managed review can
+    have no native ID; its persisted HAPI managed binding is sufficient for
+    identity, never for finality. Old terminal rows are not retroactively
+    assigned an acceptance digest.
+    """
     op = review_operation(path, current)
-    waited = hapi.wait(path, current["operation_id"], client, deadline, interval)
-    authorize(path, current["task_ref"], "review await", caller)
-    ok = waited["status"] == "completed" and bool(op["hapi_session_id"])
-    if ok:
-        op = journal.operation(path, current["operation_id"])
-        if op["state"] in journal.LIVE_STATES:
-            op = journal.finish_operation(path, current["operation_id"],
-                                          outcome="result_received",
-                                          summary=waited.get("assistant_text"))
-        ok = op["state"] == "completed"
-    pending = ok and (artifacts("review", current) is None if artifacts else not Path(current["review_path"]).exists())
-    _update(path, repo, pr, last_error=("审阅会话结束但没有留下 review.md" if pending else
-                                        None if ok else waited.get("last_error") or waited["status"]),
-            state="dispatched" if pending or waited["status"] in ("timeout", "unknown")
-            else "reviewed" if ok else "dispatch_failed")
-    return {"status": waited["status"], "assistant_text": waited.get("assistant_text"),
-            "record": record(path, repo, pr)}
+    if expected is not None and not journal.same_operation(op, expected, native_optional=True):
+        return None
+    if caller is not None and (op['caller_slot_role'], op['caller_owner_epoch'], op['caller_hapi_session_id']) != (
+            caller['slot_role'], caller['owner_epoch'], caller['hapi_session_id']):
+        raise ValueError('stale_owner')
+    with journal.connect(path) as conn:
+        latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (current['repo'], current['pr'])).fetchone()
+        if not journal.same_review(latest, current) or not _associated_review(conn, latest, op):
+            return None
+        if op['state'] == 'completed' and _accepted_receipt(conn, latest, op):
+            return op
+        if (current['state'] != 'dispatched' or op['state'] not in journal.LIVE_STATES
+                or not journal.operation_current(conn, op, allow_stale_caller=True)
+                or not hapi.managed_operation_binding(conn, op)):
+            return None
+    if client is None:
+        return None
+    sample = sample if sample is not None else hapi.operation_observation(client, op)
+    terminal = hapi.review_terminal_evidence(op, sample)
+    if terminal is None:
+        return None
+    if artifacts is not None:
+        text = artifacts('review', current)
+    elif op['caller_owner_epoch'] is None:
+        # An unmanaged legacy CLI prepared its own local artifact (no helper
+        # lease). Managed reviews must use the formal helper, never this path.
+        file = Path(current['review_path'])
+        text = file.read_bytes().decode('utf-8') if file.exists() else None
+    else:
+        return None
+    if not complete_artifact(text, current['reviewed_head']):
+        return None
+    # File read occurred between two equal, correlated terminal observations.
+    if hapi.review_terminal_evidence(op, hapi.operation_observation(client, op)) != terminal:
+        return None
+    accepted = _accepted_ref(current, op, terminal, text)
+    summary = client.safe(terminal['summary'])
+    with journal.transaction(path) as conn:
+        if caller is not None:
+            journal.require_caller(conn, caller, op['task_ref'], 'review await')
+        latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (current['repo'], current['pr'])).fetchone()
+        row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+        if (not journal.same_review(latest, current) or not journal.same_operation(row, op)
+                or not _associated_review(conn, latest, row)):
+            return None
+        if row['state'] == 'completed' and _accepted_receipt(conn, latest, row) == accepted:
+            return dict(row)
+        if (latest['state'] != 'dispatched' or row['state'] != op['state'] or row['state'] not in journal.LIVE_STATES
+                or not journal.operation_current(conn, row, allow_stale_caller=True)
+                or not hapi.managed_operation_binding(conn, row)):
+            return None
+        if expected is not None and row['worker_credential_hash'] != expected['worker_credential_hash']:
+            return None
+        result = journal._finish_operation(conn, op['operation_id'], 'result_received', summary,
+            [*json.loads(row['evidence_refs'] or '[]'), accepted], review_accept=True)
+        _check(_accepted_receipt(conn, latest, result) == accepted, 'review_result_unproven')
+        conn.execute("UPDATE reviews SET state='reviewed',last_error=NULL,updated_at=? WHERE repo=? AND pr=?",
+                     (time.time(), latest['repo'], latest['pr']))
+        return result
+
+
+def await_review(path, repo, pr, client, deadline, interval=10, *, caller=None, artifacts=None):
+    """Compatibility wait over the same durable acceptance used by the tick."""
+    while True:
+        current = _plan(path, repo, pr)
+        actor = authorize(path, current['task_ref'], 'review await', caller)
+        if current['state'] in ('approved', 'merged', 'blocked', 'changes_requested', 'needs_review', 'dispatch_failed'):
+            return current
+        op = review_operation(path, current)
+        try:
+            result = collect_result(path, current, client, artifacts=artifacts, caller=actor)
+        except hapi.HapiError:
+            result = None
+        authorize(path, current['task_ref'], 'review await', actor)
+        if result is not None:
+            with journal.connect(path) as conn:
+                summary = journal._worker_summary(conn, result, conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?',
+                                                  (result['operation_id'],)).fetchone())
+            return {'status': 'completed', 'assistant_text': summary, 'record': record(path, repo, pr)}
+        if op['state'] in journal.TERMINAL_STATES and op['state'] != 'completed':
+            with journal.transaction(path) as conn:
+                latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (repo, pr)).fetchone()
+                if journal.same_review(latest, current) and latest['state'] == 'dispatched' and latest['operation_id'] == op['operation_id']:
+                    conn.execute("UPDATE reviews SET state='dispatch_failed',last_error=?,updated_at=? WHERE repo=? AND pr=?",
+                                 (op['state'], time.time(), repo, pr))
+            return {'status': 'ended', 'assistant_text': None, 'record': record(path, repo, pr)}
+        if time.time() >= deadline:
+            return {'status': 'timeout', 'assistant_text': None, 'record': record(path, repo, pr),
+                    'last_error': 'review_result_unproven'}
+        time.sleep(max(1.0, float(interval)))
 
 
 def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, caller=None,
                  review_text=None):
     """Publish the verdict for the recorded commit; two blocking rounds stop the flow."""
     current = _plan(path, repo, pr)
-    authorize(path, current["task_ref"], "review apply", caller)
+    caller = authorize(path, current["task_ref"], "review apply", caller)
     state = pr_view(repo, pr, runner=runner)
     if state["head_sha"] != current["reviewed_head"]:
         # The author pushed after the snapshot was taken: that review is stale.
@@ -681,9 +852,26 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, call
            "review file must belong to this dispatch")
     text = review_text
     if text is None:
-        text = file.read_text(encoding="utf-8") if file.exists() else ""
+        _check(op['caller_owner_epoch'] is None, 'managed review requires helper readback')
+        text = file.read_bytes().decode('utf-8') if file.exists() else ''
     _check(bool(text.strip()), "审阅者没有留下评审文件")
-    parsed = verdict or parse_verdict(text)
+    accepted = accepted_artifact(current, op)
+    _check(accepted and accepted['artifact_sha256'] == hapi.digest(text) and complete_artifact(text, current['reviewed_head']),
+           'review_artifact_mismatch')
+    parsed = parse_verdict(text)
+    _check(verdict is None or verdict == parsed, 'review_artifact_mismatch')
+    with journal.transaction(path) as conn:
+        latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (repo, pr)).fetchone()
+        live = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+        _check(journal.same_review(latest, current) and latest['state'] == 'reviewed' and
+               _associated_review(conn, latest, live) and journal.same_operation(live, op) and
+               journal.operation_current(conn, live),
+               'review identity changed')
+        _check(_accepted_receipt(conn, latest, live) == accepted, 'review_artifact_mismatch')
+        if caller is not None:
+            journal.require_caller(conn, caller, current['task_ref'], 'review apply')
+            _check((op['caller_slot_role'], op['caller_owner_epoch'], op['caller_hapi_session_id']) ==
+                   (caller['slot_role'], caller['owner_epoch'], caller['hapi_session_id']), 'review caller changed')
     reviewer = REVIEWERS[current["reviewer"]]
     run_tag = (f"{reviewer['label']} · 第 {current['round']} 轮 · "
                f"{current['reviewed_head']} · {current['operation_id']}")
@@ -702,7 +890,19 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, call
     review = find_review(repo, pr, run_tag, runner=runner)
     if review is None:
         authorize(path, current["task_ref"], "review apply", caller)
-        _update(path, repo, pr, pending_review=f"{current['round']}|{event}")
+        with journal.transaction(path) as conn:
+            latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (repo, pr)).fetchone()
+            live = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+            _check(journal.same_review(latest, current) and latest['operation_id'] == op['operation_id']
+                   and latest['state'] == 'reviewed' and journal.same_operation(live, op)
+                   and journal.operation_current(conn, live) and _accepted_receipt(conn, latest, live) == accepted,
+                   'review identity changed')
+            if caller is not None:
+                journal.require_caller(conn, caller, current['task_ref'], 'review apply')
+            if latest['pending_review']:
+                raise Blocked('review publication receipt is unresolved')
+            conn.execute('UPDATE reviews SET pending_review=?,updated_at=? WHERE repo=? AND pr=?',
+                         (f"{current['round']}|{event}", time.time(), repo, pr))
         try:
             review = publish(repo, state, body, event, runner=runner)
         except RuntimeError:
@@ -710,7 +910,7 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, call
             # publish the same verdict twice.
             review = find_review(repo, pr, run_tag, runner=runner)
             if review is None:
-                _update(path, repo, pr, pending_review=None, last_error="发布评审失败，可重试")
+                # Do not erase an ambiguous side-effect reservation.
                 raise
     comment_id = review.get("id") if isinstance(review, dict) else None
     fields = {"review_comment_id": str(comment_id) if comment_id else None,
@@ -721,7 +921,14 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, call
         if fields["blocked"] >= MAX_ROUNDS:
             fields.update(state="blocked",
                           last_error="两轮审阅仍有阻断意见，已停止自动流程，需人工决定")
-    return _update(path, repo, pr, **fields)
+    with journal.transaction(path) as conn:
+        latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (repo, pr)).fetchone()
+        _check(journal.same_review(latest, current) and latest['operation_id'] == op['operation_id'], 'review identity changed')
+        if latest['state'] == 'reviewed':
+            fields['updated_at'] = time.time()
+            conn.execute('UPDATE reviews SET ' + ','.join(k + '=?' for k in fields) + ' WHERE repo=? AND pr=?',
+                         (*fields.values(), repo, pr))
+    return record(path, repo, pr)
 
 
 def finish(path, repo, pr, base_branch="main", methods=("squash", "merge", "rebase"),

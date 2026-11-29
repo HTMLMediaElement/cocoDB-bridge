@@ -431,7 +431,7 @@ class OpsHygieneTests(unittest.TestCase):
         before = self.op('held')
         self.hold()
         listed = hapi.operations(self.path, live=True)
-        self.assertIn('投递超时', listed[0]['alert'])
+        self.assertIsNone(listed[0]['alert'])  # Age alone is not a proved delivery blockage (and the task is held).
         self.assert_unchanged(before)
 
     def test_quota_excludes_every_shared_terminal_state_for_both_pools(self):

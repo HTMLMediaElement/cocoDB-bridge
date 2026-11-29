@@ -106,7 +106,14 @@ class WorkerResultObservedTests(unittest.TestCase):
         self.assert_outbox_empty()
 
     def test_owner_is_not_observed(self):
-        self.assert_no_observation(self.op(kind='owner'), ('zombie_active', 'active_idle'))
+        before = self.op(kind='owner')  # No current role/epoch Owner slot exists.
+        receipt = self.reconcile()
+        self.assertEqual(receipt['converged'], [])
+        self.assertEqual(receipt['pending_confirmation'], [])
+        self.assertEqual(receipt['skipped_changed'][0]['operation_id'], 'op')
+        self.assertEqual(self.observations(), [])
+        self.assertEqual(journal.operation(self.path, 'op'), before)
+        self.assert_outbox_empty()
 
     def test_empty_assistant_text_is_not_observed(self):
         self.message['message'] = ''

@@ -550,11 +550,16 @@ def require_caller(conn, caller, task_ref, action="dispatch"):
 
 
 def check_operation_epoch(path, operation_id):
+    from bridge import task_lifecycle
     with transaction(path) as conn:
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (operation_id,)).fetchone()
         if row is None:
             raise ValueError("unknown operation_id")
+        if task_lifecycle.terminal(conn, row['task_ref']):
+            raise ValueError('task_terminal')
+        if operation_held(conn, row):
+            raise ValueError('owner_held')
         require_epoch(conn, row["task_ref"], row["work_item_id"], row["owner_epoch"])
         if row["caller_owner_epoch"] is not None:
             slot = conn.execute(f"SELECT owner_epoch,current_hapi_session_id,status FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
@@ -566,28 +571,112 @@ def check_operation_epoch(path, operation_id):
                 raise ValueError("owner_not_ready")
 
 
+OPERATION_IDENTITY = ('operation_id', 'slot_id', 'task_ref', 'work_item_id', 'kind',
+                      'owner_epoch', 'caller_slot_role', 'caller_owner_epoch',
+                      'caller_hapi_session_id', 'hapi_session_id', 'local_id', 'native_session_id')
+
+
+def same_operation(row, expected, *, native_optional=False):
+    return bool(row and all(row[key] == expected[key] or
+                            (native_optional and key == 'native_session_id' and expected[key] is None)
+                            for key in OPERATION_IDENTITY))
+
+
+def operation_current(conn, row, *, allow_held=False, allow_stale_caller=False):
+    """Common generation/hold fence for asynchronous observations and writes.
+
+    A known authenticated result may be retained for a stale caller, but must
+    never acquire that caller's successor as a new delivery target.
+    """
+    from bridge import task_lifecycle
+    if (task_lifecycle.terminal(conn, row['task_ref']) or
+            (not allow_held and operation_held(conn, row)) or
+            current_epoch(conn, row['task_ref'], row['work_item_id']) > (row['owner_epoch'] or 0)):
+        return False
+    if row['kind'] == 'owner':
+        role = row['work_item_id']
+        if role not in ('owner', 'secondary_owner'):
+            return False
+        slot = conn.execute(f'SELECT * FROM {slot_table(role)} WHERE task_ref=?', (row['task_ref'],)).fetchone()
+        return bool(slot and slot['current_operation_id'] == row['operation_id']
+                    and slot['owner_epoch'] == row['owner_epoch']
+                    and slot['current_hapi_session_id'] in (None, row['hapi_session_id'])
+                    and slot['status'] not in ('stopped', 'replacing')
+                    and (allow_held or slot['status'] != 'held'))
+    if allow_stale_caller or row['caller_owner_epoch'] is None:
+        return True
+    role = row['caller_slot_role']
+    if role not in ('owner', 'secondary_owner'):
+        return False
+    slot = conn.execute(f'SELECT * FROM {slot_table(role)} WHERE task_ref=?', (row['task_ref'],)).fetchone()
+    return bool(slot and slot['owner_epoch'] == row['caller_owner_epoch']
+                and slot['current_hapi_session_id'] == row['caller_hapi_session_id']
+                and current_epoch(conn, row['task_ref'], role) <= row['caller_owner_epoch']
+                and slot['status'] not in ('stopped', 'replacing')
+                and (allow_held or slot['status'] != 'held'))
+
+
+def is_review_operation(conn, row):
+    # Prepared identities remain reviews even before association or after a
+    # replacement. Never let those attempts fall through to legacy collection.
+    return (row['work_item_id'].startswith('review:') or
+            conn.execute('SELECT 1 FROM reviews WHERE operation_id=?', (row['operation_id'],)).fetchone() is not None or
+            conn.execute('SELECT 1 FROM owner_events WHERE event_id=? AND kind=\'review_dispatch\'',
+                         ('review-dispatch:' + row['operation_id'],)).fetchone() is not None)
+
+
+REVIEW_IDENTITY = ('repo', 'pr', 'task_ref', 'work_item_id', 'reviewed_head', 'round', 'review_path', 'machine',
+                   'reviewer', 'agent', 'resolver_evidence_json')
+REVIEW_CALLER_IDENTITY = ('operation_id', 'local_id', 'owner_epoch', 'caller_slot_role', 'caller_owner_epoch',
+                          'caller_hapi_session_id')
+
+
+def same_review(row, expected):
+    return bool(row and all(row[key] == expected[key] for key in REVIEW_IDENTITY))
+
+
+def review_dispatch_identity(plan, op):
+    return {**{key: plan[key] for key in REVIEW_IDENTITY}, **{key: op[key] for key in REVIEW_CALLER_IDENTITY}}
+
+
+def review_result_ref(row):
+    return next((ref for ref in json.loads(row['evidence_refs'] or '[]')
+                 if isinstance(ref, dict) and ref.get('type') == 'review-result/v1'
+                 and ref.get('operation_id') == row['operation_id']), None)
+
+
+def formal_review_outbox(conn, operation_id):
+    """A formal receipt owns its delivery, even while pending/unknown or stale."""
+    row = conn.execute('SELECT o.* FROM operations o JOIN worker_outbox w ON w.operation_id=o.operation_id '
+                       'WHERE o.operation_id=?', (operation_id,)).fetchone()
+    return bool(row and is_review_operation(conn, row))
+
+
 def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
     """Bind a session; ``owner_epoch=None`` inherits the work item's current epoch.
 
     An explicit epoch below the current one is a stale dispatch and is refused;
     a higher one is an owner handover that makes older bindings non-current.
     """
+    with transaction(path) as conn:
+        _bind(conn, path, session_id, task_ref, work_item_id, mode, owner_epoch)
+
+
+def _bind(conn, path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
     if mode not in ("direct", "managed", "linked_history"):
         raise ValueError("invalid mode")
     mark = marker(path, session_id)
-    with transaction(path) as conn:
-        current = current_epoch(conn, task_ref, work_item_id)
-        if owner_epoch is None:
-            owner_epoch = current
-        require_epoch(conn, task_ref, work_item_id, owner_epoch)
-        if mode == "managed":
-            # Marker before commit: a crash never leaves a managed row without it.
-            mark.parent.mkdir(parents=True, exist_ok=True)
-            mark.touch()
-        conn.execute("""INSERT INTO owner_epochs VALUES (?,?,?)
+    if owner_epoch is None:
+        owner_epoch = current_epoch(conn, task_ref, work_item_id)
+    require_epoch(conn, task_ref, work_item_id, owner_epoch)
+    if mode == "managed":
+        # Marker before commit: a crash never leaves a managed row without it.
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+    conn.execute("""INSERT INTO owner_epochs VALUES (?,?,?)
             ON CONFLICT(task_ref,work_item_id) DO UPDATE SET owner_epoch=excluded.owner_epoch""",
             (task_ref, work_item_id, owner_epoch))
-        conn.execute("""INSERT INTO bindings VALUES (?,?,?,?,?,?)
+    conn.execute("""INSERT INTO bindings VALUES (?,?,?,?,?,?)
             ON CONFLICT(session_id) DO UPDATE SET task_ref=excluded.task_ref,
             work_item_id=excluded.work_item_id, mode=excluded.mode,
             owner_epoch=excluded.owner_epoch, bound_at=excluded.bound_at""",
@@ -802,7 +891,7 @@ def _mark_unknown(conn, operation_id, *, reason='worker_exited_without_result', 
     row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
     if row is None:
         raise ValueError('unknown operation_id')
-    if row['state'] in TERMINAL_STATES or operation_held(conn, row):
+    if row['state'] in TERMINAL_STATES or not operation_current(conn, row, allow_stale_caller=True):
         return dict(row)  # A racing formal result or hold always wins.
     if row['state'] not in LIVE_STATES:
         raise ValueError('operation is not live')
@@ -834,7 +923,8 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
         return _finish_operation(conn, operation_id, outcome, summary, evidence_refs, reason)
 
 
-def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None, *, now=None):
+def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None, *, now=None,
+                      review_accept=False):
     row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
     if row is None:
         raise ValueError("unknown operation_id")
@@ -848,6 +938,8 @@ def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_r
         raise ValueError("operation already terminal")
     if row["state"] not in LIVE_STATES:
         raise ValueError("operation is not live")
+    if RESULT_STATES.get(outcome) == 'completed' and is_review_operation(conn, row) and not review_accept:
+        raise ValueError('review_result_unproven')
     if outcome is None and not reason:
         raise ValueError("cancel reason is required")
     state = RESULT_STATES[outcome] if outcome else "cancelled"
@@ -871,6 +963,8 @@ def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_r
 def _has_worker_result(row, outbox=None):
     return bool(row and (row['kind'] == 'worker' or row['kind'] == 'tool' and _operator_result_payload(row, outbox))
                 and row['state'] in RESULT_STATES.values()
+                and (row['state'] != 'completed' or not row['work_item_id'].startswith('review:')
+                     or review_result_ref(row) is not None or _worker_result_payload(row, outbox) is not None)
                 and (row['outcome'] is None or RESULT_STATES.get(row['outcome']) == row['state']))
 
 
@@ -905,6 +999,17 @@ def _worker_target_current(conn, row, outbox):
             not (operator_result or outbox['target_hapi_session_id'])):
         return False
     role = outbox['slot_role']
+    if (not operator_result and current_epoch(conn, row['task_ref'], row['work_item_id']) > (row['owner_epoch'] or 0)):
+        return False
+    accepted = review_result_ref(row)
+    if is_review_operation(conn, row) and outbox['state'] != 'invoked':
+        review = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (row['operation_id'],)).fetchone()
+        if not review or (review['task_ref'], review['work_item_id']) != (row['task_ref'], row['work_item_id']):
+            return False
+        if accepted and (any(review[key] != accepted.get(key) for key in
+                             ('repo', 'pr', 'task_ref', 'work_item_id', 'reviewed_head', 'round', 'review_path')) or
+                        any(accepted.get(key) != row[key] for key in (*REVIEW_CALLER_IDENTITY, 'hapi_session_id', 'native_session_id'))):
+            return False
     slot = conn.execute(f'SELECT * FROM {slot_table(role)} WHERE task_ref=?', (row['task_ref'],)).fetchone()
     if (not slot or slot['status'] == 'stopped' or slot['owner_epoch'] != outbox['owner_epoch']
             or (slot['current_hapi_session_id'] != outbox['target_hapi_session_id'] and not (
@@ -916,7 +1021,9 @@ def _worker_target_current(conn, row, outbox):
         return False
     if (role, outbox['owner_epoch'], outbox['target_hapi_session_id']) == (
             row['caller_slot_role'], row['caller_owner_epoch'], row['caller_hapi_session_id']):
-        return True
+        return current_epoch(conn, row['task_ref'], role) <= outbox['owner_epoch']
+    if is_review_operation(conn, row):
+        return False  # The review result belongs only to its original caller.
     # A recorded secondary-to-primary fallback may legitimately retarget delivery.
     return bool(role == 'owner' and row['caller_slot_role'] == 'secondary_owner' and conn.execute(
         "SELECT 1 FROM owner_modes WHERE task_ref=? AND upgraded=1 AND upgrade_reason IN "
@@ -955,7 +1062,7 @@ def _retire_operation_links(conn, row, now, *, allow_held=False):
         WHERE operation_id=? AND task_ref=? AND lease_until IS NOT NULL""",
         (now, row['operation_id'], row['task_ref'])).rowcount:
         changes.append('admission_lease')
-    outbox = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (row['operation_id'],)).fetchone() if row['kind'] == 'tool' else None
+    outbox = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (row['operation_id'],)).fetchone()
     if not _has_worker_result(row, outbox) and conn.execute("""UPDATE worker_outbox SET state='stale_evidence'
         WHERE operation_id=? AND state!='stale_evidence' AND NOT EXISTS (SELECT 1 FROM holds h
             WHERE h.task_ref=worker_outbox.task_ref AND h.work_item_id='owner' AND h.held=1)""",
@@ -1019,7 +1126,17 @@ def _queue_worker_result(conn, row, summary, evidence_refs, *, new_result=False)
     current = bool(slot and slot['status'] not in ('stopped', 'replacing') and row["caller_owner_epoch"] is not None and
                    row['caller_hapi_session_id'] and
                    row["caller_owner_epoch"] == slot["owner_epoch"] and
-                   row["caller_hapi_session_id"] == slot["current_hapi_session_id"])
+                   row["caller_hapi_session_id"] == slot["current_hapi_session_id"] and
+                   operation_current(conn, row, allow_held=True))
+    if review_result_ref(row) and row['caller_owner_epoch'] is None:
+        # A direct legacy review has no original Owner audience, but await
+        # can still read back the one durable result event.
+        conn.execute("""INSERT OR IGNORE INTO owner_events (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
+            VALUES (?,?,0,'worker_result',?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
+            ('worker:' + operation_id, row['task_ref'], json.dumps({'operation_id': operation_id,
+             'state': row['state'], 'outbox_state': 'absent', 'summary': summary, 'evidence_refs': list(evidence_refs)},
+             ensure_ascii=False), time.time()))
+        return False
     out_state = "pending" if current else "stale_evidence"
     payload = {"operation_id": operation_id, "state": row["state"],
                "summary": summary, "evidence_refs": list(evidence_refs)}
@@ -1074,6 +1191,8 @@ def recover_completed(path, operation_id, summary=None):
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
         if row is None or row["kind"] != "worker" or row["state"] != "completed":
             raise ValueError("completed worker required")
+        if is_review_operation(conn, row):
+            return dict(row)  # Never infer a review result from an old terminal row.
         if _operator_result_payload(row, conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()):
             return dict(row)
         if summary and row["outcome"] != "result_received":
@@ -1119,7 +1238,7 @@ def latest_operation(path, slot_id):
                            "ORDER BY attempt_no DESC LIMIT 1", (slot_id,)).fetchone()
     return dict(row) if row else None
 
-def start_operation(path, values, parent_operation_id=None, adopt=False, caller=None):
+def start_operation(path, values, parent_operation_id=None, adopt=False, caller=None, *, review_plan=None):
     """Atomically attach to a live slot or persist a new spawn intent."""
     with transaction(path) as conn:
         # Existing legacy operations remain readable and finishable. New managed
@@ -1131,6 +1250,29 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
         elif conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=? UNION ALL SELECT 1 FROM secondary_owner_slots WHERE task_ref=?",
                           (values["task_ref"], values["task_ref"])).fetchone():
             raise ValueError("caller_required")
+        if review_plan is not None:
+            current = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?',
+                                   (review_plan['repo'], review_plan['pr'])).fetchone()
+            if not same_review(current, review_plan):
+                raise ValueError('review_identity_changed')
+            if current['operation_id']:
+                reserved = conn.execute('SELECT * FROM operations WHERE operation_id=?', (current['operation_id'],)).fetchone()
+                if not reserved or reserved['task_ref'] != values['task_ref'] or reserved['work_item_id'] != values['work_item_id']:
+                    raise ValueError('review_identity_changed')
+                return dict(reserved), False
+            if current['state'] != 'planned':
+                raise ValueError('review_identity_changed')
+
+        def reserve_review(row):
+            if review_plan is not None:
+                if (row['kind'] != 'worker' or row['request_fingerprint'] != values['request_fingerprint'] or
+                        row['task_ref'] != values['task_ref'] or row['work_item_id'] != values['work_item_id']):
+                    raise ValueError('review_identity_changed')
+                conn.execute("UPDATE reviews SET operation_id=?,state='dispatched',updated_at=? WHERE repo=? AND pr=?",
+                             (row['operation_id'], time.time(), review_plan['repo'], review_plan['pr']))
+                _operation_audit(conn, 'review-dispatch:' + row['operation_id'], row['task_ref'],
+                    row['caller_owner_epoch'], 'review_dispatch',
+                    review_dispatch_identity(review_plan, row), time.time())
         row = conn.execute("SELECT * FROM operations WHERE slot_id=? AND state IN "
                            "('intent','spawning','spawn_unknown','delivering',"
                            "'delivery_unknown','running')", (values["slot_id"],)).fetchone()
@@ -1139,6 +1281,7 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
                 raise ValueError("tool_request_conflict")
             if parent_operation_id or adopt:
                 raise ValueError("slot already has a live operation")
+            reserve_review(row)
             return dict(row), False
         previous = conn.execute("SELECT * FROM operations WHERE slot_id=? "
                                 "ORDER BY attempt_no DESC LIMIT 1", (values["slot_id"],)).fetchone()
@@ -1181,35 +1324,50 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
                              (values["operation_id"], lease["lease_id"]))
         row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
                            (values["operation_id"],)).fetchone()
+        reserve_review(row)
         return dict(row), True
-def update_operation(path, operation_id, state=None, **fields):
+def update_operation(path, operation_id, state=None, *, expected=None, guarded=False, **fields):
     with transaction(path) as conn:
-        _update_operation(conn, operation_id, state, **fields)
+        return _update_operation(conn, operation_id, state, expected=expected, guarded=guarded, **fields)
 
 
-def _update_operation(conn, operation_id, state=None, **fields):
+def _update_operation(conn, operation_id, state=None, *, expected=None, guarded=False,
+                      allow_held=False, **fields):
     allowed = {"hapi_session_id", "native_session_id", "local_id", "hapi_url", "last_error"}
     if set(fields) - allowed:
         raise ValueError("invalid operation field")
+    row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+    if not row or row['state'] in TERMINAL_STATES:
+        return False
+    if expected is not None and (not same_operation(row, expected) or row['state'] != expected['state']):
+        return False
+    if guarded and not operation_current(conn, row, allow_held=allow_held):
+        return False
     if state is not None:
         fields["state"] = state
+    for key in ('hapi_session_id', 'native_session_id', 'local_id'):
+        if fields.get(key) is not None and row[key] not in (None, fields[key]):
+            raise ValueError('session_conflict')
+    fields = {key: value for key, value in fields.items() if row[key] != value}
+    if not fields:
+        return True
+    # Polling the same queue or updating diagnostics is not new execution
+    # progress. Neither is losing a previously observed delivery receipt.
+    if (any(key in fields for key in ('hapi_session_id', 'native_session_id', 'local_id')) or
+            'state' in fields and (state in TERMINAL_STATES or state in ('running', 'spawning') or
+            state == 'delivering' and row['state'] in ('intent', 'spawning', 'spawn_unknown'))):
+        fields['updated_at'] = time.time()
     if state in TERMINAL_STATES:
         # A failed launch must retire its consumed secret and runner identity atomically.
         fields.update(worker_credential_hash=None, worker_credential_issued_at=None,
                       worker_process_marker=None)
-    fields["updated_at"] = time.time()
     columns = ",".join(f"{name}=?" for name in fields)
     params = list(fields.values())
     if state in TERMINAL_STATES:
         columns += ",finished_at=COALESCE(finished_at,?)"
         params.append(fields["updated_at"])
-    if fields.get("hapi_session_id") is not None:
-        existing = conn.execute("SELECT hapi_session_id FROM operations WHERE operation_id=?",
-                                (operation_id,)).fetchone()
-        if existing and existing[0] is not None and existing[0] != fields["hapi_session_id"]:
-            raise ValueError("session_conflict")
-    conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=?",
-                 (*params, operation_id))
+    return bool(conn.execute(f"UPDATE operations SET {columns} WHERE operation_id=? AND state=?",
+                             (*params, operation_id, row['state'])).rowcount)
 
 
 def record_agy_usage(path, session_id, msg_uuid, task_ref, model, input_tokens=0,

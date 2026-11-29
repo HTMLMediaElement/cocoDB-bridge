@@ -380,6 +380,61 @@ requested_tier:neon?'neon':code?'sol':'opus',resolved_id:model,execution_target:
 
 
 class NeonCoreTests(NeonFlows, unittest.TestCase):
+    def test_both_owner_startup_liveness_uses_current_matching_activity(self):
+        self.start_owner('dual_opus_neon')
+        now = time.time()
+        old = now - owner.ADMISSION_LEASE_SECONDS - 10
+        with journal.transaction(self.path) as conn:
+            for table in ('owner_slots', 'secondary_owner_slots'):
+                conn.execute(f'UPDATE {table} SET updated_at=?', (old,))
+            conn.execute('UPDATE owner_instances SET started_at=?', (old,))
+            conn.execute("UPDATE operations SET updated_at=? WHERE kind='owner'", (old,))
+        get = self.fake.get
+        def detail(endpoint):
+            result = get(endpoint)
+            if 'session' in result:
+                result = {'session': dict(result['session'], id=endpoint.rsplit('/', 1)[-1], backgroundTaskCount=0)}
+            return result
+        for session in self.fake.sessions.values():
+            session['thinking'] = True
+        with mock.patch.object(self.fake, 'get', side_effect=detail):
+            with mock.patch.object(owner.time, 'time', return_value=now):
+                bridge_daemon._sweep_worker_results(self.path, self.fake)
+                owner.sweep_liveness(self.path)
+            self.assertEqual(self.liveness_events(), [])
+            for session in self.fake.sessions.values():
+                session['thinking'] = False
+            with mock.patch.object(owner.time, 'time', return_value=now + owner.ADMISSION_LEASE_SECONDS + 1):
+                bridge_daemon._sweep_worker_results(self.path, self.fake)
+                owner.sweep_liveness(self.path)
+        self.assertEqual([e['payload']['reason'] for e in self.liveness_events()], ['provisioning_native_unbound']*2)
+
+    def test_normal_both_owner_launches_bind_before_lost_bootstrap_ack(self):
+        post = self.fake.post
+        bound = []
+        def delayed_ack(endpoint, body, **kwargs):
+            result = post(endpoint, body, **kwargs)
+            if body.get('localId', '').startswith('cocodb-owner-bootstrap-'):
+                ident = body['localId'].removeprefix('cocodb-owner-bootstrap-')
+                launch = journal.operation(self.path, ident)
+                self.assertEqual(launch['state'], 'delivering')
+                self.bind({'hapi_session_id': launch['hapi_session_id'], 'slot_role': launch['work_item_id']})
+                bound.append(ident)
+                raise hapi.HapiError('fixture ACK lost', unknown=True)
+            return result
+        with mock.patch.object(self.fake, 'post', side_effect=delayed_ack):
+            started = self.start_owner('dual_opus_neon')
+        self.assertEqual(len(bound), 2)
+        self.assertEqual(len(self.fake.spawns), 2)
+        with journal.connect(self.path) as conn:
+            for role in ('owner', 'secondary_owner'):
+                slot = owner._slot(conn, TASK, role)
+                self.assertEqual(slot['status'], 'ready')
+                op = journal.operation(self.path, slot['current_operation_id'])
+                self.assertEqual((op['state'], op['kind'], op['native_session_id']), ('running', 'owner', slot['current_native_session_id']))
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM worker_outbox').fetchone()[0], 0)
+        self.assertEqual(started['status'], 'created')
+
     def unbound(self, mode):
         started = self.start_owner(mode)
         session = started['hapi_session_id']
@@ -539,8 +594,13 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
                 VALUES ('org/repo',43,?,'approved',1,0,1,1)''', (TASK,))
             conn.execute('INSERT INTO claude_session_activity VALUES (?,0,1)', (auth['hapi_session_id'],))
         self.liveness_tick()
-        self.assertEqual(self.assert_liveness('provisioning_native_unbound'),
-                         dict.fromkeys(('delivery', 'job', 'pr', 'hapi_session'), 'unknown'))
+        events = [row['payload'] for row in self.liveness_events()]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(len(self.liveness_comments()), 1)
+        startup = next(row for row in events if row['reason'] == 'provisioning_native_unbound')
+        self.assertEqual(startup['unknown_external'], dict.fromkeys(('delivery', 'job', 'pr', 'hapi_session'), 'unknown'))
+        unresolved = next(row for row in events if row.get('operator_only'))
+        self.assertEqual(unresolved['worker']['operation_id'], 'unconfirmed')
 
     def test_liveness_provisioning_excludes_nonpending_or_terminal(self):
         _, auth = self.unbound('single_opus')
@@ -809,7 +869,8 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         started, auth = self.unbound('single_opus')
         session = self.fake.sessions[auth['hapi_session_id']]
         # A generic operation/native binding cannot establish Owner readiness.
-        hapi.bind_native(self.path, started['operation_id'], 'native-' + auth['hapi_session_id'])
+        with self.assertRaisesRegex(ValueError, 'authenticated owner hook'):
+            hapi.bind_native(self.path, started['operation_id'], 'native-' + auth['hapi_session_id'])
         self.assert_unbound(auth)
         message = session['messages'][0]
         body = message['content']['content']
