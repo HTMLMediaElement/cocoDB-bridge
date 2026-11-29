@@ -1,4 +1,4 @@
-"""HOST A/B only: real-reviewer finality probe for §21.1 B.
+"""HOST A/B only: real-reviewer runtime completion probe for §21.4b.
 
 Use the candidate bridge, same-version real HAPI reviewer and managed helper,
 with an isolated journal, task, author lease, non-business PR and review dir.
@@ -29,11 +29,12 @@ After the actual isolated Owner has consumed the result turn, Core:
   PYTHONPATH=. python3 tests/review_finality_probe.py --journal "$AB_JOURNAL" --operation-id "$AB_REVIEW_OP" --stage invocation
 
 Header must be live/unaccepted; complete must have the same operation,
-HAPI session/localId/head/round, new artifact SHA, positive correlated native
-terminal evidence, reviewed/completed and one original-audience outbox/event.
-If the real backend exposes only ready/idle, no exact localId, or a different
-terminal framing, retain the sanitized receipts and report NOT_PROVEN. Do not
-lower thresholds or synthesize results. Host A/B separately verifies the
+HAPI session/localId/head/round, new artifact SHA, stable idle with the actual
+reply on that dispatch, no legacy native terminal evidence, reviewed/completed
+and one original-audience outbox/event containing the reply and artifact.
+If the backend has no exact localId/current reply or a legacy native terminal
+already proves finality, retain the sanitized receipts and report NOT_PROVEN
+for this A/B. Do not synthesize results. Host A/B separately verifies the
 outbox's real invocation and business turn, not just the queue ACK.
 
 Negative apply control, ONLY in that isolated review (AB_REVIEW_FILE is the
@@ -145,18 +146,33 @@ def main():
         boxes = [dict(row) for row in conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (args.operation_id,))]
         events = conn.execute("SELECT COUNT(*) FROM owner_events WHERE event_id=? AND kind='worker_result'",
                               ('worker:' + args.operation_id,)).fetchone()[0]
+        summary = journal._worker_summary(conn, op, boxes[0] if len(boxes) == 1 else None)
     observation_error, client = None, None
     try:
         client = owner_broker._client()
         sample = hapi.operation_observation(client, op)
-        terminal = hapi.review_terminal_evidence(op, sample)
+        native_terminal = hapi.review_terminal_evidence(op, sample)
+        # Assert the observation independently of the new helper so this same
+        # probe can run against the exact base as well as the candidate.
+        tail = hapi.dispatch_frames(op, sample)
+        reply = hapi._last_result_agent_text(sample['messages'], op['hapi_session_id']) if sample else None
+        terminal = None
+        if (tail and sample['stable'] and sample['session'].get('thinking') is False and reply and reply.strip()):
+            session = sample['session']
+            terminal = {'terminal_seq': tail[-1]['seq'], 'terminal_sha256': hapi.digest(json.dumps([
+                hapi._session_progress(session, op['hapi_session_id']), session.get('seq'), sample['messages']],
+                ensure_ascii=False, sort_keys=True))}
     except (hapi.HapiError, OSError, ValueError, KeyError, TypeError) as exc:
         observation_error = hapi.error_code(exc)
-        sample = terminal = None
+        sample = terminal = native_terminal = reply = None
     text = bridge_daemon._review_artifact(args.journal, plan, 'review', {'task_ref': op['task_ref']})
     sha = hapi.digest(text) if isinstance(text, str) else None
     head_matches = review.artifact_head(text, plan['reviewed_head'])
     accepted = review.accepted_artifact(plan, op)
+    # Only compare the accepted runtime result; the exact base cannot accept
+    # this turn without native terminal evidence.
+    summary_matches = bool(terminal and native_terminal is None and accepted and text is not None
+                           and summary == client.safe(review._review_summary(reply, text)))
     session, frames = (sample['session'], frame_receipts(sample['messages'])) if sample else ({}, [])
     if sample is None and client is not None and op['hapi_session_id']:
         # Even a rejected provider shape is valuable Host B evidence. These
@@ -183,6 +199,8 @@ def main():
                'matched_dispatch': hapi.dispatch_frames(op, sample) is not None,
                'terminal_seq': terminal['terminal_seq'] if terminal else None,
                'terminal_sha256': terminal['terminal_sha256'] if terminal else None,
+               'native_terminal_seq': native_terminal['terminal_seq'] if native_terminal else None,
+               'summary_matches': summary_matches,
                'artifact_sha256': sha, 'artifact_head_matches': head_matches,
                'complete_artifact': review.complete_artifact(text, plan['reviewed_head']),
                'operation_state': op['state'], 'review_state': plan['state'],
@@ -198,10 +216,11 @@ def main():
         previous = json.loads(Path(args.header_receipt).read_text(encoding='utf-8'))
         same_turn = all(receipt[key] == previous.get(key) for key in ('operation_id', 'hapi_session_id', 'local_id', 'reviewed_head', 'round',
                                                                     'caller_hapi_session_id', 'caller_owner_epoch', 'caller_slot_role'))
-        passed = bool(bound and terminal and same_turn and previous.get('evidence') == 'STAGE_PASS'
+        passed = bool(bound and terminal and native_terminal is None and same_turn and previous.get('evidence') == 'STAGE_PASS'
                       and sha != previous.get('artifact_sha256') and head_matches
                       and receipt['complete_artifact'] and accepted and accepted['artifact_sha256'] == sha
                       and accepted['terminal_seq'] == terminal['terminal_seq']
+                      and accepted['terminal_sha256'] == terminal['terminal_sha256'] and summary_matches
                       and op['state'] == 'completed' and plan['state'] == 'reviewed' and events == 1 and len(boxes) == 1
                       and boxes[0]['state'] in ('pending', 'queued', 'unknown', 'invoked')
                       and (boxes[0]['owner_epoch'], boxes[0]['slot_role'], boxes[0]['target_hapi_session_id']) ==

@@ -18,7 +18,7 @@ from bridge import bridge_daemon as daemon, daemon_client, fs_helper, hapi, jour
 
 
 TASK = 'org/repo#71'
-HEAD = 'a' * 40
+HEAD = '08a0ac618ceae50978bbeca9dfc641197ee466e1'
 
 
 class UnifiedReviewTests(unittest.TestCase):
@@ -112,15 +112,14 @@ class UnifiedReviewTests(unittest.TestCase):
     def report(self):
         return self.request('worker.result', {'outcome': 'result_received', 'summary': 'review finished'}, self.worker_auth)
 
-    def complete_file(self):
+    def complete_file(self, *, native=True):
         text = (f'- 审阅对象：{HEAD} → main\r\n- 结论：通过\r\n'
                 '## 验证执行情况\r\nfixture checks\r\n## 发现\r\n无\r\n## 风险与遗留\r\n无\r\n')
         self.file.write_bytes(text.encode())
         seq = self.frames[-1]['seq'] + 1
-        self.frames.extend([
-            {'seq': seq, 'content': {'role': 'agent', 'content': {'type': 'message', 'message': 'review finished'}}},
-            {'seq': seq + 1, 'content': {'role': 'agent', 'content': {'type': 'result', 'result': 'review finished'}}},
-        ])
+        self.frames.append({'seq': seq, 'content': {'role': 'agent', 'content': {'type': 'message', 'message': 'review finished'}}})
+        if native:
+            self.frames.append({'seq': seq + 1, 'content': {'role': 'agent', 'content': {'type': 'result', 'result': 'native result'}}})
         self.session['thinking'] = False
         return text
 
@@ -218,6 +217,86 @@ class UnifiedReviewTests(unittest.TestCase):
         self.assertEqual((accepted['terminal_seq'], accepted['artifact_sha256']), (191, hapi.digest(text)))
         self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
 
+    def test_runtime_completion_without_native_terminal_delivers_once(self):
+        text = self.complete_file(native=False)
+        # The durable reply may be a nested assistant envelope; neither a
+        # ready frame nor background-task telemetry is required by this runtime.
+        reply = '实际审阅回复\n保留原文'
+        self.frames[-1]['content'] = json.dumps({'role': 'agent', 'content': {'type': 'output', 'data': {
+            'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'text', 'text': '实际审阅回复'}, {'type': 'text', 'text': '保留原文'}]}}}})
+        self.session['seq'] = self.frames[-1]['seq']
+        del self.session['backgroundTaskCount']
+        op = journal.operation(self.path, self.ident)
+        sample = hapi.operation_observation(self.client, op)
+        self.assertIsNone(hapi.review_terminal_evidence(op, sample))
+        for _ in range(2):
+            daemon._sweep_worker_results(self.path, self.client)
+        op = journal.operation(self.path, self.ident)
+        plan = review.record(self.path, 'org/repo', 7)
+        self.assertEqual((op['state'], plan['state']), ('completed', 'reviewed'))
+        accepted = review.accepted_artifact(plan, op)
+        self.assertEqual((accepted['artifact_sha256'], accepted['reviewed_head'], accepted['local_id']),
+                         (hapi.digest(text), HEAD, op['local_id']))
+        self.assertEqual(accepted['terminal_seq'], self.frames[-1]['seq'])
+        self.assertEqual(accepted['terminal_sha256'], hapi.digest(json.dumps([
+            hapi._session_progress(sample['session'], op['hapi_session_id']), sample['session']['seq'],
+            sample['messages']], ensure_ascii=False, sort_keys=True)))
+        summary = reply + '\n\nreview.md:\n' + text
+        box, = self.boxes()
+        event, = self.events('worker_result')
+        self.assertEqual(json.loads(box['payload_json'])['summary'], summary)
+        self.assertEqual(event['payload']['summary'], summary)
+        self.assertEqual(op['result_summary_sha'], hapi.digest(summary))
+        self.assertEqual((box['owner_epoch'], box['slot_role'], box['target_hapi_session_id']), (1, 'owner', 'owner-session'))
+        self.assertEqual(self.command('await', timeout=0)['assistant_text'], summary)
+        self.assertEqual(self.report()['error_code'], 'stale_worker')
+        self.assertEqual(len([post for post in self.posts if post[0].endswith('/owner-session/messages')]), 1)
+        self.assertEqual(self.command('apply')['state'], 'approved')
+        self.publish.assert_called_once()
+
+    def test_runtime_completion_long_reply_delivers_once(self):
+        text = self.complete_file(native=False)
+        # Only the transport is a fixture: exercise the real Client.safe.
+        client = hapi.Client('http://fixture', 'synthetic-review-token', cli_api_token='synthetic-review-cli')
+        client.get, client.post = self.client.get, self.client.post
+        self.client = client
+        prefix = 'review finding with verification evidence.\n' * 1000
+        tail = '真实回复结束 synthetic-review-token'
+        self.frames[-1]['content'] = json.dumps({'role': 'agent', 'content': {'type': 'output', 'data': {
+            'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'text', 'text': prefix}, {'type': 'text', 'text': tail}]}}}})
+        self.session['seq'] = self.frames[-1]['seq']
+        reply = prefix + '\n' + tail
+        self.assertGreater(len(reply.encode()), daemon.MAX_WORKER_RESULT_SUMMARY_BYTES)
+        summary = prefix + '\n真实回复结束 [REDACTED]\n\nreview.md:\n' + text
+        self.assertEqual(client.safe(reply + '\n\nreview.md:\n' + text), summary)
+        op = journal.operation(self.path, self.ident)
+        sample = hapi.operation_observation(client, op)
+        self.assertIsNone(hapi.review_terminal_evidence(op, sample))
+        self.assertEqual(hapi.classify_observation(op, sample, review=True)[0], 'result_wait')
+        daemon._sweep_worker_results(self.path, client)
+        op = journal.operation(self.path, self.ident)
+        plan = review.record(self.path, 'org/repo', 7)
+        self.assertEqual((op['state'], plan['state']), ('completed', 'reviewed'))
+        self.assertEqual(review.accepted_artifact(plan, op)['artifact_sha256'], hapi.digest(text))
+        box, = self.boxes()
+        event, = self.events('worker_result')
+        self.assertEqual((box['owner_epoch'], box['slot_role'], box['target_hapi_session_id']), (1, 'owner', 'owner-session'))
+        self.assertEqual(json.loads(box['payload_json'])['summary'], summary)
+        self.assertEqual(event['payload']['summary'], summary)
+        self.assertEqual(op['result_summary_sha'], hapi.digest(summary))
+        posts = [body for endpoint, body in self.posts if endpoint.endswith('/owner-session/messages')]
+        self.assertEqual(posts, [{'text': box['payload_json'], 'localId': box['local_id']}])
+        actor = owner.require_owner(self.path, TASK, 'inspect', credential=self.auth['credential'],
+                                    session=self.auth['hapi_session_id'], expected_epoch=1)
+        self.assertTrue(owner.accept_worker_prompt(self.path, actor, posts[0]['text']))
+        daemon._sweep_worker_results(self.path, client)
+        owner.sweep_worker_outbox(self.path, client)
+        self.assertEqual([box['state'] for box in self.boxes()], ['invoked'])
+        self.assertEqual(len(self.events('worker_result')), 1)
+        self.assertEqual([body for endpoint, body in self.posts if endpoint.endswith('/owner-session/messages')], posts)
+
     def test_timeout_requires_complete_exact_dispatch_and_fresh_idle(self):
         progress = self.idle_history(191)
         original = self.paged_get
@@ -275,26 +354,30 @@ class UnifiedReviewTests(unittest.TestCase):
 
     def test_proven_incomplete_artifact_is_distinct_from_unavailable_result(self):
         progress = self.idle_history()
-        incomplete = self.file.read_text()
-        self.complete_file()
-        for item in self.frames[-2:]:
-            item['createdAt'] = progress * 1000
-        self.file.write_text(incomplete)
+        # The historical artifact used only the eight-character prepared head.
+        # This is a fixture for that defect, not a copy of the historical file.
+        text = self.complete_file(native=False)
+        self.frames[-1]['createdAt'] = progress * 1000
+        incomplete = text.replace(HEAD, '08a0ac61')
+        self.assertFalse(review.complete_artifact(incomplete, HEAD))
+        self.assertEqual(review.parse_verdict(incomplete), 'approved')
+        self.file.write_bytes(incomplete.encode())
         with mock.patch.object(daemon, '_git_helper', side_effect=OSError('helper offline')):
             self.tick_at(progress + 1800)
         self.assertEqual(self.observation()['status'], 'review_evidence_unavailable')
         self.assertEqual(self.boxes(), [])
         self.tick_at(progress + 1800)
-        self.assertEqual(self.assert_timeout_receipt()['incomplete_artifact_sha256'], hapi.digest(incomplete))
+        self.assert_completed_without_accepted(incomplete)
+        self.file.write_bytes(text.encode())
+        self.assert_completed_without_accepted(incomplete)  # Late file edits cannot acquire acceptance.
 
     def test_unsettled_terminal_readback_keeps_result_wait_bound(self):
         progress = self.idle_history()
-        self.complete_file()
-        for item in self.frames[-2:]:
-            item['createdAt'] = progress * 1000
+        self.complete_file(native=False)
+        self.frames[-1]['createdAt'] = progress * 1000
         def changed_terminal(action, params):
             result = self.helper(action, params)
-            self.frames[-1]['content']['content']['result'] += ' changed'
+            self.frames[-1]['content']['content']['message'] += ' changed'
             return result
         with mock.patch.object(daemon, '_git_helper', side_effect=changed_terminal):
             for elapsed in (1800, 86399):
@@ -698,12 +781,38 @@ class UnifiedReviewTests(unittest.TestCase):
                 self.session['active'] = active
                 self.assert_unaccepted_review()
 
-    def test_missing_background_count_is_not_final(self):
-        self.complete_file()
-        del self.session['backgroundTaskCount']
-        self.assert_unaccepted_review()
-        self.session['backgroundTaskCount'] = None
-        self.assert_unaccepted_review()
+    def assert_completed_without_accepted(self, text):
+        op = journal.operation(self.path, self.ident)
+        plan = review.record(self.path, 'org/repo', 7)
+        self.assertEqual((op['state'], op['outcome'], plan['state']), ('completed', 'result_received', 'reviewed'))
+        self.assertIsNone(review.accepted_artifact(plan, op))
+        self.assertIsNone(journal.review_result_ref(op))
+        summary = 'review finished' + ('\n\nreview.md:\n' + text if text is not None else '\n\nreview.md: missing')
+        box, = self.boxes()
+        event, = self.events('worker_result')
+        self.assertEqual(json.loads(box['payload_json'])['summary'], summary)
+        self.assertEqual(event['payload']['summary'], summary)
+        self.assertEqual((box['owner_epoch'], box['slot_role'], box['target_hapi_session_id']), (1, 'owner', 'owner-session'))
+        self.assertEqual(self.command('await', timeout=0)['assistant_text'], summary)
+        self.assertEqual(self.request('task.review', {'command': 'apply', 'repo': 'org/repo', 'pr': 7})['status'], 'failed')
+        self.publish.assert_not_called()
+        daemon._sweep_worker_results(self.path, self.client)
+        self.assertEqual(len(self.boxes()), 1)
+        self.assertEqual(len(self.events('worker_result')), 1)
+        self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+        self.assertEqual([json.loads(body['text']) for endpoint, body in self.posts if endpoint.endswith('/owner-session/messages')],
+                         [json.loads(box['payload_json'])])
+        actor = owner.require_owner(self.path, TASK, 'inspect', credential=self.auth['credential'],
+                                    session=self.auth['hapi_session_id'], expected_epoch=1)
+        self.assertTrue(owner.accept_worker_prompt(self.path, actor, box['payload_json']))
+
+    def test_runtime_completion_with_missing_artifact(self):
+        text = self.complete_file(native=False)
+        self.file.unlink()
+        daemon._sweep_worker_results(self.path, self.client)
+        self.assert_completed_without_accepted(None)
+        self.file.write_bytes(text.encode())
+        self.assert_completed_without_accepted(None)
 
     def test_terminal_turn_does_not_accept_incomplete_review(self):
         text = self.complete_file()
@@ -711,15 +820,21 @@ class UnifiedReviewTests(unittest.TestCase):
                            text.replace('fixture checks', ''),
                            text.replace('fixture checks', '### 执行命令与结果')):
             with self.subTest(artifact=incomplete):
-                self.file.write_bytes(incomplete.encode())
-                self.assert_unaccepted_review()
+                self.assertFalse(review.complete_artifact(incomplete, HEAD))
+        header = text.split('## 验证执行情况')[0]
+        self.file.write_bytes(header.encode())
+        daemon._sweep_worker_results(self.path, self.client)
+        self.assert_completed_without_accepted(header)
 
     def test_terminal_turn_requires_exact_verdict(self):
-        text = self.complete_file()
+        text = self.complete_file(native=False)
         for verdict in ('通过与否待确认', '通过 | 有阻断意见', '未通过', '通过\r\n- 结论：有阻断意见'):
             with self.subTest(verdict=verdict):
-                self.file.write_bytes(text.replace('结论：通过', '结论：' + verdict).encode())
-                self.assert_unaccepted_review()
+                self.assertFalse(review.complete_artifact(text.replace('结论：通过', '结论：' + verdict), HEAD))
+        unknown = text.replace('结论：通过', '结论：通过与否待确认')
+        self.file.write_bytes(unknown.encode())
+        self.assertEqual(self.report()['result']['state'], 'completed')
+        self.assert_completed_without_accepted(unknown)
 
     def test_apply_rechecks_completeness_even_for_matching_old_accepted_hash(self):
         text = self.complete_file()
@@ -761,8 +876,12 @@ class UnifiedReviewTests(unittest.TestCase):
     def test_terminal_artifact_association_survives_readback_and_rejects_mismatch(self):
         text = self.complete_file()
         op = journal.operation(self.path, self.ident)
-        terminal = hapi.review_terminal_evidence(op, hapi.operation_observation(self.client, op))
+        sample = hapi.operation_observation(self.client, op)
+        legacy = hapi.review_terminal_evidence(op, sample)
+        self.assertIsNotNone(legacy)  # Legacy native path remains valid evidence.
+        terminal = hapi.dispatch_turn_ended(op, sample)
         self.assertIsNotNone(terminal)
+        self.assertEqual(terminal['summary'], 'review finished')  # Not the native result's text.
         daemon._sweep_worker_results(self.path, self.client)
         op = journal.operation(self.path, self.ident)
         plan = review.record(self.path, 'org/repo', 7)
@@ -796,17 +915,29 @@ class UnifiedReviewTests(unittest.TestCase):
                 self.assertEqual(self.command('await', timeout=0)['status'], 'timeout')
                 self.publish.assert_not_called()
         self.file.write_bytes(text.encode())
+        # Read an existing v1 receipt with the old native digest and summary,
+        # without recomputing it under the new runtime predicate.
+        old_ref = dict(accepted, terminal_sha256=legacy['terminal_sha256'], terminal_seq=legacy['terminal_seq'])
+        old_refs = [old_ref if ref == accepted else ref for ref in refs]
         with journal.transaction(self.path) as conn:
-            conn.execute('UPDATE operations SET evidence_refs=? WHERE operation_id=?',
-                         (op['evidence_refs'], self.ident))
+            conn.execute('UPDATE operations SET evidence_refs=?,result_summary_sha=? WHERE operation_id=?',
+                         (json.dumps(old_refs), hapi.digest(legacy['summary']), self.ident))
+            for table, key, value in (('worker_outbox', 'operation_id', self.ident),
+                                      ('owner_events', 'event_id', 'worker:' + self.ident)):
+                payload = json.loads(conn.execute(f'SELECT payload_json FROM {table} WHERE {key}=?', (value,)).fetchone()[0])
+                payload.update(evidence_refs=old_refs, summary=legacy['summary'])
+                if 'summary_sha256' in payload:
+                    payload['summary_sha256'] = hapi.digest(legacy['summary'])
+                conn.execute(f'UPDATE {table} SET payload_json=? WHERE {key}=?', (json.dumps(payload), value))
         with mock.patch.object(self.client, 'get', side_effect=hapi.HapiError('review session gone')) as read:
-            self.assertEqual(self.command('await', timeout=0)['status'], 'completed')
+            self.assertEqual(self.command('await', timeout=0)['assistant_text'], legacy['summary'])
             self.assertEqual(self.command('apply')['state'], 'approved')
             read.assert_not_called()
         self.publish.assert_called_once()
 
     def test_terminal_changes_while_helper_reads_do_not_accept(self):
         self.complete_file()
+        self.session['seq'] = self.frames[-1]['seq']
         old_result = self.frames[-1]['content']['content']['result']
         def helper(action, params):
             result = self.helper(action, params)
@@ -821,6 +952,12 @@ class UnifiedReviewTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_events WHERE event_id=?',
                                           ('worker:' + self.ident,)).fetchone()[0], 0)
         self.frames[-1]['content']['content']['result'] = old_result
+        def advance_session_seq(action, params):
+            result = self.helper(action, params)
+            self.session['seq'] += 1
+            return result
+        with mock.patch.object(daemon, '_git_helper', side_effect=advance_session_seq):
+            self.assert_unaccepted_review()
         self.assertEqual(self.command('await', timeout=0)['status'], 'completed')
         self.assertEqual(self.command('apply')['state'], 'approved')
 
@@ -942,22 +1079,76 @@ class UnifiedReviewTests(unittest.TestCase):
         self.assertEqual(self.report()['error_code'], 'review_result_unproven')
         self.assertEqual(hapi.finalize_worker_exit(self.path, self.ident, {'completed': True, 'assistant_text': 'legacy'}, {'active': False})['state'], 'running')
 
-    def test_complete_file_without_exact_terminal_turn_or_head_is_not_accepted(self):
-        text = self.complete_file()
-        terminal = self.frames.pop()
-        self.frames.append({'seq': terminal['seq'], 'content': {'role': 'agent', 'content': {'type': 'ready'}}})
-        daemon._sweep_worker_results(self.path, self.client)
-        self.assertEqual(self.boxes(), [])
-        self.frames[-1] = terminal
-        local_id = self.frames[0]['localId']
-        self.frames[0]['localId'] = 'other-dispatch'
-        daemon._sweep_worker_results(self.path, self.client)
-        self.assertEqual(self.boxes(), [])
-        self.frames[0]['localId'] = local_id
-        self.file.write_bytes(text.replace(HEAD, 'b'*40).encode())
-        daemon._sweep_worker_results(self.path, self.client)
-        self.assertEqual(self.boxes(), [])
-        self.file.write_bytes(text.encode())
+    def test_runtime_completion_requires_current_reply_and_stable_idle(self):
+        self.complete_file(native=False)
+        dispatch, reply = self.frames
+        old_dispatch = dict(dispatch, localId='previous-dispatch', content={'type': 'text', 'text': 'previous prompt'})
+        old_reply = dict(reply, content={'role': 'agent', 'content': {'type': 'message', 'message': 'previous reply'}})
+        dispatch, reply = dict(dispatch, seq=3), dict(reply, seq=4)
+        tool = {'seq': 4, 'content': {'role': 'agent', 'content': {'type': 'tool_use'}}}
+        later_user = {'seq': 5, 'content': {'role': 'user', 'content': {'type': 'text', 'text': 'next turn'}}}
+        op = journal.operation(self.path, self.ident)
+        hapi._delivery_state(self.path, op, 'delivering', accepted=True)
+        self.frames[:] = [old_dispatch, old_reply]
+        self.session['seq'] = old_reply['seq']
+        self.assert_unaccepted_review()  # Queued dispatch has not produced a current reply.
+        hapi._delivery_state(self.path, journal.operation(self.path, self.ident), 'running', accepted=True)
+        for frames in ([dispatch], [old_dispatch, old_reply, dispatch], [old_dispatch, old_reply, dispatch, tool],
+                       [dict(dispatch, localId='other-dispatch'), reply],
+                       [dispatch, reply, dict(reply, seq=5, content={'role': 'agent', 'content': {'type': 'message', 'message': ' '}})]):
+            with self.subTest(frames=frames):
+                self.frames[:] = frames
+                self.session['seq'] = frames[-1]['seq']
+                self.assert_unaccepted_review()
+        self.frames[:] = [dispatch, reply]
+        self.session['seq'] = reply['seq']
+        for thinking in (True, None):
+            with self.subTest(thinking=thinking):
+                self.session['thinking'] = thinking
+                self.assert_unaccepted_review()
+        self.session['thinking'] = False
+        original = self.client.get.side_effect
+        def unstable(endpoint):
+            result = original(endpoint)
+            if endpoint.endswith('/messages'):
+                self.session['seq'] += 1
+            return result
+        with mock.patch.object(self.client, 'get', side_effect=unstable):
+            self.assert_unaccepted_review()
+        with self.subTest(case='later_user_without_local_id'):
+            self.frames.append(later_user)
+            self.session['seq'] = later_user['seq']
+            daemon._sweep_worker_results(self.path, self.client)
+            self.assertEqual(review.record(self.path, 'org/repo', 7)['state'], 'dispatched')
+            self.assertEqual(journal.operation(self.path, self.ident)['state'], 'running')
+            self.assertEqual(self.boxes(), [])
+            self.assertEqual(self.events('worker_result'), [])
+            # Only the later user is removed: this same dispatch can now finish.
+            self.frames.pop()
+            self.session['seq'] = reply['seq']
+            for _ in range(2):
+                daemon._sweep_worker_results(self.path, self.client)
+            self.assertEqual(review.record(self.path, 'org/repo', 7)['state'], 'reviewed')
+            self.assertEqual(journal.operation(self.path, self.ident)['state'], 'completed')
+            self.assertEqual(len(self.boxes()), 1)
+            self.assertEqual(len(self.events('worker_result')), 1)
+            self.assertEqual(len([post for post in self.posts if post[0].endswith('/owner-session/messages')]), 1)
+
+    def test_runtime_completion_requires_managed_binding_and_prepared_head(self):
+        self.complete_file(native=False)
+        for change, restore in (
+                ("UPDATE bindings SET mode='linked_history' WHERE session_id='review-session'",
+                 "UPDATE bindings SET mode='managed' WHERE session_id='review-session'"),
+                ("UPDATE reviews SET reviewed_head='other-head'", f"UPDATE reviews SET reviewed_head='{HEAD}'")):
+            with self.subTest(change=change):
+                with journal.transaction(self.path) as conn:
+                    conn.execute(change)
+                daemon._sweep_worker_results(self.path, self.client)
+                self.assertEqual(journal.operation(self.path, self.ident)['state'], 'running')
+                self.assertEqual(self.boxes(), [])
+                self.assertEqual(self.events('worker_result'), [])
+                with journal.transaction(self.path) as conn:
+                    conn.execute(restore)
         daemon._sweep_worker_results(self.path, self.client)
         self.assertEqual(len(self.boxes()), 1)
 

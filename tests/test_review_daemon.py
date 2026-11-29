@@ -305,7 +305,7 @@ class ReviewDaemonTests(unittest.TestCase):
         self.assertEqual(response["error_code"], "stale_owner")
         self.assertEqual(review.record(self.path, "org/repo", 7)["state"], "dispatched")
 
-    def test_dispatch_is_associated_before_spawn_and_idle_header_is_not_final(self):
+    def test_dispatch_is_associated_before_spawn_and_runtime_completion_does_not_accept_header(self):
         prepared = self.prepare()
         transport = self.transport
         reservations = []
@@ -320,12 +320,17 @@ class ReviewDaemonTests(unittest.TestCase):
         with mock.patch.object(self.hapi_request, 'side_effect', check_reservation):
             dispatched = self.dispatch()
         self.assertEqual(reservations, [dispatched['operation_id']])
-        Path(prepared['review_file']).write_text('- 结论：通过\n')
+        header = '- 结论：通过\n'
+        Path(prepared['review_file']).write_text(header)
+        self.assertEqual(self.command('await', timeout=0)['status'], 'timeout')
         self.finished = True  # Ordinary assistant prose/idle, no terminal frame.
         self.terminal = False
         result = self.command('await', timeout=0)
-        self.assertEqual(result['record']['state'], 'dispatched')
-        self.assertIn(journal.operation(self.path, dispatched['operation_id'])['state'], journal.LIVE_STATES)
+        op = journal.operation(self.path, dispatched['operation_id'])
+        self.assertEqual((result['record']['state'], op['state']), ('reviewed', 'completed'))
+        self.assertEqual(result['assistant_text'], '审阅完成\n\nreview.md:\n' + header)
+        self.assertIsNone(review.accepted_artifact(result['record'], op))
+        self.assertEqual(self.request('task.review', {'command': 'apply', 'repo': 'org/repo', 'pr': 7})['status'], 'failed')
         self.published.assert_not_called()
 
     def test_recycle_uses_only_the_task_branch_lease(self):

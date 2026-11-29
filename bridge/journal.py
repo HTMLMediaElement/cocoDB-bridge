@@ -1176,9 +1176,9 @@ def _queue_worker_result(conn, row, summary, evidence_refs, *, new_result=False)
                    row["caller_owner_epoch"] == slot["owner_epoch"] and
                    row["caller_hapi_session_id"] == slot["current_hapi_session_id"] and
                    operation_current(conn, row, allow_held=True))
-    if review_result_ref(row) and row['caller_owner_epoch'] is None:
-        # A direct legacy review has no original Owner audience, but await
-        # can still read back the one durable result event.
+    if row['caller_owner_epoch'] is None and row['outcome'] == 'result_received' and is_review_operation(conn, row):
+        # A direct legacy review has no original Owner audience. Persist the
+        # result fact for await; _result_receipt separately checks any accepted artifact.
         conn.execute("""INSERT OR IGNORE INTO owner_events (event_id,task_ref,owner_epoch,kind,payload_json,created_at,seq)
             VALUES (?,?,0,'worker_result',?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM owner_events))""",
             ('worker:' + operation_id, row['task_ref'], json.dumps({'operation_id': operation_id,
