@@ -1,14 +1,17 @@
 """Ready-input recovery against the pre-stop p10a stall journal shape."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
 import hashlib
+import io
 import json
+import os
 import threading
 import time
 import unittest
 from unittest import mock
 
-from bridge import bridge_daemon, hapi, journal, owner, quota
-from test_owner_e3 import start_input
+from bridge import bridge_daemon, hapi, journal, owner, owner_hook, quota
+from test_owner_e3 import brief_request, start_input
 import test_p10_f3_quota as fixtures
 
 
@@ -107,6 +110,82 @@ class ReadyInputRecoveryTests(unittest.TestCase):
             return [dict(row) for row in conn.execute('SELECT * FROM owner_inputs WHERE task_ref=? ORDER BY id',
                                                        (self.ref(number),))]
 
+    def brief_fixture(self, number=101, epoch=1):
+        if not isinstance(self.client, RecordingHapi):
+            self.client = RecordingHapi()
+        now = time.time() - 10
+        self.ready_slot(number, epoch, now, now+1)
+        self.input_row(number, number, epoch, now+0.5, state='invoked')
+        ref, session, native = self.ref(number), f'hapi-{number}-e{epoch}-owner', f'native-{number}-e{epoch}-owner'
+        credential = 'fixture-brief-hook'
+        journal.bind(self.path, native, ref, 'owner', 'managed', epoch)
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_instances SET credential_hash=? WHERE task_ref=?',
+                         (hashlib.sha256(credential.encode()).hexdigest(), ref))
+        return (brief_request(ref, f'ticket-{number}', f'assign-{number}', epoch),
+                dict(COCODB_OWNER_TASK_REF=ref, COCODB_OWNER_EPOCH=str(epoch), HAPI_SESSION_ID=session,
+                     COCODB_OWNER_CREDENTIAL=credential), native)
+
+    def brief_row(self, request):
+        with journal.connect(self.path) as conn:
+            return dict(conn.execute('SELECT * FROM owner_inputs WHERE task_ref=? AND input_id=?',
+                (request['task_ref'], request['inputs'][0]['input_id'])).fetchone())
+
+    def native_brief(self, auth, native, row):
+        with mock.patch.dict(os.environ, auth):
+            return owner_hook.decide(dict(hook_event_name='UserPromptSubmit', session_id=native,
+                prompt='cocodb-owner-input:' + row['local_id'] + '\n' + row['text']))
+
+    def test_native_ordinary_input_cannot_consume_a_previous_epoch(self):
+        _, auth, native = self.brief_fixture(epoch=2)
+        self.input_row(101, 102, 1, time.time()-20, state='queued')
+        self.input_row(101, 103, 2, time.time()-1, state='queued')
+        rows = {row['id']: row for row in self.inputs(101)}
+        stale, current = rows[102], rows[103]
+        denied = self.native_brief(auth, native, stale)
+        self.assertEqual(denied['decision'], 'block')
+        self.assertIn('held input', denied['reason'])
+        self.assertIsNone(self.native_brief(auth, native, current))
+        after = {row['id']: row for row in self.inputs(101)}
+        self.assertEqual(after[102], stale)
+        self.assertEqual(after[103]['state'], 'invoked')
+        self.assertIsNotNone(after[103]['invoked_at'])
+
+        # The stale-brief lookup is deliberately separate from ordinary
+        # admission: a recognized old brief must not become a held copy.
+        self.input_row(101, 105, 1, time.time()-20, state='unknown')
+        key = 'assignment:ticket-105:e1'
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_inputs SET input_id=?, source_event_id=? WHERE id=105', (key, key))
+        before = self.inputs(101)
+        stale_brief = next(row for row in before if row['id'] == 105)
+        self.assertIn('assignment brief fence mismatch', self.native_brief(auth, native, stale_brief)['reason'])
+        self.assertEqual(self.inputs(101), before)
+
+    def test_blocked_brief_is_terminal_at_the_json_hook_without_a_held_copy(self):
+        request, auth, native = self.brief_fixture()
+        receipt, = owner.deliver(self.path, request, self.client)['receipts']
+        self.assertEqual(receipt['state'], 'queued')
+        journal.set_hold(self.path, request['task_ref'], 'owner', True, 1, 'brief-park')
+        row = self.brief_row(request)
+        payload = dict(hook_event_name='UserPromptSubmit', session_id=native,
+                       prompt='cocodb-owner-input:' + row['local_id'] + '\n' + row['text'])
+        before = self.inputs(101)
+        with mock.patch.dict(os.environ, auth), mock.patch('sys.stdin', io.StringIO(json.dumps(payload))), \
+                redirect_stdout(io.StringIO()) as output, \
+                mock.patch.object(owner, 'accept_worker_prompt', wraps=owner.accept_worker_prompt) as fallback:
+            self.assertEqual(owner_hook.main(), 0)
+            fallback.assert_not_called()
+        denied = json.loads(output.getvalue())
+        self.assertEqual(denied['decision'], 'block')
+        self.assertIn('assignment brief blocked: owner_held', denied['reason'])
+        self.assertEqual(self.inputs(101), before)
+        journal.set_hold(self.path, request['task_ref'], 'owner', False, 2, 'brief-continue')
+        self.assertIsNone(self.native_brief(auth, native, row))
+        self.assertIn('already invoked', self.native_brief(auth, native, row)['reason'])
+        self.assertEqual(len(self.inputs(101)), len(before))
+        self.assertEqual(len(self.client.input_posts), 1)
+
     def test_daemon_tick_redelivers_both_snapshot_rows_once(self):
         self.snapshot()
         for _ in range(3):
@@ -144,6 +223,32 @@ class ReadyInputRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.client.input_posts), 2)
         self.assertEqual([row['state'] for row in self.inputs()], ['invoked', 'invoked'])
 
+    def test_concurrent_brief_ensure_and_recovery_share_the_claim_and_local_id(self):
+        request, _, _ = self.brief_fixture()
+        entered, release = threading.Event(), threading.Event()
+        def wait_for_other_ensure(_path, _body):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('brief POST not released')
+        self.client.before_message = wait_for_other_ensure
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            first = threads.submit(owner.deliver, self.path, request, self.client)
+            try:
+                self.assertTrue(entered.wait(5))
+                row = self.brief_row(request)
+                self.assertEqual(row['state'], 'unknown')
+                second = threads.submit(owner.deliver, self.path, request, self.client).result(timeout=5)
+                self.assertEqual(second['receipts'], [owner._brief_receipt(row)])
+                owner.sweep_ready_inputs(self.path, self.client)
+                owner.reconcile_inputs(self.path, request['task_ref'], self.client)
+                self.assertEqual(len(self.client.input_posts), 1)
+            finally:
+                release.set()
+            receipt, = first.result(timeout=5)['receipts']
+        owner.sweep_ready_inputs(self.path, self.client)
+        self.assertEqual((receipt['local_id'], self.brief_row(request)['invoked_at']), (row['local_id'], None))
+        self.assertEqual(len(self.client.input_posts), 1)
+
     def test_ambiguous_post_is_never_reposted_and_hook_invocation_is_not_downgraded(self):
         self.snapshot()
 
@@ -162,6 +267,153 @@ class ReadyInputRecoveryTests(unittest.TestCase):
         first, second = self.inputs()
         self.assertEqual((first['state'], first['invoked_at']), ('unknown', None))
         self.assertEqual((second['state'], second['invoked_at']), ('invoked', 1234))
+
+    def test_brief_lost_ack_restart_and_native_hook_are_not_another_post_or_invocation(self):
+        request, auth, native = self.brief_fixture()
+        def accepted_but_ack_lost(path, body):
+            # The fake transport accepted the message, but the native hook has
+            # not run. Its queued-state already reports "invoked" in this seam.
+            self.client.sessions[path.split('/')[3]]['messages'].append({'localId': body['localId']})
+            raise hapi.HapiError('lost ACK', unknown=True)
+        self.client.before_message = accepted_but_ack_lost
+        receipt, = owner.deliver(self.path, request, self.client)['receipts']
+        self.assertEqual((receipt['state'], receipt['invoked_at']), ('unknown', None))
+        # A new ensure/reconciler (fresh journal connections) only reads the
+        # original local ID; HAPI history must not claim native admission.
+        for _ in range(2):
+            owner.sweep_ready_inputs(self.path, self.client)
+            owner.reconcile_inputs(self.path, request['task_ref'], self.client)
+            readback, = owner.deliver(self.path, request, self.client)['receipts']
+            self.assertEqual((readback['local_id'], readback['invoked_at']), (receipt['local_id'], None))
+        row = self.brief_row(request)
+        self.assertIsNone(self.native_brief(auth, native, row))
+        self.assertIn('already invoked', self.native_brief(auth, native, row)['reason'])
+        # The normal ticket-scoped inspect is also a durable readback path;
+        # it must show this invocation without submitting another ensure.
+        poll = owner.inspect(self.path, dict(task_ref=request['task_ref'], ticket_id=request['ticket_id']), self.client)
+        self.assertEqual(poll['status'], 'current')
+        invoked, = [delivery for delivery in poll['deliveries'] if delivery['input_id'] == row['input_id']]
+        self.assertEqual(invoked['state'], 'invoked')
+        self.assertIsNotNone(invoked['invoked_at'])
+        self.assertEqual(invoked['local_id'], receipt['local_id'])
+        self.assertEqual(owner.deliver(self.path, request, self.client)['receipts'], [invoked])
+        self.assertEqual(len(self.client.input_posts), 1)
+        with journal.connect(self.path) as conn:
+            events = conn.execute("SELECT payload_json FROM owner_events WHERE kind='invoked' AND input_id=?",
+                                  (row['input_id'],)).fetchall()
+            self.assertEqual([json.loads(event[0])['evidence'] for event in events], ['native_hook'])
+
+    def test_brief_native_hook_before_lost_ack_cannot_be_downgraded(self):
+        request, auth, native = self.brief_fixture()
+        def native_before_reply(_path, _body):
+            row = self.brief_row(request)
+            self.assertEqual(row['state'], 'unknown')
+            self.assertIsNone(self.native_brief(auth, native, row))
+            raise hapi.HapiError('lost ACK after native admission', unknown=True)
+        self.client.before_message = native_before_reply
+        receipt, = owner.deliver(self.path, request, self.client)['receipts']
+        self.assertEqual(receipt['state'], 'invoked')
+        self.assertIsNotNone(receipt['invoked_at'])
+        self.assertEqual(owner.deliver(self.path, request, self.client)['receipts'], [receipt])
+        owner.sweep_ready_inputs(self.path, self.client)
+        self.assertEqual(len(self.client.input_posts), 1)
+        self.assertIn('already invoked', self.native_brief(auth, native, self.brief_row(request))['reason'])
+
+    def test_explicit_brief_send_keeps_original_assignment_fence_after_new_same_epoch_assignment(self):
+        request, _, _ = self.brief_fixture()
+        # Crash after admission, before any delivery claim.
+        with mock.patch.object(owner, '_deliver_one'):
+            receipt, = owner.deliver(self.path, request, self.client)['receipts']
+        self.assertEqual(receipt['state'], 'accepted')
+        new = dict(request, assignment_id='new-same-epoch-assignment')
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_assignments SET state='ended' WHERE assignment_id=?", (request['assignment_id'],))
+            owner._assign(conn, new, 1)
+            slot = dict(owner._slot(conn, request['task_ref']))
+        self.assertEqual(owner.deliver(self.path, new, self.client)['receipts'], [receipt])
+        row = self.brief_row(request)
+        self.assertEqual(owner._deliver_one(self.path, row, slot, self.client)['state'], 'accepted')
+        owner.resume(self.path, request['task_ref'], self.client)
+        owner.sweep_ready_inputs(self.path, self.client)
+        self.assertEqual(self.client.input_posts, [])
+        self.assertEqual(self.brief_row(request), row)
+        with journal.connect(self.path) as conn:
+            events = conn.execute("SELECT payload_json FROM owner_events WHERE kind='delivery_blocked' AND input_id=?",
+                                  (row['input_id'],)).fetchall()
+        self.assertEqual([json.loads(event[0])['reason'] for event in events], ['assignment_inactive'])
+
+    def test_brief_admission_remains_readable_without_a_transport_and_daemon_recovers_once(self):
+        request, _, _ = self.brief_fixture()
+        with mock.patch.object(hapi, 'Client', side_effect=ValueError('fixture client unavailable')):
+            receipt, = owner.deliver(self.path, request)['receipts']
+            self.assertEqual(receipt['state'], 'accepted')
+            self.assertEqual(owner.deliver(self.path, request)['receipts'], [receipt])
+        self.assertEqual(self.client.input_posts, [])
+        for _ in range(3):
+            owner.sweep_ready_inputs(self.path, self.client)
+        recovered, = owner.deliver(self.path, request, self.client)['receipts']
+        self.assertEqual((recovered['local_id'], recovered['state'], recovered['invoked_at']), (receipt['local_id'], 'queued', None))
+        self.assertEqual(len(self.client.input_posts), 1)
+
+    def test_brief_fence_after_claim_before_post_and_at_native_hook(self):
+        for number, fence in ((101, 'hold'), (103, 'replace')):
+            with self.subTest(fence=fence):
+                request, auth, native = self.brief_fixture(number)
+                ref = request['task_ref']
+                # Inject the fence after the claim transaction COMMIT, not
+                # before admission or by merely manipulating the POST count.
+                original, injected = journal.transaction, False
+                @contextmanager
+                def transaction(path):
+                    nonlocal injected
+                    with original(path) as conn:
+                        yield conn
+                    if not injected:
+                        with journal.connect(path) as conn:
+                            claimed = conn.execute("SELECT 1 FROM owner_inputs WHERE task_ref=? AND input_id=? AND state='unknown'",
+                                                   (ref, request['inputs'][0]['input_id'])).fetchone()
+                        if claimed:
+                            injected = True
+                            if fence == 'hold':
+                                journal.set_hold(path, ref, 'owner', True, 1, 'brief-park-after-claim')
+                            else:
+                                owner.stop(path, dict(task_ref=ref, ticket_id=request['ticket_id'], assignment_id=request['assignment_id'],
+                                                      scope='owner', reason='operator_replace'))
+                with mock.patch.object(journal, 'transaction', transaction):
+                    receipt, = owner.deliver(self.path, request, self.client)['receipts']
+                self.assertTrue(injected)
+                self.assertEqual((receipt['state'], receipt['invoked_at']), ('unknown', None))
+                self.assertNotIn(receipt['local_id'], [local for _, local in self.client.input_posts])
+                self.assertEqual(self.native_brief(auth, native, self.brief_row(request))['decision'], 'block')
+                if fence == 'hold':
+                    journal.set_hold(self.path, ref, 'owner', False, 2, 'brief-continue-after-claim')
+                    owner.resume(self.path, ref, self.client)
+                    self.assertEqual(owner.deliver(self.path, request, self.client)['receipts'][0]['local_id'], receipt['local_id'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'stale_owner_epoch'):
+                        owner.deliver(self.path, request, self.client)
+                owner.sweep_ready_inputs(self.path, self.client)
+                self.assertEqual(self.brief_row(request)['state'], 'unknown')
+                self.assertNotIn(receipt['local_id'], [local for _, local in self.client.input_posts])
+
+    def test_brief_inflight_hold_keeps_unknown_and_blocks_hook_without_rekey(self):
+        request, auth, native = self.brief_fixture()
+        ref = request['task_ref']
+        def hold_in_http_gap(_path, _body):
+            self.assertEqual(self.brief_row(request)['state'], 'unknown')
+            journal.set_hold(self.path, ref, 'owner', True, 1, 'inflight-park')
+            self.assertEqual(self.native_brief(auth, native, self.brief_row(request))['decision'], 'block')
+        self.client.before_message = hold_in_http_gap
+        receipt, = owner.deliver(self.path, request, self.client)['receipts']
+        self.assertEqual((receipt['state'], receipt['invoked_at']), ('unknown', None))
+        journal.set_hold(self.path, ref, 'owner', False, 2, 'inflight-continue')
+        owner.sweep_ready_inputs(self.path, self.client)
+        self.assertEqual(len(self.client.input_posts), 1)
+        self.assertEqual(len(self.inputs(101)), 2)  # original control + one brief; no held copy
+        # A naturally resumed native request is still the same original one.
+        self.assertIsNone(self.native_brief(auth, native, self.brief_row(request)))
+        self.assertIn('already invoked', self.native_brief(auth, native, self.brief_row(request))['reason'])
+        self.assertEqual(len(self.client.input_posts), 1)
 
     def test_quota_guard_is_bounded_and_recovery_redelivers(self):
         self.snapshot()

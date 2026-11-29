@@ -21,6 +21,7 @@ from unittest import mock
 
 from bridge import bridge_daemon, daemon_client, gate, hapi, journal, message, owner, owner_hook, sandbox
 from bridge.owner_routing import select_owner_mode
+from test_owner_e3 import brief_request
 
 ROOT = Path(__file__).resolve().parents[1]
 TASK = "org/repo#42"
@@ -305,6 +306,26 @@ requested_tier:neon?'neon':code?'sol':'opus',resolved_id:model,execution_target:
         self.assertEqual(self.request("task.message", {"repo": "org/repo", "issue": 42, "kind": "brief", "body": "takeover"}, primary_auth)["result"]["exit_code"], 0)
         log = [json.loads(line) for line in (self.root / "gh-log").read_text().splitlines()]
         self.assertIn(upgraded["receipt_text"], log[-1]["body"])
+
+    def test_brief_acp_hook_admits_the_exact_claimed_message_once(self):
+        started = self.start_owner('single_neon')
+        auth = self.bind(started)
+        owner.resume(self.path, TASK, self.fake)
+        request = brief_request(TASK, 'ticket', 'assignment', started['owner_epoch'])
+        receipt, = owner.deliver(self.path, request, self.fake)['receipts']
+        self.assertEqual((receipt['state'], receipt['invoked_at']), ('queued', None))
+        # PreInvocation has no prompt field. The actual hook retrieves the
+        # current local ID and exact body through the HAPI message seam.
+        owner.sweep_ready_inputs(self.path, self.fake)
+        self.assertIsNone(owner.deliver(self.path, request, self.fake)['receipts'][0]['invoked_at'])
+        self.assertIsNone(self.prompt(auth)['result'])
+        denied = self.prompt(auth)['result']
+        self.assertEqual(denied['terminationBehavior'], 'terminate')
+        self.assertIn('already invoked', denied['injectSteps'][0]['errorMessage']['userMessage'])
+        invoked, = owner.deliver(self.path, request, self.fake)['receipts']
+        self.assertEqual((invoked['local_id'], invoked['state']), (receipt['local_id'], 'invoked'))
+        self.assertIsNotNone(invoked['invoked_at'])
+        self.assertEqual(sum(row['localId'] == receipt['local_id'] for row in self.fake.sessions[auth['hapi_session_id']]['messages']), 1)
 
     def test_dual_owners_vertical_with_core_fences(self):
         started = self.start_owner(select_owner_mode(complexity="complex"))
@@ -668,6 +689,102 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             for _ in range(2): self.assertEqual(owner._liveness_budget_waits(), [])
         self.assertEqual([record.args[0] for record in logs.records],
                          ['database_unreadable', 'schema_mismatch', 'database_missing'])
+
+    def sa_brief_fixture(self, *, state=None, assignment=None, ticket=None):
+        # The SA test uses a real Store/Effects lifecycle to persist this same
+        # schema-11 KV record. No TicketInput or owner-wait is required here.
+        request = brief_request(TASK, 'ticket', 'assignment')
+        item, = request['inputs']
+        db = self.sa_wait_fixture(assignment={
+            'state': 'running', 'execution': {'turn': 'idle', 'owner': {'taskRef': TASK, 'epoch': 1}},
+            **(assignment or {})}, ticket={'execution': {'assignment': item['text']}, 'undelivered': [], **(ticket or {})})
+        brief = dict(taskRef=TASK, ownerEpoch=1, assignmentId='assignment', inputId=item['input_id'],
+                     payloadSha256=item['payload_sha256'], deadline=int(time.time()*1000)-1000,
+                     nextDue=None, attempts=16, status='exhausted')
+        brief.update(state or {})
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM kv WHERE key LIKE 'owner-wait:%'")
+            conn.execute("INSERT OR REPLACE INTO kv VALUES ('owner-brief:ticket',?)", (json.dumps(brief),))
+        return db, request
+
+    def test_liveness_brief_absolute_exhaustion_is_signed_and_deduplicated_by_generation(self):
+        self.bind(self.start_owner('single_opus'))
+        db, request = self.sa_brief_fixture()
+        before = db.read_bytes()
+        self.liveness_tick(2)
+        self.assertEqual(db.read_bytes(), before)
+        self.assert_liveness('brief_budget_exhausted')
+        event, = self.liveness_events()
+        self.assertEqual(event['event_id'], owner._liveness_key(TASK, 1, 'brief_budget_exhausted', request['inputs'][0]['input_id']))
+        self.assertEqual(event['payload']['brief'], {'input_id': request['inputs'][0]['input_id'], 'state': 'absent'})
+        # SA retry has another authorized assignment, but not another brief
+        # identity, deadline or signed notice in the same generation.
+        with journal.transaction(self.path) as conn:
+            owner._assign(conn, dict(request, assignment_id='new-assignment'), 1)
+            conn.execute("UPDATE owner_assignments SET state='ended' WHERE assignment_id='assignment'")
+        self.sa_brief_fixture(state={'assignmentId': 'new-assignment'}, assignment={'id': 'new-assignment'})
+        self.liveness_tick(2)
+        self.assert_liveness('brief_budget_exhausted')
+
+    def test_liveness_brief_does_not_alert_before_exhaustion_or_for_held_stale_completed_work(self):
+        self.bind(self.start_owner('single_opus'))
+        for changes in (
+            {'state': {'status': 'pending'}}, {'state': {'deadline': int(time.time()*1000)+100_000}},
+            {'state': {'ownerEpoch': 2}}, {'state': {'assignmentId': 'other'}},
+            {'state': {'payloadSha256': 'wrong'}}, {'state': {'inputId': 'control'}},
+            {'assignment': {'state': 'ended'}}, {'ticket': {'ended': {'outcome': 'completed'}}},
+            {'assignment': {'execution': {'turn': 'idle', 'owner': {'taskRef': TASK, 'epoch': 2}}}},
+        ):
+            with self.subTest(changes=changes):
+                self.sa_brief_fixture(**changes)
+                self.liveness_tick()
+                self.assertEqual(self.liveness_events(), [])
+        db, request = self.sa_brief_fixture()
+        journal.set_hold(self.path, TASK, 'owner', True, 1, 'brief-park')
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events(), [])
+        journal.set_hold(self.path, TASK, 'owner', False, 2, 'brief-continue')
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('INSERT INTO kv VALUES (?,?)', ('owner-root-hold:' + TASK, '{"held":true}'))
+        self.liveness_tick()
+        self.assertEqual(self.liveness_events(), [])
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM kv WHERE key LIKE 'owner-root-hold:%'")
+        receipt, = owner.deliver(self.path, request, self.fake)['receipts']
+        # Journal evidence may naturally recover after the SA deadline but
+        # before the daemon reads it. No new needs-human comment is necessary.
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_inputs SET state='invoked',invoked_at=? WHERE local_id=?", (time.time(), receipt['local_id']))
+        self.liveness_tick(2)
+        self.assertEqual(self.liveness_events(), [])
+        self.assertEqual(self.liveness_comments(), [])
+
+    def test_brief_failure_does_not_upgrade_or_move_an_unknown_predecessor(self):
+        started = self.start_owner('single_neon')
+        self.bind(started)
+        request = brief_request(TASK, 'ticket', 'assignment', started['owner_epoch'])
+        original_post = self.fake.post
+        def rejected(path, body, **kwargs):
+            if path.endswith('/messages') and body['text'].endswith(request['inputs'][0]['text']):
+                return {'ok': False}
+            return original_post(path, body, **kwargs)
+        with mock.patch.object(self.fake, 'post', side_effect=rejected):
+            receipt, = owner.deliver(self.path, request, self.fake)['receipts']
+        self.assertEqual(receipt['state'], 'failed')
+        self.assertEqual(len(self.fake.spawns), 1)
+        with journal.transaction(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT owner_mode FROM owner_modes').fetchone()[0], 'single_neon')
+            # Exercise the existing, independently authorized takeover with
+            # an unknown historical brief, not an automatic brief retry.
+            conn.execute("UPDATE owner_inputs SET state='unknown' WHERE local_id=?", (receipt['local_id'],))
+            before = dict(conn.execute('SELECT * FROM owner_inputs WHERE local_id=?', (receipt['local_id'],)).fetchone())
+        upgraded = owner.maybe_upgrade(self.path, TASK, owner.AGY_FALLBACK_REASON, self.fake, explicit=True)
+        self.assertTrue(upgraded['upgraded'])
+        owner._adopt_fallback_inputs(self.path, TASK)
+        owner.sweep_ready_inputs(self.path, self.fake)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(dict(conn.execute('SELECT * FROM owner_inputs WHERE local_id=?', (receipt['local_id'],)).fetchone()), before)
+        self.assertEqual(sum(row['localId'] == receipt['local_id'] for session in self.fake.sessions.values() for row in session['messages']), 0)
 
     def test_claude_official_bootstrap_binds_without_executing_business_prompt(self):
         started, auth = self.unbound('single_opus')

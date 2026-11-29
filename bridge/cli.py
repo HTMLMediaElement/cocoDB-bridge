@@ -72,6 +72,10 @@ def parser(*, managed_only=False):
                    "bind-native", "claim", "escalate", "report"):
         command = owner_actions.add_parser(action)
         command.add_argument("--json-file", required=True)
+        if action == 'deliver':
+            # An old bridge must reject the new wire contract before it can
+            # interpret the JSON as ordinary (implicitly authorizing) deliver.
+            command.add_argument('--ensure-brief', action='store_true')
     for action in ('upgrade', 'terminal', 'cleanup-terminal'):
         command = owner_actions.add_parser(action, help='private control-plane operator action')
         command.add_argument('--operator', action='store_true', required=True,
@@ -511,6 +515,8 @@ def main(argv=None):
                                       else Path(args.json_file).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("owner JSON must be object")
+                if action_name == 'deliver' and args.ensure_brief != (data.get('ensure_brief') is True):
+                    raise ValueError('brief_ensure_flag_mismatch')
                 if read_only or action_name == 'mode_reset':
                     result = getattr(owner, action_name)(journal.journal_path(), data)
                     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

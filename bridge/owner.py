@@ -273,6 +273,34 @@ def _receipt(row):
     return {"input_id": row["input_id"], "local_id": row["local_id"], "state": row["state"]}
 
 
+def _brief_key(ticket_id, epoch):
+    return f'assignment:{ticket_id}:e{epoch}'
+
+
+def _brief_input(row):
+    """Only assignment identities, never arbitrary control/origin/worker inputs."""
+    ticket_id, assignment_id = row['ticket_id'], row['assignment_id']
+    return bool(row['source'] == 'control' and ticket_id and assignment_id and row['input_id'] in (
+        _brief_key(ticket_id, row['owner_epoch']), f'assignment:{ticket_id}',
+        f'assignment:{ticket_id}:{assignment_id}'))
+
+
+BRIEF_INPUT_SQL = """(source='control' AND ticket_id IS NOT NULL AND assignment_id IS NOT NULL
+    AND input_id IN ('assignment:' || ticket_id || ':e' || owner_epoch,
+                     'assignment:' || ticket_id, 'assignment:' || ticket_id || ':' || assignment_id))"""
+
+
+def _brief_receipt(row):
+    # An ACK or queued-state observation alone is not native invocation evidence.
+    return {key: row[key] for key in ('task_ref', 'ticket_id', 'assignment_id', 'slot_role',
+        'owner_epoch', 'input_id', 'source', 'source_event_id', 'local_id', 'payload_sha256',
+        'state', 'received_at', 'invoked_at', 'finished_at')}
+
+
+def _brief_invoked(row):
+    return row['invoked_at'] is not None or (row['state'] == 'turn_ended' and row['finished_at'] is not None)
+
+
 def _slot(conn, task_ref, slot_role="owner"):
     return conn.execute(f"SELECT * FROM {journal.slot_table(slot_role)} WHERE task_ref=?", (task_ref,)).fetchone()
 
@@ -497,9 +525,12 @@ def _adopt_fallback_inputs(path, task_ref):
             return
         conn.execute("UPDATE owner_assignments SET slot_role='owner',owner_epoch=? WHERE task_ref=? AND slot_role='secondary_owner'",
                      (primary['owner_epoch'], task_ref))
-        conn.execute("""UPDATE owner_inputs SET slot_role='owner',owner_epoch=?,
+        # A brief's epoch is part of its logical identity. In particular, a
+        # claimed/unknown brief must not become a resendable held input on takeover.
+        conn.execute(f"""UPDATE owner_inputs SET slot_role='owner',owner_epoch=?,
             state=CASE WHEN invoked_at IS NULL AND state IN ('accepted','held','queued','unknown')
-                       THEN 'held' ELSE state END WHERE task_ref=? AND slot_role='secondary_owner'""",
+                       THEN 'held' ELSE state END WHERE task_ref=? AND slot_role='secondary_owner'
+                       AND NOT {BRIEF_INPUT_SQL}""",
                      (primary['owner_epoch'], task_ref))
 
 
@@ -531,6 +562,80 @@ def _current_input_instance(row, instance):
                 and row['local_id'] == 'cocodb-owner-input-' + str(row['id']))
 
 
+def _brief_assignment(conn, row, *, active=True):
+    assignment = conn.execute('''SELECT * FROM owner_assignments WHERE task_ref=? AND ticket_id=?
+        AND assignment_id=? AND owner_epoch=? AND slot_role=?''',
+        tuple(row[key] for key in ('task_ref', 'ticket_id', 'assignment_id', 'owner_epoch', 'slot_role'))).fetchone()
+    return assignment if assignment and (not active or assignment['state'] != 'ended') else None
+
+
+def _brief_context(conn, row, expected_slot=None):
+    """Fence both admission and the native invocation at the current primary instance."""
+    ref, epoch, role = row['task_ref'], row['owner_epoch'], row['slot_role']
+    slot = _slot(conn, ref, role)
+    if (role != 'owner' or not slot or slot['owner_epoch'] != epoch
+            or journal.current_epoch(conn, ref, role) > epoch
+            or (expected_slot and any(slot[k] != expected_slot[k] for k in (
+                'current_hapi_session_id', 'current_native_session_id', 'current_operation_id')))):
+        raise ValueError('stale_owner_epoch')
+    if task_lifecycle.terminal(conn, ref):
+        raise ValueError('task_terminal')
+    if journal.root_held(conn, ref) or slot['status'] == 'held':
+        raise ValueError('owner_held')
+    if slot['status'] != 'ready':
+        raise ValueError('slot_not_ready')
+    instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                            (ref, epoch, role)).fetchone()
+    binding = conn.execute('SELECT * FROM bindings WHERE session_id=?', (slot['current_native_session_id'],)).fetchone()
+    operation = conn.execute('SELECT * FROM operations WHERE operation_id=?', (slot['current_operation_id'],)).fetchone()
+    if (not _authenticated_slot(slot, instance) or instance['ended_at'] is not None
+            or instance['superseded_by_epoch'] is not None or instance['role'] != role
+            or instance['operation_id'] != slot['current_operation_id'] or not binding
+            or (binding['task_ref'], binding['work_item_id'], binding['owner_epoch'], binding['mode']) != (ref, role, epoch, 'managed')
+            or not operation or (operation['task_ref'], operation['work_item_id'], operation['owner_epoch'],
+                operation['kind'], operation['hapi_session_id'], operation['native_session_id']) !=
+               (ref, role, epoch, 'owner', slot['current_hapi_session_id'], slot['current_native_session_id'])
+            or operation['state'] not in journal.LIVE_STATES):
+        raise ValueError('slot_not_authenticated')
+    if not _brief_assignment(conn, row):
+        raise ValueError('assignment_inactive')
+    if _quota_exhausted(conn, slot, role):
+        raise ValueError('quota_exhausted')
+    return slot, instance
+
+
+def _find_brief(conn, identity, text):
+    """Resolve both UNIQUE keys together, and only explicit legacy brief identities.
+
+    An old assignment on the same ticket/epoch may be ended. Its row is still
+    the authority for readback, but never acquires the new assignment's send fence.
+    """
+    ref, ticket_id, epoch, role = (identity[k] for k in ('task_ref', 'ticket_id', 'owner_epoch', 'slot_role'))
+    key, prefix = _brief_key(ticket_id, epoch), f'assignment:{ticket_id}'
+    rows = conn.execute('''SELECT * FROM owner_inputs WHERE task_ref=?
+        AND (input_id=? OR (source='control' AND source_event_id=?))''', (ref, key, key)).fetchall()
+    if len(rows) > 1 or (rows and (rows[0]['input_id'], rows[0]['source'], rows[0]['source_event_id']) != (key, 'control', key)):
+        raise ValueError('brief input identity conflict')
+    # Legacy assignment (including assignment-ID-suffixed) keys are only
+    # candidates in this epoch; an origin trigger or unrelated control is not.
+    rows.extend(conn.execute('''WITH legacy_keys(key) AS (
+        SELECT ? UNION ALL SELECT ? || ':' || assignment_id FROM owner_assignments
+        WHERE task_ref=? AND ticket_id=? AND owner_epoch=? AND slot_role=?)
+        SELECT * FROM owner_inputs WHERE task_ref=? AND owner_epoch=? AND input_id!=?
+        AND (input_id IN (SELECT key FROM legacy_keys) OR input_id=? || ':' || assignment_id
+            OR (source='control' AND source_event_id IN (SELECT key FROM legacy_keys)))''',
+        (prefix, prefix, ref, ticket_id, epoch, role, ref, epoch, key, prefix)).fetchall())
+    if not rows:
+        return None
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    row = rows[0]
+    if (len(rows) != 1 or not _brief_input(row) or (row['ticket_id'], row['owner_epoch'], row['slot_role']) != (ticket_id, epoch, role)
+            or not row['source_event_id'] or not row['local_id'] or row['text'] != text
+            or row['payload_sha256'] != digest or not _brief_assignment(conn, row, active=False)):
+        raise ValueError('brief input identity conflict')
+    return row
+
+
 def _deliver_one(path, row, slot, client, *, recovery=False):
     slot_role = row['slot_role']
     key = _delivery_key(row)
@@ -539,9 +644,21 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
         if not fresh:
             return _receipt(row)
         row = dict(fresh)
+        brief = _brief_input(row)
         if (row['invoked_at'] is not None or row['state'] in ('invoked', 'turn_ended', 'failed')
                 or recovery and row['state'] == 'held'):
             return _receipt(row)
+        if brief:
+            try:
+                _, instance = _brief_context(conn, row, slot)
+            except ValueError as exc:
+                return _delivery_blocked(conn, row, str(exc))
+            if not _current_input_instance(row, instance):
+                return _delivery_blocked(conn, row, 'historical_input')
+            # A legacy held brief may already have crossed the HTTP gap.
+            # Unlike normal held inputs, do not infer that another POST is safe.
+            if row['state'] == 'held':
+                return _delivery_blocked(conn, row, 'brief_held_uncertain')
         if task_lifecycle.terminal(conn, row['task_ref']):
             return dict(_delivery_blocked(conn, row, 'task_terminal'), status='held', reason='task_terminal')
         current = _slot(conn, row['task_ref'], slot_role)
@@ -581,13 +698,25 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
                                 ' AND state=? AND invoked_at IS NULL', (*key, expected_state)).rowcount:
                 return _receipt(row)
             expected_state = 'unknown'
+    if brief and sending:
+        # Recheck after committing the claim. Hold/replacement may race the
+        # HTTP call itself; the native hook also enforces this fence. Never
+        # reset an already committed claim to accepted/held on either race.
+        with journal.transaction(path) as conn:
+            fresh = conn.execute('SELECT * FROM owner_inputs WHERE ' + DELIVERY_KEY, key).fetchone()
+            if not fresh or fresh['state'] != 'unknown' or fresh['invoked_at'] is not None:
+                return _receipt(fresh or row)
+            try:
+                _brief_context(conn, fresh, slot)
+            except ValueError as exc:
+                return _delivery_blocked(conn, fresh, str(exc))
     endpoint = hapi.session_path(slot["current_hapi_session_id"])
     lookup = {"local_id": row["local_id"], "hapi_session_id": slot["current_hapi_session_id"]}
     try:
         if not sending:
             state = hapi.queued_state(client, lookup)
-            status = "invoked" if state == "running" else\
-                     "queued" if state == "delivering" else "unknown"
+            status = "invoked" if state == "running" and not brief else\
+                     "queued" if state in ("running", "delivering") else "unknown"
         else:
             response = client.post(endpoint + "/messages", {
                 "text": "cocodb-owner-input:" + row["local_id"] + "\n" + row["text"],
@@ -596,7 +725,7 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
     except hapi.HapiError as exc:
         # A failed status lookup cannot reject a previously accepted POST.
         status = ("unknown" if exc.unknown else "failed") if sending else expected_state
-    if recovery and sending and status == 'queued':
+    if recovery and sending and status == 'queued' and not brief:
         try:
             observed = hapi.queued_state(client, lookup)
             if observed == 'running':
@@ -608,6 +737,14 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
         if (not current or current['owner_epoch'] != row['owner_epoch']
                 or current['current_hapi_session_id'] != slot['current_hapi_session_id']):
             return _receipt(row)
+        if brief:
+            fresh = conn.execute('SELECT * FROM owner_inputs WHERE ' + DELIVERY_KEY, key).fetchone()
+            if not fresh:
+                return _receipt(row)
+            try:
+                _brief_context(conn, fresh, slot)
+            except ValueError as exc:
+                return _delivery_blocked(conn, fresh, str(exc))
         # Do not overwrite an invocation (or a hold) established by another
         # reconciler or the native hook while the HTTP request was in flight.
         changed = (sending or status != expected_state) and conn.execute(
@@ -620,7 +757,7 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
                    {"state": status, "local_id": row["local_id"]})
         fresh = conn.execute('SELECT * FROM owner_inputs WHERE ' + DELIVERY_KEY, key).fetchone()
         receipt = _receipt(fresh or row)
-    if changed and status == "failed" and slot_role == "owner":
+    if changed and status == "failed" and slot_role == "owner" and not brief:
         upgrade = maybe_upgrade(path, row["task_ref"], "failed: input delivery rejected", client)
         if upgrade:
             receipt["upgrade"] = upgrade
@@ -1068,7 +1205,55 @@ def _record_operator_result(conn, task_ref, result):
                      (json.dumps(audit, ensure_ascii=False), audit_row['event_id']))
 
 
+def _ensure_brief(path, data, client=None):
+    """Admit a current authorized assignment brief, or read its original row.
+
+    This branch deliberately does not call _assign or any routing/fallback
+    operation. A failed/unknown send can only be reconciled by its original ID.
+    """
+    ref, ticket_id, assignment_id = task(data), field(data, 'ticket_id'), field(data, 'assignment_id')
+    epoch, role = data.get('expected_owner_epoch'), data.get('slot_role', 'owner')
+    items = data.get('inputs')
+    if type(epoch) is not int or epoch <= 0 or role != 'owner':
+        raise ValueError('brief expected owner epoch/slot required')
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        raise ValueError('brief requires exactly one input')
+    item = items[0]
+    key, text = _brief_key(ticket_id, epoch), field(item, 'text')
+    if (item.get('input_id'), item.get('source'), item.get('source_event_id')) != (key, 'control', key):
+        raise ValueError('brief input identity conflict')
+    if item.get('payload_sha256') != hashlib.sha256(text.encode()).hexdigest():
+        raise ValueError('payload_sha256 mismatch')
+    identity = dict(task_ref=ref, ticket_id=ticket_id, assignment_id=assignment_id, owner_epoch=epoch, slot_role=role)
+    with journal.transaction(path) as conn:
+        slot, _ = _brief_context(conn, identity)
+        row = _find_brief(conn, identity, text)
+        created = row is None
+        if created:
+            row = _input(conn, ref, epoch, ticket_id, assignment_id, item, False, role)
+        row, slot = dict(row), dict(slot)
+    if created:
+        if client is None:
+            try:
+                client = hapi.Client()
+            except (ValueError, hapi.HapiError):
+                # Admission already committed. Return that evidence even if
+                # the transport is unavailable; normal recovery owns the send.
+                pass
+        if client is not None:
+            _deliver_one(path, row, slot, client)
+        with journal.connect(path) as conn:
+            row = conn.execute('SELECT * FROM owner_inputs WHERE ' + DELIVERY_KEY, _delivery_key(row)).fetchone()
+            if not row:
+                raise ValueError('brief input identity conflict')
+    return dict(identity, status='ensured', receipts=[_brief_receipt(row)])
+
+
 def deliver(path, data, client=None):
+    if 'ensure_brief' in data:
+        if data['ensure_brief'] is not True:
+            raise ValueError('invalid ensure_brief')
+        return _ensure_brief(path, data, client)
     slot_role = data.get("slot_role", "owner")
     task_ref = task(data)
     ticket_id, assignment_id = field(data, "ticket_id"), field(data, "assignment_id")
@@ -1549,6 +1734,36 @@ def note_bootstrap_refusal(path, actor, prompt=None):
 _LIVENESS_SA_WARNED = set()
 
 
+def _read_sa_liveness_node(state, queries, now):
+    """Read the same SQL snapshot with SA's SQLite runtime on older hosts.
+
+    Python SQLite <3.38 cannot even parse schema-11 generated columns using
+    the JSON -> operators. Do not alter the SA schema or open it for writes.
+    """
+    script = '''const {DatabaseSync} = require('node:sqlite');
+const {readFileSync} = require('node:fs');
+const {queries:q, now} = JSON.parse(readFileSync(0, 'utf8'));
+const db = new DatabaseSync(process.argv[1], {readOnly:true});
+try {
+  db.exec('PRAGMA busy_timeout=1000; BEGIN');
+  const schema = db.prepare(q.schema).get()?.value;
+  const result = schema !== '11' ? {status:'schema_mismatch', rows:[]} :
+    {status:'ok', rows:db.prepare(q.paused).get()?.paused ? [] :
+      [...db.prepare(q.waits).all(), ...db.prepare(q.briefs).all(now)]};
+  process.stdout.write(JSON.stringify(result));
+} finally { db.close(); }'''
+    result = subprocess.run(['node', '--no-warnings', '--input-type=commonjs', '-e', script, str(state.absolute())],
+                            input=json.dumps(dict(queries=queries, now=now)), text=True,
+                            capture_output=True, timeout=3, check=False)
+    if result.returncode:
+        raise ValueError('database_unreadable')
+    body = json.loads(result.stdout)
+    if (not isinstance(body, dict) or body.get('status') not in ('ok', 'schema_mismatch')
+            or not isinstance(body.get('rows'), list)):
+        raise ValueError('database_unreadable')
+    return body['status'], body['rows']
+
+
 def _liveness_budget_waits():
     """Read only the pinned SA schema-11 wait/ticket projection from the shared state volume."""
     def unavailable(reason):
@@ -1561,23 +1776,13 @@ def _liveness_budget_waits():
     if not root:
         return unavailable('not_configured')
     state = Path(root) / 'sa-state/orchestrator.sqlite'
-    try:
-        if not state.is_file():
-            return unavailable('database_missing')
-        with closing(journal.sqlite3.connect(state.absolute().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
-            conn.row_factory = journal.sqlite3.Row
-            conn.execute('BEGIN')
-            schema = conn.execute("SELECT value FROM kv WHERE key='schema'").fetchone()
-            if not schema or schema[0] != '11':
-                return unavailable('schema_mismatch')
-            paused = conn.execute('''SELECT json_extract(s.value,'$.settings.paused') FROM kv r JOIN kv s
-                ON s.key='settings-version:' || r.value WHERE r.key='settings-revision' ''').fetchone()
-            if paused and paused[0]:
-                return []
-            # Each counter arm requires both JSON integer type and >=6, not merely a typed value.
-            # Pinned SA also exhausts observedAbsent/no_progress before DAILY_ATTEMPTS=6.
-            # A normal quota wait or ongoing reconciliation has a nextDue.
-            return conn.execute('''SELECT t.id AS ticket_id, json_extract(w.value,'$.taskRef') AS task_ref,
+    queries = dict(
+        schema="SELECT value FROM kv WHERE key='schema'",
+        paused='''SELECT json_extract(s.value,'$.settings.paused') AS paused FROM kv r JOIN kv s
+                ON s.key='settings-version:' || r.value WHERE r.key='settings-revision' ''',
+        # A normal quota wait or ongoing reconciliation has a nextDue. Each
+        # counter arm requires both integer type and >=6.
+        waits='''SELECT 'wait' AS kind, t.id AS ticket_id, json_extract(w.value,'$.taskRef') AS task_ref,
                 COALESCE(json_extract(w.value,'$.ownerEpoch'),
                          json_extract(t.value,'$.assignments[#-1].execution.owner.epoch')) AS owner_epoch,
                 json_extract(w.value,'$.assignmentId') AS assignment_id,
@@ -1605,8 +1810,50 @@ def _liveness_budget_waits():
                     WHERE i.value=json_extract(w.value,'$.inputId')) OR
                     EXISTS (SELECT 1 FROM json_each(t.value,'$.assignments[#-1].execution.pendingAction') a
                     WHERE json_extract(a.value,'$.kind')='reconcile' AND json_extract(a.value,'$.state')='pending'
-                    AND json_extract(a.value,'$.id')=json_extract(w.value,'$.inputId')))''').fetchall()
-    except (OSError, journal.sqlite3.Error):
+                    AND json_extract(a.value,'$.id')=json_extract(w.value,'$.inputId')))''',
+        # The brief is not a TicketInput or an owner-wait. Its absolute budget
+        # survives a cleared wait and an idle turn in the same KV.
+        briefs='''SELECT 'brief' AS kind, t.id AS ticket_id,
+                json_extract(b.value,'$.taskRef') AS task_ref,
+                json_extract(b.value,'$.ownerEpoch') AS owner_epoch,
+                json_extract(b.value,'$.assignmentId') AS assignment_id,
+                json_extract(b.value,'$.inputId') AS input_id,
+                json_extract(b.value,'$.payloadSha256') AS payload_sha256,
+                json_extract(t.value,'$.execution.assignment') AS brief_text
+                FROM kv b JOIN ticket t ON b.key='owner-brief:' || t.id
+                LEFT JOIN kv h ON h.key='owner-root-hold:' || json_extract(b.value,'$.taskRef')
+                WHERE json_extract(b.value,'$.status')='exhausted'
+                AND json_type(b.value,'$.deadline')='integer' AND json_extract(b.value,'$.deadline')<=?
+                AND json_type(b.value,'$.ownerEpoch')='integer' AND json_extract(b.value,'$.ownerEpoch')>0
+                AND COALESCE(json_extract(h.value,'$.held'),0)=0 AND json_extract(t.value,'$.ended') IS NULL
+                AND json_extract(t.value,'$.assignments[#-1].id')=json_extract(b.value,'$.assignmentId')
+                AND json_extract(t.value,'$.assignments[#-1].state') IN ('pending','running')
+                AND json_extract(t.value,'$.assignments[#-1].execution.owner.epoch')=json_extract(b.value,'$.ownerEpoch')
+                AND json_extract(t.value,'$.assignments[#-1].execution.owner.taskRef')=json_extract(b.value,'$.taskRef')
+                AND json_type(t.value,'$.execution.assignment')='text'
+                AND length(trim(json_extract(t.value,'$.execution.assignment')))>0''')
+    now = int(time.time()*1000)
+    try:
+        if not state.is_file():
+            return unavailable('database_missing')
+        with closing(journal.sqlite3.connect(state.absolute().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+            conn.row_factory = journal.sqlite3.Row
+            conn.execute('BEGIN')
+            schema = conn.execute(queries['schema']).fetchone()
+            if not schema or schema[0] != '11':
+                return unavailable('schema_mismatch')
+            paused = conn.execute(queries['paused']).fetchone()
+            if paused and paused[0]:
+                return []
+            return conn.execute(queries['waits']).fetchall() + conn.execute(queries['briefs'], (now,)).fetchall()
+    except (OSError, journal.sqlite3.Error) as exc:
+        if (journal.sqlite3.sqlite_version_info < (3, 38, 0) and isinstance(exc, journal.sqlite3.DatabaseError)
+                and 'malformed database schema' in str(exc) and 'near ">"' in str(exc)):
+            try:
+                status, rows = _read_sa_liveness_node(state, queries, now)
+                return rows if status == 'ok' else unavailable(status)
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                pass
         return unavailable('database_unreadable')
 
 
@@ -1644,12 +1891,14 @@ def sweep_liveness(path):
     with closing(journal.connect(path, writable=True)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
 
-        def alert(ref, epoch, reason, identity):
+        def alert(ref, epoch, reason, identity, *, brief_state=None):
             key = _liveness_key(ref, epoch, reason, identity)
             previous = conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (key,)).fetchone()
             if not previous:
                 payload = dict(status='needs-human', reason=reason, detected_at=now,
                                unknown_external=_liveness_external(conn, ref, epoch))
+                if brief_state is not None:
+                    payload['brief'] = {'input_id': identity, 'state': brief_state}
                 _event(conn, ref, epoch, 'owner_liveness_alert', payload=payload, event_id=key)
             if not conn.execute('SELECT 1 FROM messages_out WHERE op=? AND comment_id IS NOT NULL', (key,)).fetchone():
                 alerts.setdefault(key, previous is None)
@@ -1675,6 +1924,26 @@ def sweep_liveness(path):
             assignment = conn.execute('''SELECT owner_epoch,state FROM owner_assignments
                 WHERE task_ref=? AND slot_role='owner' AND ticket_id=? AND assignment_id=?''',
                 (ref, wait['ticket_id'], wait['assignment_id'])).fetchone()
+            if wait['kind'] == 'brief':
+                # Recheck the current journal generation and the exact brief
+                # after reading SA's independent snapshot. A late invocation
+                # suppresses a new alert, not a pending signed-send recovery.
+                text = wait['brief_text']
+                if (not slot or not assignment or assignment['owner_epoch'] != epoch or assignment['state'] == 'ended'
+                        or journal.current_epoch(conn, ref, 'owner') > epoch or wait['input_id'] != _brief_key(wait['ticket_id'], epoch)
+                        or not isinstance(text, str) or not text.strip()
+                        or hashlib.sha256(text.encode()).hexdigest() != wait['payload_sha256']):
+                    continue
+                identity = dict(task_ref=ref, ticket_id=wait['ticket_id'], owner_epoch=epoch, slot_role='owner')
+                try:
+                    brief = _find_brief(conn, identity, text)
+                    brief_state = brief['state'] if brief else 'absent'
+                except ValueError:
+                    brief = None  # An identity conflict is unresolved, never replay it.
+                    brief_state = 'identity_conflict'
+                if not brief or not _brief_invoked(brief):
+                    alert(ref, epoch, 'brief_budget_exhausted', wait['input_id'], brief_state=brief_state)
+                continue
             if (assignment and (assignment['owner_epoch'] != epoch or assignment['state'] == 'ended')
                     or slot and wait['owner_epoch'] is None and not assignment):
                 continue
@@ -1702,8 +1971,10 @@ def sweep_liveness(path):
         repo, issue = ref.rsplit('#', 1)
         evidence = ', '.join(f'{k}={v}' for k, v in payload['unknown_external'].items())
         detected = datetime.fromtimestamp(payload['detected_at'], timezone.utc).isoformat(timespec='seconds')
+        brief = payload.get('brief')
+        brief_detail = f"brief={brief['input_id']} state={brief['state']}; " if brief else ''
         body = (f"cocoDB-bot: needs-human {ref} epoch={epoch}, {payload['reason']} observed {detected}; "
-                f"journal evidence: {evidence}. Unrecorded external effects remain unknown; "
+                f"{brief_detail}journal evidence: {evidence}. Unrecorded external effects remain unknown; "
                 "please reconcile manually if still pending.")
         try:
             message.send(path, repo, int(issue), 'control', 'brief', body, key,
@@ -1852,7 +2123,9 @@ def inspect(path, data, client=None):
             if not row:
                 raise ValueError("unknown since_event_id")
             cursor_seq = row["seq"]
-        delivery_sql = f"SELECT input_id,local_id,state,source,source_event_id FROM owner_inputs WHERE task_ref=? AND slot_role='{slot_role}'"
+        delivery_sql = f"""SELECT task_ref,ticket_id,assignment_id,slot_role,owner_epoch,input_id,local_id,state,
+            source,source_event_id,payload_sha256,received_at,invoked_at,finished_at
+            FROM owner_inputs WHERE task_ref=? AND slot_role='{slot_role}'"""
         delivery_args = [task_ref]
         event_sql = "SELECT * FROM owner_events WHERE task_ref=? AND seq>?"
         event_args = [task_ref, cursor_seq]
@@ -2432,8 +2705,8 @@ def reconcile_inputs(path, task_ref, client, slot_role="owner"):
             if state in ("queued", "unknown"):
                 observed = hapi.queued_state(client, {"hapi_session_id": slot["current_hapi_session_id"],
                                                       "local_id": row["local_id"]})
-                state = "invoked" if observed == "running" else\
-                        "queued" if observed == "delivering" else "unknown"
+                state = "invoked" if observed == "running" and not _brief_input(row) else\
+                        "queued" if observed in ("running", "delivering") else "unknown"
             if state == "invoked" and _turn_finished(client, slot["current_hapi_session_id"],
                                                        row["local_id"]):
                 state = "turn_ended"
@@ -2445,6 +2718,12 @@ def reconcile_inputs(path, task_ref, client, slot_role="owner"):
                 if (journal.root_held(conn, task_ref) or not current or current['owner_epoch'] != row['owner_epoch']
                         or current['current_hapi_session_id'] != slot['current_hapi_session_id']):
                     continue
+                if _brief_input(row):
+                    try:
+                        _brief_context(conn, row, slot)
+                    except ValueError as exc:
+                        _delivery_blocked(conn, row, str(exc))
+                        continue
                 changed = conn.execute("""UPDATE owner_inputs SET state=?,invoked_at=CASE WHEN ? IN
                     ('invoked','turn_ended') THEN COALESCE(invoked_at,?) ELSE invoked_at END,
                     finished_at=CASE WHEN ?='turn_ended' THEN ? ELSE finished_at END WHERE """ +
@@ -2913,7 +3192,8 @@ def maybe_upgrade(path, task_ref, reason, client=None, resolver=resolve, explici
         conn.execute("INSERT INTO secondary_owner_slots SELECT * FROM owner_slots WHERE task_ref=?", (task_ref,))
         conn.execute("UPDATE owner_instances SET slot_role='secondary_owner',role='secondary_owner' WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'",
                      (task_ref, primary["owner_epoch"]))
-        conn.execute("UPDATE owner_inputs SET slot_role='secondary_owner' WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'", (task_ref, primary["owner_epoch"]))
+        conn.execute(f"""UPDATE owner_inputs SET slot_role='secondary_owner' WHERE task_ref=? AND owner_epoch=?
+            AND slot_role='owner' AND NOT {BRIEF_INPUT_SQL}""", (task_ref, primary["owner_epoch"]))
         conn.execute("UPDATE owner_assignments SET slot_role='secondary_owner' WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'", (task_ref, primary["owner_epoch"]))
         conn.execute("UPDATE operations SET slot_id=slot_id || ':secondary',work_item_id='secondary_owner' WHERE operation_id=?", (primary["current_operation_id"],))
         conn.execute("UPDATE bindings SET work_item_id='secondary_owner' WHERE session_id=?", (primary["current_native_session_id"],))
@@ -3186,6 +3466,11 @@ def controlled_agy_prompt(path, task_ref, session_id, actor, *, client=None):
                 outbox = conn.execute("SELECT * FROM worker_outbox WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=? AND target_hapi_session_id=?",
                     (task_ref, local, actor["owner_epoch"], actor["slot_role"], session_id)).fetchone()
             if row and row["state"] in ("accepted", "queued", "invoked", "unknown", "held", "turn_ended"):
+                if _brief_input(row):
+                    body = content.get('content', content)
+                    if (not isinstance(body, dict) or body.get('type', 'text') != 'text' or
+                            body.get('text') != 'cocodb-owner-input:' + local + '\n' + row['text']):
+                        raise ValueError('agy_uncontrolled_input')
                 return "cocodb-owner-input:" + local + "\n" + row["text"]
             if outbox and outbox["state"] in ("pending", "queued", "unknown", "invoked"):
                 return outbox["payload_json"]

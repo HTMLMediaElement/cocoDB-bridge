@@ -78,6 +78,13 @@ def delivered_input(input_id="input-2", source="github", event="gh:2", text="继
             "text": text, "payload_sha256": hashlib.sha256(text.encode()).hexdigest()}
 
 
+def brief_request(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1', epoch=1,
+                  text='真实 assignment brief：执行已授权范围，验证结果后报告。'):
+    key = f'assignment:{ticket_id}:e{epoch}'
+    return dict(task_ref=task_ref, ticket_id=ticket_id, assignment_id=assignment_id, slot_role='owner',
+                expected_owner_epoch=epoch, ensure_brief=True, inputs=[delivered_input(key, 'control', key, text)])
+
+
 class OwnerContractTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -730,6 +737,104 @@ class OwnerContractTests(unittest.TestCase):
         self.assertEqual(ended["deliveries"][-1]["state"], "turn_ended")
         self.assertEqual(ended["events"][-1]["kind"], "turn_ended")
 
+    def test_ensure_brief_formal_deliver_readback_current_generation_and_legacy(self):
+        # The HAPI launch input is an origin trigger, not the assignment text.
+        started = self.start(input_id='origin:trigger', source_event_id='trigger', text='c' * 68)
+        self._bind_ready_owner(started, 'native-1')
+        request = brief_request()
+        # Exercise the actual local owner JSON command, not a parallel writer.
+        request_file = Path(self.temp.name) / 'brief.json'
+        request_file.write_text(json.dumps(request))
+        with mock.patch.dict(os.environ, {'COCODB_JOURNAL': str(self.path)}), \
+                mock.patch('bridge.hapi.Client', return_value=self.client), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(bridge_main(['owner', 'deliver', '--json-file', str(request_file)]), 1)
+            self.assertEqual(json.loads(output.getvalue())['error_code'], 'brief_ensure_flag_mismatch')
+            output.seek(0)
+            output.truncate()
+            self.assertEqual(bridge_main(['owner', 'deliver', '--json-file', str(request_file), '--ensure-brief']), 0)
+        first = json.loads(output.getvalue())
+        row, = first['receipts']
+        item, = request['inputs']
+        self.assertEqual(first['status'], 'ensured')
+        self.assertEqual({k: row[k] for k in ('task_ref', 'ticket_id', 'assignment_id', 'slot_role', 'owner_epoch')},
+                         dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1', slot_role='owner', owner_epoch=1))
+        self.assertEqual({k: row[k] for k in ('input_id', 'source', 'source_event_id', 'payload_sha256')},
+                         {k: item[k] for k in ('input_id', 'source', 'source_event_id', 'payload_sha256')})
+        self.assertEqual((row['state'], row['invoked_at'], row['finished_at']), ('queued', None, None))
+        self.assertEqual(owner.deliver(self.path, request, self.client), first)
+        owner.reconcile_inputs(self.path, TASK, self.client)
+        self.assertIsNone(owner.deliver(self.path, request, self.client)['receipts'][0]['invoked_at'])
+        # A new authorized SA assignment in the same epoch gets the old row,
+        # not new text, identity, or permission to send on the old assignment.
+        self.start(assignment_id='assignment-2', input_id='origin:trigger', source_event_id='trigger', text='c' * 68)
+        owner.stop(self.path, dict(task_ref=TASK, ticket_id='ticket-1', assignment_id='assignment-1',
+                                  scope='assignment', reason='ticket_ended'))
+        again = owner.deliver(self.path, brief_request(assignment_id='assignment-2'), self.client)
+        self.assertEqual(again['assignment_id'], 'assignment-2')
+        self.assertEqual(again['receipts'], [row])
+        self.assertEqual(sum(body['localId'] == row['local_id'] for _, body in self.client.messages), 1)
+        with journal.connect(self.path) as conn:
+            self.assertEqual([tuple(r) for r in conn.execute('SELECT input_id,length(text) FROM owner_inputs ORDER BY id')],
+                             [('origin:trigger', 68), (item['input_id'], len(item['text']))])
+
+        for i, legacy_key in enumerate(('assignment:legacy-0', 'assignment:legacy-1:legacy-assignment-1')):
+            with self.subTest(legacy_key=legacy_key):
+                ticket_id, assignment_id = f'legacy-{i}', f'legacy-assignment-{i}'
+                req = brief_request(ticket_id=ticket_id, assignment_id=assignment_id)
+                with journal.transaction(self.path) as conn:
+                    owner._assign(conn, req, 1)
+                    # The legacy source-event ID need not equal its explicit
+                    # assignment input identity; neither may be rewritten.
+                    old = owner._input(conn, TASK, 1, ticket_id, assignment_id,
+                        delivered_input(legacy_key, 'control', f'legacy-event-{i}', req['inputs'][0]['text']), False)
+                    conn.execute("UPDATE owner_inputs SET state='invoked',invoked_at=1234 WHERE id=?", (old['id'],))
+                before = len(self.client.messages)
+                receipt, = owner.deliver(self.path, req, self.client)['receipts']
+                self.assertEqual((receipt['input_id'], receipt['source_event_id'], receipt['local_id'], receipt['invoked_at']),
+                                 (legacy_key, f'legacy-event-{i}', old['local_id'], 1234))
+                self.assertEqual(len(self.client.messages), before)
+                req['inputs'][0] = delivered_input(req['inputs'][0]['input_id'], 'control', req['inputs'][0]['source_event_id'], 'not the old brief')
+                with self.assertRaisesRegex(ValueError, 'brief input identity conflict'):
+                    owner.deliver(self.path, req, self.client)
+
+    def test_ensure_brief_rejects_both_unique_and_ownership_conflicts(self):
+        started = self.start()
+        self._bind_ready_owner(started, 'native-1')
+        for i, conflict in enumerate(('input-key', 'source-event-key', 'split-keys', 'ticket', 'assignment', 'epoch', 'slot', 'hash',
+                                      'legacy-event-key', 'legacy-assignment-key')):
+            with self.subTest(conflict=conflict):
+                req = brief_request(ticket_id=f'ticket-{i+2}', assignment_id=f'assignment-{i+2}')
+                item, = req['inputs']
+                key = item['input_id']
+                with journal.transaction(self.path) as conn:
+                    owner._assign(conn, req, 1)
+                    ticket, assignment, epoch, role = req['ticket_id'], req['assignment_id'], 1, 'owner'
+                    if conflict == 'legacy-event-key':
+                        item = dict(item, input_id=f'not-a-brief-{i}', source_event_id=f'assignment:{ticket}')
+                    if conflict == 'legacy-assignment-key':
+                        item = dict(item, input_id=f'assignment:{ticket}:{assignment}', source_event_id=f'legacy-event-{i}')
+                        assignment = 'wrong-original-assignment'
+                    if conflict in ('input-key', 'split-keys'):
+                        owner._input(conn, TASK, epoch, ticket, assignment,
+                                     dict(item, source_event_id=f'other-event-{i}'), False)
+                    if conflict in ('source-event-key', 'split-keys'):
+                        owner._input(conn, TASK, epoch, ticket, assignment,
+                                     dict(item, input_id=f'other-input-{i}'), False)
+                    if conflict not in ('input-key', 'source-event-key', 'split-keys'):
+                        if conflict == 'ticket': ticket = 'other-ticket'
+                        if conflict == 'assignment': assignment = 'unauthorized'
+                        if conflict == 'epoch': epoch = 2
+                        if conflict == 'slot': role = 'secondary_owner'
+                        if conflict == 'hash': item = delivered_input(key, 'control', key, 'different brief')
+                        owner._input(conn, TASK, epoch, ticket, assignment, item, False, role)
+                    before = [tuple(r) for r in conn.execute('SELECT * FROM owner_inputs ORDER BY id')]
+                posts = len(self.client.messages)
+                with self.assertRaisesRegex(ValueError, 'brief input identity conflict'):
+                    owner.deliver(self.path, req, self.client)
+                with journal.connect(self.path) as conn:
+                    self.assertEqual([tuple(r) for r in conn.execute('SELECT * FROM owner_inputs ORDER BY id')], before)
+                self.assertEqual(len(self.client.messages), posts)
+
     def test_provisioning_delivery_is_durable_and_inspect_filters_ticket(self):
         self.start()
         second = self.start(ticket_id="ticket-2", assignment_id="assignment-2",
@@ -921,6 +1026,38 @@ class OwnerContractTests(unittest.TestCase):
         again = owner.resume(self.path, TASK, self.client)
         self.assertEqual([r["state"] for r in again["receipts"]], ["invoked", "invoked"])
         self.assertEqual(len(self.client.messages), 3)
+
+    def test_ensure_brief_requires_existing_assignment_current_authenticated_epoch_and_no_hold(self):
+        started = self.start()
+        request = brief_request()
+        with self.assertRaisesRegex(ValueError, 'slot_not_ready'):
+            owner.deliver(self.path, request, self.client)
+        self._bind_ready_owner(started, 'native-1')
+        with self.assertRaisesRegex(ValueError, 'assignment_inactive'):
+            owner.deliver(self.path, brief_request(assignment_id='not-authorized'), self.client)
+        with self.assertRaisesRegex(ValueError, 'stale_owner_epoch'):
+            owner.deliver(self.path, brief_request(epoch=2), self.client)
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_instances SET environment_probe_passed=0')
+        with self.assertRaisesRegex(ValueError, 'slot_not_authenticated'):
+            owner.deliver(self.path, request, self.client)
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE owner_instances SET environment_probe_passed=1')
+        journal.set_hold(self.path, TASK, 'owner', True, 1, 'brief-park')
+        with self.assertRaisesRegex(ValueError, 'owner_held'):
+            owner.deliver(self.path, request, self.client)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_inputs').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_assignments').fetchone()[0], 1)
+        self.assertEqual(len(self.client.messages), 1)  # bootstrap only
+        journal.set_hold(self.path, TASK, 'owner', False, 2, 'brief-continue')
+        accepted = owner.deliver(self.path, request, self.client)
+        journal.set_hold(self.path, TASK, 'owner', True, 3, 'brief-park-again')
+        with self.assertRaisesRegex(ValueError, 'owner_held'):
+            owner.deliver(self.path, request, self.client)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT local_id FROM owner_inputs WHERE input_id=?',
+                (request['inputs'][0]['input_id'],)).fetchone()[0], accepted['receipts'][0]['local_id'])
 
     def test_spawn_unknown_never_retries(self):
         self.client.mode = "spawn_unknown"
