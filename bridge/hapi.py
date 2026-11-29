@@ -598,6 +598,7 @@ ALERTS = {
 
 DEFAULT_DELIVERING_TIMEOUT_SECONDS = 1800
 DEFAULT_ZOMBIE_IDLE_SECONDS = 86400
+REVIEW_IDLE_TIMEOUT_SECONDS = 1800
 DEFAULT_RECONCILE_SAMPLE_SECONDS = 60
 DEFAULT_STALE_READY_SECONDS = 86400
 RECONCILE_REASONS = ('zombie_active', 'no_session', 'stale_ready', 'cross_table_divergence')
@@ -747,6 +748,9 @@ def _confirmed_observation(conn, row, evidence, now, interval, *, previous_row=N
 
 
 def _outbox_diverged(conn, op, outbox):
+    if journal.review_timed_out(conn, op):
+        return (not outbox or outbox['state'] != 'stale_evidence' or
+                outbox['task_ref'] == op['task_ref'] and not journal._worker_result_payload(op, outbox))
     if not outbox:
         if journal.review_result_ref(op) and op['caller_owner_epoch'] is None:
             return False
@@ -1273,8 +1277,54 @@ def _last_result_agent_text(messages, session_id):
     return None
 
 
-def operation_observation(client, op):
-    """Read a session/page/session sample without inferring a turn from silence."""
+def _observation_messages(client, endpoint, sid, *, cover_dispatch):
+    """Read the newest page and, for dispatch proof, its older pages in order.
+
+    HAPI's backward cursor consists of BOTH creation time and sequence. A
+    broken cursor, missing continuation, overlapping or foreign page is not
+    a complete history. Bound each observation; exhaustion is also unknown.
+    """
+    base = endpoint + '/messages'
+    url, messages, previous_cursor = base, [], None
+    for _ in range(20 if cover_dispatch else 1):
+        body = client.get(url)
+        if not isinstance(body, dict) or body.get('sessionId', sid) != sid:
+            return None
+        rows = body.get('messages')
+        if (not isinstance(rows, list) or any(not isinstance(item, dict) or
+                type(item.get('seq')) is not int or item.get('sessionId', sid) != sid for item in rows)
+                or len({item['seq'] for item in rows}) != len(rows)):
+            return None
+        rows = sorted(rows, key=lambda value: value['seq'])
+        if previous_cursor is not None:
+            if not rows or rows[-1]['seq'] >= previous_cursor[1]:
+                return None
+            if any(type(item.get('createdAt')) in (int, float) and
+                   (item['createdAt'], item['seq']) >= previous_cursor for item in rows):
+                return None
+        messages = rows + messages
+        if not cover_dispatch:
+            return messages  # Preserve the strict worker/legacy latest-page contract.
+        if 'page' not in body and previous_cursor is None:
+            return messages  # Legacy single-page response; still requires the exact localId.
+        page = body.get('page')
+        if not isinstance(page, dict) or type(page.get('hasMore')) is not bool:
+            return None
+        if not page['hasMore']:
+            return messages
+        cursor = (page.get('nextBeforeAt'), page.get('nextBeforeSeq'))
+        if (not rows or any(type(value) is not int or value < 0 for value in cursor)
+                or cursor[1] != rows[0]['seq'] or previous_cursor is not None and cursor >= previous_cursor):
+            return None
+        if type(rows[0].get('createdAt')) in (int, float) and rows[0]['createdAt'] != cursor[0]:
+            return None
+        previous_cursor = cursor
+        url = f'{base}?limit=200&beforeAt={cursor[0]}&beforeSeq={cursor[1]}'
+    return None
+
+
+def operation_observation(client, op, *, cover_dispatch=True):
+    """Read a session/history/session sample without inferring a turn from silence."""
     sid = op['hapi_session_id']
     endpoint = session_path(sid)
 
@@ -1286,19 +1336,16 @@ def operation_observation(client, op):
     if not isinstance(session, dict) or session.get('id') != sid:
         return None
     progress = _session_progress(session, sid)
-    body = client.get(endpoint + '/messages')
+    messages = _observation_messages(client, endpoint, sid, cover_dispatch=cover_dispatch)
     final = read_session()
     if not isinstance(final, dict) or final.get('id') != sid:
         return None
-    if not isinstance(body, dict) or body.get('sessionId', sid) != sid:
+    if messages is None:
         return None
-    messages = body.get('messages')
-    if (not isinstance(messages, list) or any(not isinstance(item, dict) or
-            type(item.get('seq')) is not int or item.get('sessionId', sid) != sid for item in messages)
-            or len({item['seq'] for item in messages}) != len(messages)):
-        return None
-    return {'session': final, 'messages': sorted(messages, key=lambda value: value['seq']),
-            'stable': _session_progress(final, sid) == progress}
+    stable = _session_progress(final, sid) == progress
+    if cover_dispatch:
+        stable = stable and final.get('seq') == session.get('seq')
+    return {'session': final, 'messages': messages, 'stable': stable, 'sampled_at': time.time()}
 
 
 def _frame(item):
@@ -1408,7 +1455,7 @@ def tool_terminal_text(op, sample):
 
 def observe_worker_result(client, op):
     """The existing S1 strict marker contract, sampled from one stable page."""
-    sample = operation_observation(client, op)
+    sample = operation_observation(client, op, cover_dispatch=False)
     if not sample or not sample['stable']:
         return False, None
     session = sample['session']
@@ -1430,12 +1477,14 @@ def observation_record(conn, op):
     return value if value.get('identity') == observation_identity(op) and value.get('state') == op['state'] else None
 
 
-def classify_observation(op, sample, *, strict=False, invoked=False):
+def classify_observation(op, sample, *, strict=False, invoked=False, review=False, artifact_incomplete=False):
     """Classify current matching telemetry; absence is never evidence of idle."""
     if not sample:
         return 'telemetry_unknown', None
     session, messages = sample['session'], sample['messages']
     tail = dispatch_frames(op, sample)
+    if review and tail is None:
+        return 'delivery_unconfirmed', None  # No running/empty-page fallback for a review.
     # Running is persisted queued-state invocation evidence. A later user
     # turn invalidates that association even if the session is still active.
     users = [item for item in messages if _frame(item)[0] == 'user']
@@ -1447,6 +1496,29 @@ def classify_observation(op, sample, *, strict=False, invoked=False):
                   and _frame(item)[1].get('type') not in ('ready', 'token_count', 'turn_duration')]
     last = meaningful[-1] if meaningful else None
     bg = session.get('backgroundTaskCount')
+    if review:
+        if (not isinstance(_frame(messages[-len(tail)-1])[1], dict)
+                or any(role != 'agent' or not isinstance(data, dict) or not data.get('type')
+                                       for role, data in map(_frame, tail))):
+            return 'telemetry_unknown', last
+        if session.get('active') is True and (session.get('thinking') is True or type(bg) is int and bg > 0):
+            return 'executing', last
+        if (sample['stable'] and type(session.get('active')) is bool and session.get('thinking') is False
+                and type(bg) is int and bg == 0 and (meaningful or invoked or op['state'] == 'running')):
+            # A proven terminal may still be waiting for authoritative artifact
+            # readback. Only its verified incomplete artifact or a complete,
+            # correlated history without a terminal proves no usable result.
+            if not artifact_incomplete and review_terminal_evidence(op, sample):
+                return 'result_wait', last
+            if _review_activity_at(op, sample, sample['sampled_at']) is None:
+                # An inactive, untimestamped turn cannot prove timed idle.
+                # Pending delivery still needs the original queued-state readback.
+                if (not artifact_incomplete and not invoked and session['active'] is False
+                        and op['state'] in ('delivering', 'delivery_unknown')):
+                    return 'delivery_unconfirmed', last
+                return 'telemetry_unknown', last
+            return 'idle_without_result', last
+        return 'telemetry_unknown', last
     if session.get('active') is True and (session.get('thinking') is True or type(bg) is int and bg > 0):
         return 'executing', last
     if sample['stable'] and session.get('thinking') is False and (bg is None or type(bg) is int and bg == 0):
@@ -1457,35 +1529,75 @@ def classify_observation(op, sample, *, strict=False, invoked=False):
     return 'telemetry_unknown', last
 
 
-def record_observation(conn, op, status, message, now):
+def _review_activity_at(op, sample, now):
+    """Actual activity on the matched turn, not when an old page was fetched."""
+    tail = dispatch_frames(op, sample)
+    if tail is None or not sample['stable']:
+        return None
+    turn = sample['messages'][-(len(tail) + 1):]
+    session = sample['session']
+    message_times = [item.get('createdAt', item.get('timestamp')) for item in turn]
+    activity_times = [session.get(key) for key in ('lastUserMessageAt', 'lastAssistantMessageAt',
+                                                   'lastMessageAt', 'lastActivityAt')]
+    # In particular, neither a late queue ACK (operations.updated_at) nor a
+    # session metadata update (updatedAt) establishes progress on this turn.
+    if not any(value is not None for value in (message_times[-1], *activity_times[2:],
+                                               activity_times[1 if tail else 0])):
+        return None
+    try:
+        times = list(_activity_times([*message_times, *activity_times]))
+        if any(not math.isfinite(value) or not 0 <= value <= now for value in times):
+            return None
+        return max(op['created_at'], *times)
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+
+
+def record_observation(conn, op, status, message, now, *, review=False, sample=None):
     """Persist latest evidence and the *last real progress* in the v21 ledger."""
     key = 'op-observation:' + op['operation_id']
     event = conn.execute('SELECT * FROM owner_events WHERE event_id=?', (key,)).fetchone()
     previous = json.loads(event['payload_json']) if event else {}
     if previous.get('identity') != observation_identity(op):
         previous = {}
-    progress_at = max(op['updated_at'], previous.get('progress_at', 0))
+    observed_at = sample['sampled_at'] if review and sample else now
+    if review and previous.get('observed_at', 0) > observed_at:
+        return None  # An older concurrent observation cannot overwrite a newer one.
+    activity_at = _review_activity_at(op, sample, observed_at) if review and sample else None
+    if review:
+        # An old v21 progress_at may include load/ACK time; don't inherit it
+        # as evidence of recent review activity. Keep verified healthy_at.
+        progress_at = max(op['created_at'], activity_at or 0,
+                          previous.get('progress_at', 0) if previous.get('clock') == 'review_dispatch/v1' else 0)
+        if status == 'idle_without_result' and activity_at is None:
+            status = 'telemetry_unknown'
+    else:
+        progress_at = max(op['updated_at'], previous.get('progress_at', 0))
     seq, sha = previous.get('message_seq'), previous.get('message_sha256')
     if message is not None:
         current_seq = message['seq']
         current_sha = digest(json.dumps(message, ensure_ascii=False, sort_keys=True))
-        if seq is not None and (current_seq > seq or current_seq == seq and current_sha != sha):
+        if not review and seq is not None and (current_seq > seq or current_seq == seq and current_sha != sha):
             progress_at = max(progress_at, now)
         if seq is None or current_seq >= seq:
             seq, sha = current_seq, current_sha
-        try:
-            progress_at = max([progress_at, *[value for value in _activity_times(
-                [message.get('createdAt', message.get('timestamp'))]) if value <= now]])
-        except (ValueError, TypeError):
-            pass
+        if not review:
+            try:
+                progress_at = max([progress_at, *[value for value in _activity_times(
+                    [message.get('createdAt', message.get('timestamp'))]) if value <= now]])
+            except (ValueError, TypeError):
+                pass
     value = dict(identity=observation_identity(op), state=op['state'], status=status,
-                 observed_at=now, progress_at=progress_at, message_seq=seq, message_sha256=sha,
-                 healthy_at=now if status == 'executing' else previous.get('healthy_at', 0))
+                 observed_at=observed_at, progress_at=progress_at, message_seq=seq, message_sha256=sha,
+                 healthy_at=observed_at if status == 'executing' else previous.get('healthy_at', 0))
+    if review:
+        value['clock'] = 'review_dispatch/v1'
     if event:
         conn.execute('UPDATE owner_events SET payload_json=? WHERE event_id=?', (json.dumps(value, ensure_ascii=False), key))
     else:
         journal._operation_audit(conn, key, op['task_ref'], op['caller_owner_epoch'] or op['owner_epoch'],
                                  'operation_observation', value, now)
+    return value
 
 
 def inspect(path, operation_id, client):

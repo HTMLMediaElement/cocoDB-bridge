@@ -608,6 +608,25 @@ class WorkerResultNoticeTests(unittest.TestCase):
             with self.subTest(last=last):
                 self.assert_ignored(result, usage, last, duration)
 
+    def test_strict_marker_contract_remains_latest_page_only(self):
+        original = self.hapi.get.side_effect
+        def paged(endpoint):
+            result = original(endpoint)  # The existing mock rejects any pagination query.
+            if endpoint.endswith('/messages'):
+                result['page'] = {'hasMore': True, 'nextBeforeAt': 1700000000000,
+                                  'nextBeforeSeq': min(item['seq'] for item in self.messages)}
+            return result
+        self.hapi.get.side_effect = paged
+        self.messages = self.codex_result_page('unfinished latest reply')
+        self.tick()
+        self.assertEqual(journal.operation(self.path, self.ident)['state'], 'delivering')
+        self.hapi.post.assert_not_called()
+        self.messages = self.codex_result_page(self.marker(self.payload))
+        self.hapi.post.return_value = {'ok': True}
+        self.tick()
+        self.assertEqual(journal.operation(self.path, self.ident)['state'], 'completed')
+        self.assertEqual(self.outbox(self.ident)['state'], 'queued')
+
     def test_idle_without_result_alert_is_signed_once_before_and_after_timeout(self):
         posts = self.signed_alert_sink()
         self.frames(self.reply(2, 'bare result'))

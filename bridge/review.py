@@ -683,6 +683,52 @@ def _associated_review(conn, current, op):
         and json.loads(reservation['payload_json']) == journal.review_dispatch_identity(current, op))
 
 
+def idle_timeout_current(conn, current, op):
+    """Unlike successful stale evidence, a timeout requires a current caller."""
+    return (current and current['state'] == 'dispatched' and _associated_review(conn, current, op)
+            and (op['caller_hapi_session_id'] is None if op['caller_owner_epoch'] is None
+                 else bool(op['caller_hapi_session_id']))
+            and op['state'] in journal.LIVE_STATES and journal.operation_current(conn, op)
+            and hapi.managed_operation_binding(conn, op))
+
+
+def finish_idle_timeout(conn, expected, op, sample, observation, now, *, incomplete_artifact=None):
+    """Atomically fail a proven idle review using the collector's fresh sample."""
+    if (not observation or observation['status'] != 'idle_without_result' or not sample
+            or observation['observed_at'] != sample['sampled_at'] or observation['state'] != op['state']):
+        return None
+    progress = max(observation['progress_at'], observation['healthy_at'])
+    if (not 0 <= now - sample['sampled_at'] < hapi.REVIEW_IDLE_TIMEOUT_SECONDS
+            or now - progress < hapi.REVIEW_IDLE_TIMEOUT_SECONDS
+            or hapi.classify_observation(op, sample, review=True,
+                                         artifact_incomplete=incomplete_artifact is not None)[0] != 'idle_without_result'):
+        return None
+    current = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (expected['repo'], expected['pr'])).fetchone()
+    row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
+    if (not journal.same_operation(row, op) or row['state'] != op['state']
+            or not journal.same_review(current, expected) or not idle_timeout_current(conn, current, row)
+            or observation['identity'] != hapi.observation_identity(row)):
+        return None  # A valid result/other terminal commit or replacement wins.
+    reason = journal.REVIEW_TIMEOUT_REASON
+    failure = {'type': 'review-timeout/v1', **journal.review_dispatch_identity(current, row),
+        **hapi.observation_identity(row), 'reason': reason, 'state': 'failed', 'outcome': 'error',
+        'automatic_delivery': False, 'timeout_seconds': hapi.REVIEW_IDLE_TIMEOUT_SECONDS,
+        'observed_at': observation['observed_at'], 'progress_at': observation['progress_at'],
+        'healthy_at': observation['healthy_at'], 'failed_at': now,
+        'observation_sha256': hapi.digest(json.dumps(sample, ensure_ascii=False, sort_keys=True))}
+    if incomplete_artifact is not None:
+        failure['incomplete_artifact_sha256'] = incomplete_artifact
+    result = journal._finish_operation(conn, row['operation_id'], 'error', reason,
+        [*json.loads(row['evidence_refs'] or '[]'), failure], reason=reason, now=now, review_timeout=True)
+    _check(conn.execute("UPDATE reviews SET state='dispatch_failed',last_error=?,updated_at=? "
+                        "WHERE repo=? AND pr=? AND operation_id=? AND state='dispatched'",
+                        (reason, now, current['repo'], current['pr'], row['operation_id'])).rowcount == 1,
+           'review_identity_changed')
+    journal._operation_audit(conn, 'review-idle-timeout:' + row['operation_id'], row['task_ref'],
+                            journal.review_timeout_epoch(row), reason, failure, now)
+    return result
+
+
 def _accepted_ref(current, op, terminal, text):
     return {'type': 'review-result/v1', **{key: op[key] for key in journal.REVIEW_CALLER_IDENTITY},
             **{key: current[key] for key in ('repo', 'pr', 'task_ref', 'work_item_id', 'reviewed_head', 'round', 'review_path')},
@@ -728,7 +774,7 @@ def _accepted_receipt(conn, current, op):
     return accepted
 
 
-def collect_result(path, current, client, *, artifacts=None, caller=None, sample=None, expected=None):
+def collect_result(path, current, client, *, artifacts=None, caller=None, sample=None, expected=None, unaccepted=None):
     """One observation/acceptance contract for tick, await, and authenticated RPC.
 
     No network effects inside the journal transaction. A managed review can
@@ -767,10 +813,17 @@ def collect_result(path, current, client, *, artifacts=None, caller=None, sample
         text = file.read_bytes().decode('utf-8') if file.exists() else None
     else:
         return None
-    if not complete_artifact(text, current['reviewed_head']):
+    complete = complete_artifact(text, current['reviewed_head'])
+    if not complete and (unaccepted is None or not isinstance(text, str)):
         return None
     # File read occurred between two equal, correlated terminal observations.
-    if hapi.review_terminal_evidence(op, hapi.operation_observation(client, op)) != terminal:
+    confirmed = hapi.operation_observation(client, op)
+    if hapi.review_terminal_evidence(op, confirmed) != terminal:
+        return None
+    if not complete:
+        # Only the unified collector asks for affirmative negative evidence.
+        # A helper exception or a changed terminal is not an incomplete file.
+        unaccepted.update(sample=confirmed, artifact_sha256=hapi.digest(text))
         return None
     accepted = _accepted_ref(current, op, terminal, text)
     summary = client.safe(terminal['summary'])

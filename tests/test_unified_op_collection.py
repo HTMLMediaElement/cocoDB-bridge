@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from bridge import bridge_daemon as daemon, daemon_client, fs_helper, hapi, journal, message, owner, review, sweep, task_lifecycle
 
@@ -126,6 +127,555 @@ class UnifiedReviewTests(unittest.TestCase):
     def boxes(self):
         with closing(journal.connect(self.path)) as conn:
             return [dict(row) for row in conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (self.ident,))]
+
+    def events(self, kind):
+        with closing(journal.connect(self.path)) as conn:
+            return [dict(row, payload=json.loads(row['payload_json'])) for row in conn.execute(
+                'SELECT * FROM owner_events WHERE task_ref=? AND kind=? ORDER BY seq', (TASK, kind))]
+
+    def observation(self):
+        op = journal.operation(self.path, self.ident)
+        with closing(journal.connect(self.path)) as conn:
+            return hapi.observation_record(conn, op)
+
+    def paged_get(self, endpoint):
+        url = urlsplit(endpoint)
+        if not url.path.endswith('/messages'):
+            return {'session': dict(self.session, id=url.path.rsplit('/', 1)[-1])}
+        limit, frames = 50, list(self.frames)
+        if url.query:
+            query = parse_qs(url.query)
+            self.assertEqual(set(query), {'beforeAt', 'beforeSeq', 'limit'})
+            cursor = (int(query['beforeAt'][0]), int(query['beforeSeq'][0]))
+            self.assertIn(cursor, [(item['createdAt'], item['seq']) for item in frames])
+            limit = int(query['limit'][0])
+            frames = [item for item in frames if (item['createdAt'], item['seq']) < cursor]
+        rows = sorted(frames, key=lambda item: (item['createdAt'], item['seq']), reverse=True)[:limit]
+        more = len(frames) > len(rows)
+        return {'sessionId': 'review-session', 'messages': rows, 'page': {'limit': limit, 'hasMore': more,
+                'nextBeforeAt': rows[-1]['createdAt'] if more else None,
+                'nextBeforeSeq': rows[-1]['seq'] if more else None}}
+
+    def idle_history(self, count=2):
+        # All fixture timestamps are real activity times, not the later read time;
+        # equal millisecond timestamps exercise the secondary cursor as well.
+        progress = int(journal.operation(self.path, self.ident)['created_at']) + 10
+        self.frames[:] = [self.frames[0]] + [
+            {'seq': seq, 'content': {'role': 'agent', 'content': {'type': 'tool_use'}}}
+            for seq in range(2, count + 1)]
+        for item in self.frames:
+            item.update(sessionId='review-session', createdAt=progress * 1000)
+        self.file.write_text(f'- 审阅对象：{HEAD} → main\n- 结论：通过\n')
+        self.client.get.side_effect = self.paged_get
+        self.client.post.reset_mock()
+        message.gh_send.reset_mock()
+        return progress
+
+    def tick_at(self, when, *, liveness=False):
+        with mock.patch.object(hapi.time, 'time', return_value=when):
+            daemon._sweep_worker_results(self.path, self.client)
+            if liveness:
+                owner.sweep_liveness(self.path)
+
+    def assert_timeout_receipt(self):
+        op, plan = journal.operation(self.path, self.ident), review.record(self.path, 'org/repo', 7)
+        reason = journal.REVIEW_TIMEOUT_REASON
+        self.assertEqual((op['state'], op['outcome'], op['last_error']), ('failed', 'error', reason))
+        self.assertEqual((plan['state'], plan['last_error']), ('dispatch_failed', reason))
+        self.assertIsNone(op['worker_credential_hash'])
+        audit, = self.events(reason)
+        failure = journal.review_timeout_ref(op)
+        self.assertEqual(audit['payload'], failure)
+        self.assertEqual((audit['event_id'], audit['owner_epoch']), ('review-idle-timeout:' + self.ident, 1))
+        self.assertEqual((failure['reviewed_head'], failure['round'], failure['local_id'], failure['automatic_delivery']),
+                         (HEAD, 1, op['local_id'], False))
+        box, = self.boxes()
+        self.assertEqual(box['state'], 'stale_evidence')
+        self.assertIsNone(box['delivered_at'])
+        self.assertEqual(json.loads(box['payload_json'])['evidence_refs'], json.loads(op['evidence_refs']))
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual(journal.review_timeout_record(conn, op), failure)
+            self.assertFalse(journal._worker_target_current(conn, op, box))
+            self.assertIsNotNone(journal._worker_result_payload(op, box))
+        return failure
+
+    def test_paginated_terminal_covers_exact_original_dispatch(self):
+        progress = self.idle_history(189)
+        text = self.complete_file()
+        for item in self.frames[-2:]:
+            item['createdAt'] = progress * 1000
+        op = journal.operation(self.path, self.ident)
+        sample = hapi.operation_observation(self.client, op)
+        self.assertEqual(len(sample['messages']), 191)
+        self.assertEqual(len(hapi.dispatch_frames(op, sample)), 190)
+        self.assertTrue(any('beforeAt=' in call.args[0] and 'beforeSeq=142' in call.args[0]
+                            for call in self.client.get.call_args_list))
+        self.tick_at(progress + 1800)
+        op = journal.operation(self.path, self.ident)
+        plan = review.record(self.path, 'org/repo', 7)
+        self.assertEqual((op['state'], plan['state']), ('completed', 'reviewed'))
+        accepted = review.accepted_artifact(plan, op)
+        self.assertEqual((accepted['terminal_seq'], accepted['artifact_sha256']), (191, hapi.digest(text)))
+        self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+
+    def test_timeout_requires_complete_exact_dispatch_and_fresh_idle(self):
+        progress = self.idle_history(191)
+        original = self.paged_get
+        for defect in ('missing_cursor', 'missing_page', 'wrong_cursor', 'wrong_time_cursor', 'overlap', 'foreign', 'empty_continuation',
+                       'wrong_local_id', 'later_user', 'duplicate_dispatch', 'unstable', 'malformed_tail'):
+            with self.subTest(defect=defect):
+                def get(endpoint):
+                    result = original(endpoint)
+                    if 'session' in result:
+                        return result
+                    page = result['page']
+                    if page['hasMore']:
+                        if defect == 'missing_cursor':
+                            page.pop('nextBeforeAt')
+                        elif defect == 'wrong_cursor':
+                            page['nextBeforeSeq'] += 1
+                        elif defect == 'wrong_time_cursor':
+                            page['nextBeforeAt'] -= 1000
+                        elif defect == 'later_user':
+                            result['messages'][0] = dict(result['messages'][0], role='user', content={'type': 'text'})
+                        elif defect == 'duplicate_dispatch':
+                            result['messages'][0] = dict(self.frames[0], seq=191)
+                        elif defect == 'unstable':
+                            self.session['updatedAt'] = self.session.get('updatedAt', 0) + 1
+                        elif defect == 'malformed_tail':
+                            result['messages'][0] = dict(result['messages'][0], content='invalid-json')
+                    else:
+                        if defect == 'missing_page':
+                            result.pop('page')
+                        elif defect == 'overlap':
+                            result['messages'].append(self.frames[141])
+                        elif defect == 'foreign':
+                            result['sessionId'] = 'another-session'
+                        elif defect == 'empty_continuation':
+                            result['messages'] = []
+                        elif defect == 'wrong_local_id':
+                            result['messages'][-1] = dict(result['messages'][-1], localId='different-dispatch')
+                    return result
+                self.client.get.side_effect = get
+                self.tick_at(progress + 3600)
+                self.assertEqual(journal.operation(self.path, self.ident)['state'], 'running')
+                self.assertEqual(self.boxes(), [])
+                self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+                self.assertNotEqual(self.observation()['status'], 'idle_without_result')
+        self.client.get.side_effect = original
+        self.tick_at(progress + 3600)
+        self.assert_timeout_receipt()
+
+    def test_running_empty_page_is_not_review_idle_evidence(self):
+        progress = self.idle_history()
+        self.frames.clear()
+        self.tick_at(progress + 3600)
+        self.assertEqual(self.observation()['status'], 'delivery_unconfirmed')
+        self.assertEqual(self.boxes(), [])
+
+    def test_proven_incomplete_artifact_is_distinct_from_unavailable_result(self):
+        progress = self.idle_history()
+        incomplete = self.file.read_text()
+        self.complete_file()
+        for item in self.frames[-2:]:
+            item['createdAt'] = progress * 1000
+        self.file.write_text(incomplete)
+        with mock.patch.object(daemon, '_git_helper', side_effect=OSError('helper offline')):
+            self.tick_at(progress + 1800)
+        self.assertEqual(self.observation()['status'], 'review_evidence_unavailable')
+        self.assertEqual(self.boxes(), [])
+        self.tick_at(progress + 1800)
+        self.assertEqual(self.assert_timeout_receipt()['incomplete_artifact_sha256'], hapi.digest(incomplete))
+
+    def test_unsettled_terminal_readback_keeps_result_wait_bound(self):
+        progress = self.idle_history()
+        self.complete_file()
+        for item in self.frames[-2:]:
+            item['createdAt'] = progress * 1000
+        def changed_terminal(action, params):
+            result = self.helper(action, params)
+            self.frames[-1]['content']['content']['result'] += ' changed'
+            return result
+        with mock.patch.object(daemon, '_git_helper', side_effect=changed_terminal):
+            for elapsed in (1800, 86399):
+                self.tick_at(progress + elapsed, liveness=True)
+                self.assertEqual(self.observation()['status'], 'result_wait')
+                self.assertEqual(self.events('owner_liveness_alert'), [])
+            self.tick_at(progress + 86400, liveness=True)
+        alert, = self.events('owner_liveness_alert')
+        self.assertEqual(alert['payload']['worker']['trigger'], 'result_wait')
+        self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+        self.assertEqual(self.boxes(), [])
+
+    def test_idle_without_trusted_progress_timestamp_does_not_expire(self):
+        progress = self.idle_history()
+        self.frames[-1].pop('createdAt')
+        self.client.get.side_effect = lambda endpoint: ({'messages': self.frames} if endpoint.endswith('/messages')
+                                                        else {'session': self.session.copy()})
+        self.tick_at(progress + 3600)
+        self.assertEqual(self.observation()['status'], 'telemetry_unknown')
+        self.assertEqual(self.boxes(), [])
+
+    def inactive_untimestamped_turn(self):
+        self.session['active'] = False
+        self.frames.append({'seq': 2, 'content': {'role': 'agent', 'content': {'type': 'tool_use'}}})
+        op = journal.operation(self.path, self.ident)
+        self.assertEqual(self.frames[0]['localId'], op['local_id'])
+        self.assertTrue(all('createdAt' not in item and 'timestamp' not in item for item in self.frames))
+        sample = hapi.operation_observation(self.client, op)
+        self.assertEqual(hapi.dispatch_frames(op, sample), self.frames[1:])
+        self.assertIsNone(hapi._review_activity_at(op, sample, sample['sampled_at']))
+        self.client.post.reset_mock()
+        message.gh_send.reset_mock()
+        return op
+
+    def assert_delivery_alert(self, state, trigger, detected_at):
+        alert, = self.events('owner_liveness_alert')
+        self.assertEqual(alert['event_id'], owner._liveness_key(TASK, 1, 'operation_result_unresolved', self.ident))
+        self.assertEqual(alert['payload']['worker'], {'operation_id': self.ident, 'state': state, 'trigger': trigger})
+        self.assertEqual((alert['payload']['status'], alert['payload']['detected_at']), ('needs-human', detected_at))
+        message.gh_send.assert_called_once()
+        repo, issue, body = message.gh_send.call_args.args
+        self.assertEqual((repo, issue), ('org/repo', 71))
+        self.assertTrue(message.verify(body)['valid'])
+        self.assertIn(trigger, body)
+        self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+        self.assertEqual(self.boxes(), [])
+        self.assertEqual(review.record(self.path, 'org/repo', 7)['state'], 'dispatched')
+
+    def test_inactive_untimestamped_review_preserves_delivering_timeout(self):
+        hapi._delivery_state(self.path, journal.operation(self.path, self.ident), 'delivering', accepted=True)
+        op = self.inactive_untimestamped_turn()
+        self.assertEqual(op['state'], 'delivering')
+        queued_call = mock.call('/api/sessions/review-session/messages/queued-state', {'localIds': [op['local_id']]})
+        self.client.post.side_effect = None
+        self.client.post.return_value = {'queuedLocalIds': [op['local_id']]}
+        start = op['updated_at']
+        self.tick_at(start + 1799, liveness=True)
+        self.assertEqual(self.observation()['status'], 'delivery_unconfirmed')
+        self.assertEqual(self.events('owner_liveness_alert'), [])
+        self.client.post.assert_not_called()
+        for age in (1800, 1800, 1801):
+            self.tick_at(start + age, liveness=True)
+            self.assertEqual(self.observation()['status'], 'delivery_blocked')
+            self.assertEqual(journal.operation(self.path, self.ident), op)
+            self.assert_delivery_alert('delivering', 'delivering_timeout', start + 1800)
+        self.assertEqual(self.client.post.call_args_list, [queued_call] * 3)
+
+    def test_inactive_untimestamped_running_review_preserves_unknown_liveness(self):
+        op = self.inactive_untimestamped_turn()
+        self.assertEqual(op['state'], 'running')
+        start = op['updated_at']
+        self.tick_at(start + 1799, liveness=True)
+        self.assertEqual(self.observation()['status'], 'telemetry_unknown')
+        self.assertEqual(self.events('owner_liveness_alert'), [])
+        for age in (1800, 1801):
+            self.tick_at(start + age, liveness=True)
+            self.assertEqual(self.observation()['status'], 'telemetry_unknown')
+            self.assertEqual(journal.operation(self.path, self.ident), op)
+            self.assert_delivery_alert('running', 'telemetry_unknown', start + 1800)
+        self.client.post.assert_not_called()
+
+    def test_unassociated_delivery_unknown_review_preserves_delivering_timeout(self):
+        hapi._delivery_state(self.path, journal.operation(self.path, self.ident), 'delivery_unknown')
+        op = journal.operation(self.path, self.ident)
+        self.assertEqual(op['state'], 'delivery_unknown')
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE reviews SET machine='other-machine' WHERE operation_id=?", (self.ident,))
+            plan = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (self.ident,)).fetchone()
+            self.assertFalse(review._associated_review(conn, plan, op))
+            self.assertTrue(hapi.managed_operation_binding(conn, op))
+        dispatch = self.frames.pop()
+        self.session['active'] = False
+        self.client.post.reset_mock()
+        message.gh_send.reset_mock()
+        self.client.post.side_effect = None
+        self.client.post.return_value = {'queuedLocalIds': [op['local_id']]}
+        queued_call = mock.call('/api/sessions/review-session/messages/queued-state', {'localIds': [op['local_id']]})
+        start = op['updated_at']
+        with mock.patch.dict(os.environ, COCODB_DELIVERING_TIMEOUT_SECONDS='30'):
+            self.tick_at(start + 29, liveness=True)
+            self.assertEqual(self.observation()['status'], 'delivery_unconfirmed')
+            self.assertEqual(self.events('owner_liveness_alert'), [])
+            self.assertEqual(journal.operation(self.path, self.ident), op)
+            self.client.post.assert_not_called()
+            for age in (30, 30, 31):
+                self.tick_at(start + age, liveness=True)
+                self.assertEqual(self.observation()['status'], 'delivery_blocked')
+                self.assertEqual(journal.operation(self.path, self.ident), dict(op, state='delivering'))
+                self.assert_delivery_alert('delivering', 'delivering_timeout', start + 30)
+            self.assertEqual(self.client.post.call_args_list, [queued_call] * 3)
+            # Neither timed idle nor a valid terminal can replace the missing association.
+            self.frames.extend([dispatch, {'seq': 2, 'content': {'role': 'agent', 'content': {'type': 'tool_use'}}}])
+            for item in self.frames:
+                item['createdAt'] = int(start + 31) * 1000
+            self.tick_at(start + 3600, liveness=True)
+            self.assertEqual(self.observation()['status'], 'review_identity_unresolved')
+            self.assertEqual(journal.operation(self.path, self.ident), dict(op, state='delivering'))
+            self.assert_delivery_alert('delivering', 'delivering_timeout', start + 30)
+            self.complete_file()
+            for item in self.frames[-2:]:
+                item['createdAt'] = int(start + 3600) * 1000
+            self.assertIsNotNone(hapi.review_terminal_evidence(op, hapi.operation_observation(self.client, op)))
+            self.tick_at(start + 3601, liveness=True)
+            self.assertEqual(self.observation()['status'], 'review_identity_unresolved')
+            self.assertEqual(journal.operation(self.path, self.ident), dict(op, state='delivering'))
+            self.assert_delivery_alert('delivering', 'delivering_timeout', start + 30)
+            self.assertEqual(self.client.post.call_args_list, [queued_call] * 3)
+
+    def test_complete_191_message_idle_timeout_boundary_and_restart(self):
+        progress = self.idle_history(191)
+        self.tick_at(progress + 1799, liveness=True)
+        self.assertEqual(self.observation()['status'], 'idle_without_result')
+        self.assertEqual(self.observation()['progress_at'], progress)
+        self.assertEqual(self.boxes(), [])
+        self.assertEqual(self.events('owner_liveness_alert'), [])
+        self.assertFalse(review.complete_artifact(self.file.read_text(), HEAD))
+        self.assertIsNone(hapi.review_terminal_evidence(journal.operation(self.path, self.ident),
+                                                        hapi.operation_observation(self.client, journal.operation(self.path, self.ident))))
+        self.tick_at(progress + 1800)  # Commit, then simulate restart before any alert reservation.
+        failure = self.assert_timeout_receipt()
+        self.assertEqual(failure['failed_at'] - failure['progress_at'], 1800)
+        self.assertEqual(self.events('owner_liveness_alert'), [])
+        message.gh_send.assert_not_called()
+        self.client.post.assert_not_called()
+        with mock.patch.object(owner.time, 'time', return_value=progress + 1801):
+            owner.sweep_liveness(self.path)
+            owner.sweep_liveness(self.path)
+        alert, = self.events('owner_liveness_alert')
+        self.assertEqual(alert['event_id'], owner._liveness_key(TASK, 1, journal.REVIEW_TIMEOUT_REASON, self.ident))
+        message.gh_send.assert_called_once()
+        repo, issue, body = message.gh_send.call_args.args
+        self.assertEqual((repo, issue), ('org/repo', 71))
+        self.assertTrue(message.verify(body)['valid'])
+        self.assertIn('needs-human', body)
+        self.assertIn(journal.REVIEW_TIMEOUT_REASON, body)
+        self.complete_file()  # A late complete artifact/result cannot resurrect this attempt.
+        self.tick_at(progress + 1802, liveness=True)
+        self.assertEqual(self.command('await', timeout=0)['state'], 'dispatch_failed')
+        self.assertEqual(self.report()['error_code'], 'stale_worker')
+        self.assertEqual(self.assert_timeout_receipt(), failure)
+        message.gh_send.assert_called_once()
+        self.client.post.assert_not_called()
+
+    def test_review_progress_uses_activity_not_backfill_poll_or_ack(self):
+        progress = self.idle_history(50)
+        journal.update_operation(self.path, self.ident, 'delivering')
+        self.tick_at(progress + 1796)
+        old = self.observation()
+        # The deployed v21 collector persisted discovery time for an old page.
+        with journal.transaction(self.path) as conn:
+            old.pop('clock')
+            old.update(progress_at=progress + 1797, message_seq=49, healthy_at=0)
+            conn.execute('UPDATE owner_events SET payload_json=? WHERE event_id=?',
+                         (json.dumps(old), 'op-observation:' + self.ident))
+        self.frames.extend(dict(self.frames[-1], seq=seq) for seq in range(51, 192))
+        with mock.patch.object(hapi.time, 'time', return_value=progress + 1798):
+            hapi._delivery_state(self.path, journal.operation(self.path, self.ident), 'running', accepted=True)
+        self.session['updatedAt'] = (progress + 1798) * 1000  # Session metadata/ACK isn't turn activity.
+        self.assertEqual(journal.operation(self.path, self.ident)['updated_at'], progress + 1798)
+        self.tick_at(progress + 1799, liveness=True)
+        self.assertEqual(self.observation()['progress_at'], progress)
+        self.assertEqual(self.events('owner_liveness_alert'), [])
+        self.frames.append(dict(self.frames[-1], seq=192))  # New readback of old activity.
+        self.tick_at(progress + 1799)
+        self.assertEqual(self.observation()['progress_at'], progress)
+        self.tick_at(progress + 1800)
+        self.assertEqual(self.assert_timeout_receipt()['progress_at'], progress)
+
+    def test_running_unknown_and_actual_recent_activity_do_not_idle_timeout(self):
+        progress = self.idle_history()
+        for telemetry in ({'thinking': True}, {'backgroundTaskCount': 1}, {'backgroundTaskCount': None},
+                          {'backgroundTaskCount': False}, {'active': None}, {'thinking': None}):
+            with self.subTest(telemetry=telemetry):
+                self.session.update(active=True, thinking=False, backgroundTaskCount=0)
+                self.session.update(telemetry)
+                self.tick_at(progress + 3600)
+                self.assertIn(self.observation()['status'], ('executing', 'telemetry_unknown'))
+                self.assertEqual(self.boxes(), [])
+        self.session.pop('backgroundTaskCount')
+        self.tick_at(progress + 3600)
+        self.assertEqual(self.observation()['status'], 'telemetry_unknown')
+        self.session.update(active=True, thinking=False, backgroundTaskCount=0)
+        self.session['lastActivityAt'] = (progress + 3700) * 1000
+        self.tick_at(progress + 5499)
+        self.assertEqual((self.observation()['progress_at'], self.observation()['healthy_at']),
+                         (progress + 3700, progress + 3600))
+        self.assertEqual(self.boxes(), [])
+        self.tick_at(progress + 5500)
+        self.assert_timeout_receipt()
+
+    def test_unavailable_new_sample_cannot_reuse_historical_idle(self):
+        progress = self.idle_history()
+        self.tick_at(progress + 1799)
+        self.assertEqual(self.observation()['status'], 'idle_without_result')
+        with mock.patch.object(self.client, 'get', side_effect=hapi.HapiError('offline')):
+            self.tick_at(progress + 1800)
+        self.assertEqual(self.observation()['status'], 'telemetry_unknown')
+        self.assertEqual(self.boxes(), [])
+        self.tick_at(progress + 1800)
+        self.assert_timeout_receipt()
+
+    def test_legal_terminal_commit_wins_over_concurrent_idle_timeout(self):
+        progress = self.idle_history()
+        original = review.collect_result
+        def race(path, current, client, **kwargs):
+            self.assertIsNone(original(path, current, client, **kwargs))
+            self.complete_file()
+            for item in self.frames[-2:]:
+                item['createdAt'] = (progress + 1800) * 1000
+            winner = original(path, current, client, artifacts=kwargs['artifacts'])
+            self.assertEqual(winner['state'], 'completed')
+            return None
+        with mock.patch.object(review, 'collect_result', side_effect=race):
+            self.tick_at(progress + 1800)
+        self.assertEqual(journal.operation(self.path, self.ident)['state'], 'completed')
+        self.assertEqual(review.record(self.path, 'org/repo', 7)['state'], 'reviewed')
+        self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+        self.assertEqual(self.boxes()[0]['state'], 'pending')
+
+    def test_timeout_rechecks_review_binding_and_current_caller_after_result_attempt(self):
+        progress = self.idle_history()
+        original = review.collect_result
+        item_epoch = journal.operation(self.path, self.ident)['owner_epoch']
+        for change, restore in (
+                ("INSERT INTO holds VALUES ('org/repo#71','owner',1,1,1,'park')", 'DELETE FROM holds'),
+                ("UPDATE owner_slots SET status='held'", "UPDATE owner_slots SET status='ready'"),
+                ("UPDATE owner_slots SET owner_epoch=2,current_hapi_session_id='successor'",
+                 "UPDATE owner_slots SET owner_epoch=1,current_hapi_session_id='owner-session'"),
+                (f"UPDATE owner_epochs SET owner_epoch={item_epoch + 1} WHERE work_item_id LIKE 'review:%'",
+                 f"UPDATE owner_epochs SET owner_epoch={item_epoch} WHERE work_item_id LIKE 'review:%'"),
+                ("UPDATE bindings SET mode='linked_history' WHERE session_id='review-session'",
+                 "UPDATE bindings SET mode='managed' WHERE session_id='review-session'"),
+                ("UPDATE reviews SET reviewed_head='other-head'", f"UPDATE reviews SET reviewed_head='{HEAD}'"),
+                ("INSERT INTO task_lifecycle(task_ref,terminal_state) VALUES ('org/repo#71','closed')", 'DELETE FROM task_lifecycle')):
+            with self.subTest(change=change):
+                def changed(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    with journal.transaction(self.path) as conn:
+                        conn.execute(change)
+                    return result
+                with mock.patch.object(review, 'collect_result', side_effect=changed):
+                    self.tick_at(progress + 1800)
+                self.assertEqual(journal.operation(self.path, self.ident)['state'], 'running')
+                self.assertEqual(self.boxes(), [])
+                self.assertEqual(self.events(journal.REVIEW_TIMEOUT_REASON), [])
+                with journal.transaction(self.path) as conn:
+                    conn.execute(restore)
+        self.tick_at(progress + 1800)
+        self.assert_timeout_receipt()
+
+    def test_timeout_receipt_repair_and_same_head_compensation_never_deliver(self):
+        progress = self.idle_history()
+        self.tick_at(progress + 1800)
+        failure = self.assert_timeout_receipt()
+        plan = dict(review.record(self.path, 'org/repo', 7), author_operation_id='author')
+        op = journal.operation(self.path, self.ident)
+        with mock.patch.object(hapi.time, 'time', return_value=progress + 1801):
+            task_lifecycle.observe(self.path, TASK, 'open')
+            for state in ('absent', 'pending', 'queued', 'unknown', 'failed', 'invoked', 'stale_evidence'):
+                with self.subTest(state=state), journal.transaction(self.path) as conn:
+                    if state == 'absent':
+                        conn.execute('DELETE FROM worker_outbox WHERE operation_id=?', (self.ident,))
+                    else:
+                        conn.execute("UPDATE worker_outbox SET state=?,target_hapi_session_id='owner-session' WHERE operation_id=?", (state, self.ident))
+                self.assertEqual(sweep.reviews(self.path, self.client, None, set(), {('org/repo', 7): plan}), [])
+                self.assertIsNone(sweep.completion(self.path, op, self.client, None, set()))
+                for event in (f'sweep:review:org/repo:7:{HEAD}', 'sweep:completion:' + self.ident):
+                    self.assertEqual(owner.sweep_wake(self.path, TASK, event, 'duplicate', self.client)['status'], 'duplicate')
+                owner.sweep_worker_outbox(self.path, self.client)
+                hapi.reconcile_delivering(self.path, self.client, now=progress + 1801)
+                self.assertEqual(owner.flush_worker(self.path, self.ident, self.client)['status'], 'stale_evidence')
+                self.assertEqual(self.assert_timeout_receipt(), failure)
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM owner_inputs').fetchone()[0], 0)
+        self.client.post.assert_not_called()
+        self.client.post_with_raw.assert_called_once()  # Only the original dispatch spawned.
+
+    def test_already_reserved_same_head_compensation_is_fenced_after_timeout(self):
+        progress = self.idle_history()
+        event = f'sweep:review:org/repo:7:{HEAD}'
+        with journal.transaction(self.path) as conn:
+            owner._input(conn, TASK, 1, None, None, {'input_id': event, 'source': 'control',
+                'source_event_id': event, 'text': 'compensation', 'payload_sha256': hapi.digest('compensation')}, False)
+        self.tick_at(progress + 1800)
+        owner.sweep_ready_inputs(self.path, self.client)
+        with closing(journal.connect(self.path)) as conn:
+            row = conn.execute('SELECT * FROM owner_inputs WHERE source_event_id=?', (event,)).fetchone()
+            self.assertIsNone(row['invoked_at'])
+            self.assertEqual(row['state'], 'accepted')
+        blocked, = self.events('delivery_blocked')
+        self.assertEqual(blocked['payload']['reason'], 'formal_review_result_outbox')
+        self.client.post.assert_not_called()
+
+    def test_timeout_alert_lost_receipt_is_only_reconciled_even_after_hold_epoch(self):
+        progress = self.idle_history()
+        self.tick_at(progress + 1800)
+        remote, posts = [], []
+        def send(repo, issue, body, **kwargs):
+            posts.append({'id': 99, 'body': body})
+            raise OSError('fixture lost comment acknowledgement')
+        with mock.patch.object(message.gh_send, 'side_effect', send), mock.patch('bridge.issue_tree.api', side_effect=lambda *a, **kw: remote):
+            owner.sweep_liveness(self.path)
+            owner.sweep_liveness(self.path)
+            self.assertEqual(len(posts), 1)
+            self.assertTrue(message.verify(posts[0]['body'])['valid'])
+            journal.set_hold(self.path, TASK, 'owner', True, 1, 'park')
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE owner_slots SET owner_epoch=2,current_hapi_session_id='successor'")
+            remote.extend(posts)
+            owner.sweep_liveness(self.path)
+            owner.sweep_liveness(self.path)
+        alert, = self.events('owner_liveness_alert')
+        with closing(journal.connect(self.path)) as conn:
+            receipt, = conn.execute('SELECT * FROM messages_out WHERE op=?', (alert['event_id'],)).fetchall()
+            self.assertEqual(receipt['comment_id'], '99')
+        self.assertEqual(len(posts), 1)
+        self.client.post.assert_not_called()
+
+    def test_timeout_alert_rechecks_identity_at_reservation_and_hold_at_send(self):
+        progress = self.idle_history()
+        self.tick_at(progress + 1800)
+        original = message.send
+        def replaced(*args, **kwargs):
+            with journal.transaction(self.path) as conn:
+                conn.execute("UPDATE owner_slots SET owner_epoch=2,current_hapi_session_id='successor'")
+            return original(*args, **kwargs)
+        with mock.patch.object(message, 'send', side_effect=replaced):
+            owner.sweep_liveness(self.path)
+        alert, = self.events('owner_liveness_alert')
+        with journal.transaction(self.path) as conn:
+            self.assertIsNone(conn.execute('SELECT 1 FROM messages_out WHERE op=?', (alert['event_id'],)).fetchone())
+            conn.execute("UPDATE owner_slots SET owner_epoch=1,current_hapi_session_id='owner-session'")
+        message.gh_send.assert_not_called()
+        sign = message.sign
+        def held(*args, **kwargs):
+            result = sign(*args, **kwargs)
+            journal.set_hold(self.path, TASK, 'owner', True, 1, 'park')
+            return result
+        with mock.patch.object(message, 'sign', side_effect=held):
+            owner.sweep_liveness(self.path)
+        with mock.patch.object(message, 'reconcile_comment', return_value={'status': 'unknown'}) as reconcile:
+            owner.sweep_liveness(self.path)
+        reconcile.assert_called_once()
+        message.gh_send.assert_not_called()
+        self.client.post.assert_not_called()
+
+    def test_timeout_without_safe_audience_is_visible_without_owner_slot(self):
+        progress = self.idle_history()
+        self.tick_at(progress + 1800)
+        with journal.transaction(self.path) as conn:
+            conn.execute('DELETE FROM owner_slots WHERE task_ref=?', (TASK,))
+        owner.sweep_liveness(self.path)
+        owner.sweep_liveness(self.path)
+        result = owner.inspect(self.path, {'task_ref': TASK})
+        self.assertEqual(result['status'], 'absent')
+        timeout, = [event for event in result['events'] if event['kind'] == journal.REVIEW_TIMEOUT_REASON]
+        alert, = [event for event in result['events'] if event['kind'] == 'owner_liveness_alert']
+        self.assertEqual(timeout['payload']['operation_id'], self.ident)
+        self.assertTrue(alert['payload']['operator_only'])
+        message.gh_send.assert_not_called()
+        self.client.post.assert_not_called()
 
     def assert_unaccepted_review(self):
         daemon._sweep_worker_results(self.path, self.client)

@@ -619,7 +619,7 @@ def operation_current(conn, row, *, allow_held=False, allow_stale_caller=False):
 def is_review_operation(conn, row):
     # Prepared identities remain reviews even before association or after a
     # replacement. Never let those attempts fall through to legacy collection.
-    return (row['work_item_id'].startswith('review:') or
+    return (row['work_item_id'].startswith('review:') or review_timed_out(conn, row) or
             conn.execute('SELECT 1 FROM reviews WHERE operation_id=?', (row['operation_id'],)).fetchone() is not None or
             conn.execute('SELECT 1 FROM owner_events WHERE event_id=? AND kind=\'review_dispatch\'',
                          ('review-dispatch:' + row['operation_id'],)).fetchone() is not None)
@@ -645,11 +645,53 @@ def review_result_ref(row):
                  and ref.get('operation_id') == row['operation_id']), None)
 
 
+REVIEW_TIMEOUT_REASON = 'review_idle_timeout'
+
+
+def review_timeout_epoch(row):
+    return row['caller_owner_epoch'] if row['caller_owner_epoch'] is not None else row['owner_epoch'] or 0
+
+
+def review_timeout_ref(row):
+    """A timeout failure is an operator receipt, never a deliverable result."""
+    if not row or row['kind'] != 'worker' or row['state'] != 'failed' or row['outcome'] != 'error':
+        return None
+    try:
+        return next((ref for ref in json.loads(row['evidence_refs'] or '[]')
+                     if isinstance(ref, dict) and ref.get('type') == 'review-timeout/v1'
+                     and ref.get('operation_id') == row['operation_id']
+                     and ref.get('reason') == REVIEW_TIMEOUT_REASON and ref.get('automatic_delivery') is False), None)
+    except (TypeError, ValueError):
+        return None
+
+
+def review_timed_out(conn, row):
+    """Keep the no-delivery policy even while a timeout receipt is being repaired."""
+    return bool(row and row['kind'] == 'worker' and row['state'] == 'failed' and row['outcome'] == 'error' and (
+        row['last_error'] == REVIEW_TIMEOUT_REASON or review_timeout_ref(row) or conn.execute(
+            'SELECT 1 FROM owner_events WHERE event_id=? AND kind=? AND task_ref=?',
+            ('review-idle-timeout:' + row['operation_id'], REVIEW_TIMEOUT_REASON, row['task_ref'])).fetchone()))
+
+
+def review_timeout_record(conn, op):
+    failure = review_timeout_ref(op)
+    event = conn.execute('SELECT * FROM owner_events WHERE event_id=? AND kind=?',
+                         ('review-idle-timeout:' + op['operation_id'], REVIEW_TIMEOUT_REASON)).fetchone()
+    if (not failure or not event or event['task_ref'] != op['task_ref']
+            or event['owner_epoch'] != review_timeout_epoch(op)
+            or op['last_error'] != REVIEW_TIMEOUT_REASON):
+        return None
+    try:
+        return failure if json.loads(event['payload_json']) == failure and same_operation(op, failure) else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def formal_review_outbox(conn, operation_id):
     """A formal receipt owns its delivery, even while pending/unknown or stale."""
-    row = conn.execute('SELECT o.* FROM operations o JOIN worker_outbox w ON w.operation_id=o.operation_id '
-                       'WHERE o.operation_id=?', (operation_id,)).fetchone()
-    return bool(row and is_review_operation(conn, row))
+    row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+    return bool(row and is_review_operation(conn, row) and (review_timed_out(conn, row) or
+        conn.execute('SELECT 1 FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()))
 
 
 def bind(path, session_id, task_ref, work_item_id, mode, owner_epoch=None):
@@ -924,7 +966,7 @@ def finish_operation(path, operation_id, outcome=None, summary=None, evidence_re
 
 
 def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_refs=(), reason=None, *, now=None,
-                      review_accept=False):
+                      review_accept=False, review_timeout=False):
     row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
     if row is None:
         raise ValueError("unknown operation_id")
@@ -940,6 +982,8 @@ def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_r
         raise ValueError("operation is not live")
     if RESULT_STATES.get(outcome) == 'completed' and is_review_operation(conn, row) and not review_accept:
         raise ValueError('review_result_unproven')
+    if review_timeout and (outcome != 'error' or reason != REVIEW_TIMEOUT_REASON or not is_review_operation(conn, row)):
+        raise ValueError('review_timeout_unproven')
     if outcome is None and not reason:
         raise ValueError("cancel reason is required")
     state = RESULT_STATES[outcome] if outcome else "cancelled"
@@ -949,9 +993,10 @@ def _finish_operation(conn, operation_id, outcome=None, summary=None, evidence_r
     conn.execute("""UPDATE operations SET state=?, outcome=?, result_summary_sha=?,
         evidence_refs=?, finished_at=COALESCE(finished_at,?), updated_at=?, last_error=?,
         worker_credential_hash=NULL,worker_credential_issued_at=NULL,worker_process_marker=NULL
-        WHERE operation_id=?""",
+        WHERE operation_id=? AND state=?""",
         (state, outcome, digest, refs, now, now,
-         f"{reason}; 原生会话可能仍在运行" if outcome is None else None, operation_id))
+         f"{reason}; 原生会话可能仍在运行" if outcome is None else reason if review_timeout else None,
+         operation_id, row['state']))
     completed = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
     _retire_operation_links(conn, completed, now)
     if row["kind"] == "worker":
@@ -992,6 +1037,8 @@ def _operator_result_payload(row, outbox):
 
 
 def _worker_target_current(conn, row, outbox):
+    if review_timed_out(conn, row):
+        return False  # Repair or a later caller must never make this receipt deliverable.
     operator_result = _operator_result_payload(row, outbox)
     if (not outbox or outbox['task_ref'] != row['task_ref'] or
             outbox['local_id'] != 'cocodb-worker-' + row['operation_id'] or
@@ -1107,8 +1154,9 @@ def _queue_worker_result(conn, row, summary, evidence_refs, *, new_result=False)
     operation_id = row["operation_id"]
     if row['caller_slot_role'] not in ('owner', 'secondary_owner'):
         return False
+    timeout = review_timed_out(conn, row)
     existing = conn.execute('SELECT * FROM worker_outbox WHERE operation_id=?', (operation_id,)).fetchone()
-    if _operator_result_payload(row, existing):
+    if not timeout and _operator_result_payload(row, existing):
         valid = _worker_target_current(conn, row, existing) and existing['state'] in ('pending', 'failed', 'queued', 'unknown', 'invoked')
         if (existing['state'] != 'stale_evidence' and not valid and
                 (existing['task_ref'] == row['task_ref'] or not root_held(conn, existing['task_ref']))):
@@ -1123,7 +1171,7 @@ def _queue_worker_result(conn, row, summary, evidence_refs, *, new_result=False)
         summary = payload.get('summary')
     slot = conn.execute(f"SELECT * FROM {slot_table(row['caller_slot_role'])} WHERE task_ref=?",
                         (row["task_ref"],)).fetchone()
-    current = bool(slot and slot['status'] not in ('stopped', 'replacing') and row["caller_owner_epoch"] is not None and
+    current = bool(not timeout and slot and slot['status'] not in ('stopped', 'replacing') and row["caller_owner_epoch"] is not None and
                    row['caller_hapi_session_id'] and
                    row["caller_owner_epoch"] == slot["owner_epoch"] and
                    row["caller_hapi_session_id"] == slot["current_hapi_session_id"] and

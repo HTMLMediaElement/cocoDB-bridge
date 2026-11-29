@@ -236,7 +236,7 @@ def execute(path, action, params, source, client, *, client_factory=None):
                 if conn.execute('SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?',
                                 (op['hapi_session_id'], op['operation_id'])).fetchone():
                     raise ValueError('tool_scope_denied')
-            text = hapi.tool_terminal_text(op, hapi.operation_observation(client, op))
+            text = hapi.tool_terminal_text(op, hapi.operation_observation(client, op, cover_dispatch=False))
             if text is None:
                 return {'operation_id': op['operation_id'], 'completed': False}
             try:

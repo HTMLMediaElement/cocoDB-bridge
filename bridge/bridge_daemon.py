@@ -1155,6 +1155,7 @@ def _collect_operation(path, op, client):
         is_review = journal.is_review_operation(conn, op)
         strict = notice is not None and op['kind'] == 'worker' and not is_review
         plan = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (ident,)).fetchone() if is_review else None
+        associated = bool(is_review and plan and plan['state'] == 'dispatched' and review._associated_review(conn, plan, op))
         bound = hapi.managed_operation_binding(conn, op)
         if op['kind'] == 'owner':
             slot = owner._slot(conn, op['task_ref'], op['work_item_id'])
@@ -1173,31 +1174,35 @@ def _collect_operation(path, op, client):
             bound = not conn.execute('SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?',
                                      (op['hapi_session_id'], ident)).fetchone()
     status, last, sample = 'unbound', None, None
-    if is_review and not plan:
+    if is_review and not associated and (op['kind'] != 'worker' or op['state'] not in ('delivering', 'delivery_unknown')):
         status = 'review_identity_unresolved'
     elif op['kind'] not in ('worker', 'tool', 'owner'):
         status = 'unsupported_operation_kind'
     elif bound and op['hapi_session_id']:
         try:
-            sample = hapi.operation_observation(client, op)
+            sample = hapi.operation_observation(client, op, cover_dispatch=is_review)
         except (hapi.HapiError, ValueError, KeyError, TypeError, OSError):
             pass
-        status, last = hapi.classify_observation(op, sample, strict=strict)
+        status, last = hapi.classify_observation(op, sample, strict=strict, review=associated)
     if strict and bound and notice['kind'] == 'worker_result_notice_intent' and sample:
         # An ACK lost after POST is resolved by the exact localId's invocation
         # or queue receipt, not by replaying the prompt.
         tail = hapi.dispatch_frames(op, sample)
         if tail and any(hapi._frame(item)[0] == 'agent' for item in tail):
             hapi._delivery_state(path, op, op['state'], result_notice=True, accepted=True)
-    accepted = None
-    if sample and sample['stable']:
+    accepted, incomplete_artifact = None, None
+    if sample and sample['stable'] and (not is_review or associated):
         session = sample['session']
         bg = session.get('backgroundTaskCount')
         idle = session.get('thinking') is False and (bg is None or type(bg) is int and bg == 0)
-        if is_review and plan:
+        if is_review and associated:
             try:
+                unaccepted = {}
                 accepted = review.collect_result(path, dict(plan), client,
-                    artifacts=_observed_review_artifacts(path, op), sample=sample)
+                    artifacts=_observed_review_artifacts(path, op), sample=sample, unaccepted=unaccepted)
+                if unaccepted:
+                    sample, incomplete_artifact = unaccepted['sample'], unaccepted['artifact_sha256']
+                    status, last = hapi.classify_observation(op, sample, review=True, artifact_incomplete=True)
             except (hapi.HapiError, review.Blocked, ValueError, KeyError, TypeError, OSError):
                 status = 'review_evidence_unavailable'
         elif strict and idle and bound:
@@ -1236,7 +1241,7 @@ def _collect_operation(path, op, client):
             except Exception:
                 pass  # The existing durable outbox owns delivery recovery.
         return accepted
-    # Only seek delivery evidence when a matching turn could not be observed.
+    # Only seek additional delivery evidence when the observation leaves delivery unconfirmed.
     # queued-state is readback of the SAME localId, never another message POST.
     if (sample and status == 'delivery_unconfirmed' and op['local_id']
             and op['state'] in ('delivering', 'delivery_unknown')
@@ -1245,6 +1250,12 @@ def _collect_operation(path, op, client):
             queued = hapi.queued_state(client, op)
             if queued == 'delivering':
                 hapi._delivery_state(path, op, queued, result_notice=strict, accepted=True)
+                if is_review and op['state'] == 'delivery_unknown':
+                    # A queue ACK resolves the state, not the delivery age.
+                    fresh = journal.operation(path, ident)
+                    if not journal.same_operation(fresh, op) or fresh['state'] != queued:
+                        return None
+                    op = fresh
                 status = 'delivery_blocked'
             elif queued == 'running':
                 hapi._delivery_state(path, op, queued, result_notice=strict, accepted=True)
@@ -1252,7 +1263,7 @@ def _collect_operation(path, op, client):
                 if not journal.same_operation(fresh, op) or fresh['state'] not in journal.LIVE_STATES:
                     return None
                 op = fresh
-                status, last = hapi.classify_observation(op, sample, strict=strict, invoked=True)
+                status, last = hapi.classify_observation(op, sample, strict=strict, invoked=True, review=associated)
         except (hapi.HapiError, ValueError, TypeError):
             pass
     with journal.transaction(path) as conn:
@@ -1261,6 +1272,22 @@ def _collect_operation(path, op, client):
                 or current['state'] != op['state'] or not journal.operation_current(conn, current, allow_stale_caller=True)):
             return None
         now = time.time()
+        if is_review:
+            latest = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (ident,)).fetchone()
+            if not associated or not journal.same_review(latest, plan) or not review.idle_timeout_current(conn, latest, current):
+                # Missing review association bars all result/idle evidence,
+                # but not delivery-only readback on the exact managed binding.
+                if (associated or status not in ('delivery_unconfirmed', 'delivery_blocked')
+                        or not hapi.managed_operation_binding(conn, current)):
+                    status = 'review_identity_unresolved'
+                last, sample = None, None
+            observation = hapi.record_observation(conn, current, status, last, now, review=True, sample=sample)
+            if observation and observation['status'] == 'idle_without_result':
+                # No persisted/historical sample can terminalize a review. The
+                # fresh matching turn is rechecked in the same journal transaction.
+                return review.finish_idle_timeout(conn, plan, current, sample, observation, now,
+                                                  incomplete_artifact=incomplete_artifact)
+            return None
         hapi.record_observation(conn, current, status, last, now)
         if strict and status == 'idle_without_result' and hapi.result_notice_bound(conn, current):
             event_id = 'idle-without-result:' + ident
