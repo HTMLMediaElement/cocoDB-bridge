@@ -585,7 +585,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.posts[0][0], 'repos/a/b/issues/7/comments')
         self.assertTrue(message.verify(self.posts[0][1])['valid'])
-        self.assertEqual(len(self.rows('owner_events')), 1)
+        self.assertEqual(sorted(row['kind'] for row in self.rows('owner_events')), ['result_delivery_progress', 'worker_result'])
 
     def test_incomplete_native_result_is_not_fabricated_and_old_epoch_is_not_retargeted(self):
         self.slot()

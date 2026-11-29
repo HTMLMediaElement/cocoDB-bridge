@@ -239,6 +239,10 @@ def reviews(path, client, runner, closed, plans=None):
                 continue
             head = current["head_sha"]
             event_id = f"sweep:review:{repo}:{pr}:{head}"
+            if plan.get('reviewed_head') == head and plan.get('operation_id'):
+                with journal.connect(path) as conn:
+                    if journal.formal_review_outbox(conn, plan['operation_id']):
+                        continue  # Its one formal result owns this round's wake.
             if not available(path, task_ref, item, role, client, event_id):
                 continue
             if plan.get("reviewed_head") == head:
@@ -272,6 +276,8 @@ def completion(path, op, client, runner, closed):
     if task_ref in closed or not owner.TASK.fullmatch(task_ref):
         return None
     with journal.connect(path) as conn:
+        if journal.is_review_operation(conn, op):
+            return None
         box = conn.execute("SELECT state FROM worker_outbox WHERE operation_id=?", (operation_id,)).fetchone()
         if box and box[0] == 'stale_evidence':
             return None
@@ -282,6 +288,8 @@ def completion(path, op, client, runner, closed):
     if not available(path, task_ref, op["work_item_id"], role, client, event, operation_id):
         return None
     with journal.connect(path) as conn:
+        if journal.is_review_operation(conn, op):
+            return None
         box = conn.execute("SELECT state FROM worker_outbox WHERE operation_id=?", (operation_id,)).fetchone()
         if box and box[0] == 'stale_evidence':
             return None
@@ -325,13 +333,16 @@ def completion(path, op, client, runner, closed):
 
 
 def finalize(path, op, client, runner):
+    with journal.connect(path) as conn:
+        if journal.is_review_operation(conn, op):
+            return op, None  # Review-specific collection and wake own this identity.
     if op['state'] in journal.LIVE_STATES:
         if not op['hapi_session_id']:
             return op, None
         client = client or hapi.Client()
         result = hapi.inspect(path, op['operation_id'], client)
         session = client.get(hapi.session_path(op['hapi_session_id'])).get('session') or {}
-        op = hapi.finalize_worker_exit(path, op['operation_id'], result, session)
+        op = hapi.finalize_worker_exit(path, op['operation_id'], result, session, expected=op)
     if op['state'] != 'unknown':
         return op, None
     entry = {'rule': 'finalize', 'operation_id': op['operation_id'], 'warning': hapi.alert(op)}

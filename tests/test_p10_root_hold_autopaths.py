@@ -156,4 +156,9 @@ class RootHoldAutomaticPathsTests(unittest.TestCase):
                     post.assert_not_called()
                 self.assertEqual(self.snapshot(), before)
         journal.set_hold(self.path, actor['task_ref'], 'owner', False, 2, 'continue:2')
-        self.assertEqual(hapi.reconcile(self.path, operation_id, self.client)['state'], 'delivering')
+        # Releasing a hold does not restore authority to the older generation.
+        before = self.snapshot()
+        with mock.patch.object(self.client, 'get', wraps=self.client.get) as get:
+            self.assertEqual(hapi.reconcile(self.path, operation_id, self.client)['state'], 'spawn_unknown')
+            get.assert_not_called()
+        self.assertEqual(self.snapshot(), before)

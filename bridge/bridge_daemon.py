@@ -279,6 +279,12 @@ def _review_artifact(path, current, field, actor):
                                        "field": field})["text"]
 
 
+def _observed_review_artifacts(path, op):
+    # Scope comes from the persisted review operation and author lease, never
+    # a synthesized Owner credential or an arbitrary caller-provided path.
+    return lambda field, current: _review_artifact(path, current, field, {'task_ref': op['task_ref']})
+
+
 def _review_recycle(path, current, state, actor):
     with closing(journal.connect(path)) as conn:
         leases = [dict(row) for row in conn.execute(
@@ -335,14 +341,18 @@ def _review_task(path, args, files, auth, actor, client):
         if not math.isfinite(args.timeout) or not math.isfinite(args.interval) or args.timeout < 0 or args.interval < 0:
             raise Error("invalid_request")
         # A bounded poll fits the socket deadline; timeout leaves the review resumable.
-        client.timeout = min(client.timeout, 5)
+        if client is not None:
+            client.timeout = min(client.timeout, 5)
         value = review.await_review(path, args.repo, args.pr, client,
             time.time() + min(args.timeout, 30), min(args.interval, 5), caller=actor, artifacts=artifacts)
     elif action == "apply":
         current = review.record(path, args.repo, args.pr)
+        text = artifacts('review', current) or '' if current['state'] == 'reviewed' else None
+        if files and text is not None and files.get('--review-file') != text:
+            raise Error('review_artifact_mismatch')
         value = review.apply_review(path, args.repo, args.pr, current["review_path"],
             {"pending": None}.get(args.verdict, args.verdict), caller=actor,
-            review_text=files.get("--review-file") if files else (artifacts("review", current) or ""))
+            review_text=text)
     elif action == "finish":
         value = review.finish(path, args.repo, args.pr, args.base_branch,
             tuple(args.method or ("squash", "merge", "rebase")), caller=actor,
@@ -1135,44 +1145,140 @@ def _result_marker(text, operation_id):
         return None
 
 
-def _sweep_worker_results(path, client):
-    """Host-side observation only; never synthesize worker RPC authentication."""
+def _collect_operation(path, op, client):
+    """Observe one durable operation; accept only its own result contract."""
+    ident = op['operation_id']
     with journal.connect(path) as conn:
-        candidates = [dict(row) for row in conn.execute("""SELECT o.* FROM operations o
-            JOIN owner_events e ON e.event_id='worker-result-notice:' || o.operation_id
-            AND e.kind='worker_result_notice' WHERE o.kind='worker' AND o.state='delivering'
-            AND o.work_item_id NOT IN ('owner','secondary_owner') ORDER BY o.operation_id""")]
-    for op in candidates:
-        operation_id = op['operation_id']
+        if op['state'] not in journal.LIVE_STATES or not journal.operation_current(conn, op, allow_stale_caller=True):
+            return None
+        notice = hapi.result_notice_record(conn, ident)
+        is_review = journal.is_review_operation(conn, op)
+        strict = notice is not None and op['kind'] == 'worker' and not is_review
+        plan = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (ident,)).fetchone() if is_review else None
+        bound = hapi.managed_operation_binding(conn, op)
+        if op['kind'] == 'owner':
+            slot = owner._slot(conn, op['task_ref'], op['work_item_id'])
+            if not slot or slot['current_native_session_id'] or op['state'] == 'running':
+                return None  # Owner readiness is not a worker result.
+            instance = conn.execute('SELECT * FROM owner_instances WHERE task_ref=? AND owner_epoch=? AND slot_role=?',
+                                    (op['task_ref'], op['owner_epoch'], op['work_item_id'])).fetchone()
+            bound = bool(instance and instance['operation_id'] == ident and instance['hapi_session_id'] == op['hapi_session_id']
+                         and instance['ended_at'] is None and instance['superseded_by_epoch'] is None)
+        elif strict:
+            bound = hapi.result_notice_bound(conn, op, allow_intent=True)
+        elif not is_review and op['kind'] in ('worker', 'tool') and op['hapi_session_id']:
+            # Legacy dispatches may predate managed native binding. A unique
+            # persisted HAPI session still supplies the existing inactive/result
+            # contract; it does not by itself prove an idle turn.
+            bound = not conn.execute('SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?',
+                                     (op['hapi_session_id'], ident)).fetchone()
+    status, last, sample = 'unbound', None, None
+    if is_review and not plan:
+        status = 'review_identity_unresolved'
+    elif op['kind'] not in ('worker', 'tool', 'owner'):
+        status = 'unsupported_operation_kind'
+    elif bound and op['hapi_session_id']:
         try:
-            with journal.connect(path) as conn:
-                if journal.operation_held(conn, op):
-                    continue
-                bound = hapi.result_notice_bound(conn, op)
-            idle, text = hapi.observe_worker_result(client, op) if bound else (True, None)
-            if not idle:
-                continue
-            result = _result_marker(text, operation_id)
-            completed = False
-            with journal.transaction(path) as conn:
-                current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
-                if not current or dict(current) != op or journal.operation_held(conn, current):
-                    continue
-                if result is not None and hapi.result_notice_bound(conn, current):
-                    journal._finish_operation(conn, operation_id, *result)
-                    completed = True
-                else:
-                    event_id = 'idle-without-result:' + operation_id
-                    if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (event_id,)).fetchone():
-                        journal._operation_audit(conn, event_id, op['task_ref'],
-                            op['caller_owner_epoch'] or op['owner_epoch'], 'idle_without_result',
-                            {'operation_id': operation_id, 'completed': False}, time.time())
-            if completed:
+            sample = hapi.operation_observation(client, op)
+        except (hapi.HapiError, ValueError, KeyError, TypeError, OSError):
+            pass
+        status, last = hapi.classify_observation(op, sample, strict=strict)
+    if strict and bound and notice['kind'] == 'worker_result_notice_intent' and sample:
+        # An ACK lost after POST is resolved by the exact localId's invocation
+        # or queue receipt, not by replaying the prompt.
+        tail = hapi.dispatch_frames(op, sample)
+        if tail and any(hapi._frame(item)[0] == 'agent' for item in tail):
+            hapi._delivery_state(path, op, op['state'], result_notice=True, accepted=True)
+    accepted = None
+    if sample and sample['stable']:
+        session = sample['session']
+        bg = session.get('backgroundTaskCount')
+        idle = session.get('thinking') is False and (bg is None or type(bg) is int and bg == 0)
+        if is_review and plan:
+            try:
+                accepted = review.collect_result(path, dict(plan), client,
+                    artifacts=_observed_review_artifacts(path, op), sample=sample)
+            except (hapi.HapiError, review.Blocked, ValueError, KeyError, TypeError, OSError):
+                status = 'review_evidence_unavailable'
+        elif strict and idle and bound:
+            result = _result_marker(hapi._last_result_agent_text(sample['messages'], op['hapi_session_id']), ident)
+            if result is not None:
+                with journal.transaction(path) as conn:
+                    current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (ident,)).fetchone()
+                    if (journal.same_operation(current, op) and current['state'] == op['state'] and current['state'] in journal.LIVE_STATES
+                            and journal.operation_current(conn, current, allow_stale_caller=True)
+                            and hapi.result_notice_bound(conn, current) and not journal.is_review_operation(conn, current)):
+                        accepted = journal._finish_operation(conn, ident, *result)
+        elif op['kind'] == 'tool':
+            # Only the established native result contract is a fallback; its
+            # issue receipt remains the original caller's responsibility.
+            text = hapi.tool_terminal_text(op, sample)
+            if text is not None:
                 try:
-                    owner.flush_worker(path, operation_id, client)
-                except Exception:
-                    pass  # The normal durable outbox recovery handles delivery failures.
-        except (hapi.HapiError, ValueError, KeyError, TypeError, journal.sqlite3.Error):
+                    with journal.transaction(path) as conn:
+                        current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (ident,)).fetchone()
+                        if (journal.same_operation(current, op) and current['state'] == op['state'] and current['state'] in journal.LIVE_STATES
+                                and journal.operation_current(conn, current, allow_stale_caller=True)):
+                            refs = tool_roles.result_refs(conn, current, text, json.loads(current['evidence_refs'] or '[]'))
+                            accepted = journal._finish_operation(conn, ident, 'result_received', text, refs)
+                except ValueError:
+                    status = 'tool_result_unproven'
+        elif op['kind'] == 'worker' and not strict and not is_review and session.get('active') is False:
+            result = hapi._inspect_message_result(ident, session, sample['messages'], client)
+            if result['completed'] and result['assistant_text']:
+                accepted = hapi.finalize_worker_exit(path, ident, result, session, expected=op)
+                if accepted['state'] != 'completed':
+                    accepted = None
+    if accepted is not None:
+        if accepted['kind'] == 'worker':
+            try:
+                owner.flush_worker(path, ident, client)
+            except Exception:
+                pass  # The existing durable outbox owns delivery recovery.
+        return accepted
+    # Only seek delivery evidence when a matching turn could not be observed.
+    # queued-state is readback of the SAME localId, never another message POST.
+    if (sample and status == 'delivery_unconfirmed' and op['local_id']
+            and op['state'] in ('delivering', 'delivery_unknown')
+            and time.time() - op['updated_at'] >= hapi.delivering_timeout_seconds()):
+        try:
+            queued = hapi.queued_state(client, op)
+            if queued == 'delivering':
+                hapi._delivery_state(path, op, queued, result_notice=strict, accepted=True)
+                status = 'delivery_blocked'
+            elif queued == 'running':
+                hapi._delivery_state(path, op, queued, result_notice=strict, accepted=True)
+                fresh = journal.operation(path, ident)
+                if not journal.same_operation(fresh, op) or fresh['state'] not in journal.LIVE_STATES:
+                    return None
+                op = fresh
+                status, last = hapi.classify_observation(op, sample, strict=strict, invoked=True)
+        except (hapi.HapiError, ValueError, TypeError):
+            pass
+    with journal.transaction(path) as conn:
+        current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (ident,)).fetchone()
+        if (not journal.same_operation(current, op) or current['state'] not in journal.LIVE_STATES
+                or current['state'] != op['state'] or not journal.operation_current(conn, current, allow_stale_caller=True)):
+            return None
+        now = time.time()
+        hapi.record_observation(conn, current, status, last, now)
+        if strict and status == 'idle_without_result' and hapi.result_notice_bound(conn, current):
+            event_id = 'idle-without-result:' + ident
+            if not conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (event_id,)).fetchone():
+                journal._operation_audit(conn, event_id, op['task_ref'], op['caller_owner_epoch'] or op['owner_epoch'],
+                    'idle_without_result', {'operation_id': ident, 'completed': False}, now)
+    return None
+
+
+def _sweep_worker_results(path, client):
+    """One tick sweeps all actual operation types, not just strict workers."""
+    with journal.connect(path) as conn:
+        candidates = [dict(row) for row in conn.execute('SELECT * FROM operations WHERE state IN (' +
+            ','.join('?' for _ in journal.LIVE_STATES) + ') ORDER BY operation_id', journal.LIVE_STATES)]
+    for op in candidates:
+        try:
+            _collect_operation(path, op, client)
+        except (hapi.HapiError, ValueError, KeyError, TypeError, OSError, journal.sqlite3.Error):
             continue
 
 
@@ -1229,8 +1335,9 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 credential = auth["credential"]
                 actor = owner.require_owner(path, auth["task_ref"], "dispatch", credential=credential,
                                             session=auth["hapi_session_id"], expected_epoch=auth["owner_epoch"])
-            client = client_factory() if client_factory else owner_broker._client()
-            value = tool_roles.execute(path, action, params, actor, client)
+            if action != 'tool.inspect':
+                client = client_factory() if client_factory else owner_broker._client()
+            value = tool_roles.execute(path, action, params, actor, client, client_factory=client_factory)
         elif action == "worker.probe":
             owner_broker._object(params, set())
             auth = owner_broker._object(data.get("auth"),
@@ -1252,16 +1359,62 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
             if not all(owner_broker._string(auth[key]) for key in ("operation_id", "hapi_session_id")):
                 raise Error("invalid_auth")
             actor = owner.require_worker(path, auth["operation_id"], credential=credential,
-                                         session=auth["hapi_session_id"])
+                                         session=auth["hapi_session_id"], include_operation=True)
             outcome, summary, refs = _worker_result_params(params, actor["operation_id"])
-            completed = journal.finish_operation(path, actor["operation_id"], outcome, summary, refs)
+            accepted = actor['_operation']
+            with journal.connect(path) as conn:
+                is_review = journal.is_review_operation(conn, accepted)
+                plan = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (accepted['operation_id'],)).fetchone() if is_review else None
+            if is_review and journal.RESULT_STATES[outcome] == 'completed':
+                if not plan or outcome != 'result_received':
+                    raise Error('review_result_unproven')
+                current_op = journal.operation(path, accepted['operation_id'])
+                if current_op['state'] in journal.LIVE_STATES:
+                    client = client_factory() if client_factory else owner_broker._client()
+                completed = review.collect_result(path, dict(plan), client,
+                    artifacts=_observed_review_artifacts(path, accepted), expected=accepted)
+                if completed is None or not journal.same_operation(completed, accepted, native_optional=True):
+                    raise Error('review_result_unproven')
+            else:
+                with journal.transaction(path) as conn:
+                    current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (actor['operation_id'],)).fetchone()
+                    if not journal.same_operation(current, accepted, native_optional=True):
+                        raise Error('stale_worker')
+                    if current['state'] in journal.TERMINAL_STATES:
+                        # This request was authenticated before retirement. It may
+                        # acknowledge only the same already committed result.
+                        if (current['outcome'] != outcome or current['result_summary_sha'] != hapi.digest(summary)
+                                or json.loads(current['evidence_refs'] or '[]') != refs):
+                            raise Error('result_conflict')
+                        completed = dict(current)
+                    else:
+                        if (current['state'] not in owner.WORKER_ACTIVE_STATES | {'delivery_unknown'} or
+                                current['worker_credential_hash'] != accepted['worker_credential_hash']):
+                            raise Error('stale_worker')
+                        if is_review:
+                            latest = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (current['operation_id'],)).fetchone()
+                            if not plan or not journal.same_review(latest, plan) or not review._associated_review(conn, latest, current):
+                                raise Error('review_result_unproven')
+                        if current['kind'] == 'tool' and journal.RESULT_STATES[outcome] == 'completed':
+                            if outcome != 'result_received':
+                                raise Error('tool_result_invalid')
+                            refs = tool_roles.result_refs(conn, current, summary, refs)
+                        # An authenticated in-flight result remains evidence after a
+                        # caller handover/hold; the outbox transaction fences its audience.
+                        completed = journal._finish_operation(conn, actor['operation_id'], outcome, summary, refs)
+                        if is_review and latest['state'] == 'dispatched':
+                            conn.execute("UPDATE reviews SET state='dispatch_failed',last_error=?,updated_at=? WHERE operation_id=?",
+                                         (completed['state'], time.time(), current['operation_id']))
             value = {key: completed[key] for key in ("operation_id", "state", "outcome")}
             # The result and outbox are durable before attempting delivery.
-            try:
-                client = client_factory() if client_factory else owner_broker._client()
-                value["owner_delivery"] = owner.flush_worker(path, actor["operation_id"], client)
-            except Exception as exc:
-                value["owner_delivery"] = {"status": "pending", "reason": hapi.error_code(exc)}
+            if completed['kind'] == 'tool':
+                value['owner_delivery'] = {'status': 'absent'}
+            else:
+                try:
+                    client = client or (client_factory() if client_factory else owner_broker._client())
+                    value["owner_delivery"] = owner.flush_worker(path, actor["operation_id"], client)
+                except Exception as exc:
+                    value["owner_delivery"] = {"status": "pending", "reason": hapi.error_code(exc)}
         else:
             # Every Owner action retains Owner authentication, including worker.* dispatch APIs.
             auth = owner_broker._object(data.get("auth"),
@@ -1377,7 +1530,13 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                     raise Error("invalid_request")
                 _scope(path, action, requested, auth)
                 if requested.review_action in ("prepare", "dispatch", "await"):
-                    client = client_factory() if client_factory else owner_broker._client()
+                    need_client = True
+                    if requested.review_action == 'await':
+                        plan = review.record(path, requested.repo, requested.pr)
+                        if plan and plan['operation_id']:
+                            need_client = journal.operation(path, plan['operation_id'])['state'] in journal.LIVE_STATES
+                    if need_client:
+                        client = client_factory() if client_factory else owner_broker._client()
                 try:
                     value = _review_task(path, requested, uploaded["files"], auth, actor, client)
                 except review.Blocked as exc:
@@ -1402,7 +1561,8 @@ def handle_request(raw, plane, *, path=None, client_factory=None):
                 "owner_native_unbound", "owner_held", "hapi_runner_ancestry_missing", "hapi_runner_marker_mismatch",
                 "credential_already_claimed", "journal_corrupt", "operation_task_mismatch",
                 "stale_worker", "worker_credential_invalid", "worker_credential_required",
-                "worker_scope_denied", "invalid_outcome", "invalid_summary", "invalid_evidence_refs",
+                "worker_scope_denied", "invalid_outcome", "invalid_summary", "invalid_evidence_refs", "result_conflict",
+                'review_result_unproven', 'review_identity_changed', 'review_artifact_mismatch',
                 "session_conflict", "ambiguous_spawning_worker",
                 "hapi_dispatch_disabled", "dispatch_circuit_open", "dispatch_backoff_active", "cursor_backend_disabled", "prompt_too_large", "invalid_prompt",
                 "invalid_prompt_limit", "retry_requires_terminal_operation", "retry_work_item_mismatch",

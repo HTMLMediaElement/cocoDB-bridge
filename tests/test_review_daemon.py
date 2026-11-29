@@ -1,6 +1,7 @@
 """Owner review contracts across the credential-free client and core boundary."""
 
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,12 @@ class ReviewDaemonTests(unittest.TestCase):
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", ("lease", "repo", str(self.root / "repo"),
                     str(self.author_work), "agent/fix", TASK, "issue:60", "owner", 1, "active", 1, 1))
             conn.execute("UPDATE worktree_leases SET operation_id='author-op' WHERE lease_id='lease'")
-        helper_server = socketserver.UnixStreamServer(str(self.root / "helper.sock"), fs_helper._Handler)
+        try:
+            helper_server = socketserver.UnixStreamServer(str(self.root / "helper.sock"), fs_helper._Handler)
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES):
+                self.skipTest('sandbox forbids AF_UNIX helper bind; rerun on host')
+            raise
         helper_server.owner_root = str(self.work)
         helper_server.dir_mode = 0o750
         helper_server.repos_config = str(self.config)
@@ -89,7 +95,8 @@ class ReviewDaemonTests(unittest.TestCase):
         self.sent = self.patch(mock.patch.object(message, "gh_send", return_value=12))
         self.requests = []
         self.finished = False
-        self.patch(mock.patch.object(hapi.Client, "_request", autospec=True, side_effect=self.transport))
+        self.terminal = True
+        self.hapi_request = self.patch(mock.patch.object(hapi.Client, "_request", autospec=True, side_effect=self.transport))
         self.socket = str(self.root / "owner.sock")
         server = daemon._Server(self.socket, daemon._Handler)
         server.plane = "owner"
@@ -123,11 +130,17 @@ class ReviewDaemonTests(unittest.TestCase):
             result = {"type": "success", "sessionId": "review-session"}
         elif path.endswith("queued-state"):
             result = {"invokedLocalMessages": [{"localId": body["localIds"][0]}]}
-        elif method == "GET" and path.endswith("/messages"):
-            result = {"messages": [{"seq": 1, "content": {"content":
-                {"type": "message", "message": "审阅完成"}}}]} if self.finished else {"messages": []}
-        elif method == "GET" and "/sessions/" in path:
-            result = {"session": {"active": True, "thinking": not self.finished}}
+        elif method == 'GET' and path.endswith('/messages'):
+            prompted = [body for method, endpoint, body in self.requests if method == 'POST' and endpoint == path]
+            frames = [{'seq': 1, 'role': 'user', 'localId': prompted[-1]['localId'], 'content': {'type': 'text', 'text': 'review'}}] if prompted else []
+            if self.finished:
+                frames.append({'seq': 2, 'content': {'role': 'agent', 'content': {'type': 'message', 'message': '审阅完成'}}})
+                if getattr(self, 'terminal', True):
+                    frames.append({'seq': 3, 'content': {'role': 'agent', 'content': {'type': 'result', 'result': '审阅完成'}}})
+            result = {'messages': frames}
+        elif method == 'GET' and '/sessions/' in path:
+            result = {'session': {'id': path.rsplit('/', 1)[-1], 'active': True, 'thinking': not self.finished,
+                                  'backgroundTaskCount': 0}}
         else:
             result = {"ok": True}
         return 200, result, json.dumps(result)
@@ -184,10 +197,12 @@ class ReviewDaemonTests(unittest.TestCase):
         self.assertEqual(waited["status"], "timeout")
         self.assertEqual(waited["record"]["state"], "dispatched")
         self.finished = True
-        Path(prepared["review_file"]).write_text("- 结论：通过\n")
-        self.assertEqual(self.command("await", timeout=0)["record"]["state"], "reviewed")
-        upload = self.root / "local-only.md"
-        upload.write_text("- 结论：通过\n验证完成\n")
+        artifact = (f"- 审阅对象：{self.oid} → main\n- 结论：通过\n"
+                    "## 验证执行情况\n验证完成\n## 发现\n无\n## 风险与遗留\n无\n")
+        Path(prepared['review_file']).write_text(artifact, encoding='utf-8')
+        self.assertEqual(self.command('await', timeout=0)['record']['state'], 'reviewed')
+        upload = self.root / 'local-only.md'
+        upload.write_text(artifact, encoding='utf-8')
         output = self.cli("apply", "--repo", "org/repo", "--pr", "7", "--review-file", str(upload))
         self.assertEqual(output.returncode, 0, output.stderr)
         self.assertEqual(json.loads(output.stdout)["state"], "approved")
@@ -284,11 +299,34 @@ class ReviewDaemonTests(unittest.TestCase):
         def replace(*args):
             with journal.transaction(self.path) as conn:
                 conn.execute("UPDATE owner_slots SET owner_epoch=2")
-            return {"status": "completed"}
-        with mock.patch.object(hapi, "wait", side_effect=replace):
+            return None
+        with mock.patch.object(hapi, "operation_observation", side_effect=replace):
             response = self.request("task.review", {"command": "await", "repo": "org/repo", "pr": 7})
         self.assertEqual(response["error_code"], "stale_owner")
         self.assertEqual(review.record(self.path, "org/repo", 7)["state"], "dispatched")
+
+    def test_dispatch_is_associated_before_spawn_and_idle_header_is_not_final(self):
+        prepared = self.prepare()
+        transport = self.transport
+        reservations = []
+        def check_reservation(client, method, path, body=None, *args, **kwargs):
+            if path.endswith('/spawn'):
+                current = review.record(self.path, 'org/repo', 7)
+                self.assertIsNotNone(current['operation_id'])
+                self.assertEqual(journal.operation(self.path, current['operation_id'])['work_item_id'],
+                                 current['work_item_id'])
+                reservations.append(current['operation_id'])
+            return transport(client, method, path, body, *args, **kwargs)
+        with mock.patch.object(self.hapi_request, 'side_effect', check_reservation):
+            dispatched = self.dispatch()
+        self.assertEqual(reservations, [dispatched['operation_id']])
+        Path(prepared['review_file']).write_text('- 结论：通过\n')
+        self.finished = True  # Ordinary assistant prose/idle, no terminal frame.
+        self.terminal = False
+        result = self.command('await', timeout=0)
+        self.assertEqual(result['record']['state'], 'dispatched')
+        self.assertIn(journal.operation(self.path, dispatched['operation_id'])['state'], journal.LIVE_STATES)
+        self.published.assert_not_called()
 
     def test_recycle_uses_only_the_task_branch_lease(self):
         actor = owner.require_owner(self.path, TASK, "review finish", credential=self.auth["credential"],

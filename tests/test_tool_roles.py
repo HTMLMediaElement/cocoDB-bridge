@@ -45,7 +45,8 @@ class FakeHapi:
             return {"messages": [
                 {"seq": 1, "content": {"role": "agent", "content": {"type": "message", "message": self.output}}},
                 {"seq": 2, "content": {"role": "agent", "content": {"type": "result"}}}]}
-        return {"session": {"thinking": False}}
+        return {"session": {"id": endpoint.rsplit('/', 1)[-1], "active": True,
+                            "thinking": False, "backgroundTaskCount": 0}}
 
     def put(self, *_args, **_kwargs):
         return {"ok": True}
@@ -186,6 +187,69 @@ class ToolRoleTests(unittest.TestCase):
         with journal.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM worker_outbox").fetchone()[0], 0)
             self.assertNotIn("worker-secret", conn.execute("SELECT evidence_refs FROM work_items").fetchone()[0])
+
+    def test_authenticated_result_survives_hapi_loss_and_comment_ack_loss(self):
+        first = self.invoke(self.worker)
+        ident = first['operation_id']
+        secret = 'fixture-tool-secret'
+        with journal.transaction(self.path) as conn:
+            conn.execute('UPDATE operations SET worker_credential_hash=? WHERE operation_id=?',
+                         (hashlib.sha256(secret.encode()).hexdigest(), ident))
+        auth = {'operation_id': ident, 'hapi_session_id': first['hapi_session_id'], 'credential': secret}
+        invalid = self.call('worker.result', {'outcome': 'result_received', 'summary': 'not JSON'}, auth)
+        self.assertEqual(invalid['error_code'], 'tool_result_invalid')
+        summary = '{"draft":"Exact update","notes":"verified","references":["README.md"]}'
+        self.assertEqual(self.call('worker.result', {'outcome': 'result_received', 'summary': summary}, auth)['status'], 'ok')
+        self.assertEqual(self.call('worker.result', {'outcome': 'result_received', 'summary': summary}, auth)['error_code'], 'stale_worker')
+        comments = []
+        def lost_ack(endpoint, method=None, payload=None, **kwargs):
+            if endpoint.endswith('/comments'):
+                if method == 'POST':
+                    comments.append({'id': 123, 'body': payload['body']})
+                    raise OSError('ACK lost')
+                return comments
+            return self.api(endpoint, method, payload, **kwargs)
+        with mock.patch.object(self.client, 'get', side_effect=hapi.HapiError('gone')), \
+                mock.patch.object(issue_tree, 'api', side_effect=lost_ack):
+            first_receipt = self.call('tool.inspect', {'operation_id': ident}, self.worker)['result']
+            self.assertEqual(first_receipt['issue_record']['status'], 'unknown')
+            unavailable = mock.Mock(side_effect=ValueError('HAPI unavailable'))
+            second = daemon.handle_request(json.dumps({'schema_version': daemon_client.SCHEMA, 'action': 'tool.inspect',
+                'params': {'operation_id': ident}, 'auth': self.worker}).encode(), 'owner', path=self.path,
+                client_factory=unavailable)['result']
+            unavailable.assert_not_called()
+            self.assertEqual(second['issue_record']['status'], 'sent')
+            self.assertEqual(second['draft'], 'Exact update')
+            self.assertEqual(second['notes'], 'verified')
+        self.assertEqual(len(comments), 1)
+        with journal.connect(self.path) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM worker_outbox').fetchone()[0], 0)
+        with journal.transaction(self.path) as conn:
+            key = 'tool-result:' + ident
+            payload = json.loads(conn.execute('SELECT payload_json FROM owner_events WHERE event_id=?', (key,)).fetchone()[0])
+            payload['text'] = payload['text'].replace('Exact update', 'tampered')
+            conn.execute('UPDATE owner_events SET payload_json=? WHERE event_id=?', (json.dumps(payload), key))
+        self.assertEqual(self.call('tool.inspect', {'operation_id': ident}, self.worker)['error_code'], 'tool_result_invalid')
+
+    def test_native_tool_fallback_tick_stores_payload_without_issue_side_effect(self):
+        first = self.invoke(self.worker)
+        ident = first['operation_id']
+        self.client.output = '{"draft":"Native result","notes":"fixture","references":["README.md"]}'
+        before = list(self.github)
+        daemon._sweep_worker_results(self.path, self.client)
+        accepted = journal.operation(self.path, ident)
+        self.assertEqual(accepted['state'], 'completed')
+        daemon._sweep_worker_results(self.path, self.client)
+        self.assertEqual(journal.operation(self.path, ident), accepted)
+        self.assertEqual(self.github, before)  # Not a daemon-owned external effect.
+        with mock.patch.object(self.client, 'get', side_effect=hapi.HapiError('gone')):
+            result = self.call('tool.inspect', {'operation_id': ident}, self.worker)['result']
+            self.assertEqual(result['draft'], 'Native result')
+            self.assertEqual(result['issue_record']['status'], 'sent')
+            after_receipt = list(self.github)
+            daemon._sweep_worker_results(self.path, self.client)
+            self.assertEqual(self.call('tool.inspect', {'operation_id': ident}, self.worker)['result'], result)
+            self.assertEqual(self.github, after_receipt)
 
     def test_terminal_request_attaches_or_automatically_starts_next_attempt(self):
         first = self.invoke(self.worker)

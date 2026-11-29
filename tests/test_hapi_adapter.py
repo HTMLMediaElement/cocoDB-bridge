@@ -64,7 +64,7 @@ class FakeHapi(BaseHTTPRequestHandler):
                 time.sleep(0.2)
             if state["mode"] == "spawn_error":
                 return self.answer(200, {"type": "error", "message": "agent unavailable"})
-            return self.answer(200, {"type": "success", "sessionId": "hapi-1"})
+            return self.answer(200, {"type": "success", "sessionId": state.get('spawn_session_id', 'hapi-1')})
         if self.path.endswith("/messages/queued-state"):
             state["queued"].append(body)
             if state["mode"] == "delivery_timeout_once" and len(state["messages"]) < 2:
@@ -475,6 +475,7 @@ class AdapterTests(unittest.TestCase):
             "--dir", self.path, "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code", ok=False))
         with sqlite3.connect(self.journal) as conn:
             conn.execute("UPDATE circuit_breakers SET backoff_until=0 WHERE scope='worker_dispatch' AND task_ref='T2'")
+        self.state['spawn_session_id'] = 'hapi-retry-2'
         retry = self.cli("retry", other["operation_id"], "--agent", "claude", "--model", "m1",
             "--permission-mode", "bypassPermissions", "--dir", self.path,
             "--prompt-file", self.prompt, "--contract-revision", "v3", "--role", "code")

@@ -644,7 +644,8 @@ class ManagedReviewTests(unittest.TestCase):
             self.assertEqual(first["operation_id"], command("dispatch", contract_revision="p9-e1")["operation_id"])
             self.assertEqual(command("await", timeout=0)["status"], "timeout")
             self.finished = True
-            Path(prepared["review_file"]).write_text("- 结论：通过\n")
+            Path(prepared['review_file']).write_text(f'- 审阅对象：{self.base} → main\n- 结论：通过\n'
+                '## 验证执行情况\nfixture verified\n## 发现\n无\n## 风险与遗留\n无\n')
             self.assertEqual(command("await", timeout=0)["record"]["state"], "reviewed")
             self.assertEqual(command("apply")["state"], "approved")
             self.assertEqual(command("finish")["state"], "merged")
