@@ -109,6 +109,8 @@ def _decide(payload):
         path = journal.journal_path()
         with journal.connect(path) as conn:
             journal_guard.verify(path, conn)
+            if event in ('UserPromptSubmit', 'PreToolUse') and journal.context_fenced(conn, session_id):
+                return block(event, "Opus 上下文换代：此代会话已移交，禁止继续执行")
             binding, hold = journal.binding_and_hold(conn, session_id)
             if "hookEventName" in payload and binding and binding["mode"] == "managed" and binding["work_item_id"] in ("owner", "secondary_owner"):
                 slot = conn.execute(f"SELECT * FROM {journal.slot_table(binding['work_item_id'])} WHERE task_ref=?", (binding["task_ref"],)).fetchone()

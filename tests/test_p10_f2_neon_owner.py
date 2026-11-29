@@ -466,6 +466,7 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
             for name in ('drain_quota_queue', 'sweep_ready_inputs', 'sweep_worker_outbox'):
                 stack.enter_context(mock.patch.object(owner, name))
             stack.enter_context(mock.patch.object(bridge_daemon, '_sweep_worker_results'))
+            stack.enter_context(mock.patch('bridge.context_handoff.sweep'))
             factory = stack.enter_context(mock.patch.object(hapi, 'Client'))
             for _ in range(count):
                 bridge_daemon._owner_maintenance_tick(self.path, client)
@@ -506,6 +507,7 @@ class NeonCoreTests(NeonFlows, unittest.TestCase):
         with mock.patch.multiple(owner, drain_quota_queue=mock.DEFAULT, sweep_ready_inputs=mock.DEFAULT,
                                  sweep_worker_outbox=mock.DEFAULT, sweep_liveness=mock.DEFAULT) as actions, \
                 mock.patch.object(bridge_daemon, '_sweep_worker_results') as results, \
+                mock.patch('bridge.context_handoff.sweep'), \
                 mock.patch.object(bridge_daemon.owner_broker, '_client',
                                   side_effect=[ValueError('fixture'), self.fake] + [ValueError('fixture')]*5) as factory:
             actions['sweep_ready_inputs'].side_effect = sqlite3.OperationalError('fixture')

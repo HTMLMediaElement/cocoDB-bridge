@@ -278,6 +278,11 @@ def completion(path, op, client, runner, closed):
     with journal.connect(path) as conn:
         if journal.is_review_operation(conn, op):
             return None
+        if op['state'] == 'cancelled' and conn.execute('''SELECT 1 FROM context_handoffs
+                WHERE (operation_id=? AND status IN ('provisioning','retiring','replaced','finished','needs-human'))
+                   OR (successor_operation_id=? AND status='needs-human')''',
+                (operation_id, operation_id)).fetchone():
+            return None  # The handoff receipt, not a Worker completion wake, owns retirement.
         box = conn.execute("SELECT state FROM worker_outbox WHERE operation_id=?", (operation_id,)).fetchone()
         if box and box[0] == 'stale_evidence':
             return None
@@ -390,10 +395,18 @@ def task_refs(path, operations, plans):
 
 def run(path, runner=None, client=None, closed=(), operations=None, plans=None):
     """Reconcile each recorded PR and operation independently."""
+    from bridge import context_handoff
     operations = selected_operations(path) if operations is None else operations
     output = []
+    try:
+        output.extend(dict(row, rule='context-handoff') for row in context_handoff.sweep(path, client, runner))
+    except (hapi.HapiError, OSError, ValueError, journal.sqlite3.Error) as exc:
+        context_handoff._warn(None, 'sweep', exc)
+        output.append({'rule': 'context-handoff', 'error': type(exc).__name__})
     for op in operations:
         try:
+            # The context sweep may have reserved a successor for this exact op.
+            op = journal.operation(path, op['operation_id'])
             op, finalized = finalize(path, op, client, runner)
             if finalized:
                 output.append(finalized)

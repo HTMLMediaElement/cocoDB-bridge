@@ -43,6 +43,24 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 
 Owner 新任务及无持久待处理请求的 replace/migration 新 epoch 使用服务端固定的 `p9-e1`；请求白名单接受 `p9-e1` 和 `p10-v1`，调用方别名不改变新 admission 的身份。实际持久队列、待恢复的 operator/fallback 接管缺口及存活 epoch 重放保留原 revision；历史 mode 行本身不为后续 epoch 继承旧身份。队列 lane 由服务端状态或内部 admission pool 确定；旧记录与指纹不改写，未知 revision 在业务状态变更前拒绝。
 
+### Opus 上下文监控与换代（cocoDB #84）
+
+只有 core daemon 的 30 秒维护循环和 `sweep.run` 主动检查并触发换代；hook gate 只拦截已被换代栅栏标记的旧会话，`poll` 只投影等待人类状态。不增加常驻进程或 agent 规则。取 HAPI 保存的 Claude SDK assistant 消息（与 native JSONL 的 assistant usage 同源），而非 `result` 的跨请求累计用量：
+`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`。HAPI 的分页记录可以覆盖隔离容器及远端 runner，且按受管 operation/session 身份归属；不依赖 core 可读取 runner 的 `~/.claude`。必须有实际 assistant Opus 模型和有效的单次 usage，非 Claude、非 Opus、输出 token 均不触发。仅在明确空闲、无后台工作且任务未 park/关闭的边界处理；不抢占当前回合。
+
+| 环境变量（core daemon / bridge sweep） | 默认值 | 语义 |
+| --- | ---: | --- |
+| `COCODB_OPUS_CONTEXT_LIMIT` | 300000 | 单次上下文严格大于该值触发，等于不触发 |
+| `COCODB_OPUS_CONTEXT_MAX_CONSECUTIVE` | 2 | 初次换代后，连续超限的接替代次数达到该值即转 `needs-human`；普通显式 retry/replace 不继承自动链 |
+| `COCODB_OPUS_CONTEXT_SUMMARY_TIMEOUT_SECONDS` | 2 | 可选 HAPI 已有摘要的读取超时（不要求旧会话额外生成摘要） |
+| `COCODB_OPUS_CONTEXT_HANDOFF_TIMEOUT_SECONDS` | 180 | 接替或退役一直无法确认时转人工核对；退役超时后不再发 stop/archive 请求 |
+
+`context_handoffs` 按 `(slot_id, generation)` 登记读取证据、原因、交接包与接替操作；cursor 和 Worker 原始指令存入私有 journal 的附加表，不改 v21 旧记录或现有指令/notice 预算。执行者沿原子 Issue 的 attempt/retry 血缘继续；旧 operation 已登记的 worktree 租约仅当仍为 active、路径匹配且 `operation_id` 仍指向旧 operation 时转给接替者，租约不匹配则转人工核对。Owner 沿当前 `owner_slots` 与 epoch 接管，保留活跃 assignment 及待交接输入，并对本代授权的在途 Worker 记录显式投递路由换代。逻辑栅栏先于新 operation 的外部启动（保持同槽只有一个 live attempt），旧 HAPI 会话只在新会话收到交接包后停止并归档；网络未知不重复 spawn。
+
+换代前沿用 #93 的统一 operation 结果收集，有效结果先落账，不被换代覆盖；接管普通在途 Worker 的投递路由时保留其匹配的 observation 和真实进度时间。正式审阅沿用其原始 caller/轮次/产物身份，不进入普通 Worker 换代或结果重投递路径；存在当前在途审阅、尚未消费的正式审阅结果，或尚待登记的 #94 审阅空闲超时回执时，暂缓对应 Owner 的自动换代，继续由原审阅收集、投递及 liveness 流程处理。超时审阅只走既有 needs-human 回执，不作为接替 Owner 的待投递结果。
+
+交接包由原指令、工作项、结果/签名简报证据、分支/HEAD/dirty（不能核实则标未知）、待交接消息生成；只读取 HAPI 已有的可选摘要，从不向旧会话发送补摘要请求，缺失或超时直接使用代码包。原指令无法恢复、租约不匹配、代次封顶或接替/退役无法确认时保留会话历史、发送签名 `needs-human` 回执，不自动再开会话；未发起 spawn 的接替 intent 在降级时取消，Owner 接替失败时释放当前 slot，已启动或 spawn 结果未知的接替仍需人工核对。读取失败以 operation ID、阶段和错误类型节流记录；成功及降级状态可在 journal 中查询。已完成换代经 bridge 在原 Issue 发签名回执，未知回执在后续 sweep 对账。
+
 ### Claude 配额诊断与已核验观测导入
 
 Claude 无实时限额 banner 时，准入预算为 `max(COCODB_CLAUDE_5H_TOKEN_BUDGET, 1.5 * calibrated)`；

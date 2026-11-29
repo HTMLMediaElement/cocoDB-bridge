@@ -672,6 +672,11 @@ def _deliver_one(path, row, slot, client, *, recovery=False):
             return _delivery_blocked(conn, row, 'root_held')
         if current['status'] != 'ready' or not current['current_native_session_id'] or not current['current_hapi_session_id']:
             return _delivery_blocked(conn, row, 'slot_not_ready')
+        context = conn.execute("""SELECT slot_id,generation FROM context_handoffs WHERE
+            successor_operation_id=? AND kind='owner' AND status='provisioning'""",
+            (current['current_operation_id'],)).fetchone()
+        if context and row['source_event_id'] != f"context-handoff:{context['slot_id']}:{context['generation']}":
+            return _delivery_blocked(conn, row, 'context_handoff_pending')
         if _quota_exhausted(conn, current, slot_role):
             return _delivery_blocked(conn, row, 'quota_exhausted')
         if recovery or row['state'] == 'accepted':
@@ -939,7 +944,9 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
             attached = True
             operation = conn.execute('SELECT state FROM operations WHERE operation_id=?',
                                      (slot['current_operation_id'],)).fetchone()
-            if operation and operation[0] == 'intent' and intent['operation_id'] == slot['current_operation_id']:
+            context_reserved = conn.execute("SELECT 1 FROM context_handoffs WHERE successor_operation_id=? AND kind='owner' AND status='provisioning'",
+                                           (slot['current_operation_id'],)).fetchone()
+            if operation and operation[0] == 'intent' and intent['operation_id'] == slot['current_operation_id'] and not context_reserved:
                 if held:
                     _set_admission_state(conn, intent, 'held', reason='root_held')
                 elif intent['lease_until'] is None or intent['lease_until'] <= time.time():
@@ -1119,13 +1126,26 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
                 "native_session_id": None, "hapi_url": None, "operation_id": slot["current_operation_id"],
                 "input": {"local_id": row["local_id"], "state": "unknown" if status == "spawn_unknown" else "accepted"},
                 "error_code": error, "retry_after": retry_after}
-    session = result["sessionId"]
+    return publish_spawned_owner(path, slot, row, result['sessionId'], machine, runtime, client,
+                                 held=held)
+
+
+def publish_spawned_owner(path, slot, row, session, machine, runtime, client, *, held=False, on_publish=None):
+    """Publish a reserved Owner session and perform its existing native bootstrap."""
+    task_ref, epoch = slot['task_ref'], slot['owner_epoch']
+    slot_role = row['slot_role']
     with journal.transaction(path) as conn:
         current = _slot(conn, task_ref, slot_role)
         launch = conn.execute('SELECT * FROM operations WHERE operation_id=?', (slot['current_operation_id'],)).fetchone()
-        if (not current or current["owner_epoch"] != epoch or not launch or launch['state'] != 'spawning'
+        if (not current or current["owner_epoch"] != epoch or current['current_operation_id'] != slot['current_operation_id']
+                or not launch or launch['state'] != 'spawning'
                 or not journal.operation_current(conn, launch, allow_held=True)):
             raise ValueError("stale_owner")
+        if on_publish is not None and conn.execute('SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?',
+                                                   (session, launch['operation_id'])).fetchone():
+            journal._update_operation(conn, launch['operation_id'], 'spawn_unknown', expected=launch,
+                                      guarded=True, allow_held=True, last_error='context_session_conflict')
+            return {'status': 'unknown', 'owner_epoch': epoch, 'task_ref': task_ref, 'operation_id': launch['operation_id']}
         journal._update_operation(conn, launch['operation_id'], 'delivering', expected=launch,
             guarded=True, allow_held=True, hapi_session_id=session,
             hapi_url=client.base + '/sessions/' + urllib.parse.quote(session, safe=''))
@@ -1133,6 +1153,8 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
                      (session, time.time(), task_ref))
         conn.execute(f"UPDATE owner_instances SET hapi_session_id=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                      (session, task_ref, epoch))
+        if on_publish is not None:
+            on_publish(conn, session)
         launch = dict(conn.execute('SELECT * FROM operations WHERE operation_id=?', (launch['operation_id'],)).fetchone())
         if journal.operation_held(conn, launch) or current['status'] == 'held':
             return {'status': 'held', 'owner_epoch': epoch, 'task_ref': task_ref, 'operation_id': launch['operation_id']}
@@ -1157,7 +1179,7 @@ def _start_slot(path, data, client=None, resolver=resolve, *, drain_claim=None):
                         'owner_epoch': epoch, 'task_ref': task_ref, 'operation_id': launch['operation_id']}
             conn.execute(f"UPDATE owner_instances SET process_marker=? WHERE task_ref=? AND owner_epoch=? AND slot_role='{slot_role}'",
                          (f"{pid}:{started}", task_ref, epoch))
-        if data["runtime"] == "agy":
+        if runtime == "agy":
             for _ in range(int(AGY_ACP_READY_SECONDS / 0.1)):
                 meta = info.get("session", {}).get("metadata", {})
                 if meta.get("agyProtocol") == "acp" and meta.get("agySessionId"):
@@ -2519,6 +2541,9 @@ def flush_worker(path, operation_id, client=None):
             conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?", (operation_id,))
             return {"status": "stale_evidence", "local_id": row["local_id"]}
         if journal.root_held(conn, row["task_ref"]) or slot["status"] != "ready" or _quota_exhausted(conn, slot, slot_role):
+            return {"status": "held", "local_id": row["local_id"]}
+        if conn.execute("SELECT 1 FROM context_handoffs WHERE successor_operation_id=? AND kind='owner' AND status='provisioning'",
+                        (slot['current_operation_id'],)).fetchone():
             return {"status": "held", "local_id": row["local_id"]}
         sending = row['state'] in ('pending', 'failed')
         if sending:

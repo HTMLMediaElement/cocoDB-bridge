@@ -45,6 +45,12 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
                 (repo, issue)).fetchone() is not None
         managed = any(conn.execute("SELECT 1 FROM owner_slots WHERE task_ref=?",
                                   (row["task_ref"],)).fetchone() for row in rows)
+        # A newer explicit attempt supersedes the failed handoff's human wait.
+        context_needs_human = any(conn.execute("""SELECT 1 FROM context_handoffs h
+            JOIN operations o ON o.operation_id=COALESCE(h.successor_operation_id,h.operation_id)
+            WHERE h.task_ref=? AND h.work_item_id=? AND h.status='needs-human'
+            AND NOT EXISTS (SELECT 1 FROM operations n WHERE n.slot_id=o.slot_id AND n.attempt_no>o.attempt_no)""",
+            (row['task_ref'], row['work_item_id'])).fetchone() for row in rows)
         human_wait = False
         if managed:
             latest_result = max((conn.execute("SELECT COALESCE(MAX(updated_at),0) FROM operations "
@@ -67,7 +73,7 @@ def project_state(path, repo, issue, comments, runner=None, rows=None):
     human = [item for item in comments if (item.get("user") or {}).get("login") ==
              os.environ.get("COCODB_HUMAN", "oodavy41")]
     latest_id = max((int(item["id"]) for item in human), default=0)
-    waiting = ("人类" if held or not live and (human_wait if managed else result)
+    waiting = ("人类" if held or context_needs_human or not live and (human_wait if managed else result)
                else "Worker" if live else "Owner")
     if stale and (latest_id > stale[0] or waiting != "人类"):
         with journal.connect(path, write=True) as conn:

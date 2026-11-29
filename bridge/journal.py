@@ -164,6 +164,25 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_operation ON operations(slot_id)
     WHERE state IN ('intent','spawning','spawn_unknown','delivering',
                     'delivery_unknown','running');
+CREATE TABLE IF NOT EXISTS context_handoffs (
+    slot_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE, task_ref TEXT NOT NULL, work_item_id TEXT NOT NULL,
+    kind TEXT NOT NULL, old_hapi_session_id TEXT NOT NULL, old_native_session_id TEXT,
+    message_id TEXT NOT NULL, model TEXT NOT NULL, context_tokens INTEGER NOT NULL,
+    threshold INTEGER NOT NULL, consecutive INTEGER NOT NULL,
+    status TEXT NOT NULL, reason TEXT NOT NULL, handoff_json TEXT, request_json TEXT,
+    successor_operation_id TEXT UNIQUE, receipt_comment_id TEXT,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    PRIMARY KEY(slot_id,generation)
+);
+CREATE INDEX IF NOT EXISTS context_handoffs_native ON context_handoffs(old_native_session_id);
+CREATE INDEX IF NOT EXISTS context_handoffs_hapi ON context_handoffs(old_hapi_session_id);
+CREATE TABLE IF NOT EXISTS context_worker_requests (
+    operation_id TEXT PRIMARY KEY, request_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_scan (
+    operation_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reviews (
     repo TEXT NOT NULL, pr INTEGER NOT NULL,
     task_ref TEXT, work_item_id TEXT, declared_author TEXT,
@@ -255,6 +274,19 @@ def marker(path, session_id):
 
 def was_managed(path, session_id):
     return marker(path, session_id).exists()
+
+
+def context_fenced(conn, session_id):
+    """Only a recorded retiring generation, not generic stale bindings."""
+    try:
+        return conn.execute("""SELECT 1 FROM context_handoffs WHERE
+            status IN ('provisioning','retiring','replaced','finished','needs-human')
+            AND (old_native_session_id=? OR old_hapi_session_id=?)""",
+            (session_id, session_id)).fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if 'no such table' not in str(exc):
+            raise
+        return False  # A read-only hook can precede the additive migration.
 
 def connect(path, write=False, writable=False):
     if write:
@@ -1340,40 +1372,51 @@ def start_operation(path, values, parent_operation_id=None, adopt=False, caller=
             if not adopt:
                 raise ValueError("terminal slot requires explicit retry")
             parent_operation_id = previous["operation_id"]
-        now = time.time()
-        conn.execute("""INSERT INTO operations
-            (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
-             state,request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch,
-             kind,caller_hapi_session_id,caller_owner_epoch,resolved_model,requested_tier,
-             effort,resolver_evidence_json,permission_mode_effective,spawn_request_key)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (values["operation_id"], values["slot_id"], values["task_ref"],
-             values["work_item_id"], 1 if not previous else previous["attempt_no"] + 1,
-             parent_operation_id, "intent", values["request_fingerprint"],
-             values["machine_id"], values["local_id"], now, now,
-             current_epoch(conn, values["task_ref"], values["work_item_id"]),
-             values.get("kind", "worker"), caller.get("hapi_session_id") if caller and
-             caller.get("kind") in ("owner", "tool") else None,
-             caller.get("owner_epoch") if caller and caller.get("kind") in ("owner", "tool") else None,
-             values.get("resolved_model"), values.get("requested_tier"), values.get("effort"),
-             values.get("resolver_evidence_json"), values.get("permission_mode_effective"),
-             values.get("spawn_request_key")))
-        conn.execute("UPDATE operations SET caller_slot_role=? WHERE operation_id=?",
-                     (caller.get("slot_role", "owner") if caller else "owner", values["operation_id"]))
-        if values.get("worktree"):
-            lease = conn.execute("SELECT * FROM worktree_leases WHERE worktree_path=? "
-                                 "AND status='active'", (os.path.normpath(values["worktree"]),)).fetchone()
-            if lease:
-                if lease["task_ref"] != values["task_ref"] or lease["work_item_id"] != values["work_item_id"]:
-                    raise ValueError("task_mismatch")
-                conn.execute("UPDATE operations SET lease_id=? WHERE operation_id=?",
-                             (lease["lease_id"], values["operation_id"]))
-                conn.execute("UPDATE worktree_leases SET operation_id=? WHERE lease_id=?",
-                             (values["operation_id"], lease["lease_id"]))
-        row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
-                           (values["operation_id"],)).fetchone()
+        row = _insert_operation(conn, values, previous, parent_operation_id, caller)
         reserve_review(row)
-        return dict(row), True
+        return row, True
+
+
+def _insert_operation(conn, values, previous, parent_operation_id, caller):
+    """Insert an attempt in an already validated, exclusive slot transaction."""
+    now = time.time()
+    conn.execute("""INSERT INTO operations
+        (operation_id,slot_id,task_ref,work_item_id,attempt_no,parent_operation_id,
+         state,request_fingerprint,machine_id,local_id,created_at,updated_at,owner_epoch,
+         kind,caller_hapi_session_id,caller_owner_epoch,resolved_model,requested_tier,
+         effort,resolver_evidence_json,permission_mode_effective,spawn_request_key)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (values["operation_id"], values["slot_id"], values["task_ref"],
+         values["work_item_id"], 1 if not previous else previous["attempt_no"] + 1,
+         parent_operation_id, "intent", values["request_fingerprint"],
+         values["machine_id"], values["local_id"], now, now,
+         current_epoch(conn, values["task_ref"], values["work_item_id"]),
+         values.get("kind", "worker"), caller.get("hapi_session_id") if caller and
+         caller.get("kind") in ("owner", "tool") else None,
+         caller.get("owner_epoch") if caller and caller.get("kind") in ("owner", "tool") else None,
+         values.get("resolved_model"), values.get("requested_tier"), values.get("effort"),
+         values.get("resolver_evidence_json"), values.get("permission_mode_effective"),
+         values.get("spawn_request_key")))
+    conn.execute("UPDATE operations SET caller_slot_role=? WHERE operation_id=?",
+                 (caller.get("slot_role", "owner") if caller else "owner", values["operation_id"]))
+    if values.get("context_request_json") is not None:
+        conn.execute("INSERT INTO context_worker_requests (request_json,operation_id) VALUES (?,?)",
+                     (values["context_request_json"], values["operation_id"]))
+    if values.get("worktree"):
+        lease = conn.execute("SELECT * FROM worktree_leases WHERE worktree_path=? "
+                             "AND status='active'", (os.path.normpath(values["worktree"]),)).fetchone()
+        if lease:
+            if lease["task_ref"] != values["task_ref"] or lease["work_item_id"] != values["work_item_id"]:
+                raise ValueError("task_mismatch")
+            conn.execute("UPDATE operations SET lease_id=? WHERE operation_id=?",
+                         (lease["lease_id"], values["operation_id"]))
+            conn.execute("UPDATE worktree_leases SET operation_id=? WHERE lease_id=?",
+                         (values["operation_id"], lease["lease_id"]))
+    row = conn.execute("SELECT * FROM operations WHERE operation_id=?",
+                       (values["operation_id"],)).fetchone()
+    return dict(row)
+
+
 def update_operation(path, operation_id, state=None, *, expected=None, guarded=False, **fields):
     with transaction(path) as conn:
         return _update_operation(conn, operation_id, state, expected=expected, guarded=guarded, **fields)

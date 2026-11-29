@@ -62,6 +62,10 @@ def required(value, name):
         raise ValueError(f"{name} is required")
     return value
 
+
+def opus_model(model):
+    return isinstance(model, str) and bool(re.search(r'(?<![a-z0-9])opus(?![a-z0-9])', model, re.I))
+
 class Client:
     def __init__(self, base_url=None, access_token=None, timeout=None, cli_api_token=None):
         self.base = required(base_url or os.environ.get("HAPI_PUBLIC_URL"), "HAPI_PUBLIC_URL").rstrip("/")
@@ -158,8 +162,8 @@ class Client:
                     raise
                 time.sleep(exc.retry_after)
 
-    def get(self, path):
-        return self._request("GET", path)[1]
+    def get(self, path, timeout=None):
+        return self._request("GET", path, timeout=timeout)[1]
 
     def patch(self, path, body):
         return self._request("PATCH", path, body)[1]
@@ -461,6 +465,7 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
     if role in tool_roles.REGISTRY:
         prompt = tool_roles.compose_prompt(role, prompt)
         result_notice = False
+    original_prompt = prompt
     operation_id = str(uuid.uuid4())
     if result_notice:
         prompt = _worker_result_prompt(prompt, operation_id)
@@ -476,10 +481,25 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
                   spawn_request_key=digest(values["request_fingerprint"] + '\0' + prompt) if result_notice else values["request_fingerprint"])
     if role in tool_roles.REGISTRY:
         values["kind"] = "tool"
+    elif agent == 'claude' and opus_model(model):
+        # The initial input is durable before dispatch, independently of the
+        # transient Owner prompt file and the operation-specific result notice.
+        values['context_request_json'] = json.dumps(dict(directory=directory,
+            agent=agent, prompt=original_prompt, contract_revision=contract_revision,
+            role=role, result_notice=result_notice, session_name=session_name_override), ensure_ascii=False)
     op, created = journal.start_operation(path, values, parent_operation_id, caller=caller,
                                           **({'review_plan': review_plan} if review_plan is not None else {}))
     if not created:
         return op
+    return launch_operation(path, op, body, prompt, client, session_name_override,
+                            result_notice=result_notice)
+
+
+def launch_operation(path, op, body, prompt, client, session_name_override=None, *, result_notice=False,
+                     retiring_session_id=None):
+    """Launch a journal-reserved worker attempt using the normal dispatch protocol."""
+    operation_id, machine_id = op['operation_id'], op['machine_id']
+    task_ref, work_item_id = op['task_ref'], op['work_item_id']
     if getattr(client, "jwt", "") is None:
         # Authenticate after attaching live operations, but before any spawn request.
         try:
@@ -488,16 +508,30 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
             journal.update_operation(path, operation_id, "spawn_failed",
                                      last_error="auth failed before spawn: " + str(exc))
             return journal.operation(path, operation_id)
-    # Authentication can outlast an owner handover; validate the persisted intent epoch.
-    try:
-        journal.check_operation_epoch(path, operation_id)
-    except ValueError as exc:
-        journal.update_operation(path, operation_id, "spawn_failed", last_error=str(exc))
-        raise
-    if not journal.update_operation(path, operation_id, 'spawning', expected=op, guarded=True):
+    # Authentication can outlast an owner handover. Context successors have
+    # an additional pre-POST hold and child lifecycle check. Both paths use
+    # the same guarded spawning transition and publication protocol.
+    if retiring_session_id is not None:
+        from bridge import context_handoff
+        with journal.connect(path) as conn:
+            current = conn.execute('SELECT * FROM operations WHERE operation_id=?', (operation_id,)).fetchone()
+            if (not journal.same_operation(current, op) or current['state'] != 'intent'
+                    or context_handoff._spawn_blocked(conn, current)):
+                return dict(current)
+    else:
+        try:
+            journal.check_operation_epoch(path, operation_id)
+        except ValueError as exc:
+            journal.update_operation(path, operation_id, "spawn_failed", last_error=str(exc))
+            raise
+        if not journal.update_operation(path, operation_id, 'spawning', expected=op, guarded=True):
+            return journal.operation(path, operation_id)
+    endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
+    if retiring_session_id is not None and not context_handoff._confirm_spawn(path, operation_id):
         return journal.operation(path, operation_id)
     op = journal.operation(path, operation_id)
-    endpoint = "/api/machines/" + urllib.parse.quote(machine_id, safe="") + "/spawn"
+    if op['state'] != 'spawning':
+        return op
     try:
         result, raw = client.post_with_raw(endpoint, body)
     except HapiError as exc:
@@ -509,6 +543,14 @@ def _dispatch(path, task_ref, work_item_id, machine_id, agent, model,
                                  last_error=client.safe(raw))
         return journal.operation(path, operation_id)
     session_id = result["sessionId"]
+    if retiring_session_id is not None:
+        with journal.connect(path) as conn:
+            duplicate = conn.execute('SELECT 1 FROM operations WHERE hapi_session_id=? AND operation_id!=?',
+                                     (session_id, operation_id)).fetchone()
+        if session_id == retiring_session_id or duplicate:
+            journal.update_operation(path, operation_id, 'spawn_unknown', expected=op, guarded=True,
+                                     last_error='context_session_conflict')
+            return journal.operation(path, operation_id)
     url = client.base + "/sessions/" + urllib.parse.quote(session_id, safe="")
     # Recheck after spawn using the immutable intent epoch, never a new owner's epoch;
     # refuse to overwrite a conflicting pre-webhook session binding.

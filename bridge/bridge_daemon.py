@@ -515,7 +515,7 @@ def _runner(path, action, params):
     return {"ok": True, "journal_schema": schema, "fs_helper": helper}
 
 
-def _git_helper(action, params):
+def _git_helper(action, params, *, timeout=120):
     """Use the existing private helper socket, never the host runner plane."""
     from bridge.fs_helper import SCHEMA as HELPER_SCHEMA, MAX_BUNDLE_REPLY
     try:
@@ -524,7 +524,7 @@ def _git_helper(action, params):
             raise Error("request_too_large")
         reply_limit = MAX_BUNDLE_REPLY if action == "git.bundle_export" else MAX_REQUEST_BYTES
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(120)
+            conn.settimeout(timeout)
             conn.connect(os.environ["COCODB_FS_HELPER_SOCKET"])
             conn.sendall(raw)
             with conn.makefile("rb") as stream:
@@ -1640,18 +1640,29 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 def _owner_maintenance_tick(path, client=None):
+    from bridge import context_handoff
     try:
         try:
             client = client if client is not None else owner_broker._client()
-        except (ValueError, hapi.HapiError, journal.sqlite3.Error):
-            pass
-        for action in (owner.drain_quota_queue, owner.sweep_ready_inputs, owner.sweep_worker_outbox, _sweep_worker_results):
+        except (OSError, ValueError, hapi.HapiError, journal.sqlite3.Error) as exc:
+            context_handoff._warn(None, 'maintenance_client', exc)
+        for action in (owner.drain_quota_queue, context_handoff.sweep, owner.sweep_ready_inputs,
+                       owner.sweep_worker_outbox, _sweep_worker_results):
             try:
+                if action is context_handoff.sweep and client is None:
+                    continue  # No additional credential/read failure retry for this observer.
                 # Retry the same factory rather than pass an absent client into a delivery claim.
                 client = client if client is not None else owner_broker._client()
                 action(path, client)
-            except (ValueError, hapi.HapiError, journal.sqlite3.Error):
-                pass
+            except (OSError, ValueError, hapi.HapiError, journal.sqlite3.Error) as exc:
+                # Keep the independent maintenance actions running, without
+                # silently discarding an observer/transport failure.
+                if client is not None:
+                    stage = ('maintenance_context_handoff' if action is context_handoff.sweep
+                             else 'maintenance_' + getattr(action, '__name__', 'action'))
+                    context_handoff._warn(None, stage, exc)
+                else:
+                    context_handoff._warn(None, 'maintenance_client', exc)
     finally:
         # At most one credential-free signal per tick, not one per factory attempt.
         if client is None:
