@@ -7,7 +7,7 @@ import sys
 import time
 import uuid
 
-from bridge import breaker, daemon_client, gate, journal, owner, quota
+from bridge import breaker, daemon_client, gate, journal, journal_guard, owner, quota
 
 
 def _failure_reason(exc):
@@ -30,6 +30,44 @@ def _failure_reason(exc):
         if code in messages:
             return f'{messages[code]}（{code}）'
     return '受管 Owner 身份或 journal 不可用'
+
+
+def _brief_prompt(path, actor, native, local, prompt):
+    """Native admission is a CAS on the brief, not an HAPI POST receipt."""
+    event = 'UserPromptSubmit'
+    with journal.transaction(path) as conn:
+        row = conn.execute('SELECT * FROM owner_inputs WHERE local_id=?', (local,)).fetchone()
+        if (not row or not owner._brief_input(row) or
+                (row['task_ref'], row['owner_epoch'], row['slot_role']) !=
+                (actor['task_ref'], actor['owner_epoch'], actor['slot_role'])):
+            return gate.block(event, 'assignment brief fence mismatch')
+        if owner._brief_invoked(row) or row['state'] in ('invoked', 'turn_ended'):
+            return gate.block(event, 'assignment brief already invoked')
+        if (row['state'] not in ('unknown', 'queued') or
+                prompt != 'cocodb-owner-input:' + local + '\n' + row['text'] or
+                hashlib.sha256(row['text'].encode()).hexdigest() != row['payload_sha256']):
+            return gate.block(event, 'assignment brief is not a claimed input')
+        try:
+            # The ordinary gate checks the journal registry and hold. Recheck
+            # those and the full instance/assignment fence in the same write
+            # transaction as the one-shot native admission. A held claimed
+            # brief must never be copied into the generic held-input queue.
+            journal_guard.verify(path, conn)
+            slot, _ = owner._brief_context(conn, row)
+            journal.require_caller(conn, actor, row['task_ref'], 'hook')
+            if slot['current_native_session_id'] != native:
+                raise ValueError('native_session_mismatch')
+        except ValueError as exc:
+            owner._delivery_blocked(conn, row, str(exc))
+            return gate.block(event, 'assignment brief blocked: ' + str(exc))
+        if not conn.execute("UPDATE owner_inputs SET state='invoked',invoked_at=? WHERE " + owner.DELIVERY_KEY +
+                            " AND state IN ('unknown','queued') AND invoked_at IS NULL",
+                            (time.time(), *owner._delivery_key(row))).rowcount:
+            return gate.block(event, 'assignment brief already invoked')
+        quota._reset_turn(conn, actor['hapi_session_id'], local)
+        owner._event(conn, row['task_ref'], row['owner_epoch'], 'invoked', row['input_id'], row['assignment_id'],
+                     {'state': 'invoked', 'local_id': local, 'evidence': 'native_hook'})
+    return None
 
 
 def _decide_unprotected(payload):
@@ -107,6 +145,12 @@ def _decide_unprotected(payload):
             with journal.connect(path) as conn:
                 row = conn.execute("SELECT * FROM owner_inputs WHERE task_ref=? AND local_id=? AND owner_epoch=? AND slot_role=?",
                                    (task_ref, local, actor["owner_epoch"], actor["slot_role"])).fetchone()
+                # Recognize stale briefs for a terminal fence refusal, without
+                # making an out-of-scope row eligible for ordinary admission.
+                brief_row = row if row is not None else conn.execute(
+                    "SELECT * FROM owner_inputs WHERE local_id=? AND " + owner.BRIEF_INPUT_SQL, (local,)).fetchone()
+            if brief_row and owner._brief_input(brief_row):
+                return _brief_prompt(path, actor, native, local, prompt)
             if row and row["state"] in ("accepted", "queued", "unknown", "held", "invoked"):
                 with journal.transaction(path) as conn:
                     if journal.root_held(conn, task_ref):

@@ -1367,7 +1367,11 @@ def admit(conn, data, pool="claude"):
 
 def reset_turn(path, session_id, turn_id=None):
     with journal.transaction(path) as conn:
-        conn.execute('INSERT OR REPLACE INTO owner_tool_turns VALUES (?,?,0,0,0,0)', (session_id, turn_id))
+        _reset_turn(conn, session_id, turn_id)
+
+
+def _reset_turn(conn, session_id, turn_id):
+    conn.execute('INSERT OR REPLACE INTO owner_tool_turns VALUES (?,?,0,0,0,0)', (session_id, turn_id))
 
 
 INFORMATION_PREFIXES = ('mcp__qmd__', 'mcp__agentsdb_code__', 'mcp__mcpvault__',
