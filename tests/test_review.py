@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bridge import hapi, journal, review
+from bridge import bridge_daemon, hapi, journal, review
 
 
 def commit(sha, message, login="cocoDB-bot"):
@@ -560,6 +560,36 @@ class ReviewFlowTests(unittest.TestCase):
         fresh = self.prepare()
         self.assertEqual(fresh['round'], 1)
         self.assertNotEqual(fresh['review_file'], str(file))
+
+    def test_idle_timeout_preserves_explicit_same_round_prepare_dispatch(self):
+        self.prepare()
+        first = self.dispatch()
+        old_plan = review.record(self.path, 'o/r', 7)
+        op = journal.operation(self.path, first['operation_id'])
+        progress = int(op['created_at']) + 10
+        client = mock.Mock()
+        session = {'id': op['hapi_session_id'], 'active': True, 'thinking': False, 'backgroundTaskCount': 0}
+        frames = [{'seq': 1, 'role': 'user', 'localId': op['local_id'], 'createdAt': progress * 1000,
+                   'content': {'type': 'text', 'text': 'review'}},
+                  {'seq': 2, 'createdAt': progress * 1000,
+                   'content': {'role': 'agent', 'content': {'type': 'message', 'message': 'partial'}}}]
+        client.get.side_effect = lambda endpoint: {'messages': frames} if endpoint.endswith('/messages') else {'session': session}
+        with mock.patch.object(hapi.time, 'time', return_value=progress + 1800):
+            bridge_daemon._sweep_worker_results(self.path, client)
+        failed = journal.operation(self.path, first['operation_id'])
+        self.assertEqual((failed['state'], failed['outcome'], failed['last_error']),
+                         ('failed', 'error', journal.REVIEW_TIMEOUT_REASON))
+        fresh = self.prepare()['record']
+        self.assertEqual((fresh['state'], fresh['round'], fresh['reviewed_head']), ('planned', old_plan['round'], self.head_sha))
+        self.assertNotEqual(fresh['work_item_id'], old_plan['work_item_id'])
+        self.assertNotEqual(fresh['review_path'], old_plan['review_path'])
+        self.assertIsNone(fresh['operation_id'])
+        second = journal.operation(self.path, self.dispatch()['operation_id'])
+        self.assertNotEqual(second['operation_id'], op['operation_id'])
+        self.assertNotEqual(second['local_id'], op['local_id'])
+        self.assertNotEqual(second['hapi_session_id'], op['hapi_session_id'])
+        self.assertEqual(self.dispatch()['operation_id'], second['operation_id'])
+        self.assertEqual(journal.operation(self.path, op['operation_id']), failed)
 
     def test_snapshot_keeps_binary_files(self):
         blob = bytes(range(256)) * 4

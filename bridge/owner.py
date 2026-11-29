@@ -1954,6 +1954,36 @@ def _record_outbox_progress(conn, row, now):
         journal._operation_audit(conn, key, row['task_ref'], row['owner_epoch'], 'result_delivery_progress', payload, now)
 
 
+def _review_timeout_audience(conn, op):
+    """Resolve the original timeout audience, never a successor or guessed issue.
+
+    Holds defer a new alert; a lost association remains operator-visible.
+    """
+    from bridge import review
+    epoch = journal.review_timeout_epoch(op)
+    role = op['caller_slot_role'] if op['caller_owner_epoch'] is not None else None
+    slot = _slot(conn, op['task_ref'], role) if role in ('owner', 'secondary_owner') else None
+    if journal.operation_held(conn, op) or slot and slot['status'] == 'held':
+        return None
+    failure = journal.review_timeout_record(conn, op)
+    if not failure or not TASK.fullmatch(op['task_ref']):
+        return epoch, None, False
+    plan = conn.execute('SELECT * FROM reviews WHERE operation_id=?', (op['operation_id'],)).fetchone()
+    try:
+        if (not journal.same_review(plan, failure) or plan['state'] != 'dispatch_failed'
+                or plan['last_error'] != journal.REVIEW_TIMEOUT_REASON or not review._associated_review(conn, plan, op)
+                or not journal.operation_current(conn, op) or not hapi.managed_operation_binding(conn, op)
+                or role is not None and (not slot or not op['caller_hapi_session_id'])):
+            return epoch, None, False
+    except (KeyError, TypeError, ValueError):
+        return epoch, None, False
+    # A legacy direct review has no Owner slot. Its own verified PR/task
+    # association can still name an issue, without borrowing any Owner.
+    if role is None and (op['caller_hapi_session_id'] is not None or op['task_ref'] != f"{plan['repo']}#{plan['pr']}"):
+        return epoch, None, False
+    return epoch, role, True
+
+
 def sweep_liveness(path):
     """Detect and hand off; never advance an assignment, deliver work or change an epoch."""
     from bridge import message
@@ -2043,15 +2073,20 @@ def sweep_liveness(path):
                 if slot and slot['current_operation_id'] == ident:
                     continue  # The role's actual admission/startup fence owns this launch.
             observation = hapi.observation_record(conn, op) or {}
-            strict = op['kind'] == 'worker' and hapi.result_notice_record(conn, ident) is not None
+            is_review = journal.is_review_operation(conn, op)
+            strict = op['kind'] == 'worker' and not is_review and hapi.result_notice_record(conn, ident) is not None
             if ((strict and not hapi.result_notice_bound(conn, op, allow_intent=True)) or
-                    (journal.is_review_operation(conn, op) and not hapi.managed_operation_binding(conn, op))):
+                    (is_review and not hapi.managed_operation_binding(conn, op))):
                 observation = {}  # A stale/unbound sample is not current idle or activity evidence.
             fresh = delivery_timeout is not None and 0 <= now - observation.get('observed_at', 0) < delivery_timeout
             status = observation.get('status') if fresh else 'telemetry_unknown'
             progress = max(op['updated_at'], observation.get('progress_at', 0), observation.get('healthy_at', 0))
+            if is_review and status == 'result_wait' and observation.get('clock') == 'review_dispatch/v1':
+                progress = max(observation['progress_at'], observation['healthy_at'])
             if status == 'executing':
                 continue
+            if is_review and status == 'idle_without_result':
+                continue  # Only the fresh collector may close/alert this review at 1800s.
             threshold = idle_timeout if status == 'result_wait' else delivery_timeout
             if status != 'idle_without_result' and (threshold is None or now - progress < threshold):
                 continue
@@ -2059,12 +2094,24 @@ def sweep_liveness(path):
                   slot_role=role, external=external, worker={'operation_id': ident, 'state': op['state'],
                       'trigger': 'delivering_timeout' if status == 'delivery_blocked' else status or 'telemetry_unknown'})
 
+        # A committed timeout survives a crash before the liveness reservation.
+        # Its outbox deliberately never delivers; this audit owns the one alert.
+        for op in conn.execute("""SELECT o.* FROM operations o JOIN owner_events e
+                ON e.event_id='review-idle-timeout:' || o.operation_id AND e.kind='review_idle_timeout'"""):
+            target = _review_timeout_audience(conn, op)
+            if target is None:
+                continue
+            epoch, role, external = target
+            alert(op['task_ref'], epoch, journal.REVIEW_TIMEOUT_REASON, op['operation_id'],
+                  slot_role=role, external=external, worker={'operation_id': op['operation_id'],
+                      'state': op['state'], 'trigger': journal.REVIEW_TIMEOUT_REASON})
+
         # A terminal operation is not evidence that its independently durable
         # result reached the original caller. Unknown receipts remain fenced.
         if delivery_timeout is not None:
             for box in conn.execute("SELECT * FROM worker_outbox WHERE state IN ('pending','queued','unknown','failed')"):
                 op = conn.execute('SELECT * FROM operations WHERE operation_id=?', (box['operation_id'],)).fetchone()
-                if not op or op['state'] not in journal.TERMINAL_STATES:
+                if not op or op['state'] not in journal.TERMINAL_STATES or journal.review_timed_out(conn, op):
                     continue
                 ref, ident = op['task_ref'], op['operation_id']
                 if task_lifecycle.terminal(conn, ref) or journal.operation_held(conn, op):
@@ -2185,8 +2232,35 @@ def sweep_liveness(path):
                 f"{brief_detail}{worker_detail}journal evidence: {evidence}. Unrecorded external effects remain unknown; "
                 "please reconcile manually if still pending.")
         try:
+            guard = None
+            sender = partial(message.gh_send, runner=runner)
+            if payload['reason'] == journal.REVIEW_TIMEOUT_REASON:
+                from bridge import markdown
+                sha = message.body_hash(markdown.guarded(body))
+
+                def verify_timeout_target(conn):
+                    op = conn.execute('SELECT * FROM operations WHERE operation_id=?',
+                                      (worker['operation_id'],)).fetchone()
+                    target = _review_timeout_audience(conn, op) if op and op['task_ref'] == ref else None
+                    if not target or not target[2] or target[0] != epoch:
+                        raise ValueError('review_timeout_audience_unresolved')
+
+                def guard(conn):
+                    # An existing exact send reservation permits reconciliation
+                    # only (retry_unknown=False), even after a hold or handover.
+                    if not conn.execute("SELECT 1 FROM messages_out WHERE repo=? AND issue=? AND op=? "
+                                        "AND role='control' AND kind='brief' AND body_sha=?",
+                                        (repo, int(issue), key, sha)).fetchone():
+                        verify_timeout_target(conn)
+
+                def sender(repo, issue, signed):
+                    with closing(journal.connect(path)) as conn:
+                        conn.execute('BEGIN')
+                        verify_timeout_target(conn)
+                    return message.gh_send(repo, issue, signed, runner=runner)
+
             message.send(path, repo, int(issue), 'control', 'brief', body, key,
-                         runner=runner, sender=partial(message.gh_send, runner=runner), retry_unknown=False)
+                         runner=runner, sender=sender, retry_unknown=False, **({'guard': guard} if guard else {}))
         except Exception:
             pass
 
@@ -2268,7 +2342,7 @@ def _inspect_control_events(conn, task_ref, cursor=None):
 def _inspect_liveness_events(conn, task_ref, cursor=None):
     previous = conn.execute('SELECT seq FROM owner_events WHERE event_id=? AND task_ref=?', (cursor, task_ref)).fetchone() if cursor else None
     events = []
-    for row in conn.execute("SELECT * FROM owner_events WHERE task_ref=? AND kind='owner_liveness_alert' AND seq>? ORDER BY seq",
+    for row in conn.execute("SELECT * FROM owner_events WHERE task_ref=? AND kind IN ('owner_liveness_alert','review_idle_timeout') AND seq>? ORDER BY seq",
                             (task_ref, previous[0] if previous else 0)):
         event = dict(row)
         event['payload'] = json.loads(event.pop('payload_json'))
@@ -2410,6 +2484,10 @@ def flush_worker(path, operation_id, client=None):
             return {'status': 'held', 'reason': 'task_terminal', 'local_id': row['local_id']}
         if journal.operation_held(conn, op):
             return {'status': 'held', 'local_id': row['local_id']}
+        if journal.review_timed_out(conn, op):
+            if row['state'] != 'stale_evidence':
+                conn.execute("UPDATE worker_outbox SET state='stale_evidence' WHERE operation_id=?", (operation_id,))
+            return {'status': 'stale_evidence', 'local_id': row['local_id']}
         slot_role = row["slot_role"]
         slot = _slot(conn, row["task_ref"], slot_role)
         if row["state"] in ("stale_evidence", "invoked"):
