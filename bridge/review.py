@@ -692,7 +692,7 @@ def idle_timeout_current(conn, current, op):
             and hapi.managed_operation_binding(conn, op))
 
 
-def finish_idle_timeout(conn, expected, op, sample, observation, now, *, incomplete_artifact=None):
+def finish_idle_timeout(conn, expected, op, sample, observation, now):
     """Atomically fail a proven idle review using the collector's fresh sample."""
     if (not observation or observation['status'] != 'idle_without_result' or not sample
             or observation['observed_at'] != sample['sampled_at'] or observation['state'] != op['state']):
@@ -700,8 +700,7 @@ def finish_idle_timeout(conn, expected, op, sample, observation, now, *, incompl
     progress = max(observation['progress_at'], observation['healthy_at'])
     if (not 0 <= now - sample['sampled_at'] < hapi.REVIEW_IDLE_TIMEOUT_SECONDS
             or now - progress < hapi.REVIEW_IDLE_TIMEOUT_SECONDS
-            or hapi.classify_observation(op, sample, review=True,
-                                         artifact_incomplete=incomplete_artifact is not None)[0] != 'idle_without_result'):
+            or hapi.classify_observation(op, sample, review=True)[0] != 'idle_without_result'):
         return None
     current = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (expected['repo'], expected['pr'])).fetchone()
     row = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
@@ -716,8 +715,6 @@ def finish_idle_timeout(conn, expected, op, sample, observation, now, *, incompl
         'observed_at': observation['observed_at'], 'progress_at': observation['progress_at'],
         'healthy_at': observation['healthy_at'], 'failed_at': now,
         'observation_sha256': hapi.digest(json.dumps(sample, ensure_ascii=False, sort_keys=True))}
-    if incomplete_artifact is not None:
-        failure['incomplete_artifact_sha256'] = incomplete_artifact
     result = journal._finish_operation(conn, row['operation_id'], 'error', reason,
         [*json.loads(row['evidence_refs'] or '[]'), failure], reason=reason, now=now, review_timeout=True)
     _check(conn.execute("UPDATE reviews SET state='dispatch_failed',last_error=?,updated_at=? "
@@ -749,14 +746,13 @@ def accepted_artifact(current, op):
     return accepted
 
 
-def _accepted_receipt(conn, current, op):
-    """The result event must retain the same terminal/artifact association.
+def _result_receipt(conn, current, op):
+    """Validate the durable result fact and any accepted artifact's identity.
 
-    The outbox may still be pending or unknown. Its delivery state is not
-    a substitute for the immutable result event written at acceptance.
+    The result need not contain an accepted artifact. The outbox's delivery
+    state is not a substitute for the immutable result event.
     """
-    accepted = accepted_artifact(current, op)
-    if not accepted or op['state'] != 'completed':
+    if op['state'] != 'completed' or (journal.review_result_ref(op) and not accepted_artifact(current, op)):
         return None
     event = conn.execute('SELECT * FROM owner_events WHERE event_id=?',
                          ('worker:' + op['operation_id'],)).fetchone()
@@ -771,10 +767,14 @@ def _accepted_receipt(conn, current, op):
             return None
     except (TypeError, ValueError):
         return None
-    return accepted
+    return payload
 
 
-def collect_result(path, current, client, *, artifacts=None, caller=None, sample=None, expected=None, unaccepted=None):
+def _review_summary(reply, text):
+    return reply + ('\n\nreview.md:\n' + text if text is not None else '\n\nreview.md: missing')
+
+
+def collect_result(path, current, client, *, artifacts=None, caller=None, sample=None, expected=None):
     """One observation/acceptance contract for tick, await, and authenticated RPC.
 
     No network effects inside the journal transaction. A managed review can
@@ -792,7 +792,7 @@ def collect_result(path, current, client, *, artifacts=None, caller=None, sample
         latest = conn.execute('SELECT * FROM reviews WHERE repo=? AND pr=?', (current['repo'], current['pr'])).fetchone()
         if not journal.same_review(latest, current) or not _associated_review(conn, latest, op):
             return None
-        if op['state'] == 'completed' and _accepted_receipt(conn, latest, op):
+        if op['state'] == 'completed' and _result_receipt(conn, latest, op):
             return op
         if (current['state'] != 'dispatched' or op['state'] not in journal.LIVE_STATES
                 or not journal.operation_current(conn, op, allow_stale_caller=True)
@@ -801,7 +801,7 @@ def collect_result(path, current, client, *, artifacts=None, caller=None, sample
     if client is None:
         return None
     sample = sample if sample is not None else hapi.operation_observation(client, op)
-    terminal = hapi.review_terminal_evidence(op, sample)
+    terminal = hapi.dispatch_turn_ended(op, sample)
     if terminal is None:
         return None
     if artifacts is not None:
@@ -813,20 +813,14 @@ def collect_result(path, current, client, *, artifacts=None, caller=None, sample
         text = file.read_bytes().decode('utf-8') if file.exists() else None
     else:
         return None
-    complete = complete_artifact(text, current['reviewed_head'])
-    if not complete and (unaccepted is None or not isinstance(text, str)):
-        return None
     # File read occurred between two equal, correlated terminal observations.
     confirmed = hapi.operation_observation(client, op)
-    if hapi.review_terminal_evidence(op, confirmed) != terminal:
+    if hapi.dispatch_turn_ended(op, confirmed) != terminal:
         return None
-    if not complete:
-        # Only the unified collector asks for affirmative negative evidence.
-        # A helper exception or a changed terminal is not an incomplete file.
-        unaccepted.update(sample=confirmed, artifact_sha256=hapi.digest(text))
-        return None
-    accepted = _accepted_ref(current, op, terminal, text)
-    summary = client.safe(terminal['summary'])
+    # Completion belongs to the runtime; only the existing apply contract
+    # requires a complete, exact-head artifact. Deliver the actual readback.
+    accepted = _accepted_ref(current, op, terminal, text) if complete_artifact(text, current['reviewed_head']) else None
+    summary = client.safe(_review_summary(terminal['summary'], text))
     with journal.transaction(path) as conn:
         if caller is not None:
             journal.require_caller(conn, caller, op['task_ref'], 'review await')
@@ -835,7 +829,8 @@ def collect_result(path, current, client, *, artifacts=None, caller=None, sample
         if (not journal.same_review(latest, current) or not journal.same_operation(row, op)
                 or not _associated_review(conn, latest, row)):
             return None
-        if row['state'] == 'completed' and _accepted_receipt(conn, latest, row) == accepted:
+        if (row['state'] == 'completed' and _result_receipt(conn, latest, row)
+                and journal.review_result_ref(row) == accepted):
             return dict(row)
         if (latest['state'] != 'dispatched' or row['state'] != op['state'] or row['state'] not in journal.LIVE_STATES
                 or not journal.operation_current(conn, row, allow_stale_caller=True)
@@ -843,9 +838,12 @@ def collect_result(path, current, client, *, artifacts=None, caller=None, sample
             return None
         if expected is not None and row['worker_credential_hash'] != expected['worker_credential_hash']:
             return None
-        result = journal._finish_operation(conn, op['operation_id'], 'result_received', summary,
-            [*json.loads(row['evidence_refs'] or '[]'), accepted], review_accept=True)
-        _check(_accepted_receipt(conn, latest, result) == accepted, 'review_result_unproven')
+        refs = json.loads(row['evidence_refs'] or '[]')
+        if accepted is not None:
+            refs.append(accepted)
+        result = journal._finish_operation(conn, op['operation_id'], 'result_received', summary, refs, review_accept=True)
+        _check(_result_receipt(conn, latest, result) and journal.review_result_ref(result) == accepted,
+               'review_result_unproven')
         conn.execute("UPDATE reviews SET state='reviewed',last_error=NULL,updated_at=? WHERE repo=? AND pr=?",
                      (time.time(), latest['repo'], latest['pr']))
         return result
@@ -920,7 +918,8 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, call
                _associated_review(conn, latest, live) and journal.same_operation(live, op) and
                journal.operation_current(conn, live),
                'review identity changed')
-        _check(_accepted_receipt(conn, latest, live) == accepted, 'review_artifact_mismatch')
+        _check(_result_receipt(conn, latest, live) and journal.review_result_ref(live) == accepted,
+               'review_artifact_mismatch')
         if caller is not None:
             journal.require_caller(conn, caller, current['task_ref'], 'review apply')
             _check((op['caller_slot_role'], op['caller_owner_epoch'], op['caller_hapi_session_id']) ==
@@ -948,7 +947,8 @@ def apply_review(path, repo, pr, review_file, verdict=None, runner=None, *, call
             live = conn.execute('SELECT * FROM operations WHERE operation_id=?', (op['operation_id'],)).fetchone()
             _check(journal.same_review(latest, current) and latest['operation_id'] == op['operation_id']
                    and latest['state'] == 'reviewed' and journal.same_operation(live, op)
-                   and journal.operation_current(conn, live) and _accepted_receipt(conn, latest, live) == accepted,
+                   and journal.operation_current(conn, live) and _result_receipt(conn, latest, live)
+                   and journal.review_result_ref(live) == accepted,
                    'review identity changed')
             if caller is not None:
                 journal.require_caller(conn, caller, current['task_ref'], 'review apply')

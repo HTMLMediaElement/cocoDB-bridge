@@ -285,17 +285,21 @@ class ReviewFlowTests(unittest.TestCase):
         dispatched = self.dispatch()
         op = journal.operation(self.path, dispatched['operation_id'])
         waited = review.await_review(self.path, 'o/r', 7, self.terminal_client(op), 0)
-        self.assertEqual(waited['status'], 'timeout')
-        self.assertEqual(waited['record']['state'], 'dispatched')
-        self.assertEqual(waited['last_error'], 'review_result_unproven')
-        self.assertEqual(journal.operation(self.path, op['operation_id'])['state'], op['state'])
+        self.assertEqual(waited['status'], 'completed')
+        self.assertEqual(waited['record']['state'], 'reviewed')
+        self.assertEqual(waited['assistant_text'], '审阅完成\n\nreview.md: missing')
+        result = journal.operation(self.path, op['operation_id'])
+        self.assertEqual((result['state'], result['outcome']), ('completed', 'result_received'))
+        self.assertIsNone(review.accepted_artifact(waited['record'], result))
         (self.work / "review.md").write_text(f"- 审阅对象：{self.head_sha} → main\n- 结论：通过\n")
         with self.assertRaises(ValueError):
             review.apply_review(self.path, "o/r", 7, self.work / "review.md", runner=self.runner)
-        self.assertEqual(self.complete_review()['status'], 'timeout')
+        self.assertEqual(self.complete_review()['assistant_text'], waited['assistant_text'])
         (self.work / "review.md").write_text(self.full_review())
-        self.complete_review()
-        self.assertEqual(self.apply(self.work / "review.md", runner=self.runner)["state"], "approved")
+        self.assertEqual(self.complete_review()['assistant_text'], waited['assistant_text'])
+        with self.assertRaises(ValueError):
+            self.apply(self.work / "review.md", runner=self.runner)
+        self.assertEqual(self.reviews, [])
 
     def test_apply_approved_publishes_approve_review(self):
         self.prepare()
@@ -572,7 +576,7 @@ class ReviewFlowTests(unittest.TestCase):
         frames = [{'seq': 1, 'role': 'user', 'localId': op['local_id'], 'createdAt': progress * 1000,
                    'content': {'type': 'text', 'text': 'review'}},
                   {'seq': 2, 'createdAt': progress * 1000,
-                   'content': {'role': 'agent', 'content': {'type': 'message', 'message': 'partial'}}}]
+                   'content': {'role': 'agent', 'content': {'type': 'tool_use'}}}]
         client.get.side_effect = lambda endpoint: {'messages': frames} if endpoint.endswith('/messages') else {'session': session}
         with mock.patch.object(hapi.time, 'time', return_value=progress + 1800):
             bridge_daemon._sweep_worker_results(self.path, client)

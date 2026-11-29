@@ -1379,6 +1379,20 @@ def dispatch_frames(op, sample):
     return tail
 
 
+def dispatch_turn_ended(op, sample):
+    """Stable idle dispatch with the same full-history last assistant reply as S1."""
+    tail = dispatch_frames(op, sample)
+    if not tail or not sample['stable'] or sample['session'].get('thinking') is not False:
+        return None
+    sid, session = op['hapi_session_id'], sample['session']
+    reply = _last_result_agent_text(sample['messages'], sid)
+    if not reply or not reply.strip():
+        return None
+    return {'session_id': sid, 'local_id': op['local_id'], 'terminal_seq': tail[-1]['seq'],
+            'terminal_sha256': digest(json.dumps([_session_progress(session, sid), session.get('seq'),
+                sample['messages']], ensure_ascii=False, sort_keys=True)), 'summary': reply}
+
+
 def review_terminal_evidence(op, sample):
     """Fail closed unless a correlated, explicit native result proves final output.
 
@@ -1477,7 +1491,7 @@ def observation_record(conn, op):
     return value if value.get('identity') == observation_identity(op) and value.get('state') == op['state'] else None
 
 
-def classify_observation(op, sample, *, strict=False, invoked=False, review=False, artifact_incomplete=False):
+def classify_observation(op, sample, *, strict=False, invoked=False, review=False):
     """Classify current matching telemetry; absence is never evidence of idle."""
     if not sample:
         return 'telemetry_unknown', None
@@ -1505,15 +1519,14 @@ def classify_observation(op, sample, *, strict=False, invoked=False, review=Fals
             return 'executing', last
         if (sample['stable'] and type(session.get('active')) is bool and session.get('thinking') is False
                 and type(bg) is int and bg == 0 and (meaningful or invoked or op['state'] == 'running')):
-            # A proven terminal may still be waiting for authoritative artifact
-            # readback. Only its verified incomplete artifact or a complete,
-            # correlated history without a terminal proves no usable result.
-            if not artifact_incomplete and review_terminal_evidence(op, sample):
+            # A completed turn may still be waiting for stable artifact
+            # readback. Do not time it out merely for lacking a native result.
+            if dispatch_turn_ended(op, sample):
                 return 'result_wait', last
             if _review_activity_at(op, sample, sample['sampled_at']) is None:
                 # An inactive, untimestamped turn cannot prove timed idle.
                 # Pending delivery still needs the original queued-state readback.
-                if (not artifact_incomplete and not invoked and session['active'] is False
+                if (not invoked and session['active'] is False
                         and op['state'] in ('delivering', 'delivery_unknown')):
                     return 'delivery_unconfirmed', last
                 return 'telemetry_unknown', last

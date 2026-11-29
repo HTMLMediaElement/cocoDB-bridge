@@ -1190,19 +1190,15 @@ def _collect_operation(path, op, client):
         tail = hapi.dispatch_frames(op, sample)
         if tail and any(hapi._frame(item)[0] == 'agent' for item in tail):
             hapi._delivery_state(path, op, op['state'], result_notice=True, accepted=True)
-    accepted, incomplete_artifact = None, None
+    accepted = None
     if sample and sample['stable'] and (not is_review or associated):
         session = sample['session']
         bg = session.get('backgroundTaskCount')
         idle = session.get('thinking') is False and (bg is None or type(bg) is int and bg == 0)
         if is_review and associated:
             try:
-                unaccepted = {}
                 accepted = review.collect_result(path, dict(plan), client,
-                    artifacts=_observed_review_artifacts(path, op), sample=sample, unaccepted=unaccepted)
-                if unaccepted:
-                    sample, incomplete_artifact = unaccepted['sample'], unaccepted['artifact_sha256']
-                    status, last = hapi.classify_observation(op, sample, review=True, artifact_incomplete=True)
+                    artifacts=_observed_review_artifacts(path, op), sample=sample)
             except (hapi.HapiError, review.Blocked, ValueError, KeyError, TypeError, OSError):
                 status = 'review_evidence_unavailable'
         elif strict and idle and bound:
@@ -1285,8 +1281,7 @@ def _collect_operation(path, op, client):
             if observation and observation['status'] == 'idle_without_result':
                 # No persisted/historical sample can terminalize a review. The
                 # fresh matching turn is rechecked in the same journal transaction.
-                return review.finish_idle_timeout(conn, plan, current, sample, observation, now,
-                                                  incomplete_artifact=incomplete_artifact)
+                return review.finish_idle_timeout(conn, plan, current, sample, observation, now)
             return None
         hapi.record_observation(conn, current, status, last, now)
         if strict and status == 'idle_without_result' and hapi.result_notice_bound(conn, current):
