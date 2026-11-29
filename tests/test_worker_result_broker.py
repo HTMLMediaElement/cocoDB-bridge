@@ -13,7 +13,7 @@ import threading
 import unittest
 from unittest import mock
 
-from bridge import bridge_daemon as daemon, daemon_client as client, hapi, journal, owner
+from bridge import bridge_daemon as daemon, daemon_client as client, hapi, journal, message, owner
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -369,6 +369,20 @@ class WorkerResultNoticeTests(unittest.TestCase):
                 'role': 'assistant', 'content': [{'type': 'text', 'text': text}]}}}
         return {'seq': seq, 'content': {'role': role, 'content': data}}
 
+    def codex_result_page(self, text):
+        # #84's latest-page tail, with synthetic identity, message and usage.
+        # HAPI omits row-level role and sessionId in this shape.
+        def codex(seq, kind, **fields):
+            return {'seq': seq, 'content': {'role': 'agent', 'content': {'type': 'codex', 'data': {
+                'type': kind, 'id': 'fixture-event-id', 'turn_id': 'fixture-turn', **fields}}}}
+
+        return [codex(420, 'message', message=text),
+                codex(421, 'token_count', flavor='codex', info={'total_tokens': 25},
+                      inputTokenSemantics='fixture', model='fixture-model', scope='fixture-scope',
+                      scope_role='fixture-role', thread_id='fixture-thread', usageSchema='fixture-usage'),
+                {'seq': 422, 'content': {'role': 'agent', 'content': {'type': 'event', 'data': {'type': 'ready'}}}},
+                codex(423, 'turn_duration', flavor='codex', durationMs=2488641)]
+
     def frames(self, *items):
         ready = {'seq': 100, 'content': {'role': 'agent', 'content': {'type': 'event', 'data': {'type': 'ready'}}}}
         self.messages = [ready, *reversed(items), self.user]  # HAPI is not assumed to return chronological order.
@@ -379,6 +393,27 @@ class WorkerResultNoticeTests(unittest.TestCase):
 
     def idle_events(self):
         return [row for row in self.snapshot()[2] if row['kind'] == 'idle_without_result']
+
+    def liveness_events(self):
+        return [row for row in self.snapshot()[2] if row['kind'] == 'owner_liveness_alert']
+
+    def signed_alert_sink(self, *, lost_response=False):
+        posts = []
+
+        def send(repo, issue, body, **_kwargs):
+            self.assertEqual((repo, issue), ('org/repo', 1))
+            posts.append({'id': 123 + len(posts), 'body': body})
+            if lost_response:
+                raise OSError('fixture lost response')
+            return posts[-1]['id']
+
+        for patch in (mock.patch.dict(os.environ, COCODB_HMAC_KEY_FILE='fixture-key'),
+                      mock.patch.object(message, 'read_key', return_value=b'k' * 32),
+                      mock.patch.object(message, 'gh_send', side_effect=send),
+                      mock.patch('bridge.issue_tree.api', side_effect=lambda *_a, **_k: posts)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return posts
 
     def assert_ignored(self, *items):
         with journal.transaction(self.path) as conn:
@@ -434,6 +469,198 @@ class WorkerResultNoticeTests(unittest.TestCase):
             [mock.call('/api/sessions/owner-session/messages', {'text': outbox['payload_json'], 'localId': outbox['local_id']})])
         self.assertEqual((len(self.snapshot()[1]), self.idle_events()), (1, []))
         self.assertEqual([journal.operation(self.path, f'worker-{key}') for key in ('a', 'b')], before_old)
+
+    def test_codex_result_before_token_count_and_turn_duration_is_recovered(self):
+        text = self.marker(self.payload)
+        self.messages = self.codex_result_page(text)
+        self.assertEqual(hapi.observe_worker_result(self.hapi, self.op), (True, text))
+
+        self.tick()
+        result = journal.operation(self.path, self.ident)
+        self.assertEqual((result['state'], result['outcome']), ('completed', 'result_received'))
+        outbox = self.outbox(self.ident)
+        self.assertEqual(json.loads(outbox['payload_json']), dict(operation_id=self.ident, state='completed',
+            summary=self.payload['summary'], evidence_refs=self.payload['evidence_refs']))
+        self.assertEqual((len(self.snapshot()[1]), self.idle_events()), (1, []))
+        self.assertEqual([call for call in self.hapi.post.call_args_list if call.args[0].endswith('/messages')],
+            [mock.call('/api/sessions/owner-session/messages', {'text': outbox['payload_json'], 'localId': outbox['local_id']})])
+
+    def test_codex_telemetry_preserves_latest_reply_and_envelope_guards(self):
+        result, usage, _, duration = self.codex_result_page(self.marker(self.payload))
+        for last in (
+                self.reply(422, 'later invalid reply', codex=True), self.reply(422, '', codex=True),
+                {'seq': 422, 'content': {'role': 'agent', 'content': {
+                    'type': 'codex', 'data': {'type': 'unknown_telemetry'}}}},
+                *({'seq': 422, 'content': {'role': 'agent', 'content': {'type': kind}}}
+                  for kind in ('token_count', 'turn_duration')),
+                dict(usage, seq=422, role='user'), dict(usage, seq=422, sessionId='foreign'),
+                dict(usage, seq=420)):
+            with self.subTest(last=last):
+                self.assert_ignored(result, usage, last, duration)
+
+    def test_idle_without_result_alert_is_signed_once_before_and_after_timeout(self):
+        posts = self.signed_alert_sink()
+        self.frames(self.reply(2, 'bare result'))
+        before = self.snapshot()[:2]
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1):
+            self.tick()
+            self.tick()
+        self.assertEqual(len(self.idle_events()), 1)
+        events = self.liveness_events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        payload = json.loads(event['payload_json'])
+        self.assertEqual((event['task_ref'], event['owner_epoch'], payload['status'], payload['reason']),
+                         (TASK, 1, 'needs-human', 'worker_result_unresolved'))
+        self.assertEqual(payload['worker'], {'operation_id': self.ident, 'state': 'delivering',
+                                             'trigger': 'idle_without_result'})
+        self.assertEqual(event['event_id'], owner._liveness_key(TASK, 1, 'worker_result_unresolved', self.ident))
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(message.verify(posts[0]['body'])['valid'])
+        self.assertEqual(message.verify(posts[0]['body'])['op'], event['event_id'])
+        self.assertIn(self.ident, posts[0]['body'])
+        self.assertIn('idle_without_result', posts[0]['body'])
+
+        # New connections and both predicates true must not yield a new alert.
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
+            self.tick()
+            self.tick()
+        self.assertEqual((self.liveness_events(), len(posts)), (events, 1))
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual([tuple(row) for row in conn.execute('SELECT op,comment_id FROM messages_out')],
+                             [(event['event_id'], '123')])
+        self.assertEqual(self.snapshot()[:2], before)
+        self.hapi.post.assert_not_called()
+
+    def test_strict_result_delivering_timeout_uses_existing_threshold(self):
+        posts = self.signed_alert_sink()
+        self.session['thinking'] = True  # No idle observation is required for the timeout arm.
+        before = self.snapshot()[:2]
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1799):
+            self.tick()
+        self.assertEqual((self.idle_events(), self.liveness_events(), posts), ([], [], []))
+
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
+            self.tick()
+            self.tick()
+        events = self.liveness_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(self.idle_events(), [])
+        self.assertEqual(json.loads(events[0]['payload_json'])['worker'], {
+            'operation_id': self.ident, 'state': 'delivering', 'trigger': 'delivering_timeout'})
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(message.verify(posts[0]['body'])['valid'])
+        self.assertIn('delivering_timeout', posts[0]['body'])
+
+        # A later idle audit has the same unresolved operation identity.
+        self.session['thinking'] = False
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1801):
+            self.tick()
+        self.assertEqual(len(self.idle_events()), 1)
+        self.assertEqual((self.liveness_events(), len(posts)), (events, 1))
+        self.assertEqual(self.snapshot()[:2], before)
+        self.hapi.post.assert_not_called()
+
+    def test_strict_result_timeout_includes_intent_and_respects_configured_threshold(self):
+        # A delivery intent also bypasses the generic timeout reconciler.
+        with journal.transaction(self.path) as conn:
+            conn.execute("UPDATE owner_events SET kind='worker_result_notice_intent' WHERE kind='worker_result_notice'")
+        posts = self.signed_alert_sink()
+        before = self.snapshot()[:2]
+        with mock.patch.dict(os.environ, COCODB_DELIVERING_TIMEOUT_SECONDS='30'):
+            for age in (29, 30):
+                with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + age):
+                    owner.sweep_liveness(self.path)  # Local journal evidence, even without HAPI.
+                self.assertEqual(len(self.liveness_events()), int(age == 30))
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(json.loads(self.liveness_events()[0]['payload_json'])['worker']['trigger'], 'delivering_timeout')
+        self.assertEqual(self.snapshot()[:2], before)
+        self.hapi.get.assert_not_called()
+        self.hapi.post.assert_not_called()
+
+    def test_strict_result_liveness_uses_current_secondary_caller_identity(self):
+        # Primary and secondary slots have independent epoch counters. The
+        # alert must not use the primary's operations as the secondary's evidence.
+        with journal.transaction(self.path) as conn:
+            conn.execute("INSERT INTO secondary_owner_slots VALUES (?,?,?,NULL,NULL,'ready',1,NULL)",
+                         (TASK, 1, 'secondary-session'))
+            conn.execute("UPDATE operations SET caller_slot_role='secondary_owner',caller_hapi_session_id=? "
+                         "WHERE operation_id=?", ('secondary-session', self.ident))
+        posts = self.signed_alert_sink()
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
+            owner.sweep_liveness(self.path)
+        self.assertEqual((len(posts), len(self.liveness_events())), (1, 1))
+        event = self.liveness_events()[0]
+        self.assertEqual(event['owner_epoch'], 1)
+        self.assertEqual(json.loads(event['payload_json'])['unknown_external']['job'], 'unknown')
+
+    def test_strict_result_liveness_respects_current_epoch_hold_and_terminal_fences(self):
+        posts = self.signed_alert_sink()
+        self.frames(self.reply(2, 'bare result'))
+        daemon._sweep_worker_results(self.path, self.hapi)
+        self.assertEqual(len(self.idle_events()), 1)
+        # Both predicates are true. Even with a historical idle audit, no new
+        # alert is eligible for a held, stale, terminal or non-strict operation.
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
+            for change, restore in (
+                ("INSERT INTO holds VALUES ('org/repo#1','owner',1,1,1,'park')", 'DELETE FROM holds'),
+                ("INSERT INTO holds VALUES ('org/repo#1','issue:2',1,1,1,'park')", 'DELETE FROM holds'),
+                *((f"UPDATE owner_slots SET status='{status}'", "UPDATE owner_slots SET status='ready'")
+                  for status in ('held', 'stopped', 'replacing')),
+                ('UPDATE owner_slots SET owner_epoch=2', 'UPDATE owner_slots SET owner_epoch=1'),
+                ("UPDATE owner_slots SET current_hapi_session_id='other'", "UPDATE owner_slots SET current_hapi_session_id='owner-session'"),
+                ("INSERT INTO owner_epochs VALUES ('org/repo#1','owner',2)", "DELETE FROM owner_epochs WHERE work_item_id='owner'"),
+                ("UPDATE owner_epochs SET owner_epoch=1 WHERE work_item_id='issue:2'", "UPDATE owner_epochs SET owner_epoch=0 WHERE work_item_id='issue:2'"),
+                ("INSERT INTO task_lifecycle(task_ref,terminal_state) VALUES ('org/repo#1','closed')", 'DELETE FROM task_lifecycle'),
+                *((f"UPDATE operations SET state='{state}' WHERE work_item_id='issue:2'",
+                   "UPDATE operations SET state='delivering' WHERE work_item_id='issue:2'") for state in journal.TERMINAL_STATES),
+                ("UPDATE operations SET kind='tool' WHERE work_item_id='issue:2'", "UPDATE operations SET kind='worker' WHERE work_item_id='issue:2'"),
+                ("UPDATE owner_events SET kind='other' WHERE kind='worker_result_notice'", "UPDATE owner_events SET kind='worker_result_notice' WHERE kind='other'"),
+            ):
+                with self.subTest(change=change):
+                    with journal.transaction(self.path) as conn:
+                        conn.execute(change)
+                    before = self.snapshot()[:2]
+                    owner.sweep_liveness(self.path)
+                    self.assertEqual((self.liveness_events(), posts), ([], []))
+                    self.assertEqual(self.snapshot()[:2], before)
+                    with journal.transaction(self.path) as conn:
+                        conn.execute(restore)
+            owner.sweep_liveness(self.path)
+        self.assertEqual((len(self.liveness_events()), len(posts)), (1, 1))
+        self.hapi.post.assert_not_called()
+
+    def test_strict_result_recovered_before_liveness_is_not_alerted(self):
+        posts = self.signed_alert_sink()
+        self.frames(self.reply(2, 'bare result'))
+        daemon._sweep_worker_results(self.path, self.hapi)  # Idle audit, not yet a liveness alert.
+        self.assertEqual(len(self.idle_events()), 1)
+        self.messages = self.codex_result_page(self.marker(self.payload))
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
+            self.tick()  # Formal receipt wins before liveness examines the current journal.
+        self.assertEqual((journal.operation(self.path, self.ident)['state'], len(self.snapshot()[1])), ('completed', 1))
+        self.assertEqual((self.liveness_events(), posts), ([], []))
+
+    def test_strict_result_replays_ambiguous_signed_alert_after_formal_result(self):
+        posts = self.signed_alert_sink(lost_response=True)
+        self.frames(self.reply(2, 'bare result'))
+        with mock.patch.object(owner.time, 'time', return_value=self.op['updated_at'] + 1800):
+            self.tick()  # Both predicates; the simulated server accepted the comment but the reply was lost.
+        events = self.liveness_events()
+        self.assertEqual((len(self.idle_events()), len(events), len(posts)), (1, 1, 1))
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual([tuple(row) for row in conn.execute('SELECT op,comment_id FROM messages_out')],
+                             [(events[0]['event_id'], None)])
+
+        self.messages = self.codex_result_page(self.marker(self.payload))
+        self.tick()
+        self.tick()  # Fresh journal connections; recover the pending signed receipt, not another POST.
+        self.assertEqual((journal.operation(self.path, self.ident)['state'], len(self.snapshot()[1])), ('completed', 1))
+        self.assertEqual((self.liveness_events(), len(posts)), (events, 1))
+        self.assertTrue(message.verify(posts[0]['body'])['valid'])
+        with closing(journal.connect(self.path)) as conn:
+            self.assertEqual([tuple(row) for row in conn.execute('SELECT op,comment_id FROM messages_out')],
+                             [(events[0]['event_id'], '123')])
 
     def test_redeliver_reuses_dispatched_prompt_and_notice(self):
         self.hapi.post.side_effect = lambda endpoint, body: {} if endpoint.endswith('/queued-state') else {'ok': True}

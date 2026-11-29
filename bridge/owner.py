@@ -1857,20 +1857,20 @@ def _liveness_budget_waits():
         return unavailable('database_unreadable')
 
 
-def _liveness_external(conn, ref, epoch):
+def _liveness_external(conn, ref, epoch, slot_role='owner'):
     def states(rows, confirmed):
         return '/'.join(sorted({row[0] if row[0] in confirmed else 'unknown' for row in rows})) or 'unknown'
 
-    delivery = states(conn.execute('''SELECT state FROM owner_inputs WHERE task_ref=? AND owner_epoch=? AND slot_role='owner'
-        UNION SELECT state FROM worker_outbox WHERE task_ref=? AND owner_epoch=? AND slot_role='owner' ''',
-        (ref, epoch, ref, epoch)), {'queued', 'invoked', 'turn_ended', 'failed'})
+    delivery = states(conn.execute('''SELECT state FROM owner_inputs WHERE task_ref=? AND owner_epoch=? AND slot_role=?
+        UNION SELECT state FROM worker_outbox WHERE task_ref=? AND owner_epoch=? AND slot_role=? ''',
+        (ref, epoch, slot_role, ref, epoch, slot_role)), {'queued', 'invoked', 'turn_ended', 'failed'})
     job = states(conn.execute('''SELECT state FROM operations WHERE task_ref=? AND kind IN ('worker','tool')
-        AND caller_slot_role='owner' AND caller_owner_epoch=?''', (ref, epoch)),
+        AND caller_slot_role=? AND caller_owner_epoch=?''', (ref, slot_role, epoch)),
         {'running', 'completed', 'failed', 'cancelled', 'spawn_failed', 'delivery_failed', 'incompatible'})
     pr = states(conn.execute("SELECT CASE WHEN state='merged' AND COALESCE(merged_sha,'')!='' THEN 'merged' ELSE 'unknown' END "
                              'FROM reviews WHERE task_ref=?', (ref,)), {'merged'})
     instance = conn.execute('''SELECT runtime,hapi_session_id,started_at FROM owner_instances
-        WHERE task_ref=? AND owner_epoch=? AND slot_role='owner' ''', (ref, epoch)).fetchone()
+        WHERE task_ref=? AND owner_epoch=? AND slot_role=? ''', (ref, epoch, slot_role)).fetchone()
     session = 'unknown'
     if instance and instance['runtime'] in ('claude', 'agy') and instance['hapi_session_id']:
         sample = conn.execute(f"SELECT active,sampled_at FROM {instance['runtime']}_session_activity "
@@ -1891,14 +1891,16 @@ def sweep_liveness(path):
     with closing(journal.connect(path, writable=True)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
 
-        def alert(ref, epoch, reason, identity, *, brief_state=None):
+        def alert(ref, epoch, reason, identity, *, brief_state=None, worker=None, slot_role='owner'):
             key = _liveness_key(ref, epoch, reason, identity)
             previous = conn.execute('SELECT 1 FROM owner_events WHERE event_id=?', (key,)).fetchone()
             if not previous:
                 payload = dict(status='needs-human', reason=reason, detected_at=now,
-                               unknown_external=_liveness_external(conn, ref, epoch))
+                               unknown_external=_liveness_external(conn, ref, epoch, slot_role))
                 if brief_state is not None:
                     payload['brief'] = {'input_id': identity, 'state': brief_state}
+                if worker is not None:
+                    payload['worker'] = worker
                 _event(conn, ref, epoch, 'owner_liveness_alert', payload=payload, event_id=key)
             if not conn.execute('SELECT 1 FROM messages_out WHERE op=? AND comment_id IS NOT NULL', (key,)).fetchone():
                 alerts.setdefault(key, previous is None)
@@ -1911,6 +1913,38 @@ def sweep_liveness(path):
                                    (_liveness_key(ref, epoch, 'bootstrap_hook_block', op),)).fetchone()
             if refused or now - slot['progress_at'] > ADMISSION_LEASE_SECONDS:
                 alert(ref, epoch, 'bootstrap_hook_rejected' if refused else 'provisioning_native_unbound', op)
+
+        try:
+            delivery_cutoff = now - hapi.delivering_timeout_seconds()
+        except ValueError:
+            delivery_cutoff = None  # Invalid timeout config is not evidence of expiry.
+        # Match the strict notice (intent or accepted) and any idle audit to the
+        # same live operation and caller epoch. An unbound worker can be unresolved,
+        # so detection here does not require a valid HAPI result binding.
+        for op in conn.execute(f'''SELECT o.*, i.event_id IS NOT NULL AS idle_without_result FROM operations o
+            JOIN owner_events n ON n.event_id='worker-result-notice:' || o.operation_id
+                AND n.kind IN ('worker_result_notice_intent','worker_result_notice')
+                AND n.task_ref=o.task_ref AND n.owner_epoch=o.caller_owner_epoch
+            LEFT JOIN owner_events i ON i.event_id='idle-without-result:' || o.operation_id
+                AND i.kind='idle_without_result' AND i.task_ref=o.task_ref AND i.owner_epoch=o.caller_owner_epoch
+            WHERE o.kind='worker' AND o.work_item_id NOT IN ('owner','secondary_owner')
+                AND o.state IN ({','.join('?' for _ in journal.LIVE_STATES)})
+                AND (i.event_id IS NOT NULL OR (o.state='delivering' AND o.updated_at<=?))
+            ORDER BY o.operation_id''', (*journal.LIVE_STATES, delivery_cutoff)):
+            ref, epoch, role = op['task_ref'], op['caller_owner_epoch'], op['caller_slot_role']
+            if (role not in ('owner', 'secondary_owner') or not _liveness_eligible(conn, ref)
+                    or journal.operation_held(conn, op)):
+                continue
+            slot = _slot(conn, ref, role)
+            if (not slot or slot['status'] in ('held', 'stopped', 'replacing') or slot['owner_epoch'] != epoch
+                    or not op['caller_hapi_session_id'] or slot['current_hapi_session_id'] != op['caller_hapi_session_id']
+                    or journal.current_epoch(conn, ref, role) > epoch or op['owner_epoch'] is None
+                    or journal.current_epoch(conn, ref, op['work_item_id']) > op['owner_epoch']):
+                continue
+            # Both observations name the same unresolved operation, not two alerts.
+            alert(ref, epoch, 'worker_result_unresolved', op['operation_id'], slot_role=role, worker={
+                'operation_id': op['operation_id'], 'state': op['state'],
+                'trigger': 'idle_without_result' if op['idle_without_result'] else 'delivering_timeout'})
 
         for wait in waits:
             ref = wait['task_ref']
@@ -1973,8 +2007,11 @@ def sweep_liveness(path):
         detected = datetime.fromtimestamp(payload['detected_at'], timezone.utc).isoformat(timespec='seconds')
         brief = payload.get('brief')
         brief_detail = f"brief={brief['input_id']} state={brief['state']}; " if brief else ''
+        worker = payload.get('worker')
+        worker_detail = (f"operation={worker['operation_id']} state={worker['state']} trigger={worker['trigger']}; "
+                         if worker else '')
         body = (f"cocoDB-bot: needs-human {ref} epoch={epoch}, {payload['reason']} observed {detected}; "
-                f"{brief_detail}journal evidence: {evidence}. Unrecorded external effects remain unknown; "
+                f"{brief_detail}{worker_detail}journal evidence: {evidence}. Unrecorded external effects remain unknown; "
                 "please reconcile manually if still pending.")
         try:
             message.send(path, repo, int(issue), 'control', 'brief', body, key,

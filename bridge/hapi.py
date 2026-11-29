@@ -1172,6 +1172,12 @@ def _last_result_agent_text(messages, session_id):
                 return None
             continue
         if data.get('type') not in ('assistant', 'message'):
+            # Codex emits these metering/timing frames after the actual reply.
+            # Only skip the confirmed telemetry types in a Codex envelope.
+            backend = envelope.get('data') if envelope.get('type') in ('event', 'output') else envelope
+            if (isinstance(backend, dict) and backend.get('type') == 'codex'
+                    and data.get('type') in ('token_count', 'turn_duration')):
+                continue
             if roles and roles[0] == 'agent' and data.get('type') not in (
                     'ready', 'result', 'tool_use', 'tool_result', 'tool-call', 'tool-call-result',
                     'reasoning', 'thinking', 'system', 'error', 'round-summary'):
