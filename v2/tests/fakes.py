@@ -1,0 +1,212 @@
+"""Native-shaped fixtures; no credentials, network, shared paths or real hub."""
+from copy import deepcopy
+from urllib.parse import parse_qs, urlsplit
+
+
+class Clock:
+    def __init__(self):
+        self.ms = 1_800_000_000_000
+
+    def __call__(self):
+        return self.ms
+
+    def advance(self, ms):
+        self.ms += ms
+
+
+class FakeHub:
+    def __init__(self, clock):
+        self.clock = clock
+        self.sessions = {}
+        self.messages = {}
+        self.turns = {}
+        self.waits = {}
+        self.states = {}
+        self.epochs = {}
+        self.calls = []
+        self.spawn_mode = "ok"
+        self.archive_mode = "ok"
+        self.resume_mode = "ok"
+        self.events = []
+
+    def add_session(self, sid="s1", path="/runs/one", machine="m1", active=True):
+        self.sessions[sid] = {
+            "id": sid, "metadata": {"path": path, "machineId": machine, "lifecycleState": "running"},
+            "active": active, "thinking": False, "backgroundTaskCount": 0,
+        }
+        self.messages[sid] = []
+        self.turns[sid] = []
+        self.waits[sid] = []
+        self.states[sid] = {"queuedLocalIds": [], "indeterminateLocalIds": [], "invokedLocalMessages": []}
+        self.epochs[sid] = 0
+        return self.sessions[sid]
+
+    def add_message(self, sid, role, text, *, local_id=None, at=None, invoked=None, content=None):
+        row = {
+            "id": f"{sid}-{len(self.messages[sid]) + 1}", "seq": len(self.messages[sid]) + 1,
+            "createdAt": self.clock() if at is None else at, "localId": local_id,
+            "invokedAt": invoked, "content": {"role": role, "content": content or {"type": "text", "text": text}},
+        }
+        self.messages[sid].append(row)
+        return row
+
+    def invoke(self, sid, local_id):
+        self.clock.advance(50)
+        at = self.clock()
+        self.states[sid]["queuedLocalIds"].remove(local_id)
+        self.states[sid]["invokedLocalMessages"].append({"localId": local_id, "invokedAt": at})
+        next(m for m in self.messages[sid] if m["localId"] == local_id)["invokedAt"] = at
+        self.sessions[sid]["thinking"] = True
+        self.turns[sid] = [{"start": at, "end": None, "endReason": None, "startedBy": "hub_prompt"}]
+        return at
+
+    def end(self, sid, reason="idle", *, reply="Native reply", active=True, background=0):
+        self.clock.advance(100)
+        if reply is not None:
+            self.add_message(sid, "agent", "", content={"type": "codex", "data": {"type": "message", "message": reply}})
+        self.turns[sid][-1].update(end=self.clock(), endReason=reason)
+        self.sessions[sid].update(thinking=False, active=active, backgroundTaskCount=background)
+
+    @staticmethod
+    def position(msg):
+        return msg["invokedAt"] or msg["createdAt"], msg["seq"]
+
+    def request(self, method, url, body=None):
+        from v2.hapi_client import HubError
+        self.calls.append((method, url, deepcopy(body)))
+        parsed = urlsplit(url)
+        parts = parsed.path.split("/")
+        query = parse_qs(parsed.query)
+        if parsed.path == "/api/sessions":
+            return {"sessions": deepcopy(list(self.sessions.values()))}
+        if parsed.path == "/api/activity":
+            return {"sessions": [
+                {"id": sid, "turns": deepcopy(self.turns[sid]), "waits": deepcopy(self.waits[sid])}
+                for sid in self.sessions
+            ]}
+        if parts[2] == "machines":
+            if self.spawn_mode == "lost-before":
+                raise HubError("response lost before registration")
+            sid = f"s{len(self.sessions) + 1}"
+            self.add_session(sid, body["directory"], parts[3])
+            if self.spawn_mode == "lost":
+                raise HubError("response lost")
+            if self.spawn_mode == "twins":
+                self.add_session("twin", body["directory"], parts[3])
+                raise HubError("response lost")
+            return {"type": "success", "sessionId": sid}
+        if parts[2] != "sessions" or parts[3] not in self.sessions:
+            raise HubError("no session", status=404)
+        sid = parts[3]
+        session = self.sessions[sid]
+        tail = "/".join(parts[4:])
+        if not tail:
+            return {"session": deepcopy(session)}
+        if tail == "resume":
+            if self.resume_mode == "unavailable":
+                raise HubError("no machine online", status=503)
+            if self.resume_mode == "ok":
+                session["active"] = True
+            return {"type": "success", "sessionId": sid}
+        if tail == "archive":
+            if self.archive_mode in ("ok", "already"):
+                session.update(active=False, thinking=False, backgroundTaskCount=0)
+                session["metadata"]["lifecycleState"] = "archived"
+            if self.archive_mode != "ok":
+                raise HubError("inactive", status=409)
+            return {"ok": True}
+        if tail == "abort":
+            session["thinking"] = False
+            return {"ok": True}
+        if tail == "messages/queued-state":
+            assert "localIds" in body
+            return deepcopy(self.states[sid])
+        if tail == "messages" and method == "POST":
+            assert session["active"]
+            self.add_message(sid, "user", body["text"], local_id=body["localId"])
+            self.states[sid]["queuedLocalIds"].append(body["localId"])
+            session["thinking"] = True
+            return {"ok": True}
+        if tail == "messages" and method == "GET":
+            rows = sorted(self.messages[sid], key=self.position)
+            head = self.position(rows[-1]) if rows else (None, None)
+            limit = int(query.get("limit", [50])[0])
+            reset = "epoch" in query and int(query["epoch"][0]) != self.epochs[sid]
+            if "afterAt" in query and not reset:
+                after = (int(query["afterAt"][0]), int(query["afterSeq"][0]))
+                until = (int(query["untilAt"][0]), int(query["untilSeq"][0])) if "untilAt" in query else head
+                rows = [r for r in rows if self.position(r) > after and self.position(r) <= until]
+                selected = rows[:limit]
+            else:
+                selected = rows[-limit:]
+                selected += [r for r in rows if r not in selected and r["localId"] and r["invokedAt"] is None]
+            next_after = self.position(selected[-1]) if selected else (None, None)
+            return {
+                "messages": deepcopy(selected),
+                "page": {"epoch": self.epochs[sid], "reset": reset,
+                         "snapshotHeadAt": head[0], "snapshotHeadSeq": head[1],
+                         "nextAfterAt": next_after[0], "nextAfterSeq": next_after[1],
+                         "hasMore": len(rows) > limit},
+            }
+        raise AssertionError((method, url, body))
+
+    def stream_events(self, path):
+        self.calls.append(("SSE", path, None))
+        yield from self.events
+
+
+class FakeGh:
+    def __init__(self):
+        self.comments = {}
+        self.issues = {}
+        self.issue_events = {}
+        self.calls = []
+        self.login = "cocoDB-bot"
+        self.lost_response = False
+        self.next_id = 100
+
+    def request(self, method, path, body=None):
+        from v2.github_sync import GhError
+        self.calls.append((method, path, deepcopy(body)))
+        route = urlsplit(path).path
+        if route == "user":
+            return {"login": self.login}
+        if method == "PATCH":
+            cid = int(route.rsplit("/", 1)[1])
+            for comments in self.comments.values():
+                for comment in comments:
+                    if comment["id"] == cid:
+                        comment["body"] = body["body"]
+                        return deepcopy(comment)
+            raise GhError("unknown comment")
+        if route.endswith("/comments"):
+            if method == "POST":
+                self.next_id += 1
+                comment = {"id": self.next_id, "body": body["body"], "user": {"login": self.login, "type": "User"}}
+                self.comments.setdefault(route, []).append(comment)
+                if self.lost_response:
+                    raise GhError("response lost")
+                return deepcopy(comment)
+            if route.endswith("/issues/comments"):
+                # Repository-wide feed for polling.
+                replies = []
+                for key, comments in self.comments.items():
+                    if key.startswith(route[:-len("/comments")] + "/") and key != route:
+                        replies.extend(comments)
+                return deepcopy(replies)
+            return deepcopy(self.comments.get(route, []))
+        if route.endswith("/events"):
+            return deepcopy(self.issue_events.get(route, []))
+        if route.endswith("/issues"):
+            return deepcopy(list(self.issues.values()))
+        if route.startswith("repos/") and "/issues/" in route:
+            return deepcopy(self.issues[int(route.rsplit("/", 1)[1])])
+        raise AssertionError((method, path, body))
+
+    def add_comment(self, number, text, *, ident, login="cocoDB-bot", created=None):
+        route = f"repos/example/repo/issues/{number}/comments"
+        comment = {"id": ident, "body": text, "user": {"login": login, "type": "User"},
+                   "issue_url": f"https://api.github.com/repos/example/repo/issues/{number}",
+                   "created_at": created}
+        self.comments.setdefault(route, []).append(comment)
+        return comment

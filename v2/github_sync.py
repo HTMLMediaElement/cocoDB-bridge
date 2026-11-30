@@ -1,0 +1,323 @@
+"""Deterministic GitHub admission, quote routing and marked outbound comments."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import re
+import subprocess
+from urllib.parse import urlencode
+
+from .store import dumps, issue_key
+
+OWNER = "oodavy41"
+BOT = "cocoDB-bot"
+ADMISSION_LABEL = "agent"
+OP_MARKER = re.compile(r"<!--\s*cocodb:v2 op=([A-Za-z0-9_-]+)\s*-->")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+MENTION = re.compile(r"(?<![\w@-])@cocoDB-bot(?![\w-])", re.I)
+COMMAND = re.compile(r"/agent\s+(start|status|close|park|reclaim)(?:\s+(--reclaim))?")
+
+
+class GhError(RuntimeError):
+    pass
+
+
+class Gh:
+    """One gh outlet. The caller must configure the automation/bot account."""
+
+    def request(self, method, path, body=None):
+        args = ["gh", "api", "--method", method, path]
+        if body is not None:
+            args.extend(["--input", "-"])
+        try:
+            result = subprocess.run(args, input=dumps(body) if body is not None else "",
+                                    text=True, capture_output=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GhError("gh request unavailable") from exc
+        if result.returncode:
+            raise GhError(f"gh {method} failed ({result.returncode})")
+        try:
+            return json.loads(result.stdout)
+        except ValueError as exc:
+            raise GhError("gh returned invalid JSON") from exc
+
+
+@dataclass(frozen=True)
+class Route:
+    action: str
+    question: str = ""
+    advisor: dict | None = None
+    comment_id: int | None = None
+    detail: str = ""
+
+
+def parts(body, *, preserve_code=False):
+    """Unquoted, non-code control text and contiguous Markdown quote blocks."""
+    own, quotes, block = [], [], []
+    fence = None
+    for line in body.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if fence in (None, marker):
+                fence = None if fence else marker
+            if preserve_code:
+                own.append(line)
+            continue
+        if fence:
+            if preserve_code:
+                own.append(line)
+            continue
+        if stripped.startswith(">"):
+            block.append(stripped[1:].lstrip())
+        else:
+            if block:
+                quotes.append("\n".join(block).strip())
+                block = []
+            own.append(line)
+    if block:
+        quotes.append("\n".join(block).strip())
+    return "\n".join(own).strip(), quotes
+
+
+def parse_command(body):
+    own, _ = parts(body)
+    own = HTML_COMMENT.sub("", own)
+    commands = [COMMAND.fullmatch(line.strip()) for line in own.splitlines()]
+    commands = [match for match in commands if match]
+    if len(commands) != 1:
+        return None
+    cmd, option = commands[0].groups()
+    if option and cmd != "close":
+        return None
+    return "close-reclaim" if option else cmd
+
+
+def advisor_metadata(body):
+    found = []
+    for comment in HTML_COMMENT.findall(body):
+        fields = dict(re.findall(r"([a-z_]+)=([^\s<>]+)", comment[4:-3]))
+        if {"advisor", "backend", "session"} <= fields.keys():
+            found.append(fields)
+    return found[0] if len(found) == 1 else None
+
+
+def _bot_comment(comment):
+    return (comment.get("user") or {}).get("login", "").casefold() == BOT.casefold()
+
+
+def route_quote(body, comments):
+    question, quotes = parts(body, preserve_code=True)
+    if not quotes:
+        return None
+    candidates = []
+    quote = "\n".join(quotes)
+    explicit = set(re.findall(r"#issuecomment-(\d+)", quote))
+    embedded = advisor_metadata(quote)
+    for comment in comments:
+        if not _bot_comment(comment):
+            continue
+        original = comment.get("body") or ""
+        meta = advisor_metadata(original)
+        if not meta:
+            continue
+        visible = HTML_COMMENT.sub("", original).strip()
+        if explicit:
+            match = str(comment["id"]) in explicit
+        elif embedded:
+            match = all(embedded.get(k) == meta[k] for k in ("advisor", "backend", "session"))
+        else:
+            match = any(q and HTML_COMMENT.sub("", q).strip()
+                        and HTML_COMMENT.sub("", q).strip() in visible for q in quotes)
+        if match:
+            candidates.append((comment, meta))
+    if len(candidates) > 1 or (embedded and not candidates):
+        return Route("needs-human", detail="quote does not identify a unique canonical advisor comment")
+    if not candidates:
+        return None
+    comment, meta = candidates[0]
+    action = "owner-advisor-new-generation" if meta.get("status") == "closed" else "advisor-reply"
+    return Route(action, question=question, advisor=meta, comment_id=comment["id"])
+
+
+def route_event(event, *, exists, comments=()):
+    actor = event.get("actor", "").casefold()
+    if actor == BOT.casefold() or event.get("actor_type") == "Bot" or actor.endswith("[bot]"):
+        return Route("ignore", detail="bot output is not input")
+    body = event.get("body") or ""
+    own, _ = parts(body)
+    own = HTML_COMMENT.sub("", own)
+    command = parse_command(body)
+    authorized = actor == OWNER.casefold()
+    kind = event.get("kind")
+    if command and not authorized:
+        return Route("ignore", detail="control command is not from the authorized human")
+    if not exists:
+        labelled = (kind == "issue" and ADMISSION_LABEL in event.get("labels", [])) or (
+            kind == "label" and event.get("label") == ADMISSION_LABEL)
+        if (authorized and event.get("issue_state", "open") == "open"
+                and not event.get("is_pr") and (labelled or command == "start" or MENTION.search(own))):
+            return Route("admit")
+        return Route("ignore", detail="no explicit admission from the authorized human")
+    if command:
+        return Route(command)
+    if kind == "closed" and authorized:
+        return Route("close")
+    if kind == "comment":
+        return route_quote(body, comments) or Route("owner-followup", question=body)
+    return Route("ignore")
+
+
+def _issue_path(task_id):
+    repo, number = task_id.rsplit("#", 1)
+    issue_key(repo, number)
+    return f"repos/{repo}/issues/{int(number)}"
+
+
+def _epoch(value):
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000) if value else 0
+
+
+def _iso(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class GithubSync:
+    def __init__(self, store, gh):
+        self.store = store
+        self.gh = gh
+
+    def _pages(self, endpoint, **query):
+        page = 1
+        while True:
+            params = urlencode({**query, "page": page, "per_page": 100})
+            rows = self.gh.request("GET", f"{endpoint}?{params}")
+            yield from rows
+            if len(rows) < 100:
+                return
+            page += 1
+
+    def comments(self, task_id):
+        return list(self._pages(_issue_path(task_id) + "/comments"))
+
+    def _require_bot(self):
+        if self.gh.request("GET", "user").get("login", "").casefold() != BOT.casefold():
+            raise GhError("automation writes require the cocoDB-bot identity")
+
+    def poll(self, repo, now):
+        """Start at a new watermark, then poll updated issues, comments and label events."""
+        key = f"github:cursor:{repo.lower()}"
+        window = self.store.get_kv(key)
+        if window is None:
+            self.store.set_kv(key, {"baseline": now, "cursor": now})
+            return 0
+        # GitHub timestamps are second-granular; overlap delayed feed updates.
+        since = max(window["baseline"], window["cursor"] - 60_000)
+
+        def fresh(row):
+            at = _epoch(row.get("created_at"))
+            return at > window["baseline"] and at >= since
+
+        issues = list(self._pages(f"repos/{repo}/issues", state="all", since=_iso(since)))
+        by_number = {row["number"]: row for row in issues}
+        events = []
+
+        def record(issue, source, kind, actor, **fields):
+            events.append({
+                "key": f"{kind}:{source['id']}", "repo": repo, "number": issue["number"],
+                "kind": kind, "actor": (actor or {}).get("login", ""),
+                "actor_type": (actor or {}).get("type", "User"), "title": issue.get("title", ""),
+                "issue_state": issue.get("state"), "is_pr": "pull_request" in issue,
+                "raw": source, "issue_snapshot": issue, **fields,
+            })
+
+        for issue in issues:
+            if fresh(issue):
+                record(issue, issue, "issue", issue.get("user"), body=issue.get("body"),
+                       labels=[row["name"] for row in issue.get("labels", [])])
+            for event in self._pages(f"repos/{repo}/issues/{issue['number']}/events"):
+                if not fresh(event):
+                    continue
+                if event.get("event") == "labeled":
+                    record(issue, event, "label", event.get("actor"),
+                           label=(event.get("label") or {}).get("name"))
+                elif event.get("event") == "closed":
+                    record(issue, event, "closed", event.get("actor"))
+        for comment in self._pages(f"repos/{repo}/issues/comments", since=_iso(since)):
+            if not fresh(comment):
+                continue
+            number = int(comment["issue_url"].rsplit("/", 1)[1])
+            issue = by_number.get(number) or self.gh.request("GET", f"repos/{repo}/issues/{number}")
+            record(issue, comment, "comment", comment.get("user"), body=comment.get("body"))
+        # Route lifecycle commands in observed timestamp order, not feed-type order.
+        events.sort(key=lambda event: (_epoch(event["raw"].get("created_at")), event["raw"]["id"]))
+        count = sum(self.store.record_event(event) for event in events)
+        # Advance only after the events have been committed. Overlap is de-duplicated in SQLite.
+        self.store.set_kv(key, {"baseline": window["baseline"], "cursor": now})
+        return count
+
+    def reserve_post(self, op, task_id, body, *, target=None):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", op) or OP_MARKER.search(body):
+            raise ValueError("invalid outbound operation id or preexisting marker")
+        target = target or task_id
+        _issue_path(target)
+        marked = body.rstrip() + f"\n\n<!-- cocodb:v2 op={op} -->"
+        return self.store.reserve_post(op, task_id, target, marked)
+
+    def post(self, op, task_id, body, *, target=None):
+        self.reserve_post(op, task_id, body, target=target)
+        return self.sync_post(op)
+
+    def sync_post(self, op):
+        post = self.store.post(op)
+        if post["state"] == "posted":
+            return post
+
+        def matches():
+            return [row for row in self.comments(post["target"])
+                    if _bot_comment(row) and op in OP_MARKER.findall(row.get("body") or "")]
+
+        rows = matches()
+        if not rows and post["state"] == "pending":
+            self._require_bot()
+            if self.store.set_post(op, expected="pending", state="sending"):
+                try:
+                    self.gh.request("POST", _issue_path(post["target"]) + "/comments",
+                                    {"body": post["body"]})
+                except GhError:
+                    pass  # response loss is reconciled by the unique marker, never by reposting
+            rows = matches()
+        if len(rows) == 1 and rows[0]["body"] == post["body"]:
+            self.store.set_post(op, state="posted", detail="", comment_id=rows[0]["id"])
+        elif rows:
+            self.store.set_post(op, state="needs-human", detail="ambiguous outbound marker readback")
+        else:
+            self.store.set_post(op, state="sending", detail="post not yet confirmed; no replay")
+        return self.store.post(op)
+
+    def close_advisor(self, session_id, targets):
+        """Mark existing trusted replies closed, preserving backend/session and op metadata."""
+        for target in set(targets):
+            for comment in self.comments(target):
+                if not _bot_comment(comment):
+                    continue
+                meta = advisor_metadata(comment.get("body") or "")
+                if not meta or meta["session"] != session_id or meta.get("status") == "closed":
+                    continue
+                def replace(match):
+                    value = match.group()
+                    if advisor_metadata(value) == meta:
+                        value = re.sub(r"\s+status=[^\s<>]+", "", value)
+                        return value[:-3].rstrip() + " status=closed -->"
+                    return value
+
+                body = HTML_COMMENT.sub(replace, comment["body"])
+                self._require_bot()
+                repo = target.rsplit("#", 1)[0]
+                try:
+                    self.gh.request("PATCH", f"repos/{repo}/issues/comments/{comment['id']}", {"body": body})
+                except GhError:
+                    pass
+                row = next((row for row in self.comments(target) if row["id"] == comment["id"]), None)
+                if not row or not _bot_comment(row) or row["body"] != body:
+                    return False
+        return True

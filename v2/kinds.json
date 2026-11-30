@@ -1,0 +1,43 @@
+{
+  "worktree_coder": {
+    "prefix": "[code]",
+    "executors": {"default": "sol"},
+    "gate": {
+      "required": ["published"],
+      "when": {"android": "android_integrated", "review_required": "review_accepted"}
+    },
+    "archive_on_close": true,
+    "reclaim_hook": "worktree"
+  },
+  "host_ops": {
+    "prefix": "[ops]",
+    "executors": {"simple": "luna", "medium": "terra", "complex": "sol"},
+    "gate": {"required": ["evidence_paths"]},
+    "archive_on_close": true,
+    "reclaim_hook": "host"
+  },
+  "cross_reviewer": {
+    "prefix": "[rev]",
+    "executors": {"different_family": ["neon", "sol", "flash_amd"]},
+    "gate": {"required": ["review_conclusion"], "default_review": "None"},
+    "close_hook": "post_review",
+    "archive_on_close": true
+  },
+  "advisor": {
+    "prefix": "[adv]",
+    "executors": {"default": "neon", "backup": "opus_claude"},
+    "delegate": false,
+    "gate": {"required": ["handoff_path"]},
+    "close_hook": "close_advisor",
+    "archive_on_close": true
+  },
+  "manual_attached": {
+    "prefix": "[man]",
+    "executors": {"source": "human"},
+    "attach_only": true,
+    "gate": {},
+    "archive_on_close": false,
+    "reclaim_hook": "worktree",
+    "explicit_reclaim_only": true
+  }
+}

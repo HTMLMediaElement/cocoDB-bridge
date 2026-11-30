@@ -1,0 +1,175 @@
+"""Owner CLI: reserve explicit intents; one controller performs side effects."""
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from .controller import Controller
+from .github_sync import Gh, GhError, GithubSync
+from .hapi_client import HapiClient, HttpTransport, HubError
+from .reclaim import Kinds, Reclaimer
+from .store import Store, issue_key
+
+
+def issue(value):
+    try:
+        repo, number = value.rsplit("#", 1)
+        return issue_key(repo, number)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected OWNER/REPO#NUMBER") from exc
+
+
+def obj(value):
+    try:
+        result = json.loads(value)
+        if isinstance(result, dict):
+            return result
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a JSON object")
+
+
+def text_flags(parser, name):
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(f"--{name}")
+    group.add_argument(f"--{name}-file", type=Path)
+
+
+def binding_flags(parser):
+    parser.add_argument("--run-id", required=True, help="stable idempotency key")
+    parser.add_argument("--parent", type=issue, help="existing root Issue for a new child")
+    parser.add_argument("--kind", help="registered child kind")
+    parser.add_argument("--title", help="new child Issue title")
+    parser.add_argument("--project-item", help="existing GitHub Project item ID")
+    parser.add_argument("--resources-json", type=obj, help="explicit origin resource ownership")
+
+
+def parser():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--db", default=os.getenv("COCODB_V2_DB"), help="explicit SQLite ledger path")
+    args.add_argument("--hub", default=os.getenv("COCODB_HAPI_URL"), help="HAPI base URL (JWT: COCODB_HAPI_TOKEN)")
+    args.add_argument("--kinds", type=Path, help="kind registry override")
+    args.add_argument("--task-root", type=Path, help="optional Owner task directory root")
+    args.add_argument("--max-thinking", type=int, default=4, help="static thinking-turn limit")
+    args.add_argument("--temporary-root", type=Path, help="exclusive root for run-labelled temporary directories")
+    args.add_argument("--local-machine", default=os.getenv("COCODB_LOCAL_MACHINE"),
+                      help="HAPI machine id of the local resource host")
+    sub = args.add_subparsers(dest="command", required=True)
+    dispatch = sub.add_parser("dispatch", help="reserve a resolved spawn or a turn on the existing session")
+    dispatch.add_argument("issue", type=issue)
+    binding_flags(dispatch)
+    text_flags(dispatch, "prompt")
+    dispatch.add_argument("--spawn-json", type=obj,
+                          help='resolved native spawn object with "machine", "directory", and "agent"')
+    attach = sub.add_parser("attach-manual", help="record an existing human-created HAPI session")
+    attach.add_argument("issue", type=issue)
+    binding_flags(attach)
+    attach.add_argument("--session", required=True)
+    post = sub.add_parser("post", help="reserve an idempotent marked comment")
+    post.add_argument("issue", type=issue)
+    post.add_argument("--op", required=True)
+    post.add_argument("--target", type=issue, help="optional related Issue/PR")
+    text_flags(post, "body")
+    close = sub.add_parser("close", help="request close without deleting resources")
+    close.add_argument("issue", type=issue)
+    close.add_argument("--facts-json", type=obj, help="Owner-recorded kind gate facts")
+    close.add_argument("--reclaim", action="store_true", help="explicitly request resource reclamation too")
+    reclaim = sub.add_parser("reclaim", help="reclaim only the closed run's verified resources")
+    reclaim.add_argument("issue", type=issue)
+    park = sub.add_parser("park", help="stop forwarding and request native abort")
+    park.add_argument("issue", type=issue)
+    status = sub.add_parser("status", help="read visible ledger evidence")
+    status.add_argument("issue", nargs="?", type=issue)
+    for name in ("tick", "loop"):
+        worker = sub.add_parser(name, help="perform one tick" if name == "tick" else "run the single controller")
+        worker.add_argument("--repo", action="append", default=[], help="explicit repository to poll")
+        if name == "loop":
+            worker.add_argument("--interval", type=float, default=5, help="REST fallback interval (seconds)")
+    return args
+
+
+def read_text(args, field):
+    path = getattr(args, f"{field}_file")
+    return path.read_text() if path else getattr(args, field)
+
+
+def bind_issue(args, controller):
+    existing = controller.store.task(args.issue)
+    if existing:
+        if args.parent and args.parent != existing["parent_id"] or args.kind and args.kind != existing["kind"]:
+            raise ValueError("given root or kind does not match the existing Issue")
+        if args.project_item:
+            controller.store.set_task(args.issue, metadata={**existing["metadata"],
+                                                           "project_item_id": args.project_item})
+        return
+    if not args.parent:
+        raise ValueError("root Issue must first be admitted by the authorized GitHub signal")
+    kind = args.kind or ("manual_attached" if args.command == "attach-manual" else None)
+    if not kind or not args.title:
+        raise ValueError("a new child requires --parent, --kind and --title")
+    repo, number = args.issue.rsplit("#", 1)
+    controller.add_task(repo, int(number), parent=args.parent, kind=kind, title=args.title,
+                        metadata={"project_item_id": args.project_item} if args.project_item else {})
+
+
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    if not args.db:
+        cli.error("--db (or COCODB_V2_DB) is required")
+    if args.command in ("attach-manual", "tick", "loop") and not args.hub:
+        cli.error("--hub (or COCODB_HAPI_URL) is required")
+    if args.command == "loop" and args.interval <= 0:
+        cli.error("--interval must be positive")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        with Store(args.db) as store:
+            kinds = Kinds(args.kinds)
+            github = GithubSync(store, Gh())
+            hapi = HapiClient(HttpTransport(args.hub, os.getenv("COCODB_HAPI_TOKEN"))) if args.hub else None
+            controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
+                                    task_root=args.task_root,
+                                    reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
+                                                        local_machine_id=args.local_machine))
+            match args.command:
+                case "dispatch":
+                    bind_issue(args, controller)
+                    value = controller.dispatch(args.issue, args.run_id, read_text(args, "prompt"),
+                                                spawn=args.spawn_json, resources=args.resources_json)
+                case "attach-manual":
+                    bind_issue(args, controller)
+                    value = controller.attach_manual(args.issue, args.run_id, args.session,
+                                                     resources=args.resources_json)
+                case "post":
+                    task = controller.status(args.issue)["tasks"][0]
+                    if task["state"] == "parked":
+                        raise ValueError("Issue is parked")
+                    value = github.reserve_post(args.op, args.issue, read_text(args, "body"), target=args.target)
+                case "close":
+                    value = controller.close(args.issue, facts=args.facts_json, reclaim=args.reclaim)
+                case "reclaim":
+                    value = controller.reclaim(args.issue)
+                case "park":
+                    value = controller.park(args.issue)
+                case "status":
+                    value = controller.status(args.issue)
+                case "tick":
+                    controller.tick(args.repo)
+                    value = controller.status()
+                case "loop":
+                    controller.loop(args.repo, interval=args.interval)
+                    return 0
+            print(json.dumps(value, indent=2, ensure_ascii=False))
+            return 0
+    except KeyboardInterrupt:
+        return 0
+    except (ValueError, OSError, KeyError, sqlite3.Error, HubError, GhError) as exc:
+        print(f"cocodb-v2: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
