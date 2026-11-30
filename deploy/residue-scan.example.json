@@ -1,0 +1,38 @@
+{
+  "roots": {
+    "task_worktrees": "~/dev/VM_dev/.task-worktrees",
+    "task_build_roots": "~/dev/VM_dev/.task-build-roots",
+    "worktrees": "~/dev/VM_dev/worktrees",
+    "baseline_sessions": "~/build-baselines/.sessions",
+    "cocodb_worktrees": "~/soft/cocodb-worktrees",
+    "cocodb_bridge_worktrees": "~/soft/cocodb-bridge-worktrees",
+    "agentsdb_worktrees": "~/soft/agentsdb-worktrees"
+  },
+  "registry_repos": [
+    "~/dev/VM_dev",
+    "~/soft/cocodb-bridge",
+    "~/soft/cocodb-bridge-worktrees/dsh-superagent-prototype",
+    "~/ObsNotes/cc_notes/AGENTS"
+  ],
+  "source_trees": [
+    "~/dev/VM_dev/linux",
+    "~/dev/VM_dev/qemu-xen",
+    "~/dev/VM_dev/xen",
+    "~/dev/VM_dev/llvm-project",
+    "~/dev/VM_dev/mesa"
+  ],
+  "baseline_script": "~/dev/VM_dev/docker/scripts/baseline_overlay.py",
+  "nested_depth": 2,
+  "nested_allowlist": ["dtc", "meson", "keycodemapdb", "openclaw", "subprojects/*"],
+  "thresholds": {
+    "soft_gb": 70,
+    "hard_gb": 90,
+    "child_gb": 20,
+    "max_share": 0.35,
+    "ignored_worktree_bytes": 5368709120,
+    "ignored_root_bytes": 21474836480,
+    "residue_bytes": 2147483648,
+    "session_age_days": 7
+  },
+  "notify_cmd": ""
+}
