@@ -1,0 +1,25 @@
+ARG BASE_IMAGE=python:3.13.14-slim-trixie
+ARG GIT_IMAGE=vmdev/kernel-upstream-check:ubuntu22.04
+
+# Reuse the existing repository's cached Git-tool source image, offline.
+# Only the local Git executable/closure is copied, not its build environment.
+FROM ${GIT_IMAGE} AS git
+RUN mkdir /git-libs && ldd /usr/bin/git \
+    | awk '/=> \// {print $3}' | sort -u \
+    | while read -r library; do \
+        case "$(basename "$library")" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*) continue;; esac; \
+        cp -L "$library" /git-libs/; \
+      done
+
+FROM ${BASE_IMAGE}
+COPY --from=git /usr/bin/git /opt/git/bin/git
+COPY --from=git /git-libs/ /opt/git-libs/
+COPY --from=git /usr/share/git-core/templates/ /usr/share/git-core/templates/
+RUN printf '#!/bin/sh\nLD_LIBRARY_PATH=/opt/git-libs exec /opt/git/bin/git "$@"\n' > /usr/bin/git \
+    && chmod 0755 /usr/bin/git && git --version
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /test
+COPY run_suite.py /test/run_suite.py
+COPY fixtures/ /test/fixtures/
+ENTRYPOINT ["python3", "/test/run_suite.py"]

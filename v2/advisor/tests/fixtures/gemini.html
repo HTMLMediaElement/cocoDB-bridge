@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offline Gemini WebUI fixture</title>
+<label for="prompt">Prompt</label>
+<textarea id="prompt" data-testid="prompt"></textarea>
+<button data-testid="send">Send</button>
+<pre data-testid="response" data-revision="0"></pre>
+<script>
+  // The counter lives in the isolated browser profile, not in Python.
+  // A new browser context using that profile must see the next turn number.
+  document.querySelector('[data-testid="send"]').addEventListener('click', () => {
+    const prompt = document.querySelector('[data-testid="prompt"]').value;
+    setTimeout(() => {
+      const turn = Number(localStorage.getItem('fixture-turn') || '0') + 1;
+      localStorage.setItem('fixture-turn', String(turn));
+      const response = document.querySelector('[data-testid="response"]');
+      response.textContent = JSON.stringify({
+        conclusion: `Fixture decision ${turn}`,
+        evidence: [prompt],
+        pending: ['Owner review (fixture)']
+      });
+      response.dataset.revision = String(turn);
+    }, 10);
+  });
+</script>
+</html>
