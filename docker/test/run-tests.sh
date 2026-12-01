@@ -55,9 +55,20 @@ cleanup() {
         docker image rm "$image" || rc=1
     fi
 
+    # A failed build/export can leave an untagged image. The random run label
+    # (not a global image/prune operation) is the only reclaim authority.
+    local image_ids image_id
+    image_ids="$(docker images -a --filter "label=$label" --format '{{.ID}}' | sort -u)" || rc=1
+    while IFS= read -r image_id; do
+        [[ -n "$image_id" ]] || continue
+        if [[ "$(docker image inspect --format '{{index .Config.Labels "cocodb_run"}}' "$image_id" 2>/dev/null)" == "$run_id" ]]; then
+            docker image rm "$image_id" || rc=1
+        fi
+    done <<< "$image_ids"
+
     local remaining_containers remaining_images
     remaining_containers="$(docker ps -a --filter "label=$label" --format '{{.ID}} {{.Names}}')" || rc=1
-    remaining_images="$(docker images --filter "label=$label" --format '{{.ID}} {{.Repository}}:{{.Tag}}')" || rc=1
+    remaining_images="$(docker images -a --filter "label=$label" --format '{{.ID}} {{.Repository}}:{{.Tag}}')" || rc=1
     printf 'docker ps -a --filter label=%s\n%s\n' "$label" "${remaining_containers:-(empty)}"
     printf 'docker images --filter label=%s\n%s\n' "$label" "${remaining_images:-(empty)}"
     if [[ -n "$remaining_containers" || -n "$remaining_images" ]]; then

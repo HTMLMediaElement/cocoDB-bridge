@@ -7,6 +7,11 @@ from pathlib import Path
 import sqlite3
 import sys
 
+from .advisor.base import AdvisorTopic, AdvisorUnavailableError
+from .advisor.hapi_agy import HapiAgyBackend
+from .advisor.opus_claude import OpusClaudeBackend
+from .advisor.selector import AdvisorSelector, NEON_PRIORITY
+from .advisor.webui_playwright import GeminiTransport, WebUIPlaywrightBackend
 from .controller import Controller
 from .github_sync import Gh, GhError, GithubSync
 from .hapi_client import HapiClient, HttpTransport, HubError
@@ -54,6 +59,9 @@ def parser():
     args.add_argument("--kinds", type=Path, help="kind registry override")
     args.add_argument("--task-root", type=Path, help="optional Owner task directory root")
     args.add_argument("--max-thinking", type=int, default=4, help="static thinking-turn limit")
+    args.add_argument("--advisor-mode", choices=("real", "off"),
+                      default=os.getenv("COCODB_ADVISOR_MODE") or "real",
+                      help="real isolated Gemini transport, or disable WebUI before selecting a new topic")
     args.add_argument("--temporary-root", type=Path, help="exclusive root for run-labelled temporary directories")
     args.add_argument("--local-machine", default=os.getenv("COCODB_LOCAL_MACHINE"),
                       help="HAPI machine id of the local resource host")
@@ -81,6 +89,28 @@ def parser():
     reclaim.add_argument("issue", type=issue)
     park = sub.add_parser("park", help="stop forwarding and request native abort")
     park.add_argument("issue", type=issue)
+    for name in ("advisor-start", "advisor-escalate"):
+        advisor = sub.add_parser(name, help=("reserve a Neon topic" if name == "advisor-start"
+                                              else "explicit Owner escalation to Opus with handoff"))
+        advisor.add_argument("issue", type=issue)
+        binding_flags(advisor)
+        advisor.add_argument("--subject", required=True)
+        text_flags(advisor, "context")
+        text_flags(advisor, "question")
+        advisor.add_argument("--spawn-json", type=obj, help="resolved native HAPI args if selected")
+        if name == "advisor-start":
+            advisor.add_argument("--priority", action="append", choices=NEON_PRIORITY,
+                                 help="current Neon backend preference (repeat in order)")
+            advisor.add_argument("--unavailable", action="append", default=[], choices=NEON_PRIORITY,
+                                 help="known unavailable backend before reservation")
+    advisor_reply = sub.add_parser("advisor-reply", help="reserve a follow-up on the bound advisor generation")
+    advisor_reply.add_argument("issue", type=issue)
+    advisor_reply.add_argument("--run-id", required=True)
+    text_flags(advisor_reply, "question")
+    advisor_close = sub.add_parser("advisor-close", help="request confirmed stop after the Owner handoff")
+    advisor_close.add_argument("issue", type=issue)
+    advisor_close.add_argument("--handoff-path", required=True)
+    sub.add_parser("advisor-health", help="read-only Gemini profile/composer check (no DB, HAPI or GitHub)")
     status = sub.add_parser("status", help="read visible ledger evidence")
     status.add_argument("issue", nargs="?", type=issue)
     for name in ("tick", "loop"):
@@ -107,7 +137,9 @@ def bind_issue(args, controller):
         return
     if not args.parent:
         raise ValueError("root Issue must first be admitted by the authorized GitHub signal")
-    kind = args.kind or ("manual_attached" if args.command == "attach-manual" else None)
+    default_kind = ("manual_attached" if args.command == "attach-manual" else
+                    "advisor" if args.command in ("advisor-start", "advisor-escalate") else None)
+    kind = args.kind or default_kind
     if not kind or not args.title:
         raise ValueError("a new child requires --parent, --kind and --title")
     repo, number = args.issue.rsplit("#", 1)
@@ -115,9 +147,23 @@ def bind_issue(args, controller):
                         metadata={"project_item_id": args.project_item} if args.project_item else {})
 
 
+def advisor_selector(mode):
+    # Native descriptors use the original controller D2 run protocol; no
+    # second HAPI client/spawn loop. The browser imports Playwright lazily.
+    backends = [HapiAgyBackend(None), OpusClaudeBackend(None)]
+    if mode == "real":
+        backends.insert(0, WebUIPlaywrightBackend(GeminiTransport()))
+    return AdvisorSelector(backends)
+
+
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if args.command == "advisor-health":
+        # Deliberately before any Store/client setup, including HAPI auth.
+        health = GeminiTransport().health()
+        print(json.dumps(health, indent=2, ensure_ascii=False))
+        return {"ready": 0, "auth_required": 2}.get(health["status"], 1)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
     if args.command in ("attach-manual", "tick", "loop") and not args.hub:
@@ -129,9 +175,10 @@ def main(argv=None):
         with Store(args.db) as store:
             kinds = Kinds(args.kinds)
             github = GithubSync(store, Gh())
-            hapi = HapiClient(HttpTransport(args.hub, os.getenv("COCODB_HAPI_TOKEN"))) if args.hub else None
+            hapi = (HapiClient(HttpTransport(args.hub, os.getenv("COCODB_HAPI_TOKEN")))
+                    if args.command in ("attach-manual", "tick", "loop") else None)
             controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
-                                    task_root=args.task_root,
+                                    task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
                                                         local_machine_id=args.local_machine))
             match args.command:
@@ -148,6 +195,21 @@ def main(argv=None):
                     if task["state"] == "parked":
                         raise ValueError("Issue is parked")
                     value = github.reserve_post(args.op, args.issue, read_text(args, "body"), target=args.target)
+                case "advisor-start" | "advisor-escalate":
+                    bind_issue(args, controller)
+                    topic = AdvisorTopic(args.subject, read_text(args, "context"), read_text(args, "question"))
+                    backup = args.command == "advisor-escalate"
+                    priority = (getattr(args, "priority", None) or
+                                (os.getenv("COCODB_ADVISOR_PRIORITY") or ",".join(NEON_PRIORITY)).split(","))
+                    if any(item not in NEON_PRIORITY for item in priority):
+                        raise ValueError("invalid Neon advisor priority")
+                    value = controller.advisor_start(args.issue, args.run_id, topic, priority=priority,
+                                                     unavailable=getattr(args, "unavailable", ()),
+                                                     spawn=args.spawn_json, backup=backup)
+                case "advisor-reply":
+                    value = controller.advisor_reply(args.issue, args.run_id, read_text(args, "question"))
+                case "advisor-close":
+                    value = controller.advisor_close(args.issue, args.handoff_path)
                 case "close":
                     value = controller.close(args.issue, facts=args.facts_json, reclaim=args.reclaim)
                 case "reclaim":
@@ -166,7 +228,7 @@ def main(argv=None):
             return 0
     except KeyboardInterrupt:
         return 0
-    except (ValueError, OSError, KeyError, sqlite3.Error, HubError, GhError) as exc:
+    except (ValueError, OSError, KeyError, sqlite3.Error, HubError, GhError, AdvisorUnavailableError) as exc:
         print(f"cocodb-v2: {exc}", file=sys.stderr)
         return 1
 

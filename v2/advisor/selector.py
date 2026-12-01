@@ -2,13 +2,13 @@
 
 from typing import Iterable
 
-from .base import AdvisorBackend, AdvisorSession
+from .base import AdvisorBackend, AdvisorSession, AdvisorUnavailableError
 
 
 NEON_PRIORITY = ("webui_playwright", "hapi_agy")
 
 
-class BackendUnavailableError(RuntimeError):
+class BackendUnavailableError(AdvisorUnavailableError):
     pass
 
 
@@ -44,7 +44,10 @@ class AdvisorSelector:
 
     def for_session(self, session: AdvisorSession) -> AdvisorBackend:
         metadata = session.metadata
-        backend = self._backends.get(metadata.backend)
-        if backend is None or backend.advisor != metadata.advisor:
-            raise BackendUnavailableError(f"session backend {metadata.backend} is not configured")
+        return self.for_identity(metadata.advisor, metadata.backend)
+
+    def for_identity(self, advisor, backend_id) -> AdvisorBackend:
+        backend = self._backends.get(backend_id)
+        if backend is None or backend.advisor != advisor:
+            raise BackendUnavailableError(f"session backend {backend_id} is not configured", submitted=False)
         return backend

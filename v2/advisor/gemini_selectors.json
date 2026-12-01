@@ -1,0 +1,81 @@
+{
+  "input": [
+    "rich-textarea [contenteditable=true]",
+    "div.ql-editor[contenteditable=true]",
+    "[contenteditable=true][role=textbox]"
+  ],
+  "send": [
+    "button[aria-label='Send message']",
+    "button.send-button",
+    "button[aria-label='发送消息']"
+  ],
+  "account": [
+    "a[aria-label^='Google Account']",
+    "button[aria-label^='Google Account']",
+    "[aria-label^='Google 帐号']",
+    "[aria-label^='Google 账号']"
+  ],
+  "login": [
+    "a[href^='https://accounts.google.com/SignIn']",
+    "a:has-text('Sign in')",
+    "button:has-text('Sign in')",
+    "a:has-text('登录')",
+    "button:has-text('登录')"
+  ],
+  "consent": [
+    "[role=dialog]:has-text('Before you continue')",
+    "[role=dialog]:has-text('继续之前')"
+  ],
+  "error": [
+    "[role=alert]:has-text('Something went wrong')",
+    "[role=alert]:has-text('try again later')",
+    "[role=alert]:has-text('limit')",
+    "[role=alert]:has-text('稍后重试')"
+  ],
+  "model_menu": [
+    "button[aria-label*='model' i]",
+    "button[data-test-id='model-selector']",
+    "button[aria-haspopup='menu']:has-text('Pro')",
+    "button[aria-haspopup='menu']:has-text('Neon')"
+  ],
+  "model_pro": [
+    "[role=menuitemradio]:has-text('Pro')",
+    "[role=menuitem]:has-text('Pro')",
+    "[role=option]:has-text('Pro')"
+  ],
+  "model_neon": [
+    "[role=menuitemradio]:has-text('Neon')",
+    "[role=menuitem]:has-text('Neon')",
+    "[role=option]:has-text('Neon')"
+  ],
+  "selected_pro": [
+    "button[aria-label*='Pro'][aria-haspopup='menu']",
+    "button[aria-haspopup='menu']:has-text('Pro')"
+  ],
+  "selected_neon": [
+    "button[aria-label*='Neon'][aria-haspopup='menu']",
+    "button[aria-haspopup='menu']:has-text('Neon')"
+  ],
+  "stop": [
+    "button[aria-label='Stop response']",
+    "button[aria-label='Stop generating']",
+    "button[aria-label='停止生成']",
+    "button.stop-button"
+  ],
+  "tool_busy": [
+    "model-response [aria-busy=true]",
+    "model-response [role=progressbar]",
+    "model-response .loading-indicator"
+  ],
+  "response": [
+    "model-response .message-content",
+    "model-response message-content",
+    "model-response .markdown"
+  ],
+  "complete": [
+    "model-response button[aria-label='Copy response']",
+    "model-response button[aria-label='Copy']",
+    "model-response button[aria-label='复制']",
+    "model-response .response-actions"
+  ]
+}

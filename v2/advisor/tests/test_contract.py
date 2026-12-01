@@ -33,6 +33,7 @@ class FakeHub:
         if self.fail_close:
             raise RuntimeError("stop not confirmed")
         self.open_sessions.remove(session_id)
+        return True
 
 
 class AdvisorContractTests(unittest.TestCase):
