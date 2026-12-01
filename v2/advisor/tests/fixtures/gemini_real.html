@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offline Gemini real-transport fixture</title>
+<button aria-label="Google Account">Fixture account</button>
+<button id="model" aria-haspopup="menu" aria-label="Choose model">Neon</button>
+<div id="models" hidden>
+  <button role="menuitemradio">Pro</button><button role="menuitemradio">Neon</button>
+</div>
+<rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>
+<button aria-label="Send message">Send</button>
+<button aria-label="Stop response" hidden>Stop</button>
+<div id="history"></div>
+<script>
+const composer = document.querySelector('[contenteditable=true]');
+const model = document.querySelector('#model');
+const menu = document.querySelector('#models');
+const history = document.querySelector('#history');
+const stop = document.querySelector('[aria-label="Stop response"]');
+const send = document.querySelector('[aria-label="Send message"]');
+model.onclick = () => menu.hidden = !menu.hidden;
+for (const item of menu.children) item.onclick = () => {
+  model.textContent = item.textContent;
+  menu.hidden = true;
+};
+let chat = location.pathname.split('/')[2];
+let entries = chat ? JSON.parse(localStorage.getItem('fixture:' + chat) || '[]') : [];
+function response() {
+  const r = document.createElement('model-response');
+  r.innerHTML = '<div class="message-content"></div>';
+  history.appendChild(r);
+  return r;
+}
+function finish(r, entry) {
+  const content = r.querySelector('.message-content');
+  content.replaceChildren();
+  const h = document.createElement('h2');
+  h.textContent = 'Decision ' + entry.turn;
+  const p = document.createElement('p');
+  const b = document.createElement('strong');
+  b.textContent = entry.model;
+  p.append(b, document.createTextNode(' ' + entry.prompt));
+  const pre = document.createElement('pre');
+  const code = document.createElement('code');
+  code.textContent = 'fixture-code';
+  pre.append(code);
+  content.append(h, p, pre);
+  const copy = document.createElement('button');
+  copy.setAttribute('aria-label', 'Copy response');
+  copy.textContent = 'Copy';
+  r.append(copy);
+}
+for (const entry of entries) finish(response(), entry);
+send.onclick = () => {
+  if (!chat) {
+    chat = 'fixture-chat-' + (Number(localStorage.getItem('next-chat') || 0) + 1);
+    localStorage.setItem('next-chat', chat.split('-').pop());
+    window.history.pushState({}, '', '/app/' + chat);
+  }
+  const entry = {turn: entries.length + 1, prompt: composer.innerText, model: model.textContent};
+  const r = response();
+  const content = r.querySelector('.message-content');
+  content.textContent = 'Partial response';
+  composer.textContent = '';
+  stop.hidden = false;
+  send.disabled = true;
+  setTimeout(() => {
+    stop.hidden = true;
+    const indicator = document.createElement('span');
+    indicator.setAttribute('role', 'progressbar');
+    indicator.textContent = 'Fixture tool running';
+    r.append(indicator);
+    setTimeout(() => {
+      indicator.remove();
+      finish(r, entry);
+      entries.push(entry);
+      localStorage.setItem('fixture:' + chat, JSON.stringify(entries));
+      send.disabled = false;
+    }, 350);
+  }, 350);
+};
+</script>
+</html>

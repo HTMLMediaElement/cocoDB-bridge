@@ -77,5 +77,11 @@
     "model-response button[aria-label='Copy']",
     "model-response button[aria-label='复制']",
     "model-response .response-actions"
+  ],
+  "new_chat": [
+    "button[aria-label='New chat']",
+    "a[aria-label='New chat']",
+    "button[aria-label='新对话']",
+    "a[aria-label='新对话']"
   ]
 }

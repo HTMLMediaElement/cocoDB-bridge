@@ -1,4 +1,4 @@
-"""Priority 2 Neon adapter; no HAPI connection is made by this module."""
+"""Priority 2 Neon adapter; None transport selects the controller's native D2 runs."""
 
 from .base import TransportAdvisorBackend
 

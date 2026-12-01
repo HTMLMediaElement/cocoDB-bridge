@@ -1,4 +1,4 @@
-"""Explicit Owner escalation for a topic handoff, not an automatic failover."""
+"""Explicit Owner escalation; None transport uses the controller's native D2 runs."""
 
 from .base import TransportAdvisorBackend
 

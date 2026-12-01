@@ -2,7 +2,7 @@ from dataclasses import replace
 import unittest
 
 from v2.advisor.base import (
-    AdvisorAnswer, AdvisorBackend, AdvisorMetadata, AdvisorTopic, TopicClosedError,
+    AdvisorAnswer, AdvisorBackend, AdvisorMetadata, AdvisorTopic, TopicClosedError, UnconfirmedCloseError,
 )
 from v2.advisor.hapi_agy import HapiAgyBackend
 from v2.advisor.opus_claude import OpusClaudeBackend
@@ -84,6 +84,16 @@ class AdvisorContractTests(unittest.TestCase):
         first = backend.start_topic(AdvisorTopic("A", "evidence", "question"))
         hub.fail_close = True
         with self.assertRaisesRegex(RuntimeError, "stop not confirmed"):
+            backend.close_topic(first.session)
+        self.assertEqual(first.session.metadata.status, "open")
+        self.assertIn(first.session.metadata.session, hub.open_sessions)
+
+    def test_close_requires_explicit_confirmation(self):
+        hub = FakeHub()
+        backend = HapiAgyBackend(hub)
+        first = backend.start_topic(AdvisorTopic("A", "B", "C"))
+        hub.close = lambda _: None
+        with self.assertRaises(UnconfirmedCloseError):
             backend.close_topic(first.session)
         self.assertEqual(first.session.metadata.status, "open")
         self.assertIn(first.session.metadata.session, hub.open_sessions)

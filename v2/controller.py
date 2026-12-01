@@ -349,6 +349,10 @@ class Controller:
             try:
                 reply = verified_reply(record, origin, first=first)
                 if first and not run["session_id"]:
+                    meta = asdict(reply.session.metadata)
+                    if any(row["id"] != rid and matches_session(row, meta)
+                           for row in self.store.runs()):
+                        raise ValueError("advisor generation reused an existing session")
                     self.store.bind_session(rid, reply.session.metadata.session)
                     run = self.store.run(rid)
                 if run["session_id"] != reply.session.metadata.session:

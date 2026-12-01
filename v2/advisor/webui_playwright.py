@@ -190,7 +190,7 @@ class PlaywrightFixtureTransport:
 _SELECTOR_KEYS = frozenset({
     "input", "send", "account", "login", "consent", "error", "model_menu",
     "model_pro", "model_neon", "selected_pro", "selected_neon", "stop", "tool_busy",
-    "response", "complete",
+    "response", "complete", "new_chat",
 })
 
 
@@ -271,16 +271,17 @@ class GeminiUI:
 
     def _site(self):
         url = urlsplit(self.page.url)
+        host = url.hostname if url.scheme == "https" and url.netloc == url.hostname else None
         # Do not return query strings, fragments, account identifiers or raw URLs.
-        if url.hostname == "gemini.google.com":
+        if host == "gemini.google.com":
             self.site = "gemini.google.com" + ("/app/<chat>" if url.path.startswith("/app/") else "/app")
-        elif url.hostname == "accounts.google.com":
+        elif host == "accounts.google.com":
             self.site = "accounts.google.com/<login>"
-        elif url.hostname == "consent.google.com":
+        elif host == "consent.google.com":
             self.site = "consent.google.com/<consent>"
         else:
             self.site = "<other>"
-        return url.hostname
+        return host
 
     def diagnostic(self):
         return {"phase": self.phase, "site": self.site, "http_status": self.http_status,
@@ -347,12 +348,30 @@ class GeminiUI:
 
     def _chat(self, expected=None):
         try:
-            current = gemini_chat_url(self.page.url)
+            url = urlsplit(self.page.url)
+            if url.scheme != "https" or url.netloc != "gemini.google.com":
+                return None
+            current = gemini_chat_url(url.path)
         except ValueError:
             return None
         if expected is not None and current != expected:
             raise AdvisorUnavailableError("Gemini chat identity changed", submitted=self.submitted)
         return current
+
+    def fresh_topic(self):
+        self.phase = "new chat"
+
+        def fresh():
+            url = urlsplit(self.page.url)
+            return (url.scheme == "https" and url.netloc == "gemini.google.com"
+                    and url.path.rstrip("/") == "/app" and not self.visible("response"))
+
+        if not fresh():
+            button = self.until(lambda: self.first("new_chat"), self.clock() + self.ready_timeout,
+                                "fresh Gemini chat not confirmed")
+            button.click(timeout=int(self.ready_timeout * 1000))
+            self.until(fresh, self.clock() + self.ready_timeout, "fresh Gemini chat not confirmed")
+        self.wait_ready()
 
     def wait_history(self, expected):
         self.phase = "chat history"
@@ -487,14 +506,14 @@ class GeminiTransport:
     def _save_diagnostic(evidence):
         # Fixed-field summary only: no page HTML, exception messages from
         # Playwright, console text, query strings, prompts or storage dumps.
-        directory = Path(os.getenv("COCODB_GEMINI_DIAGNOSTICS") or
-                         Path.home() / ".local/state/cocodb-v2/diagnostics").expanduser()
         try:
+            directory = DedicatedProfile(os.getenv("COCODB_GEMINI_DIAGNOSTICS") or
+                                         Path.home() / ".local/state/cocodb-v2/diagnostics").path
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             path = directory / (uuid4().hex + ".json")
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
                 json.dump(evidence, handle, ensure_ascii=False, sort_keys=True)
-        except OSError:
+        except (OSError, AdvisorUnavailableError):
             pass  # Never replace the classified transport error with diagnostic I/O.
 
     def _model(self):
@@ -506,6 +525,7 @@ class GeminiTransport:
     def start(self, topic):
         def run(ui, _):
             ui.wait_ready()
+            ui.fresh_topic()
             ui.choose_model(self._model())
             return ui.submit(advisor_prompt(topic, topic.question))
         return self._run(GEMINI_APP, run)

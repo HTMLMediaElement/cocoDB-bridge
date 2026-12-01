@@ -1,4 +1,4 @@
-# Route A v1.1 — control core (Slice 2B)
+# Route A v1.1 — control core and advisor integration (Slices 2B–2D)
 
 The v2 package is the mechanical layer, not an SA router, business state
 machine, role resolver, or second HAPI implementation. Python 3.10+ and the
@@ -26,7 +26,10 @@ and SSE and one `gh api` outlet; the tests inject both substitutes.
   become inputs. Initial Owner dispatch is explicitly supplied with the
   existing role resolver's parameters for `flash_amd`/v4f; the controller
   does not select a model or produce another Owner.
-  Observed Issue closure waits for in-flight reply reconciliation.
+  Observed Issue closure waits for in-flight reply reconciliation. If an
+  already authorized Issue closure waits beyond 15 minutes, record
+  `needs-human` with unsettled runs and advance the explicit close request;
+  actual stop/archive still requires the normal confirmed readback.
   Per-Issue event history is capped at five pages (with a warning at the
   cap); closure is checked against the current Issue snapshot and confirmed
   closer, not inferred from old events.
@@ -112,7 +115,7 @@ from text. In particular:
 | worktree_coder | published; android_integrated if android; review_accepted if review_required | archive; remove only registered clean linked worktree; delete local branch only if verified merged |
 | host_ops | evidence_paths | archive; exact run-labelled temporary resources; verify registered children absent |
 | cross_reviewer | review_conclusion | post actual conclusion to related PR / parent Issue (optional review_target), verify marker, archive |
-| advisor | handoff_path | mark canonical generation's reply metadata status=closed, archive native HAPI session |
+| advisor | handoff_path | confirm provider stop or native HAPI archive, then mark canonical reply metadata status=closed |
 | manual_attached | none | ordinary close only closes relation; explicit close --reclaim may archive and reclaim explicitly recorded resources |
 
 Local resources must be registered on the origin run and belong to the
@@ -127,21 +130,61 @@ readback (including 409) must establish the stopped identity. A reopened
 session, other live owner, dirty tree, unverified branch, or unresolved
 resource stays visible, not silently deleted.
 
-Canonical advisor Quote routing uses the trusted bot comment and its
-`advisor/backend/session` HTML metadata. Only a matching bound session with
-a native HAPI backend (`agy`, `claude`, `codex`, or `dsh`) receives a
-serialized reply; closed generations route only to the current root Owner
-with a new-generation handoff. For a non-HAPI session the core records the
-exact backend route in a waiting event; the external AdvisorBackend
-integration belongs to Slice 2C/the integration phase, not a fake HAPI
-session or automatic failover in 2B.
+## Advisor Owner interface
+
+The Owner reserves new advisor generations on an advisor child of an admitted
+root. The same controller performs all I/O on its ticks; new backend preference
+is pinned at reservation, and the existing run table serializes subsequent
+inputs. No additional ledger tables or native HAPI lifecycle are introduced.
+External WebUI origins have no fake HAPI machine or directory.
+
+```sh
+python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-start example/repo#2 \
+  --parent example/repo#1 --title 'Choose approach' --run-id advice-1 \
+  --subject 'Build decision' --context-file /path/to/context.md --question 'Which option?'
+python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-reply example/repo#2 \
+  --run-id advice-2 --question 'Why?'
+python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-close example/repo#2 \
+  --handoff-path task/runs/advisor-handoff.md
+python3 -m v2.cli advisor-health
+```
+
+The configured controller processes these reservations via its existing
+`tick` / `loop` (not a concurrent second controller). The real Gemini
+adapter opens an independent profile. For native priority-2 `hapi_agy`,
+select it before reservation and supply the explicitly resolved
+`--spawn-json`. For explicit Owner backup use `advisor-escalate` with the
+new Context Package/handoff and resolved Claude spawn arguments. See
+[advisor/README.md](advisor/README.md) for login, model/selector config,
+health classification and fixture tests.
+
+Canonical advisor Quote routing uses trusted bot comments and exact
+`advisor/backend/session` metadata, constrained to the current root and
+bound advisor origin. A managed external reply is dispatched only to the
+matching backend; native choices reuse D2. A mismatched managed binding
+becomes `needs-human`, not a fallback or a native HAPI send. A confirmed
+closed generation routes the question and original metadata to the root
+Owner to pack a new topic, never resumes the old session. The canonical
+advisor Quote takes precedence over a control-looking line in the quoted
+follow-up.
+
+An external operation with a lost result is visible `needs-human`, with no
+blind replay. A result durably written before binding is reconciled from
+that record. A known pre-send auth failure has no attempted external input;
+the Owner may close the unstarted generation and reserve another after
+login. A supplied handoff path is Owner evidence, not a claim that the
+controller authored the handoff. A close with unconfirmed stop never writes
+`status=closed`; pending comment readback can hold logical close even after
+the provider stops.
 
 ## Offline verification
 
 ```sh
 python3 -m compileall -q v2
 python3 -m unittest discover -s v2/tests -t . -v
+python3 -m unittest discover -s v2/advisor/tests -v
 python3 -m v2.cli --help
+bash docker/test/run-tests.sh --smoke
 ```
 
 Tests use native-shaped fake hub and mock gh, temporary SQLite files, and

@@ -17,16 +17,24 @@ def _default_profile():
 class DedicatedProfile:
     def __init__(self, path=None):
         candidate = Path(path or os.getenv("COCODB_GEMINI_PROFILE") or _default_profile()).expanduser()
-        path = candidate.resolve()
-        home = Path.home()
-        configs = (home / ".config", Path(os.getenv("XDG_CONFIG_HOME") or home / ".config"))
+        lexical = Path(os.path.abspath(candidate))
+        home = Path.home().resolve()
+        configs = (home / ".config", Path(os.path.abspath(os.getenv("XDG_CONFIG_HOME") or home / ".config")))
         everyday = [base / name for base in configs for name in
                     ("google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium",
                      "chromium-browser", "BraveSoftware", "microsoft-edge")]
         everyday += [home / ".var/app/com.google.Chrome", home / ".var/app/org.chromium.Chromium",
                      home / "snap/chromium", home / "snap/google-chrome"]
-        if any(path == root or path.is_relative_to(root) or root.is_relative_to(path)
-               for root in (item.resolve() for item in everyday)):
+        def forbidden(path):
+            return any(path == root or path.is_relative_to(root) or root.is_relative_to(path)
+                       for root in everyday)
+
+        # Reject familiar paths lexically before resolving anything in them;
+        # also reject an override symlink resolving into a familiar path.
+        if forbidden(lexical):
+            raise AdvisorUnavailableError("refusing a normal browser profile path", submitted=False)
+        path = candidate.resolve()
+        if forbidden(path):
             raise AdvisorUnavailableError("refusing a normal browser profile path", submitted=False)
         self.path = path
 
@@ -73,13 +81,22 @@ def browser_environment(profile, *, headed=False):
     # Deliberately do not inherit arbitrary environment variables or the daily
     # browser's config/cache directories. Desktop transport is only for login.
     home = profile / ".browser-home"
+    if home.is_symlink():
+        raise AdvisorUnavailableError("invalid isolated browser home", submitted=False)
     home.mkdir(mode=0o700, exist_ok=True)
+    for name in ("config", "cache", "data"):
+        child = home / name
+        if child.is_symlink():
+            raise AdvisorUnavailableError("invalid isolated browser environment", submitted=False)
+        child.mkdir(mode=0o700, exist_ok=True)
     env = {"PATH": os.getenv("PATH", os.defpath), "HOME": str(home),
            "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
            "XDG_DATA_HOME": str(home / "data")}
-    names = ["LANG", "LC_ALL"]
+    # Chrome itself may use the desktop keyring in both modes to manage
+    # its own dedicated profile. We never inspect the keyring or storage.
+    names = ["LANG", "LC_ALL", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
     if headed:
-        names += ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+        names += ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]
     for name in names:
         value = os.getenv(name)
         if value:
