@@ -23,25 +23,36 @@ are not part of the offline acceptance.
 ## Dedicated Gemini login and read-only health
 
 Requirements: Python 3.10+, locally installed Playwright Python package,
-and Chrome at `/usr/bin/google-chrome` (or `COCODB_CHROME`). No automatic
-package/browser downloads and no credential import.
+and Chrome at `/usr/bin/google-chrome` (or `COCODB_CHROME`). The interactive
+login also needs TigerVNC's `Xtigervnc` and `xauth`. The server binary is
+resolved from `COCODB_VNC_SERVER`, PATH, or the user-local
+`~/.local/lib/cocodb-v2/tigervnc/Xtigervnc`. No automatic package/browser
+downloads and no credential import.
 
-In the user's graphical desktop terminal:
+From a terminal (including SSH; no graphical environment required):
 
 ```sh
 python3 -m v2.advisor.login_gemini
 python3 -m v2.cli advisor-health
 ```
 
-The headed tool opens only the dedicated profile
+The login tool launches a separate, temporary Xvnc virtual display and
+opens only the dedicated profile
 `~/.local/state/cocodb-v2/playwright-gemini-profile` and waits for the user to
 complete Google login/consent normally. It returns `logged_in` only when the
 signed-in composer is ready and the browser closes cleanly. It does not
 type credentials or solve login challenges. `--timeout 300` controls the
-manual wait. In a shell without DISPLAY/WAYLAND_DISPLAY, the tool can
-select a confirmed active local same-user X11 desktop (a uniquely identified
-display); otherwise it reports the missing graphical display instead of
-silently failing. Explicit graphical environment variables take precedence.
+manual wait. Chrome never uses the physical X11/Wayland desktop, even if
+the shell has a DISPLAY; it receives only its temporary Xvnc display and
+new display-local Xauthority. The program prints a private Unix VNC socket
+and a suggested SSH forwarding command. Connect a local VNC viewer to the
+socket (same user/host), or forward it from your workstation with
+`ssh -N -L 127.0.0.1:15905:<printed-socket> <your-SSH-host>` and connect
+your viewer to `127.0.0.1::15905`. Keep the login command running while
+you sign in. There is no server-side VNC TCP listener, and the socket is
+mode 0600 inside a private temporary directory. The owned Xvnc server
+and its auth/socket directory are released after login, timeout, or error.
+Subsequent advisor/health calls use true headless Playwright, not VNC.
 A nonblocking file lock serializes all profile access, and a
 private ownership marker prevents attaching to an existing unowned profile.
 Set `COCODB_GEMINI_PROFILE` to a new dedicated directory to override the
@@ -107,6 +118,8 @@ fall back to disabling it.
 python3 -m unittest discover -s v2/advisor/tests -v
 COCODB_TEST_CHROMIUM=/usr/bin/google-chrome \
   python3 -m unittest v2.advisor.tests.playwright_smoke -v
+# Optional actual virtual-display login fixture (requires Xtigervnc + xauth)
+python3 -m unittest v2.advisor.tests.virtual_display_smoke -v
 bash docker/test/run-tests.sh --smoke
 ```
 
@@ -114,5 +127,6 @@ The default unit and Docker suites use only stdlib, fake transports and
 local test data. The optional two browser fixture tests use isolated
 temporary profiles and intercept all page requests, including a test of
 the real-mode DOM, persisted chat URL, Markdown, model selection and
-tool/stream completion under the normal Chromium sandbox. These are not
-proof of authenticated Gemini or `@mcp-aofc` connectivity.
+tool/stream completion under the normal Chromium sandbox. The virtual-display smoke additionally checks the VNC Unix socket and
+owned display cleanup while using the same intercepted Gemini fixture.
+These are not proof of authenticated Gemini or `@mcp-aofc` connectivity.

@@ -1,12 +1,11 @@
 """A profile owned only by cocoDB's Gemini browser, never an imported Chrome profile."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import fcntl
 import os
 from pathlib import Path
-import re
-import subprocess
 
 from .base import AdvisorUnavailableError, AuthRequiredError
+from .virtual_display import virtual_display
 
 MARKER = ".cocodb-gemini-profile-v1"
 LOCK = ".cocodb-gemini-profile.lock"
@@ -79,44 +78,9 @@ def start_playwright():
     return sync_playwright().start()
 
 
-def _active_x11_display():
-    """Find the current user's local graphical session without reading its environment."""
-    def query(*args):
-        return subprocess.run(
-            ["loginctl", "--no-pager", *args], check=True, timeout=2,
-            capture_output=True, text=True,
-        ).stdout.strip()
-
-    uid = str(os.getuid())
-    try:
-        session = query("show-user", uid, "--property=Display", "--value")
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
-            return None
-        info = dict(line.split("=", 1) for line in query(
-            "show-session", session, "-p", "User", "-p", "Type", "-p", "Active",
-            "-p", "Remote", "-p", "Class", "-p", "Seat", "-p", "Display",
-        ).splitlines() if "=" in line)
-        if (info.get("User") != uid or info.get("Type") != "x11"
-                or info.get("Active") != "yes" or info.get("Remote") != "no"
-                or info.get("Class") != "user" or not info.get("Seat")):
-            return None
-        directory = Path("/tmp/.X11-unix")
-        display = info.get("Display", "")
-        if display:
-            return display if (re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", display)
-                               and (directory / ("X" + display[1:].split(".")[0])).is_socket()) else None
-        # Some logind/X11 desktops leave Display empty. A unique local
-        # socket plus the confirmed active same-user seat is unambiguous.
-        sockets = [p for p in directory.glob("X[0-9]*")
-                   if re.fullmatch(r"X[0-9]+", p.name) and p.is_socket()]
-        return ":" + sockets[0].name[1:] if len(sockets) == 1 else None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def browser_environment(profile, *, headed=False):
-    # Deliberately do not inherit arbitrary environment variables or the daily
-    # browser's config/cache directories. Desktop transport is only for login.
+def browser_environment(profile, *, display=None):
+    # Deliberately do not inherit arbitrary environment variables, the daily
+    # browser's config/cache, or the physical desktop's display variables.
     home = profile / ".browser-home"
     if home.is_symlink():
         raise AdvisorUnavailableError("invalid isolated browser home", submitted=False)
@@ -132,30 +96,25 @@ def browser_environment(profile, *, headed=False):
     # Chrome itself may use the desktop keyring in both modes to manage
     # its own dedicated profile. We never inspect the keyring or storage.
     names = ["LANG", "LC_ALL", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
-    if headed:
-        names += ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]
     for name in names:
         value = os.getenv(name)
         if value:
             env[name] = value
-    if headed and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
-        display = _active_x11_display()
-        if display is None:
-            raise AdvisorUnavailableError(
-                "no confirmed graphical display; run from the desktop terminal or set DISPLAY explicitly",
-                submitted=False,
-            )
-        env["DISPLAY"] = display
+    if display is not None:
+        env["DISPLAY"] = display.display
+        env["XAUTHORITY"] = str(display.xauthority)
     return env
 
 
 @contextmanager
-def open_browser(profile, *, headless, create=False, executable_path=None, playwright_start=start_playwright):
-    """One serial operation owns the entire persistent context until clean exit."""
-    with profile.locked(create=create) as path:
+def open_browser(profile, *, headless, create=False, executable_path=None, playwright_start=start_playwright,
+                 on_display=None):
+    """Headless runtime; headed login owns a disposable private virtual display."""
+    with profile.locked(create=create) as path, ExitStack() as resources:
+        display = resources.enter_context(virtual_display()) if not headless else None
         driver = context = None
         try:
-            environment = browser_environment(path, headed=not headless)
+            environment = browser_environment(path, display=display)
             driver = playwright_start()
             context = driver.chromium.launch_persistent_context(
                 user_data_dir=str(path),
@@ -165,9 +124,12 @@ def open_browser(profile, *, headless, create=False, executable_path=None, playw
                 # if the host cannot support it.
                 chromium_sandbox=True,
                 args=["--no-first-run", "--no-default-browser-check", "--disable-breakpad",
-                      "--disable-crash-reporter"],
+                      "--disable-crash-reporter"] + (
+                         ["--ozone-platform=x11", "--window-size=1280,900"] if display else []),
                 env=environment,
             )
+            if display is not None and on_display is not None:
+                on_display(display)
             yield context
         finally:
             try:

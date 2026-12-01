@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from v2.advisor.base import (AdvisorMetadata, AdvisorTopic, AdvisorUnavailableError, AuthRequiredError,
                              GEMINI_APP, UnconfirmedCloseError)
 from v2.advisor.profile import DedicatedProfile, MARKER, browser_environment, open_browser
+from v2.advisor.virtual_display import VirtualDisplay
 from v2.advisor.webui_playwright import (GeminiTransport, WebUIPlaywrightBackend, _SELECTOR_KEYS,
                                          load_selectors)
 
@@ -302,41 +303,80 @@ class ProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(AdvisorUnavailableError, "normal browser"):
                     DedicatedProfile(root / "home/.config/google-chrome/Default")
 
-    def test_headed_missing_display_uses_confirmed_local_x11_session(self):
-        props = ("User=1000\nType=x11\nActive=yes\nRemote=no\n"
-                 "Class=user\nSeat=seat0\nDisplay=\n")
+    def test_browser_environment_ignores_the_physical_display(self):
+        configured = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "real-wayland",
+                      "XAUTHORITY": "/not-used/physical-authority"}
         with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
-            with patch("v2.advisor.profile.os.getenv", side_effect=lambda name, default=None: default), \
-                    patch("v2.advisor.profile.os.getuid", return_value=1000), \
-                    patch("subprocess.run", side_effect=[Mock(stdout="2\n"), Mock(stdout=props)]), \
-                    patch("pathlib.Path.glob", return_value=[Path("/tmp/.X11-unix/X0")]), \
-                    patch("pathlib.Path.is_socket", return_value=True):
-                env = browser_environment(Path(tmp), headed=True)
-                self.assertEqual(env.get("DISPLAY"), ":0")
-                self.assertEqual(env["HOME"], str(Path(tmp) / ".browser-home"))
-
-    def test_headed_respects_explicit_display_and_headless_never_discovers_one(self):
-        with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
-            configured = {"DISPLAY": ":12"}
+            info = VirtualDisplay(":220", Path(tmp) / "private-authority", Path(tmp) / "vnc.sock", 99)
             with patch("v2.advisor.profile.os.getenv",
-                       side_effect=lambda name, default=None: configured.get(name, default)), \
-                    patch("subprocess.run") as run:
-                self.assertEqual(browser_environment(Path(tmp), headed=True)["DISPLAY"], ":12")
-                self.assertNotIn("DISPLAY", browser_environment(Path(tmp), headed=False))
-                run.assert_not_called()
+                       side_effect=lambda name, default=None: configured.get(name, default)) as getenv:
+                headless = browser_environment(Path(tmp))
+                headed = browser_environment(Path(tmp), display=info)
+                self.assertNotIn("DISPLAY", headless)
+                self.assertNotIn("XAUTHORITY", headless)
+                self.assertEqual(headed["DISPLAY"], ":220")
+                self.assertEqual(headed["XAUTHORITY"], str(info.xauthority))
+                self.assertNotIn("WAYLAND_DISPLAY", headed)
+                self.assertEqual(headed["HOME"], str(Path(tmp) / ".browser-home"))
+                self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"} &
+                                 {call.args[0] for call in getenv.call_args_list})
 
-    def test_headed_without_confirmed_display_reports_actionable_error(self):
-        props = ("User=1000\nType=x11\nActive=yes\nRemote=no\n"
-                 "Class=user\nSeat=seat0\nDisplay=\n")
+    def test_headed_owns_virtual_display_until_chrome_cleanup(self):
         with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
-            with patch("v2.advisor.profile.os.getenv", side_effect=lambda name, default=None: default), \
-                    patch("v2.advisor.profile.os.getuid", return_value=1000), \
-                    patch("subprocess.run", side_effect=[Mock(stdout="2\n"), Mock(stdout=props)]), \
-                    patch("pathlib.Path.glob", return_value=[Path("/tmp/.X11-unix/X0"),
-                                                           Path("/tmp/.X11-unix/X1")]), \
-                    patch("pathlib.Path.is_socket", return_value=True):
-                with self.assertRaisesRegex(AdvisorUnavailableError, "graphical display"):
-                    browser_environment(Path(tmp), headed=True)
+            root = Path(tmp)
+            info = VirtualDisplay(":221", root / "private-authority", root / "vnc.sock", 99)
+            lifecycle = []
+
+            @contextmanager
+            def desktop():
+                lifecycle.append("virtual-start")
+                try:
+                    yield info
+                finally:
+                    lifecycle.append("virtual-stop")
+
+            driver = Mock()
+            launch = driver.chromium.launch_persistent_context
+            launch.return_value.close.side_effect = lambda: lifecycle.append("context-close")
+            driver.stop.side_effect = lambda: lifecycle.append("driver-stop")
+            announce = Mock()
+            profile = DedicatedProfile(root / "profile")
+            with patch("v2.advisor.profile.virtual_display", side_effect=desktop):
+                with open_browser(profile, headless=False, create=True,
+                                  playwright_start=lambda: driver, on_display=announce):
+                    lifecycle.append("window-ready")
+            self.assertEqual(lifecycle, ["virtual-start", "window-ready", "context-close",
+                                         "driver-stop", "virtual-stop"])
+            announce.assert_called_once_with(info)
+            options = launch.call_args.kwargs
+            self.assertFalse(options["headless"])
+            self.assertTrue(options["chromium_sandbox"])
+            self.assertEqual(options["env"]["DISPLAY"], ":221")
+            self.assertIn("--ozone-platform=x11", options["args"])
+            self.assertNotIn("--no-sandbox", options["args"])
+
+    def test_headed_launch_failure_also_releases_virtual_display(self):
+        with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
+            root = Path(tmp)
+            info = VirtualDisplay(":222", root / "private-authority", root / "vnc.sock", 99)
+            stopped = []
+
+            @contextmanager
+            def desktop():
+                try:
+                    yield info
+                finally:
+                    stopped.append(True)
+
+            driver = Mock()
+            driver.chromium.launch_persistent_context.side_effect = RuntimeError("launch error")
+            with patch("v2.advisor.profile.virtual_display", side_effect=desktop):
+                with self.assertRaises(RuntimeError):
+                    with open_browser(DedicatedProfile(root / "profile"), headless=False, create=True,
+                                      playwright_start=lambda: driver):
+                        pass
+            self.assertEqual(stopped, [True])
+            driver.stop.assert_called_once()
 
     def test_browser_cleanup_on_launch_and_context_close_failure(self):
         with tempfile.TemporaryDirectory(prefix="cocodb-gemini-cleanup-") as tmp:

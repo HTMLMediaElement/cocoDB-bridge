@@ -479,13 +479,15 @@ class GeminiTransport:
             raise ValueError("requiring positive timeouts and a 2–3s stable window")
         self._browser = _open_browser
 
-    def _run(self, url, action, *, headless=True, create=False, diagnostics=True):
+    def _run(self, url, action, *, headless=True, create=False, diagnostics=True, on_display=None):
         ui = None
         try:
             selectors = load_selectors(self.selectors_path)
             profile = DedicatedProfile(self.profile_dir)
-            with self._browser(profile, headless=headless, create=create,
-                               executable_path=self.executable_path) as context:
+            options = dict(headless=headless, create=create, executable_path=self.executable_path)
+            if on_display is not None:
+                options["on_display"] = on_display
+            with self._browser(profile, **options) as context:
                 ui = GeminiUI(context.new_page(), selectors, **self.options)
                 ui.navigate(url)
                 result = action(ui, context)
@@ -555,8 +557,8 @@ class GeminiTransport:
         except AdvisorUnavailableError as exc:
             return {"backend": "webui_playwright", "status": exc.code, "detail": str(exc)}
 
-    def login(self, timeout=300):
-        """Manual headed login only; observe the ready Gemini composer."""
+    def login(self, timeout=300, on_display=None):
+        """Manual login on an isolated VNC display; observe the ready Gemini composer."""
         if timeout <= 0:
             raise ValueError("login timeout must be positive")
 
@@ -579,4 +581,5 @@ class GeminiTransport:
                             raise
                 ui.sleep(ui.poll)
             return "timeout"
-        return self._run(GEMINI_APP, run, headless=False, create=True, diagnostics=False)
+        return self._run(GEMINI_APP, run, headless=False, create=True, diagnostics=False,
+                         on_display=on_display)
