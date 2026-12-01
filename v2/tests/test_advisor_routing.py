@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -51,7 +52,7 @@ class AdvisorRoutingTests(unittest.TestCase):
                           advisors=self.selector)
 
     def start(self):
-        run = self.core.advisor_start(self.child, "neon-first", TOPIC)
+        run = self.core.advisor_start(self.child, "neon-first", TOPIC, priority=("webui_playwright",))
         self.assertEqual(run["state"], "pending")
         self.web.start.assert_not_called()
         self.core.tick()
@@ -145,7 +146,7 @@ class AdvisorRoutingTests(unittest.TestCase):
 
     def test_no_replay_or_fallback_when_start_result_lost_or_auth_required(self):
         self.web.start.side_effect = AuthRequiredError("manual login", submitted=False)
-        self.core.advisor_start(self.child, "auth", TOPIC)
+        self.core.advisor_start(self.child, "auth", TOPIC, priority=("webui_playwright",))
         self.core.tick()
         self.core.tick()
         failed = self.store.run("auth")
@@ -159,7 +160,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.store.task(self.child)["state"], "closed")
         self.web.start.side_effect = TimeoutError("lost response")
-        self.core.advisor_start(self.child, "lost", TOPIC)
+        self.core.advisor_start(self.child, "lost", TOPIC, priority=("webui_playwright",))
         self.core.tick()
         self.core.tick()
         failed = self.store.run("lost")
@@ -172,7 +173,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.opus.start.assert_not_called()
 
     def test_restart_after_result_write_before_binding_does_not_send_again(self):
-        self.core.advisor_start(self.child, "first", TOPIC)
+        self.core.advisor_start(self.child, "first", TOPIC, priority=("webui_playwright",))
         with patch.object(self.store, "bind_session", side_effect=SystemExit("simulated restart")):
             with self.assertRaises(SystemExit):
                 self.core.tick()
@@ -190,16 +191,15 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.advisor_close(self.child, "handoff")
         self.core.tick()
         self.assertEqual(self.store.task(self.child)["state"], "closed")
-        self.core.advisor_start(self.child, "second", TOPIC)
+        self.core.advisor_start(self.child, "second", TOPIC, priority=("webui_playwright",))
         self.core.tick()
         self.assertEqual(self.store.run("second")["state"], "needs-human")
         self.assertIsNone(self.store.run("second")["session_id"])
         self.assertEqual(len(self.github.comments(self.root)), 1)
 
-    def test_priority_native_fallback_and_explicit_opus_escalation(self):
+    def test_default_native_and_explicit_opus_escalation(self):
         spec = {"directory": "/runs/neon-native", "machine": "m1", "agent": "agy"}
-        run = self.core.advisor_start(self.child, "native", TOPIC,
-                                      unavailable=("webui_playwright",), spawn=spec)
+        run = self.core.advisor_start(self.child, "native", TOPIC, spawn=spec)
         self.assertEqual(run["spawn"]["_advisor"]["backend"], "hapi_agy")
         self.core.tick()
         spawn = next(call[2] for call in self.hub.calls if call[1].endswith("/spawn"))
@@ -216,6 +216,10 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.tick()
         self.assertNotIn("status=closed", self.github.comments(self.root)[0]["body"])
         self.hub.archive_mode = "already"
+        self.core.tick()
+        self.assertEqual(self.store.task(self.child)["state"], "closing")
+        self.assertNotIn("status=closed", self.github.comments(self.root)[0]["body"])
+        self.hub.archive_mode = "ok"
         self.core.tick()
         self.assertEqual(self.store.task(self.child)["state"], "closed")
         self.assertIn("status=closed", self.github.comments(self.root)[0]["body"])
@@ -251,12 +255,14 @@ class AdvisorCliTests(unittest.TestCase):
             selector = AdvisorSelector((WebUIPlaywrightBackend(web),))
             hub, gh = FakeHub(Clock()), FakeGh()
             common = ["--db", db, "--hub", "http://fake.invalid"]
-            with patch("v2.cli.advisor_selector", return_value=selector), \
+            with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
+                    patch("v2.cli.advisor_selector", return_value=selector), \
                     patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(common + ["advisor-start", "example/repo#2", "--parent", "example/repo#1",
                                                "--title", "Topic", "--run-id", "one", "--subject", "Decision",
-                                               "--context", "Owner package", "--question", "Choose?"]), 0)
+                                               "--context", "Owner package", "--question", "Choose?",
+                                               "--priority", "webui_playwright"]), 0)
                 web.start.assert_not_called()
                 self.assertEqual(main(common + ["tick"]), 0)
                 web.start.assert_called_once()

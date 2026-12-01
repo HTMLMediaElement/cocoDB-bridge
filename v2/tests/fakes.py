@@ -88,7 +88,7 @@ class FakeHub:
             if self.spawn_mode == "lost-before":
                 raise HubError("response lost before registration")
             sid = f"s{len(self.sessions) + 1}"
-            self.add_session(sid, body["directory"], parts[3])
+            self.add_session(sid, body["directory"], parts[3])["metadata"]["startedBy"] = "runner"
             if self.spawn_mode == "lost":
                 raise HubError("response lost")
             if self.spawn_mode == "twins":
@@ -105,6 +105,10 @@ class FakeHub:
         if tail == "resume":
             if self.resume_mode == "unavailable":
                 raise HubError("no machine online", status=503)
+            if self.resume_mode in ("conflict", "conflict-active"):
+                if self.resume_mode == "conflict-active":
+                    session["active"] = True
+                raise HubError("resume unavailable", status=409, code="resume_unavailable")
             if self.resume_mode == "ok":
                 session["active"] = True
             return {"type": "success", "sessionId": sid}

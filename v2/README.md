@@ -3,7 +3,7 @@
 The v2 package is the mechanical layer, not an SA router, business state
 machine, role resolver, or second HAPI implementation. Python 3.10+ and the
 standard library are sufficient. The production adapters are native HAPI REST
-and SSE and one `gh api` outlet; the tests inject both substitutes.
+and SSE and one `gh api` outlet; tests use local substitutes.
 
 ## Run and Issue model
 
@@ -43,7 +43,9 @@ and SSE and one `gh api` outlet; the tests inject both substitutes.
 
 Provide a distinct database path (`--db` or `COCODB_V2_DB`). For native
 runtime operations supply `--hub` / `COCODB_HAPI_URL` and a caller-provided
-HAPI JWT via `COCODB_HAPI_TOKEN`. Configure the single `gh` automation
+HAPI JWT via `COCODB_HAPI_TOKEN`. Native runtime commands reject missing
+configuration before constructing clients; no token discovery or issuance.
+Configure the single `gh` automation
 identity as `cocoDB-bot`; the write outlet checks that identity.
 
 `dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
@@ -81,8 +83,10 @@ workspace. `close --reclaim` additionally requests reclamation.
 
 The adapter uses the v0.34.5 native contracts:
 `/api/events` is only a wake; periodic REST reconciles even after a missed
-event, disconnect or process restart. GitHub polling remains periodic rather
-than running for every SSE wake. `queued-state` supplies exact local ID
+event, disconnect or process restart. Every complete SSE data frame (including
+the connection verdict or gap) wakes REST. Reconnects intentionally do not
+persist a replay cursor, since native REST is authoritative. GitHub polling
+remains periodic rather than running for every SSE wake. `queued-state` supplies exact local ID
 consumption; `activity` supplies turns and waits. The message cursor and epoch
 are captured **before** the send, and attempts are persisted before native
 writes. A lost spawn response is reconciled by exact machine/directory, never
@@ -126,7 +130,12 @@ Host resources use `docker:true`, optional `child_pids`, and/or
 `--temporary-root/<origin-run-id>`, with a `cocodb_run` ownership marker file
 containing that ID. No prune, force worktree removal, baseline traversal,
 image/volume deletion, or action on unrelated sessions. Native archive
-readback (including 409) must establish the stopped identity. A reopened
+readback must establish the stopped identity. Runner-owned sessions require a
+successful native archive cleanup receipt as well as archived/idle/inactive
+REST state; even cached archived metadata cannot turn a lost response or
+`archive-cleanup-unconfirmed` into success. Native archive retries reconcile
+cleanup. A legacy inactive 409 for a non-runner may be accepted only after
+exact archived readback. A reopened
 session, other live owner, dirty tree, unverified branch, or unresolved
 resource stays visible, not silently deleted.
 
@@ -141,7 +150,8 @@ External WebUI origins have no fake HAPI machine or directory.
 ```sh
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-start example/repo#2 \
   --parent example/repo#1 --title 'Choose approach' --run-id advice-1 \
-  --subject 'Build decision' --context-file /path/to/context.md --question 'Which option?'
+  --subject 'Build decision' --context-file /path/to/context.md --question 'Which option?' \
+  --spawn-json '{"machine":"resolved-machine","agent":"agy","model":"resolved-model","directory":"/unique/prepared/advisor"}'
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-reply example/repo#2 \
   --run-id advice-2 --question 'Why?'
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-close example/repo#2 \
@@ -151,9 +161,11 @@ python3 -m v2.cli advisor-health
 
 The configured controller processes these reservations via its existing
 `tick` / `loop` (not a concurrent second controller). The real Gemini
-adapter opens an independent profile. For native priority-2 `hapi_agy`,
-select it before reservation and supply the explicitly resolved
-`--spawn-json`. For explicit Owner backup use `advisor-escalate` with the
+adapter opens an independent profile. The temporary default is native
+Priority 2 `hapi_agy` (requires the explicitly resolved `--spawn-json`).
+Override future reservations with `--priority webui_playwright --priority hapi_agy`
+or `COCODB_ADVISOR_PRIORITY=webui_playwright,hapi_agy`, without changing any existing
+binding. For explicit Owner backup use `advisor-escalate` with the
 new Context Package/handoff and resolved Claude spawn arguments. See
 [advisor/README.md](advisor/README.md) for login, model/selector config,
 health classification and fixture tests.
@@ -182,12 +194,13 @@ the provider stops.
 ```sh
 python3 -m compileall -q v2
 python3 -m unittest discover -s v2/tests -t . -v
-python3 -m unittest discover -s v2/advisor/tests -v
+python3 -m unittest discover -s v2/advisor/tests -t . -v
 python3 -m v2.cli --help
 bash docker/test/run-tests.sh --smoke
 ```
 
-Tests use native-shaped fake hub and mock gh, temporary SQLite files, and
+Tests use a loopback HTTP/SSE stub with native wire shapes, fake hub and mock gh,
+temporary SQLite files, and
 temporary Git repositories/worktrees for the file preservation/removal
 seam. Docker cleanup is tested with a command substitute and exact labels.
 No production HAPI, GitHub credentials, L1 baseline, or real runtime

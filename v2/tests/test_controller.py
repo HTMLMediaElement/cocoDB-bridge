@@ -126,6 +126,34 @@ class ControllerTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 2)
 
+    def test_resume_conflict_inactive_is_visible_without_another_send(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        self.hub.sessions["s1"]["active"] = False
+        self.hub.resume_mode = "conflict"
+        self.dispatch(run="two")
+        self.core.tick()
+        self.assertEqual(self.store.run("two")["state"], "needs-human")
+        self.core.tick()
+        posts = [path for method, path, _ in self.hub.calls if method == "POST"]
+        self.assertEqual(posts.count("/api/sessions/s1/resume"), 1)
+        self.assertEqual(posts.count("/api/sessions/s1/messages"), 1)
+
+    def test_resume_conflict_with_same_active_readback_can_send_once(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        self.hub.sessions["s1"]["active"] = False
+        self.hub.resume_mode = "conflict-active"
+        self.dispatch(run="two")
+        self.core.tick()
+        self.assertEqual(self.store.run("two")["state"], "queued")
+        self.core.tick()
+        posts = [path for method, path, _ in self.hub.calls if method == "POST"]
+        self.assertEqual(posts.count("/api/sessions/s1/resume"), 1)
+        self.assertEqual(posts.count("/api/sessions/s1/messages"), 2)
+
     def test_close_conflict_is_not_stopped_and_close_does_not_reclaim(self):
         self.dispatch(spawn=self.spawn)
         self.core.tick()
@@ -136,6 +164,12 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.store.task(self.root["id"])["state"], "closing")
         self.assertIsNone(self.store.origin(self.root["id"])["stopped_at"])
         self.hub.archive_mode = "already"
+        self.core.tick()
+        # A cached archived row with a 409 is not a runner stop receipt.
+        self.assertEqual(self.store.task(self.root["id"])["state"], "closing")
+        self.assertIsNone(self.store.origin(self.root["id"])["stopped_at"])
+        self.assertEqual(self.hub.sessions["s1"]["metadata"]["lifecycleState"], "archived")
+        self.hub.archive_mode = "ok"
         self.core.tick()
         origin = self.store.origin(self.root["id"])
         self.assertEqual(self.store.task(self.root["id"])["state"], "closed")

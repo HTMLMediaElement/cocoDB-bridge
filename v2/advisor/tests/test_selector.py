@@ -17,10 +17,14 @@ class AdvisorSelectorTests(unittest.TestCase):
         self.selector = AdvisorSelector((self.webui, self.hapi, self.opus))
 
     def test_priority_and_explicit_neon_fallback(self):
-        self.assertIs(self.selector.select_neon(), self.webui)
-        self.assertIs(self.selector.select_neon(unavailable=("webui_playwright",)), self.hapi)
+        self.assertIs(self.selector.select_neon(), self.hapi)
+        with self.assertRaises(BackendUnavailableError):
+            self.selector.select_neon(unavailable=("hapi_agy",))
+        web_first = ("webui_playwright", "hapi_agy")
+        self.assertIs(self.selector.select_neon(priority=web_first), self.webui)
+        self.assertIs(self.selector.select_neon(priority=web_first, unavailable=("webui_playwright",)), self.hapi)
         self.assertIs(self.selector.select_neon(priority=("hapi_agy", "webui_playwright")), self.hapi)
-        self.assertIs(self.selector.select_neon(), self.webui)
+        self.assertIs(self.selector.select_neon(), self.hapi)
 
     def test_opus_is_explicit_owner_choice_only(self):
         with self.assertRaises(BackendUnavailableError):
@@ -32,7 +36,7 @@ class AdvisorSelectorTests(unittest.TestCase):
 
     def test_session_remains_pinned_when_preference_changes(self):
         self.webui_transport.start.return_value = ("webui-123", AdvisorAnswer("decision"))
-        reply = self.selector.select_neon().start_topic(AdvisorTopic("A", "B", "C"))
+        reply = self.selector.select_neon(priority=("webui_playwright",)).start_topic(AdvisorTopic("A", "B", "C"))
         self.assertIs(self.selector.select_neon(priority=("hapi_agy",)), self.hapi)
         self.assertIs(self.selector.for_session(reply.session), self.webui)
         with self.assertRaises(BackendUnavailableError):
@@ -41,7 +45,7 @@ class AdvisorSelectorTests(unittest.TestCase):
     def test_unknown_start_result_is_not_retried_on_another_backend(self):
         self.webui_transport.start.side_effect = TimeoutError("start response lost")
         with self.assertRaises(TimeoutError):
-            self.selector.select_neon().start_topic(AdvisorTopic("A", "B", "C"))
+            self.selector.select_neon(priority=("webui_playwright",)).start_topic(AdvisorTopic("A", "B", "C"))
         self.webui_transport.start.assert_called_once()
         self.hapi_transport.start.assert_not_called()
         self.opus_transport.start.assert_not_called()

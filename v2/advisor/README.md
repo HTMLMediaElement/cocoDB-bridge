@@ -101,12 +101,16 @@ storage state, or the regular profile.
 
 ## Real and offline modes
 
-The CLI enables the real WebUI backend by default. `--advisor-mode off` (or
-`COCODB_ADVISOR_MODE=off`) removes it before selecting new topics. Use
-`--priority hapi_agy` or `--unavailable webui_playwright` on a new
-`advisor-start` for an explicit same-advisor fallback before any send.
-`COCODB_ADVISOR_PRIORITY` is a comma-separated preference for new reservations.
-Opus is available only through `advisor-escalate`.
+The temporary Phase 2E default for new Neon topics is `hapi_agy` only;
+supply resolver-provided native `--spawn-json` with `agent: "agy"`.
+The WebUI backend remains registered so existing sessions keep their binding
+and can be explicitly selected. Restore Priority 1 for a new reservation
+with `--priority webui_playwright --priority hapi_agy` or
+`COCODB_ADVISOR_PRIORITY=webui_playwright,hapi_agy`. The preference is read at
+reservation and does not re-route existing generations.
+`--advisor-mode off` (or `COCODB_ADVISOR_MODE=off`) excludes WebUI entirely.
+There is no automatic retry on either WebUI or Opus after a send failure.
+Opus remains an explicit Owner upgrade via `advisor-escalate`.
 
 The real transport reads `gemini_selectors.json` each operation;
 `COCODB_GEMINI_SELECTORS` overrides the table. It validates all required

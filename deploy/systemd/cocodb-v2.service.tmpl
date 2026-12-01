@@ -11,6 +11,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/soft/cocodb-worktrees/v2
 Environment=PYTHONDONTWRITEBYTECODE=1
+# WebUI sign-in is blocked; retain explicit opt-in through controller.env.
+Environment=COCODB_ADVISOR_PRIORITY=hapi_agy
 EnvironmentFile=%h/.config/cocodb-v2/controller.env
 ExecStart=/usr/bin/python3 -m v2.cli loop --repo ${COCODB_V2_REPO}
 Restart=on-failure

@@ -14,7 +14,7 @@ from .advisor.routing import (MANAGED_BACKENDS, NATIVE_AGENTS, external_spawn, m
 from .advisor.selector import NEON_PRIORITY
 from .advisor.webui_playwright import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, parts, route_event
-from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata
+from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
 
@@ -407,9 +407,10 @@ class Controller:
         session = self.hapi.session(sid)
         if not owned(origin, session):
             return False
-        if is_archived(session):
+        require_receipt = origin.get("spawn") is not None or runner_owned(session)
+        if is_archived(session) and (origin["stopped_at"] or not require_receipt):
             return True
-        if not self.hapi.archive(sid):
+        if not self.hapi.archive(sid, require_receipt=require_receipt):
             return False
         session = self.hapi.session(sid)
         return owned(origin, session) and is_archived(session)

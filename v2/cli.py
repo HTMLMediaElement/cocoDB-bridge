@@ -10,7 +10,7 @@ import sys
 from .advisor.base import AdvisorTopic, AdvisorUnavailableError
 from .advisor.hapi_agy import HapiAgyBackend
 from .advisor.opus_claude import OpusClaudeBackend
-from .advisor.selector import AdvisorSelector, NEON_PRIORITY
+from .advisor.selector import AdvisorSelector, NEON_BACKENDS, NEON_PRIORITY
 from .advisor.webui_playwright import GeminiTransport, WebUIPlaywrightBackend
 from .controller import Controller
 from .github_sync import Gh, GhError, GithubSync
@@ -61,7 +61,7 @@ def parser():
     args.add_argument("--max-thinking", type=int, default=4, help="static thinking-turn limit")
     args.add_argument("--advisor-mode", choices=("real", "off"),
                       default=os.getenv("COCODB_ADVISOR_MODE") or "real",
-                      help="real isolated Gemini transport, or disable WebUI before selecting a new topic")
+                      help="keep isolated WebUI available for explicit selection, or disable it")
     args.add_argument("--temporary-root", type=Path, help="exclusive root for run-labelled temporary directories")
     args.add_argument("--local-machine", default=os.getenv("COCODB_LOCAL_MACHINE"),
                       help="HAPI machine id of the local resource host")
@@ -99,9 +99,9 @@ def parser():
         text_flags(advisor, "question")
         advisor.add_argument("--spawn-json", type=obj, help="resolved native HAPI args if selected")
         if name == "advisor-start":
-            advisor.add_argument("--priority", action="append", choices=NEON_PRIORITY,
+            advisor.add_argument("--priority", action="append", choices=NEON_BACKENDS,
                                  help="current Neon backend preference (repeat in order)")
-            advisor.add_argument("--unavailable", action="append", default=[], choices=NEON_PRIORITY,
+            advisor.add_argument("--unavailable", action="append", default=[], choices=NEON_BACKENDS,
                                  help="known unavailable backend before reservation")
     advisor_reply = sub.add_parser("advisor-reply", help="reserve a follow-up on the bound advisor generation")
     advisor_reply.add_argument("issue", type=issue)
@@ -166,8 +166,12 @@ def main(argv=None):
         return {"ready": 0, "auth_required": 2}.get(health["status"], 1)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
-    if args.command in ("attach-manual", "tick", "loop") and not args.hub:
+    needs_hapi = args.command in ("attach-manual", "tick", "loop")
+    token = os.getenv("COCODB_HAPI_TOKEN") if needs_hapi else None
+    if needs_hapi and not args.hub:
         cli.error("--hub (or COCODB_HAPI_URL) is required")
+    if needs_hapi and not token:
+        cli.error("COCODB_HAPI_TOKEN must be supplied by the authorized runtime; no credential discovery")
     if args.command == "loop" and args.interval <= 0:
         cli.error("--interval must be positive")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -175,8 +179,7 @@ def main(argv=None):
         with Store(args.db) as store:
             kinds = Kinds(args.kinds)
             github = GithubSync(store, Gh())
-            hapi = (HapiClient(HttpTransport(args.hub, os.getenv("COCODB_HAPI_TOKEN")))
-                    if args.command in ("attach-manual", "tick", "loop") else None)
+            hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
             controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
@@ -201,7 +204,7 @@ def main(argv=None):
                     backup = args.command == "advisor-escalate"
                     priority = (getattr(args, "priority", None) or
                                 (os.getenv("COCODB_ADVISOR_PRIORITY") or ",".join(NEON_PRIORITY)).split(","))
-                    if any(item not in NEON_PRIORITY for item in priority):
+                    if any(item not in NEON_BACKENDS for item in priority):
                         raise ValueError("invalid Neon advisor priority")
                     value = controller.advisor_start(args.issue, args.run_id, topic, priority=priority,
                                                      unavailable=getattr(args, "unavailable", ()),

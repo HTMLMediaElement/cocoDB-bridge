@@ -5,7 +5,9 @@ from typing import Iterable
 from .base import AdvisorBackend, AdvisorSession, AdvisorUnavailableError
 
 
-NEON_PRIORITY = ("webui_playwright", "hapi_agy")
+NEON_BACKENDS = ("webui_playwright", "hapi_agy")
+# Temporary Phase 2E default: WebUI remains opt-in while real sign-in is blocked.
+NEON_PRIORITY = ("hapi_agy",)
 
 
 class BackendUnavailableError(AdvisorUnavailableError):

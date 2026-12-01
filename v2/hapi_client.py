@@ -6,12 +6,16 @@ import json
 QUEUE_GRACE_MS = 15_000
 RESTART_WINDOW_MS = 10 * 60_000
 ACTIVITY_WINDOW_MS = 31 * 24 * 60 * 60_000
+ARCHIVE_CLEANUP_ERRORS = frozenset({"archive-cleanup-unconfirmed", "archive-cleanup-unavailable",
+                                    "archive-cleanup-timeout"})
+_NATIVE_ERROR_CODES = ARCHIVE_CLEANUP_ERRORS | {"session_inactive", "session_not_found", "access_denied",
+                                               "resume_unavailable", "resume_failed", "no_machine_online"}
 
 
 class HubError(RuntimeError):
-    def __init__(self, message, *, status=None):
+    def __init__(self, message, *, status=None, code=None):
         super().__init__(message)
-        self.status = status
+        self.status, self.code = status, code
 
 
 class HttpTransport:
@@ -34,8 +38,20 @@ class HttpTransport:
         try:
             return request.urlopen(req, timeout=30 if stream else self.timeout)
         except error.HTTPError as exc:
-            exc.close()
-            raise HubError(f"HAPI HTTP {exc.code}", status=exc.code) from exc
+            # Retain only known native machine-readable error codes, not raw
+            # provider error text (which may contain paths or sensitive data).
+            code = None
+            try:
+                body = json.loads(exc.read(4096))
+                candidate = body.get("code") if isinstance(body, dict) else None
+                if isinstance(candidate, str) and candidate in _NATIVE_ERROR_CODES:
+                    code = candidate
+            except (ValueError, OSError, HTTPException):
+                pass
+            finally:
+                exc.close()
+            detail = f"HAPI HTTP {exc.code}" + (f" ({code})" if code else "")
+            raise HubError(detail, status=exc.code, code=code) from None
         except (OSError, HTTPException) as exc:
             raise HubError("HAPI transport unavailable") from exc
 
@@ -65,6 +81,12 @@ def metadata(session):
 
 def is_idle(session):
     return session.get("thinking") is False and session.get("backgroundTaskCount") == 0
+
+
+def runner_owned(session):
+    meta = metadata(session)
+    return (meta.get("startedBy") == "runner" or meta.get("startedFromRunner") is True
+            or bool(meta.get("codexResumePending")))
 
 
 def is_archived(session):
@@ -213,14 +235,21 @@ class HapiClient:
                 metadata(session).get("path") == spec["directory"]
                 and metadata(session).get("machineId") == spec["machine"]]
 
-    def archive(self, session_id):
+    def archive(self, session_id, *, require_receipt=False):
+        failure = None
         try:
-            self.transport.request("POST", session_path(session_id, "/archive"), {})
+            receipt = self.transport.request("POST", session_path(session_id, "/archive"), {})
+            if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+                return False
         except HubError as exc:
-            # Neither 409 nor a lost response proves stopping. Read the same session back.
             if exc.status not in (None, 409):
                 raise
+            failure = exc
         observed = self.session(session_id)
+        # v0.34.5 can mark the row archived before Runner StopSession proves
+        # process-tree exit. Retry native archive, not just the cached state.
+        if failure and (require_receipt or runner_owned(observed) or failure.code in ARCHIVE_CLEANUP_ERRORS):
+            return False
         return observed.get("id") == session_id and is_archived(observed)
 
     def abort(self, session_id):
@@ -228,7 +257,9 @@ class HapiClient:
         return self.session(session_id)
 
     def wakes(self):
-        """Consume SSE frame boundaries; neither payload nor event order is a fact."""
+        """Every complete data frame wakes REST, including connection/gap/heartbeat.
+        Reconnect without a replay cursor: REST reconciles all unsettled runs.
+        """
         data = False
         for line in self.transport.stream_events("/api/events?all=true"):
             if line.startswith("data:"):
