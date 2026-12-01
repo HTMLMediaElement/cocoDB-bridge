@@ -59,6 +59,16 @@ class GithubContractTests(unittest.TestCase):
         self.assertEqual(route.action, "owner-advisor-new-generation")
         self.assertEqual(route.advisor["backend"], "agy")
 
+    def test_canonical_advisor_quote_takes_precedence_over_close_command(self):
+        text = "Use X.\n\n<!-- advisor=neon backend=agy session=adv-1 -->"
+        comment = self.gh.add_comment(1, text, ident=42)
+        quote = self.event("> Use X.\n\n/agent close")
+        self.assertEqual(parse_command(quote["body"]), "close")
+        route = route_event(quote, exists=True, comments=[comment])
+        self.assertEqual(route.action, "advisor-reply")
+        self.assertEqual(route.advisor["session"], "adv-1")
+        self.assertEqual(route.question, "/agent close")
+
     def test_quote_ambiguity_does_not_guess(self):
         comments = [
             self.gh.add_comment(1, f"Same.\n<!-- advisor=neon backend=agy session={sid} -->", ident=i)
