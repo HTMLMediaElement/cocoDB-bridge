@@ -23,16 +23,24 @@ are not part of the offline acceptance.
 ## Dedicated Gemini login and read-only health
 
 Requirements: Python 3.10+, locally installed Playwright Python package,
-and Chrome at `/usr/bin/google-chrome` (or `COCODB_CHROME`). The interactive
-login also needs TigerVNC's `Xtigervnc` and `xauth`. The server binary is
+and Chrome at `/usr/bin/google-chrome` (or `COCODB_CHROME`). The real
+Gemini transport also needs TigerVNC's `Xtigervnc` and `xauth`.
+For automatic manual viewing, TigerVNC's `xtigervncviewer` is needed. The server binary is
 resolved from `COCODB_VNC_SERVER`, PATH, or the user-local
 `~/.local/lib/cocodb-v2/tigervnc/Xtigervnc`. No automatic package/browser
 downloads and no credential import.
 
-From a terminal (including SSH; no graphical environment required):
+From any working directory, use the user launcher (a symlink to
+`deploy/cocodb-login-gemini` can be placed in `~/.local/bin`):
 
 ```sh
-python3 -m v2.advisor.login_gemini
+cocodb-login-gemini --timeout 600
+```
+
+Equivalently, from the v2 repository directory:
+
+```sh
+python3 -m v2.advisor.login_gemini --timeout 600
 python3 -m v2.cli advisor-health
 ```
 
@@ -44,15 +52,26 @@ signed-in composer is ready and the browser closes cleanly. It does not
 type credentials or solve login challenges. `--timeout 300` controls the
 manual wait. Chrome never uses the physical X11/Wayland desktop, even if
 the shell has a DISPLAY; it receives only its temporary Xvnc display and
-new display-local Xauthority. The program prints a private Unix VNC socket
-and a suggested SSH forwarding command. Connect a local VNC viewer to the
-socket (same user/host), or forward it from your workstation with
+new display-local Xauthority. By default the command automatically starts
+a VNC Viewer window attached to the private socket on the caller's graphical
+display (or the confirmed local active X11 desktop). Only the Viewer opens
+a visible host window. The viewer keeps the virtual screen geometry fixed
+and uses an isolated config directory. The local viewer is resolved from
+`COCODB_VNC_VIEWER`, PATH, or the user-local
+`~/.local/lib/cocodb-v2/tigervnc/viewer-root/usr/bin/xtigervncviewer`.
+Use `--no-viewer` for a remote manual connection. If no local Viewer display
+is available, the program prints the private Unix socket and suggested
+SSH forwarding command; connect from your workstation with
 `ssh -N -L 127.0.0.1:15905:<printed-socket> <your-SSH-host>` and connect
 your viewer to `127.0.0.1::15905`. Keep the login command running while
 you sign in. There is no server-side VNC TCP listener, and the socket is
 mode 0600 inside a private temporary directory. The owned Xvnc server
 and its auth/socket directory are released after login, timeout, or error.
-Subsequent advisor/health calls use true headless Playwright, not VNC.
+All real advisor/health/start/reply/close operations use the same Xvnc
+pseudo-headless mode, fixed 1280x900 geometry, isolated HOME/XDG runtime,
+locale, profile and Chrome launch flags as login, **without starting a
+Viewer**. No physical display or desktop DBus is passed to Chrome. The
+legacy offline fixture remains true headless.
 A nonblocking file lock serializes all profile access, and a
 private ownership marker prevents attaching to an existing unowned profile.
 Set `COCODB_GEMINI_PROFILE` to a new dedicated directory to override the
@@ -120,6 +139,8 @@ COCODB_TEST_CHROMIUM=/usr/bin/google-chrome \
   python3 -m unittest v2.advisor.tests.playwright_smoke -v
 # Optional actual virtual-display login fixture (requires Xtigervnc + xauth)
 python3 -m unittest v2.advisor.tests.virtual_display_smoke -v
+# Explicit GUI smoke: briefly opens only a Viewer against the local fixture
+python3 -m unittest v2.advisor.tests.vnc_viewer_smoke -v
 bash docker/test/run-tests.sh --smoke
 ```
 

@@ -85,21 +85,18 @@ def browser_environment(profile, *, display=None):
     if home.is_symlink():
         raise AdvisorUnavailableError("invalid isolated browser home", submitted=False)
     home.mkdir(mode=0o700, exist_ok=True)
-    for name in ("config", "cache", "data"):
+    for name in ("config", "cache", "data", "runtime"):
         child = home / name
         if child.is_symlink():
             raise AdvisorUnavailableError("invalid isolated browser environment", submitted=False)
         child.mkdir(mode=0o700, exist_ok=True)
-    env = {"PATH": os.getenv("PATH", os.defpath), "HOME": str(home),
+    # Login and the controller may be launched from different shells or
+    # a user service. Keep Chrome's locale, HOME and XDG runtime identical;
+    # don't attach it to the physical desktop's DBus/keyring session.
+    env = {"PATH": os.defpath, "HOME": str(home),
            "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
-           "XDG_DATA_HOME": str(home / "data")}
-    # Chrome itself may use the desktop keyring in both modes to manage
-    # its own dedicated profile. We never inspect the keyring or storage.
-    names = ["LANG", "LC_ALL", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
-    for name in names:
-        value = os.getenv(name)
-        if value:
-            env[name] = value
+           "XDG_DATA_HOME": str(home / "data"), "XDG_RUNTIME_DIR": str(home / "runtime"),
+           "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     if display is not None:
         env["DISPLAY"] = display.display
         env["XAUTHORITY"] = str(display.xauthority)
@@ -109,7 +106,7 @@ def browser_environment(profile, *, display=None):
 @contextmanager
 def open_browser(profile, *, headless, create=False, executable_path=None, playwright_start=start_playwright,
                  on_display=None):
-    """Headless runtime; headed login owns a disposable private virtual display."""
+    """A disposable virtual display for real Chrome; fixtures may use true headless."""
     with profile.locked(create=create) as path, ExitStack() as resources:
         display = resources.enter_context(virtual_display()) if not headless else None
         driver = context = None

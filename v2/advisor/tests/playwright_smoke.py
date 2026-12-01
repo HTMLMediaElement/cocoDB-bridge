@@ -54,8 +54,11 @@ class ChromiumFixtureSmoke(unittest.TestCase):
 
             @contextmanager
             def fixture_browser(profile, **options):
-                # Exercise the real sandboxed startup, but intercept every
-                # request before navigation; no live Gemini/login/tunnel.
+                # All real operations use the same virtual display path
+                # as login, but there is no viewer for unattended work.
+                self.assertFalse(options["headless"])
+                self.assertNotIn("on_display", options)
+                # Intercept every request; no live Gemini/login/tunnel.
                 with open_browser(profile, **options) as context:
                     def route(request):
                         url = request.request.url

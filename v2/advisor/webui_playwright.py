@@ -460,7 +460,10 @@ class GeminiUI:
 
 
 class GeminiTransport:
-    """Real Gemini WebUI. Each operation owns one browser and saves its profile.
+    """Real Gemini WebUI in a private Xvnc display, with no viewer unless requested.
+
+    Each operation owns one browser and saves its profile. Login and unattended
+    work use the same virtual display geometry and Chrome launch options.
 
     The remote conversation is identified only by a canonical chat URL. No
     resident tabs, credentials, private Chrome profile or tunnel response copies
@@ -479,12 +482,12 @@ class GeminiTransport:
             raise ValueError("requiring positive timeouts and a 2–3s stable window")
         self._browser = _open_browser
 
-    def _run(self, url, action, *, headless=True, create=False, diagnostics=True, on_display=None):
+    def _run(self, url, action, *, create=False, diagnostics=True, on_display=None):
         ui = None
         try:
             selectors = load_selectors(self.selectors_path)
             profile = DedicatedProfile(self.profile_dir)
-            options = dict(headless=headless, create=create, executable_path=self.executable_path)
+            options = dict(headless=False, create=create, executable_path=self.executable_path)
             if on_display is not None:
                 options["on_display"] = on_display
             with self._browser(profile, **options) as context:
@@ -581,5 +584,5 @@ class GeminiTransport:
                             raise
                 ui.sleep(ui.poll)
             return "timeout"
-        return self._run(GEMINI_APP, run, headless=False, create=True, diagnostics=False,
+        return self._run(GEMINI_APP, run, create=True, diagnostics=False,
                          on_display=on_display)

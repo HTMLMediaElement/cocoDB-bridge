@@ -187,12 +187,15 @@ class GeminiRealTests(unittest.TestCase):
         self.assertEqual(page.chosen, "pro")
         self.assertGreaterEqual(clock(), page.sent_at + 1.6 + 2.5)
         self.assertEqual(len(self.closed), 1)
-        self.assertTrue(self.opened[0][1]["headless"])
+        self.assertFalse(self.opened[0][1]["headless"])
+        self.assertNotIn("on_display", self.opened[0][1])
 
     def test_reply_reopens_saved_url_and_does_not_reuse_previous_response(self):
         transport, page, _ = self.transport()
         answer = transport.reply(CHAT, "Why?")
         self.assertEqual(page.calls[0], ("goto", CHAT))
+        self.assertFalse(self.opened[-1][1]["headless"])
+        self.assertNotIn("on_display", self.opened[-1][1])
         self.assertIn("@mcp-aofc", page.prompt)
         self.assertIn("Why?", page.prompt)
         self.assertEqual(answer.conclusion, "## Decision\n\n**final**")
@@ -265,6 +268,8 @@ class GeminiRealTests(unittest.TestCase):
         transport, page, _ = self.transport("login")
         health = transport.health()
         self.assertEqual(health["status"], "auth_required")
+        self.assertFalse(self.opened[-1][1]["headless"])
+        self.assertNotIn("on_display", self.opened[-1][1])
         self.assertIsNone(page.prompt)
         self.assertFalse((self.root / "diagnostics").exists())
         transport, page, clock = self.transport("manual_login")
@@ -305,7 +310,9 @@ class ProfileTests(unittest.TestCase):
 
     def test_browser_environment_ignores_the_physical_display(self):
         configured = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "real-wayland",
-                      "XAUTHORITY": "/not-used/physical-authority"}
+                      "XAUTHORITY": "/not-used/physical-authority",
+                      "DBUS_SESSION_BUS_ADDRESS": "not-used-desktop-bus",
+                      "XDG_RUNTIME_DIR": "/not-used/desktop-runtime", "LANG": "different-locale"}
         with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
             info = VirtualDisplay(":220", Path(tmp) / "private-authority", Path(tmp) / "vnc.sock", 99)
             with patch("v2.advisor.profile.os.getenv",
@@ -318,8 +325,12 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(headed["XAUTHORITY"], str(info.xauthority))
                 self.assertNotIn("WAYLAND_DISPLAY", headed)
                 self.assertEqual(headed["HOME"], str(Path(tmp) / ".browser-home"))
-                self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"} &
+                self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+                                  "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "LANG"} &
                                  {call.args[0] for call in getenv.call_args_list})
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", headed)
+                self.assertEqual(headed["XDG_RUNTIME_DIR"], str(Path(tmp) / ".browser-home/runtime"))
+                self.assertEqual(headed["LANG"], "C.UTF-8")
 
     def test_headed_owns_virtual_display_until_chrome_cleanup(self):
         with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:

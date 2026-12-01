@@ -1,4 +1,4 @@
-"""Private, disposable Xvnc display for manual Gemini login only.
+"""Private, disposable Xvnc display shared by real Gemini login and runtime.
 
 The VNC endpoint is a mode-0600 Unix socket in a private temporary directory;
 there is no TCP listener. SSH's normal authentication can forward that socket

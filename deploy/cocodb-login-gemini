@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run the integrated v2 login from any working directory; no global PYTHONPATH.
+set -euo pipefail
+entry="$(readlink -f -- "${BASH_SOURCE[0]}")"
+root="$(cd -- "$(dirname -- "$entry")/.." && pwd -P)"
+cd "$root"
+exec python3 -m v2.advisor.login_gemini "$@"
