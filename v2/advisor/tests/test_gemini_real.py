@@ -55,6 +55,11 @@ class Locator:
         return self.page.nodes("response")[self.index]
 
 
+class FakePlaywrightError(RuntimeError):
+    """Dependency-free stand-in for a Playwright Error during navigation."""
+    __module__ = "playwright._impl._errors"
+
+
 class Page:
     def __init__(self, clock, scenario="ready"):
         self.clock, self.scenario = clock, scenario
@@ -66,10 +71,15 @@ class Page:
         self.menu_open = False
         self.stopped = False
         self.calls = []
+        self.navigation_probe_failed = False
 
     @property
     def url(self):
         if self.scenario == "manual_login" and self.clock() >= 1:
+            return GEMINI_APP
+        if self.scenario == "manual_navigation":
+            if .6 <= self.clock() < 1.4:
+                return "https://accounts.google.com/signin"
             return GEMINI_APP
         return self._url
 
@@ -78,6 +88,9 @@ class Page:
 
     def on(self, *_):
         pass
+
+    def wait_for_timeout(self, milliseconds):
+        self.clock.sleep(milliseconds / 1000)
 
     def goto(self, url, **_):
         self.calls.append(("goto", url))
@@ -95,6 +108,9 @@ class Page:
         return Mock(status=429 if self.scenario == "http_limit" else 200)
 
     def locator(self, selector):
+        if self.scenario == "manual_navigation" and self.clock() >= .2 and not self.navigation_probe_failed:
+            self.navigation_probe_failed = True
+            raise FakePlaywrightError("synthetic DOM navigation interruption")
         return Locator(self, selector.removeprefix("#"))
 
     def nodes(self, name):
@@ -102,7 +118,8 @@ class Page:
         if name in ("input", "account", "send", "model_menu"):
             return ["node"] if ready and not (name == "account" and self.scenario == "guest") else []
         if name == "login":
-            return ["login"] if self.scenario == "login_wall" else []
+            return ["login"] if (self.scenario == "login_wall"
+                                 or self.scenario == "manual_navigation" and self.clock() < 1.4) else []
         if name == "error":
             return ["error"] if self.scenario == "limit_banner" else []
         if name == "consent":
@@ -263,6 +280,25 @@ class GeminiRealTests(unittest.TestCase):
         self.selectors.write_text("{}")
         with self.assertRaisesRegex(AdvisorUnavailableError, "selector table"):
             load_selectors(self.selectors)
+
+    def test_manual_sign_in_survives_playwright_navigation_probe_error(self):
+        transport, page, clock = self.transport("manual_navigation")
+        self.assertEqual(transport.login(timeout=3), "logged_in")
+        self.assertTrue(page.navigation_probe_failed)
+        self.assertGreaterEqual(clock(), 1.4)
+        self.assertIsNone(page.prompt)
+        self.assertEqual(len(self.closed), 1)
+
+    def test_manual_login_wait_is_bounded_and_provider_errors_are_not_hidden(self):
+        transport, page, clock = self.transport("login")
+        self.assertEqual(transport.login(timeout=1), "timeout")
+        self.assertGreaterEqual(clock(), 1)
+        self.assertIsNone(page.prompt)
+        transport, page, _ = self.transport("limit_banner")
+        with self.assertRaisesRegex(AdvisorUnavailableError, "limit/error"):
+            transport.login(timeout=3)
+        self.assertIsNone(page.prompt)
+        self.assertEqual(len(self.closed), 2)
 
     def test_health_never_sends_and_headed_login_waits_for_manual_ready(self):
         transport, page, _ = self.transport("login")

@@ -259,6 +259,7 @@ class GeminiUI:
         self.stable_seconds, self.poll = stable_seconds, poll
         self.phase, self.submitted = "navigation", False
         self.site, self.http_status, self.hits, self.console_errors = "unknown", None, {}, 0
+        self.login_observation_errors = 0
         page.on("console", self._console)
         page.on("pageerror", lambda _: self._count_error())
 
@@ -286,6 +287,7 @@ class GeminiUI:
     def diagnostic(self):
         return {"phase": self.phase, "site": self.site, "http_status": self.http_status,
                 "selector_hits": self.hits.copy(), "console_error_count": self.console_errors,
+                "login_observation_error_count": self.login_observation_errors,
                 "submitted_or_uncertain": self.submitted}
 
     def visible(self, name):
@@ -459,6 +461,39 @@ class GeminiUI:
             self.sleep(self.poll)
 
 
+def _playwright_observation_error(exc):
+    # Offline tests do not require Playwright. Its Error hierarchy is in
+    # playwright._impl._errors; identify the type without inspecting message
+    # text, which might contain auth URLs or page details.
+    return any(cls.__module__.startswith("playwright.") for cls in type(exc).__mro__)
+
+
+def _wait_manual_login_tick(ui, context, pages):
+    # A sync Playwright context only advances its event loop while a
+    # Playwright operation is running. Sleeping in Python would freeze
+    # cached page URLs/popup discovery when every open tab is on Google auth.
+    duration = max(1, int(ui.poll * 1000))
+    for page in reversed(pages):
+        try:
+            if not page.is_closed():
+                page.wait_for_timeout(duration)
+                return
+        except Exception as exc:
+            if not _playwright_observation_error(exc):
+                raise
+            ui.login_observation_errors += 1
+    # Tab replacement can briefly leave no usable page. Pump the context
+    # while waiting for a replacement, without inspecting any auth DOM.
+    started = ui.clock()
+    try:
+        context.wait_for_event("page", timeout=duration)
+    except Exception as exc:
+        if not _playwright_observation_error(exc):
+            raise
+    if (remaining := ui.poll - (ui.clock() - started)) > 0:
+        ui.sleep(remaining)
+
+
 class GeminiTransport:
     """Real Gemini WebUI in a private Xvnc display, with no viewer unless requested.
 
@@ -566,23 +601,37 @@ class GeminiTransport:
             raise ValueError("login timeout must be positive")
 
         def run(ui, context):
+            ui.phase = "manual login"
             deadline = ui.clock() + timeout
             while ui.clock() < deadline:
-                # Google may open a new tab for manual login. Only inspect the
-                # dedicated context's Gemini page, not the user's usual browser.
-                for page in reversed(context.pages):
-                    if page.is_closed() or urlsplit(page.url).hostname != "gemini.google.com":
-                        continue
-                    ui.page = page
+                # Sign-in can navigate, replace a tab or open a popup while
+                # this read-only observation is in flight. A destroyed DOM
+                # context is not a failed login. Let the user finish the
+                # normal sign-in flow and re-observe on the next bounded tick.
+                try:
+                    pages = list(context.pages)
+                except Exception as exc:
+                    if not _playwright_observation_error(exc):
+                        raise
+                    ui.login_observation_errors += 1
+                    pages = []
+                for page in reversed(pages):
                     try:
+                        if page.is_closed() or urlsplit(page.url).hostname != "gemini.google.com":
+                            continue
+                        ui.page = page
                         if ui.ready():
                             return "logged_in"
                     except AuthRequiredError:
                         pass
                     except AdvisorUnavailableError as exc:
-                        if "manual consent" not in str(exc):
+                        if str(exc) not in ("manual consent is required", "unexpected Gemini navigation"):
                             raise
-                ui.sleep(ui.poll)
+                    except Exception as exc:
+                        if not _playwright_observation_error(exc):
+                            raise
+                        ui.login_observation_errors += 1
+                _wait_manual_login_tick(ui, context, pages)
             return "timeout"
         return self._run(GEMINI_APP, run, create=True, diagnostics=False,
                          on_display=on_display)

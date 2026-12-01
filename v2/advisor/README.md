@@ -47,8 +47,11 @@ python3 -m v2.cli advisor-health
 The login tool launches a separate, temporary Xvnc virtual display and
 opens only the dedicated profile
 `~/.local/state/cocodb-v2/playwright-gemini-profile` and waits for the user to
-complete Google login/consent normally. It returns `logged_in` only when the
-signed-in composer is ready and the browser closes cleanly. It does not
+complete Google login/consent normally. During manual sign-in, navigation,
+tab replacement and transient Playwright DOM observation errors are waited
+through within the login timeout; the tool only checks the Gemini composer,
+not credential-entry fields. It returns `logged_in` only when the signed-in
+composer is ready and the browser closes cleanly. It does not
 type credentials or solve login challenges. `--timeout 300` controls the
 manual wait. Chrome never uses the physical X11/Wayland desktop, even if
 the shell has a DISPLAY; it receives only its temporary Xvnc display and
@@ -141,6 +144,8 @@ COCODB_TEST_CHROMIUM=/usr/bin/google-chrome \
 python3 -m unittest v2.advisor.tests.virtual_display_smoke -v
 # Explicit GUI smoke: briefly opens only a Viewer against the local fixture
 python3 -m unittest v2.advisor.tests.vnc_viewer_smoke -v
+# Actual navigation-race smoke against intercepted sign-in pages only
+python3 -m unittest v2.advisor.tests.login_navigation_smoke -v
 bash docker/test/run-tests.sh --smoke
 ```
 
