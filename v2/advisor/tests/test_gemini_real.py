@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from v2.advisor.base import (AdvisorMetadata, AdvisorTopic, AdvisorUnavailableError, AuthRequiredError,
                              GEMINI_APP, UnconfirmedCloseError)
-from v2.advisor.profile import DedicatedProfile, MARKER, open_browser
+from v2.advisor.profile import DedicatedProfile, MARKER, browser_environment, open_browser
 from v2.advisor.webui_playwright import (GeminiTransport, WebUIPlaywrightBackend, _SELECTOR_KEYS,
                                          load_selectors)
 
@@ -301,6 +301,42 @@ class ProfileTests(unittest.TestCase):
             with patch("pathlib.Path.home", return_value=root / "home"):
                 with self.assertRaisesRegex(AdvisorUnavailableError, "normal browser"):
                     DedicatedProfile(root / "home/.config/google-chrome/Default")
+
+    def test_headed_missing_display_uses_confirmed_local_x11_session(self):
+        props = ("User=1000\nType=x11\nActive=yes\nRemote=no\n"
+                 "Class=user\nSeat=seat0\nDisplay=\n")
+        with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
+            with patch("v2.advisor.profile.os.getenv", side_effect=lambda name, default=None: default), \
+                    patch("v2.advisor.profile.os.getuid", return_value=1000), \
+                    patch("subprocess.run", side_effect=[Mock(stdout="2\n"), Mock(stdout=props)]), \
+                    patch("pathlib.Path.glob", return_value=[Path("/tmp/.X11-unix/X0")]), \
+                    patch("pathlib.Path.is_socket", return_value=True):
+                env = browser_environment(Path(tmp), headed=True)
+                self.assertEqual(env.get("DISPLAY"), ":0")
+                self.assertEqual(env["HOME"], str(Path(tmp) / ".browser-home"))
+
+    def test_headed_respects_explicit_display_and_headless_never_discovers_one(self):
+        with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
+            configured = {"DISPLAY": ":12"}
+            with patch("v2.advisor.profile.os.getenv",
+                       side_effect=lambda name, default=None: configured.get(name, default)), \
+                    patch("subprocess.run") as run:
+                self.assertEqual(browser_environment(Path(tmp), headed=True)["DISPLAY"], ":12")
+                self.assertNotIn("DISPLAY", browser_environment(Path(tmp), headed=False))
+                run.assert_not_called()
+
+    def test_headed_without_confirmed_display_reports_actionable_error(self):
+        props = ("User=1000\nType=x11\nActive=yes\nRemote=no\n"
+                 "Class=user\nSeat=seat0\nDisplay=\n")
+        with tempfile.TemporaryDirectory(prefix="cocodb-display-") as tmp:
+            with patch("v2.advisor.profile.os.getenv", side_effect=lambda name, default=None: default), \
+                    patch("v2.advisor.profile.os.getuid", return_value=1000), \
+                    patch("subprocess.run", side_effect=[Mock(stdout="2\n"), Mock(stdout=props)]), \
+                    patch("pathlib.Path.glob", return_value=[Path("/tmp/.X11-unix/X0"),
+                                                           Path("/tmp/.X11-unix/X1")]), \
+                    patch("pathlib.Path.is_socket", return_value=True):
+                with self.assertRaisesRegex(AdvisorUnavailableError, "graphical display"):
+                    browser_environment(Path(tmp), headed=True)
 
     def test_browser_cleanup_on_launch_and_context_close_failure(self):
         with tempfile.TemporaryDirectory(prefix="cocodb-gemini-cleanup-") as tmp:

@@ -3,6 +3,8 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import re
+import subprocess
 
 from .base import AdvisorUnavailableError, AuthRequiredError
 
@@ -77,6 +79,41 @@ def start_playwright():
     return sync_playwright().start()
 
 
+def _active_x11_display():
+    """Find the current user's local graphical session without reading its environment."""
+    def query(*args):
+        return subprocess.run(
+            ["loginctl", "--no-pager", *args], check=True, timeout=2,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    uid = str(os.getuid())
+    try:
+        session = query("show-user", uid, "--property=Display", "--value")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+            return None
+        info = dict(line.split("=", 1) for line in query(
+            "show-session", session, "-p", "User", "-p", "Type", "-p", "Active",
+            "-p", "Remote", "-p", "Class", "-p", "Seat", "-p", "Display",
+        ).splitlines() if "=" in line)
+        if (info.get("User") != uid or info.get("Type") != "x11"
+                or info.get("Active") != "yes" or info.get("Remote") != "no"
+                or info.get("Class") != "user" or not info.get("Seat")):
+            return None
+        directory = Path("/tmp/.X11-unix")
+        display = info.get("Display", "")
+        if display:
+            return display if (re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", display)
+                               and (directory / ("X" + display[1:].split(".")[0])).is_socket()) else None
+        # Some logind/X11 desktops leave Display empty. A unique local
+        # socket plus the confirmed active same-user seat is unambiguous.
+        sockets = [p for p in directory.glob("X[0-9]*")
+                   if re.fullmatch(r"X[0-9]+", p.name) and p.is_socket()]
+        return ":" + sockets[0].name[1:] if len(sockets) == 1 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def browser_environment(profile, *, headed=False):
     # Deliberately do not inherit arbitrary environment variables or the daily
     # browser's config/cache directories. Desktop transport is only for login.
@@ -101,6 +138,14 @@ def browser_environment(profile, *, headed=False):
         value = os.getenv(name)
         if value:
             env[name] = value
+    if headed and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        display = _active_x11_display()
+        if display is None:
+            raise AdvisorUnavailableError(
+                "no confirmed graphical display; run from the desktop terminal or set DISPLAY explicitly",
+                submitted=False,
+            )
+        env["DISPLAY"] = display
     return env
 
 
@@ -110,6 +155,7 @@ def open_browser(profile, *, headless, create=False, executable_path=None, playw
     with profile.locked(create=create) as path:
         driver = context = None
         try:
+            environment = browser_environment(path, headed=not headless)
             driver = playwright_start()
             context = driver.chromium.launch_persistent_context(
                 user_data_dir=str(path),
@@ -120,7 +166,7 @@ def open_browser(profile, *, headless, create=False, executable_path=None, playw
                 chromium_sandbox=True,
                 args=["--no-first-run", "--no-default-browser-check", "--disable-breakpad",
                       "--disable-crash-reporter"],
-                env=browser_environment(path, headed=not headless),
+                env=environment,
             )
             yield context
         finally:

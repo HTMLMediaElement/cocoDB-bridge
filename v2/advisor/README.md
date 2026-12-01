@@ -38,7 +38,11 @@ The headed tool opens only the dedicated profile
 complete Google login/consent normally. It returns `logged_in` only when the
 signed-in composer is ready and the browser closes cleanly. It does not
 type credentials or solve login challenges. `--timeout 300` controls the
-manual wait. A nonblocking file lock serializes all profile access, and a
+manual wait. In a shell without DISPLAY/WAYLAND_DISPLAY, the tool can
+select a confirmed active local same-user X11 desktop (a uniquely identified
+display); otherwise it reports the missing graphical display instead of
+silently failing. Explicit graphical environment variables take precedence.
+A nonblocking file lock serializes all profile access, and a
 private ownership marker prevents attaching to an existing unowned profile.
 Set `COCODB_GEMINI_PROFILE` to a new dedicated directory to override the
 default (never to a normal Chrome profile). A directory created by the login
