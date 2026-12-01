@@ -316,6 +316,11 @@ class Reconciler:
                 return self._observation("needs-human", "delivery confirmation unavailable in inactive session", facts)
             return self._observation("sending", "native delivery confirmation pending", facts)
         if local_id in queue["indeterminateLocalIds"]:
+            # Shared Codex dequeues before its userMessage projection can ACK consumption.
+            meta = metadata(session)
+            if (meta.get("flavor") == "codex" and (meta.get("capabilities") or {}).get("concurrentClients") is True
+                    and session.get("active") is True and now - attempted_at < QUEUE_GRACE_MS):
+                return self._observation("sending", "waiting for native shared Codex dequeue ACK", facts)
             return self._observation("needs-human", "native delivery is indeterminate", facts)
         if local_id in queue["queuedLocalIds"]:
             if invoked:

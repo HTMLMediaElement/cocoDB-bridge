@@ -45,6 +45,36 @@ class HapiContractTests(unittest.TestCase):
         self.assertIn("indeterminate", self.run["detail"])
         self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.fake.calls), 1)
 
+    def test_shared_codex_dequeue_then_native_consumption_ack(self):
+        session = self.fake.sessions["s1"]
+        session["metadata"].update(flavor="codex", capabilities={"concurrentClients": True})
+        session["thinking"] = True
+        self.fake.states["s1"].update(queuedLocalIds=[], indeterminateLocalIds=["input"])
+        # Native SharedCodexQueue reports unknown on dequeue before userMessage projection.
+        self.assertEqual(self.step(), "sending")
+        self.clock.advance(1300)
+        self.fake.states["s1"].update(queuedLocalIds=["input"], indeterminateLocalIds=[])
+        self.fake.invoke("s1", "input")
+        self.assertEqual(self.step(), "invoked")
+        self.fake.end("s1")
+        self.assertEqual(self.step(), "invoked")
+        self.clock.advance(1000)
+        self.assertEqual(self.step(), "settled")
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.fake.calls), 1)
+
+    def test_shared_codex_indeterminate_grace_is_bounded(self):
+        session = self.fake.sessions["s1"]
+        session["metadata"].update(flavor="codex", capabilities={"concurrentClients": True})
+        session["thinking"] = True
+        self.fake.states["s1"].update(queuedLocalIds=[], indeterminateLocalIds=["input"])
+        self.assertEqual(self.step(), "sending")
+        self.clock.advance(15_000)
+        self.assertEqual(self.step(), "needs-human")
+        session["active"] = False
+        self.run["attempted_at"] = self.clock()
+        self.assertEqual(self.step(), "needs-human")
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.fake.calls), 1)
+
     def test_hub_restart_window_and_readback_after_deadline(self):
         self.fake.invoke("s1", "input")
         self.fake.end("s1", reason="hub_restart", reply=None, active=False)
