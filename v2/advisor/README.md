@@ -1,81 +1,114 @@
 # Route A advisor adapters
 
-The controller/Owner uses the same decision-only `AdvisorBackend` contract for
-all topic generations. `AdvisorTopic` carries the subject, Owner context and
-question; the reply carries the answer and the original session metadata.
+The Owner remains the only execution-dispatch authority. An advisor is a
+decision-only topic, not an Owner and not an execution worker. The controller
+uses the existing run ledger for explicit advisor intents and publishes a
+trusted `advisor/backend/session` comment only for a correlated answer.
 
-| Advisor | Backend ID | Selection |
+| Advisor | Backend | Selection |
 | --- | --- | --- |
-| Neon | `webui_playwright` | Priority 1 |
-| Neon | `hapi_agy` | Priority 2 |
-| Opus | `opus_claude` | Explicit Owner handoff only |
+| Neon | `webui_playwright` | Priority 1 (real Gemini) |
+| Neon | `hapi_agy` | Priority 2, existing native D2 run protocol |
+| Opus | `opus_claude` | Explicit Owner escalation with recorded handoff |
 
-Build an `AdvisorSelector` with the available backend instances. Use
-`select_neon(priority=..., unavailable=...)` with the current configuration and
-known availability **before** starting a topic. A transport error is not a
-reason to replay a start on another backend. Existing sessions always use
-`for_session(session)`, even after configuration changes. Use `select_opus()`
-only when the Owner has explicitly upgraded the topic and prepared its context.
+The selector pins the backend when a new run is reserved. For new topics,
+change the current priority or supply known unavailable backends before
+reservation. A failed/uncertain send is **not replayed on another backend**.
+For native HAPI choices use the Owner's resolver-supplied spawn parameters
+and advisor configuration (including the decision-only/no-delegate tool
+boundary); this code reuses existing D2 reconciliation rather than building
+another HAPI dispatcher. Actual native-agy/Claude runtime and tool provisioning
+are not part of the offline acceptance.
 
-```python
-from dataclasses import replace
-from v2.advisor.base import AdvisorTopic
+## Dedicated Gemini login and read-only health
 
-# selector was constructed with injected transports.
-backend = selector.select_neon()
-first = backend.start_topic(AdvisorTopic("Subject", "Owner context", "Question"))
-follow_up = backend.reply_topic(first.session, "Another question")
-comment = follow_up.to_comment()
+Requirements: Python 3.10+, locally installed Playwright Python package,
+and Chrome at `/usr/bin/google-chrome` (or `COCODB_CHROME`). No automatic
+package/browser downloads and no credential import.
 
-# The Owner first persists the decision/handoff, then closes this generation.
-closed = backend.close_topic(follow_up.session)
-closed_comment = replace(follow_up, session=closed).to_comment()
-```
-
-After closing, persist the returned metadata and update the related advisor
-comment to `status=closed`. A quoted follow-up to a closed generation is for
-the Owner to package into a new `AdvisorTopic`, not for `reply_topic` to resume.
-The adapter does not own the Issue relationship, dispatch execution, send
-external posts, or implement the controller's close gate.
-
-## Transport boundary
-
-`HapiAgyBackend` and `OpusClaudeBackend` use the injected `AdvisorTransport`
-contract. A real HAPI transport must correlate results and prove closure using
-the D2 native REST/turn facts; these adapters do not implement or bypass that
-contract. A failed or uncertain close must raise, so an open generation is not
-mistakenly marked closed. The separate `external_comms` role may produce drafts
-but this package contains no external-send or delegate/dispatch interface.
-
-`WebUIPlaywrightBackend` accepts the same transport. Its
-`PlaywrightFixtureTransport` is a persistent-profile protocol prototype: it
-launches a headless context using a newly allocated profile, makes one page per
-topic, submits a structured prompt with the `@mcp-aofc` mention and read-only
-context from an injected tunnel fixture, and waits for a new response revision.
-When the last topic closes, the browser stops; the next topic uses the same
-profile during that run. The context manager removes the temporary profile.
-
-The prototype deliberately has no Gemini login, live-site selectors, existing
-profile input, or real `secure-mcp-tunnel` connection. The WebUI is a local HTML
-fixture served via Playwright request interception, with other page requests
-aborted. The tunnel is an injectable read-only context seam, not a live MCP
-client. Actual authenticated Gemini/MCP integration is outside this prototype.
-
-## Offline tests
+In the user's graphical desktop terminal:
 
 ```sh
-python3 -m compileall -q v2/advisor
+python3 -m v2.advisor.login_gemini
+python3 -m v2.cli advisor-health
+```
+
+The headed tool opens only the dedicated profile
+`~/.local/state/cocodb-v2/playwright-gemini-profile` and waits for the user to
+complete Google login/consent normally. It returns `logged_in` only when the
+signed-in composer is ready and the browser closes cleanly. It does not
+type credentials or solve login challenges. `--timeout 300` controls the
+manual wait. A nonblocking file lock serializes all profile access, and a
+private ownership marker prevents attaching to an existing unowned profile.
+Set `COCODB_GEMINI_PROFILE` to a new dedicated directory to override the
+default (never to a normal Chrome profile). A directory created by the login
+tool can be reused across runs.
+
+`advisor-health` requires no DB, HAPI client, GitHub client, or credentials
+from Python. It does not send a prompt or select a model. Exit 0 = `ready`,
+exit 2 = `auth_required` (including missing independent profile), exit 1 =
+`unavailable`. The signed-in account affordance and composer must both be
+visible; a guest composer alone is not logged in. Chrome itself manages the
+dedicated browser storage. The adapter never reads cookies, account labels,
+storage state, or the regular profile.
+
+## Real and offline modes
+
+The CLI enables the real WebUI backend by default. `--advisor-mode off` (or
+`COCODB_ADVISOR_MODE=off`) removes it before selecting new topics. Use
+`--priority hapi_agy` or `--unavailable webui_playwright` on a new
+`advisor-start` for an explicit same-advisor fallback before any send.
+`COCODB_ADVISOR_PRIORITY` is a comma-separated preference for new reservations.
+Opus is available only through `advisor-escalate`.
+
+The real transport reads `gemini_selectors.json` each operation;
+`COCODB_GEMINI_SELECTORS` overrides the table. It validates all required
+selector categories. `COCODB_GEMINI_MODEL=pro` (default) or `neon` selects
+the configured WebUI model option; if the local UI labels differ, adjust the
+menu/selected selectors rather than silently using another model. The
+`neon` key denotes a configured UI option, not a claimed Google model ID.
+On each new topic, the prompt contains the `@mcp-aofc` mention, Context
+Package and decision-only request. The transport does not fabricate MCP
+outputs, invoke a production tunnel directly, or claim the mention was
+resolved before an authenticated live smoke.
+
+The browser must show a fresh conversation before the first send. A reply
+opens the exact saved canonical `https://gemini.google.com/app/<chat_id>`;
+query/fragment data is not stored as session identity. The adapter requires
+a new assistant response, generation/tool indicators stopped, and a 2.5-second
+stable nonempty Markdown window. It extracts visible response content only.
+A timeout, selector change, limit, consent, auth wall, or uncertain result
+is classified rather than replayed. Diagnostics contain phase, sanitized
+site category, HTTP status, selector hits and console-error counts only
+(no console text/page HTML, prompts, or browser storage). The default
+diagnostic directory is `~/.local/state/cocodb-v2/diagnostics` (override
+`COCODB_GEMINI_DIAGNOSTICS`).
+
+Each real operation owns one context/browser under the lock and closes it
+before returning. Close explicitly checks the saved conversation, stops a
+visible generation if necessary, waits for quiet, and confirms browser
+cleanup; a false/missing stop acknowledgement cannot mark the generation
+closed. Closed generations are never reopened by the controller. The
+cloud chat history is not deleted.
+
+`PlaywrightFixtureTransport` remains the independent, request-intercepted
+offline prototype with an injected read-only context fixture. It cannot
+use a pre-existing login profile. The fixture alone uses explicit
+`--no-sandbox`; the real browser retains Chromium sandboxing and does not
+fall back to disabling it.
+
+## Local verification
+
+```sh
 python3 -m unittest discover -s v2/advisor/tests -v
-```
-
-The default suite requires only the standard library. An optional real browser
-smoke uses a locally installed Playwright and Chromium/Chrome, with no downloads
-or login. If Playwright's own Chromium is installed, omit the executable override.
-
-```sh
 COCODB_TEST_CHROMIUM=/usr/bin/google-chrome \
   python3 -m unittest v2.advisor.tests.playwright_smoke -v
+bash docker/test/run-tests.sh --smoke
 ```
 
-The smoke demonstrates a changed response on follow-up and persistent fixture
-local storage across browser restarts, rather than successful live Gemini use.
+The default unit and Docker suites use only stdlib, fake transports and
+local test data. The optional two browser fixture tests use isolated
+temporary profiles and intercept all page requests, including a test of
+the real-mode DOM, persisted chat URL, Markdown, model selection and
+tool/stream completion under the normal Chromium sandbox. These are not
+proof of authenticated Gemini or `@mcp-aofc` connectivity.

@@ -1,4 +1,5 @@
 """One mechanical control loop; the Owner decides work and business acceptance."""
+from dataclasses import asdict, replace
 import hashlib
 import logging
 from pathlib import Path, PurePosixPath
@@ -6,7 +7,13 @@ import sqlite3
 import threading
 import time
 
-from .github_sync import GhError, parts, route_event
+from .advisor.base import AdvisorReply, AdvisorTopic, AdvisorUnavailableError, UnconfirmedCloseError
+from .advisor.routing import (MANAGED_BACKENDS, NATIVE_AGENTS, external_spawn, make_plan,
+                              matches_session, native_answer, native_spec, plan_for, session_for,
+                              verified_reply)
+from .advisor.selector import NEON_PRIORITY
+from .advisor.webui_playwright import advisor_prompt
+from .github_sync import BOT, GhError, advisor_metadata, parts, route_event
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
@@ -18,10 +25,11 @@ RECONCILE_DEADLINE_MS = 15 * 60 * 1000
 
 class Controller:
     def __init__(self, store, hapi, github=None, *, kinds=None, reclaimer=None,
-                 clock=now_ms, max_thinking=4, settle_ms=1000, task_root=None):
+                 clock=now_ms, max_thinking=4, settle_ms=1000, task_root=None, advisors=None):
         if max_thinking < 1:
             raise ValueError("max_thinking must be positive")
         self.store, self.hapi, self.github = store, hapi, github
+        self.advisors = advisors
         self.kinds = kinds or Kinds()
         self.reclaimer = reclaimer or Reclaimer(self.kinds)
         self.clock, self.max_thinking = clock, max_thinking
@@ -46,7 +54,7 @@ class Controller:
         return self.store.add_task(repo, number, title=self.kinds.title(kind, title),
                                    parent=parent, kind=kind, metadata=metadata)
 
-    def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None):
+    def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None):
         task = self._task(task_id)
         if spawn is not None:
             if self.kinds.get(task["kind"]).get("attach_only"):
@@ -55,10 +63,70 @@ class Controller:
             if (not spawn.get("machine") or not spawn.get("agent")
                     or not directory.is_absolute() or ".." in directory.parts
                     or str(directory) != spawn.get("directory")
-                    or any(key in spawn for key in ("message", "prompt", "text"))):
+                    or any(key in spawn for key in ("message", "prompt", "text", "_advisor"))):
                 raise ValueError("spawn requires a resolved agent, machine and unique absolute directory")
+        if _advisor_plan:
+            spawn = {**spawn, "_advisor": _advisor_plan}
         return self.store.reserve_dispatch(task_id, run_id, prompt, spawn=spawn, resources=resources,
                                            at=self.clock())
+
+    def _advisor_task(self, task_id):
+        task = self._task(task_id)
+        if task["kind"] != "advisor" or not task["parent_id"]:
+            raise ValueError("advisor commands require an advisor child Issue")
+        return task
+
+    def advisor_start(self, task_id, run_id, topic: AdvisorTopic, *, priority=NEON_PRIORITY,
+                      unavailable=(), spawn=None, backup=False):
+        task = self._advisor_task(task_id)
+        if self._task(task["parent_id"])["state"] != "open":
+            raise ValueError("advisor root Owner Issue is not open")
+        if not all(value.strip() for value in (topic.subject, topic.context, topic.question)):
+            raise ValueError("advisor topic requires a subject, Context Package and question")
+        old = self.store.run(run_id)
+        if old:
+            plan = plan_for(old)
+            if (old["task_id"] != task_id or not plan or plan["topic"] != asdict(topic)
+                    or (plan["advisor"] == "opus") != backup
+                    or (plan["native"] and spawn is not None and native_spec(old["spawn"]) != spawn)):
+                raise ValueError("advisor run id already used for a different request")
+            return old  # Configuration changes cannot reselect this generation.
+        if self.advisors is None:
+            raise AdvisorUnavailableError("advisor selector not configured", submitted=False)
+        backend = (self.advisors.select_opus() if backup else
+                   self.advisors.select_neon(priority=priority, unavailable=unavailable))
+        plan = make_plan(backend, topic)
+        if plan["native"]:
+            if not spawn or spawn.get("agent") != NATIVE_AGENTS.get(plan["backend"]):
+                raise ValueError("native advisor requires matching, resolver-supplied spawn parameters")
+            return self.dispatch(task_id, run_id, advisor_prompt(topic, topic.question),
+                                 spawn=spawn, _advisor_plan=plan)
+        return self.store.reserve_dispatch(task_id, run_id, topic.question,
+                                           spawn=external_spawn(plan), at=self.clock())
+
+    def advisor_reply(self, task_id, run_id, question, *, expected=None):
+        task = self._advisor_task(task_id)
+        origin = self.store.origin(task_id)
+        if not plan_for(origin) or not origin["session_id"]:
+            raise ValueError("advisor generation not bound")
+        if expected is not None and not matches_session(origin, expected):
+            raise ValueError("canonical advisor/backend/session does not match the binding")
+        if (task["state"] != "open" or origin["stopped_at"]
+                or self._task(task["parent_id"])["state"] != "open"):
+            raise ValueError("closed or parked advisor generation cannot receive a reply")
+        if self.advisors is None:
+            raise AdvisorUnavailableError("advisor selector not configured", submitted=False)
+        backend = self.advisors.for_session(session_for(origin))
+        if bool(getattr(backend, "native_runs", False)) != plan_for(origin)["native"]:
+            raise AdvisorUnavailableError("advisor transport changed for the bound session", submitted=False)
+        prompt = advisor_prompt(None, question) if plan_for(origin)["native"] else question
+        return self.store.reserve_dispatch(task_id, run_id, prompt, at=self.clock())
+
+    def advisor_close(self, task_id, handoff_path):
+        self._advisor_task(task_id)
+        if not handoff_path.strip():
+            raise ValueError("Owner must record the advisor handoff before close")
+        return self.close(task_id, facts={"handoff_path": handoff_path})
 
     def attach_manual(self, task_id, run_id, session_id, *, resources=None):
         if not self.kinds.get(self._task(task_id)["kind"]).get("attach_only"):
@@ -135,6 +203,10 @@ class Controller:
         task = self._task(run["task_id"])
         if run["state"] == "needs-human":
             return
+        origin = self.store.origin(task["id"])
+        plan = plan_for(origin)
+        if plan and not plan["native"]:
+            return self._advance_advisor_run(run, task, origin)
         if run["state"] == "attached":
             session = self.hapi.session(run["session_id"])
             if owned(run, session) and is_archived(session):
@@ -152,7 +224,7 @@ class Controller:
                                           state="spawning", attempted_at=self.clock()):
                     return
                 try:
-                    response = self.hapi.spawn(run["spawn"])
+                    response = self.hapi.spawn(native_spec(run["spawn"]))
                     self.store.set_run(rid, evidence={"spawn_session_id": response.get("sessionId"),
                                                        "spawn_response": response})
                 except HubError:
@@ -224,12 +296,111 @@ class Controller:
 
         if run["state"] in ("sending", "queued", "invoked", "recovering"):
             updates = self.reconciler.observe(run, self.clock(), origin=self.store.origin(task["id"]))
+            if updates["state"] == "settled" and plan:
+                answer = native_answer(updates["evidence"])
+                if answer is None:
+                    updates.update(state="needs-human", detail="native advisor has no attributable text answer")
+                else:
+                    reply = AdvisorReply(session_for(self.store.origin(task["id"])), answer)
+                    updates["evidence"]["advisor_reply"] = reply.record()
             self.store.set_run(rid, expected=run["state"], **updates)
+
+    def _advance_advisor_run(self, run, task, origin):
+        """Reuse the run's pending/sending/settled contract for the external transport.
+
+        A provider without a dispatch receipt cannot be replayed after a
+        crash. A persisted reply can finish its binding without another send.
+        """
+        rid, first = run["id"], run["id"] == origin["id"]
+        plan = plan_for(origin)
+        if run["state"] == "pending" and run["attempted_at"] is None:
+            if task["state"] != "open" or self._task(task["parent_id"])["state"] != "open":
+                return
+            state = "spawning" if first else "sending"
+            try:
+                if self.advisors is None:
+                    raise AdvisorUnavailableError("advisor selector not configured", submitted=False)
+                backend = self.advisors.for_identity(plan["advisor"], plan["backend"])
+                if getattr(backend, "native_runs", False):
+                    raise AdvisorUnavailableError("advisor transport changed", submitted=False)
+                if not self.store.set_run(rid, expected="pending", require_open=True, state=state,
+                                          attempted_at=self.clock(), evidence=None):
+                    return
+                reply = (backend.start_topic(AdvisorTopic(**plan["topic"])) if first else
+                         backend.reply_topic(session_for(origin), run["prompt"]))
+                record = verified_reply(reply.record(), origin, first=first).record()
+                self.store.set_run(rid, expected=state, evidence={"advisor_reply": record})
+            except AdvisorUnavailableError as exc:
+                # A definite pre-send auth/config failure is parked for the
+                # Owner, not retried or silently routed to another backend.
+                fields = {"state": "needs-human", "detail": f"{exc.code}: {exc}",
+                          "evidence": {"advisor_error": exc.code}}
+                if first and exc.submitted is False:
+                    fields["attempted_at"] = None
+                self.store.set_run(rid, **fields)
+                return
+            except Exception as exc:
+                self.store.set_run(rid, state="needs-human",
+                                   detail=f"advisor result unconfirmed ({type(exc).__name__}); no replay")
+                return
+            run = self.store.run(rid)
+        record = (run["evidence"] or {}).get("advisor_reply")
+        if run["state"] in ("spawning", "sending", "pending") and record:
+            try:
+                reply = verified_reply(record, origin, first=first)
+                if first and not run["session_id"]:
+                    meta = asdict(reply.session.metadata)
+                    if any(row["id"] != rid and matches_session(row, meta)
+                           for row in self.store.runs()):
+                        raise ValueError("advisor generation reused an existing session")
+                    self.store.bind_session(rid, reply.session.metadata.session)
+                    run = self.store.run(rid)
+                if run["session_id"] != reply.session.metadata.session:
+                    raise ValueError("advisor session identity differs")
+                self.store.set_run(rid, expected=run["state"], state="settled",
+                                   detail="advisor reply correlated; business acceptance belongs to Owner")
+            except (ValueError, KeyError, sqlite3.IntegrityError):
+                self.store.set_run(rid, state="needs-human", detail="advisor result binding unconfirmed; no replay")
+        elif run["state"] in ("spawning", "sending") or run["attempted_at"] is not None:
+            self.store.set_run(rid, state="needs-human", detail="previous advisor result unconfirmed; no replay")
+
+    def _publish_advisor_answers(self, task_id=None):
+        if not self.github:
+            return
+        for run in self.store.runs(task_id):
+            record = (run["evidence"] or {}).get("advisor_reply")
+            op = "advisor-" + run["id"]
+            if run["state"] != "settled" or not record or self.store.post(op):
+                continue
+            origin = self.store.run(run["origin_id"] or run["id"])
+            if not plan_for(origin):
+                continue
+            reply = verified_reply(record, origin)
+            task = self._task(run["task_id"])
+            if origin["stopped_at"]:
+                reply = replace(reply, session=replace(reply.session,
+                                metadata=replace(reply.session.metadata, status="closed")))
+            self.github.reserve_post(op, task["id"], reply.to_comment(), target=task["parent_id"] or task["id"])
 
     def _stop(self, task, origin):
         sid = origin["session_id"]
         if not sid:
             return False
+        plan = plan_for(origin)
+        if plan and not plan["native"]:
+            if origin["stopped_at"]:
+                return True  # persisted confirmed provider stop; no resident browser
+            if self.advisors is None:
+                return False
+            session = session_for(origin)
+            backend = self.advisors.for_session(session)
+            if getattr(backend, "native_runs", False):
+                return False
+            closed = backend.close_topic(session)
+            if closed != replace(session, metadata=replace(session.metadata, status="closed")):
+                raise UnconfirmedCloseError("advisor close identity not confirmed")
+            self.store.set_run(origin["id"], stopped_at=self.clock())
+            return True
         other = self.store.bound_task(sid)
         if other and other["id"] != task["id"]:
             return False
@@ -252,9 +423,26 @@ class Controller:
 
     def _close_advisor(self, task, origin, facts):
         if not self.github:
-            return False
-        return self.github.close_advisor(origin["session_id"],
-                                         [task["id"], task["parent_id"] or task["id"]])
+            return bool(plan_for(origin))
+        targets = [task["id"], task["parent_id"] or task["id"]]
+        if plan_for(origin):
+            self._publish_advisor_answers(task["id"])
+            # Do not let a pending open reply be published after close.
+            for post in self.store.posts():
+                if post["task_id"] == task["id"] and post["state"] != "posted":
+                    meta = advisor_metadata(post["body"])
+                    if meta and matches_session(origin, meta):
+                        return False
+            # GithubSync's legacy close hook is session-keyed. Verify it will
+            # not alter a different managed advisor/backend with the same ID.
+            for target in set(targets):
+                for comment in self.github.comments(target):
+                    if (comment.get("user") or {}).get("login", "").casefold() != BOT.casefold():
+                        continue
+                    meta = advisor_metadata(comment.get("body") or "")
+                    if meta and meta["session"] == origin["session_id"] and not matches_session(origin, meta):
+                        return False
+        return self.github.close_advisor(origin["session_id"], targets)
 
     def _advance_close(self, task):
         config = self.kinds.get(task["kind"])
@@ -272,18 +460,26 @@ class Controller:
             self.store.finish_close(task["id"], stopped=False, at=self.clock())
             return
         if not origin["session_id"]:
-            if origin["state"] == "pending" and origin["attempted_at"] is None:
+            if (origin["state"] == "pending" or plan_for(origin)) and origin["attempted_at"] is None:
                 self.store.finish_close(task["id"], stopped=False, at=self.clock())
             else:
                 self.store.set_task(task["id"], detail="spawn identity unresolved; cannot confirm close")
             return
         hook = config.get("close_hook")
-        if hook and not self.close_hooks[hook](task, origin, facts):
+        # Advisor metadata may become closed only after the backend confirms
+        # stop (or native archive). Review posting retains its earlier order.
+        if hook and hook != "close_advisor" and not self.close_hooks[hook](task, origin, facts):
             self.store.set_task(task["id"], detail="close hook not confirmed")
             return
         if not self._stop(task, origin):
             self.store.set_task(task["id"], detail="archive/actual stop unconfirmed")
             return
+        if hook == "close_advisor":
+            self.store.set_run(origin["id"], stopped_at=self.clock())
+            origin = self.store.run(origin["id"])
+            if not self._close_advisor(task, origin, facts):
+                self.store.set_task(task["id"], detail="advisor closed-comment readback pending")
+                return
         self.store.finish_close(task["id"], stopped=True, at=self.clock())
 
     def _advance_reclaim(self, task):
@@ -292,6 +488,8 @@ class Controller:
             cleanup = result("retained", "no resources registered")
         elif not origin["session_id"]:
             cleanup = result("retained", "no confirmed session stop; resources preserved")
+        elif plan_for(origin) and not plan_for(origin)["native"]:
+            cleanup = result("retained", "external advisor has no registered native worktree to reclaim")
         elif not origin["stopped_at"] and not self._stop(task, origin):
             self.store.set_task(task["id"], detail="reclaim waiting for confirmed stop")
             return
@@ -319,7 +517,7 @@ class Controller:
     def _advance_park(self, task):
         origin = self.store.origin(task["id"])
         detail = "parked; session retained"
-        if origin and origin["session_id"]:
+        if origin and origin["session_id"] and not (plan_for(origin) and not plan_for(origin)["native"]):
             session = self.hapi.session(origin["session_id"])
             if not owned(origin, session):
                 detail = "parked; session ownership unconfirmed"
@@ -407,7 +605,24 @@ class Controller:
         prompt = f"GitHub {task_id} {event['key']} from {event['actor']}:\n{body}"
         if action == "advisor-reply":
             meta = route.advisor
+            if meta["backend"] in MANAGED_BACKENDS and self.advisors is not None:
+                advisor = self.store.bound_task(meta["session"])
+                origin = self.store.origin(advisor["id"]) if advisor else None
+                if (not advisor or advisor["kind"] != "advisor" or advisor["parent_id"] != target["id"]
+                        or not matches_session(origin, meta) or origin["stopped_at"]):
+                    return finish("needs-human", "canonical advisor/backend/session does not match this Owner")
+                if advisor["state"] != "open" or target["state"] != "open":
+                    return finish("waiting", "advisor or Owner is not open", advisor["id"])
+                try:
+                    self.advisor_reply(advisor["id"], key, route.question, expected=meta)
+                except sqlite3.IntegrityError:
+                    return finish("waiting", "previous advisor input not yet reconciled", advisor["id"])
+                except (AdvisorUnavailableError, ValueError):
+                    return finish("needs-human", "configured advisor binding cannot accept the quote", advisor["id"])
+                return finish("waiting", "advisor dispatch reserved", advisor["id"])
             if meta["backend"] not in HAPI_BACKENDS:
+                if self.advisors is not None:
+                    return finish("needs-human", "canonical advisor backend is not configured")
                 return finish("waiting", "AdvisorBackend route pending: " + dumps(meta))
             advisor = self.store.bound_task(meta["session"])
             if not advisor:
@@ -417,10 +632,17 @@ class Controller:
                 return finish("needs-human", "canonical advisor is not bound to this Owner")
             target = advisor
         elif action == "owner-advisor-new-generation":
+            if route.advisor["backend"] in MANAGED_BACKENDS and self.advisors is not None:
+                historical = [origin for origin in self.store.runs()
+                              if matches_session(origin, route.advisor) and origin["stopped_at"]
+                              and self._task(origin["task_id"])["parent_id"] == target["id"]]
+                if not historical:
+                    return finish("needs-human", "closed advisor generation has no confirmed stop/binding")
             prompt = ("Closed advisor generation: use the recorded topic context and open a new generation; "
                       "do not resume the closed session.\n" + dumps(route.advisor) + "\n" + prompt)
         origin = self.store.origin(target["id"])
-        if action == "advisor-reply" and (not origin or origin["session_id"] != route.advisor["session"]):
+        if action == "advisor-reply" and (not origin or origin["session_id"] != route.advisor["session"]
+                or plan_for(origin) or (origin["spawn"] or {}).get("agent") != route.advisor["backend"]):
             return finish("needs-human", "canonical advisor session no longer matches its binding", target["id"])
         if target["state"] == "closed":
             return finish("needs-human", "Owner generation is closed; explicit new dispatch required", target["id"])
@@ -459,7 +681,7 @@ class Controller:
                     self._advance_park(task)
                 elif task["state"] == "closed" and task["metadata"].get("reclaim_requested"):
                     self._advance_reclaim(task)
-            except (HubError, GhError, ValueError, KeyError) as exc:
+            except (HubError, GhError, ValueError, KeyError, AdvisorUnavailableError) as exc:
                 self.store.set_task(task["id"], detail=f"readback pending: {exc}")
         for run in self.store.runs(unsettled=True):
             try:
@@ -470,6 +692,10 @@ class Controller:
             except (HubError, ValueError, KeyError, TypeError) as exc:
                 self.store.set_run(run["id"], detail=f"native readback pending: {exc}", stable_since=None)
         if self.github:
+            try:
+                self._publish_advisor_answers()
+            except (GhError, ValueError, KeyError, sqlite3.Error) as exc:
+                LOG.warning("advisor reply publication pending: %s", type(exc).__name__)
             for post in self.store.posts(pending=True):
                 if self._task(post["task_id"])["state"] == "parked" and post["state"] == "pending":
                     continue

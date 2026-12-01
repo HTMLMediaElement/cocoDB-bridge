@@ -24,6 +24,7 @@ class FixtureHub:
     def close(self, session_id):
         # A confirmed fake archive; no production HAPI call.
         self.active.remove(session_id)
+        return True
 
 
 def check_core_routes(open_reply, closed_session):

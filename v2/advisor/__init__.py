@@ -9,6 +9,9 @@ from .base import (
     AdvisorTopic,
     AdvisorTransport,
     TopicClosedError,
+    AdvisorUnavailableError,
+    AuthRequiredError,
+    UnconfirmedCloseError,
 )
 
 __all__ = [
@@ -20,4 +23,7 @@ __all__ = [
     "AdvisorTopic",
     "AdvisorTransport",
     "TopicClosedError",
+    "AdvisorUnavailableError",
+    "AuthRequiredError",
+    "UnconfirmedCloseError",
 ]

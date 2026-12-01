@@ -16,6 +16,7 @@ class PlaywrightProtocolTests(unittest.TestCase):
         launch = playwright.chromium.launch_persistent_context
         context = launch.return_value
         page = context.new_page.return_value
+        page.is_closed.return_value = True
         prompt, response, send = Mock(), Mock(), Mock()
         page.get_by_test_id.side_effect = {"prompt": prompt, "response": response, "send": send}.__getitem__
         response.get_attribute.return_value = "0"
