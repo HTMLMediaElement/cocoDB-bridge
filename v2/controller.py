@@ -20,6 +20,7 @@ from .store import dumps, issue_key, now_ms
 
 LOG = logging.getLogger(__name__)
 HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh"})
+RECONCILE_DEADLINE_MS = 15 * 60 * 1000
 
 
 class Controller:
@@ -534,8 +535,12 @@ class Controller:
 
         existing = self.store.run(key)
         if existing:
-            state = ("needs-human" if existing["state"] == "needs-human" else
-                     "done" if existing["state"] in ("settled", "closed") else "waiting")
+            if existing["state"] in ("settled", "closed"):
+                state = "done"
+            elif existing["state"] == "needs-human":
+                state = "needs-human"
+            else:
+                state = "waiting"
             return finish(state, f"dispatch {existing['state']}: {existing['detail']}", existing["task_id"])
 
         body = event.get("body") or ""
@@ -568,8 +573,17 @@ class Controller:
                 inflight = {"sending", "queued", "invoked", "recovering"}
                 if task["state"] == "open":
                     inflight.update(("pending", "spawning", "resuming"))
-                if any(run["state"] in inflight for run in self.store.runs(task_id, unsettled=True)):
-                    return finish("waiting", "waiting for in-flight reply reconciliation")
+                pending = [run for run in self.store.runs(task_id, unsettled=True)
+                           if run["state"] in inflight]
+                if pending:
+                    now = self.clock()
+                    oldest = min(run["attempted_at"] or run["created_at"] or now for run in pending)
+                    if now - oldest < RECONCILE_DEADLINE_MS:
+                        return finish("waiting", "waiting for in-flight reply reconciliation")
+                    detail = "closed after reconcile deadline; unsettled: " + ",".join(
+                        f"{run['id']}:{run['state']}" for run in pending)
+                    self.close(task_id, reclaim=action == "close-reclaim")
+                    return finish("needs-human", detail)
             self.close(task_id, reclaim=action == "close-reclaim")
             return finish(detail="close requested")
         if action == "reclaim":

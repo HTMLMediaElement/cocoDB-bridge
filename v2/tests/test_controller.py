@@ -205,6 +205,18 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.store.events()[-1]["state"], "done")
         self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 2)
 
+        # A dispatch that needs attention must not be reported as done.
+        self.hub.sessions["s1"]["metadata"]["path"] = "/different"
+        self.store.record_event({"key": "comment:13", "repo": "example/repo", "number": 1,
+                                 "kind": "comment", "actor": "oodavy41", "body": "Another follow-up"})
+        self.core.tick()
+        run_id = self.store.runs(self.root["id"])[-1]["id"]
+        self.assertEqual(self.store.run(run_id)["state"], "needs-human")
+        self.assertEqual(self.store.events()[-1]["state"], "waiting")
+        self.core.tick()
+        self.assertEqual(self.store.events()[-1]["state"], "needs-human")
+        self.assertIn("session ownership changed", self.store.events()[-1]["detail"])
+
     def test_closed_issue_waits_for_inflight_reply_reconciliation(self):
         self.dispatch(spawn=self.spawn)
         self.core.tick()
@@ -224,6 +236,30 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([e["state"] for e in self.store.events()], ["done", "done"])
         self.assertEqual(self.store.task(self.root["id"])["state"], "closed")
         self.assertTrue(any("/archive" in c[1] for c in self.hub.calls))
+
+    def test_closed_issue_becomes_needs_human_after_reconcile_deadline(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        event = {"repo": "example/repo", "number": 1, "actor": "oodavy41"}
+        self.store.record_event(dict(event, key="comment:13", kind="comment", body="Please explain."))
+        self.store.record_event(dict(event, key="closed:14", kind="closed", issue_state="closed"))
+        self.core.tick()
+        run_id = self.store.runs(self.root["id"])[-1]["id"]
+        self.assertEqual(self.store.run(run_id)["state"], "queued")
+        self.assertEqual([e["state"] for e in self.store.events()], ["waiting", "waiting"])
+        self.assertEqual(self.store.task(self.root["id"])["state"], "open")
+        self.assertFalse(any("/archive" in c[1] for c in self.hub.calls))
+
+        self.clock.advance(16 * 60 * 1000)
+        self.core.tick()
+        self.assertEqual(self.store.task(self.root["id"])["state"], "closed")
+        closed_event = self.store.events()[-1]
+        self.assertEqual(closed_event["state"], "needs-human")
+        self.assertIn("deadline", closed_event["detail"])
+        self.assertTrue(any("/archive" in c[1] for c in self.hub.calls))
+        self.core.tick()
+        self.assertEqual([e["state"] for e in self.store.events()], ["done", "needs-human"])
 
     def test_event_state_uses_control_vocabulary_and_detail(self):
         event = {"repo": "example/repo", "number": 1, "kind": "comment"}
