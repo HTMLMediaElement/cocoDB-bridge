@@ -3,10 +3,50 @@ import unittest
 from pathlib import Path
 from datetime import datetime, timezone
 from unittest.mock import patch
+from subprocess import CompletedProcess
 
-from v2.github_sync import GithubSync, route_event, parse_command
+from v2.github_sync import Gh, GhError, GithubSync, route_event, parse_command
 from v2.store import Store
-from v2.tests.fakes import FakeGh
+from v2.controller import Controller
+from v2.hapi_client import HapiClient
+from v2.tests.fakes import Clock, FakeGh, FakeHub
+
+
+class GhRuntimeTests(unittest.TestCase):
+    def test_bot_profile_isolated_and_identity_checked_before_any_write(self):
+        responses = [CompletedProcess([], 0, "cocoDB-bot\n", ""),
+                     CompletedProcess([], 0, '{"id": 1}', ""),
+                     CompletedProcess([], 0, '{"id": 1}', "")]
+        with patch("v2.github_sync.subprocess.run", side_effect=responses) as run:
+            gh = Gh(config_dir="/isolated/bot")
+            gh.request("POST", "repos/example/repo/issues", {"title": "Fixture"})
+            gh.request("PATCH", "repos/example/repo/issues/1", {"title": "Fixture"})
+        calls = run.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertIn("user", calls[0].args[0])
+        self.assertIn(".login", calls[0].args[0])
+        for call in calls:
+            env = call.kwargs["env"]
+            self.assertEqual(env["GH_CONFIG_DIR"], "/isolated/bot")
+            self.assertEqual(env["GH_HOST"], "github.com")
+            self.assertEqual(env["GH_PROMPT_DISABLED"], "1")
+            self.assertFalse({"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                              "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG", "DEBUG"} & env.keys())
+
+    def test_wrong_identity_never_reaches_write_endpoint(self):
+        with patch("v2.github_sync.subprocess.run",
+                   return_value=CompletedProcess([], 0, "oodavy41\n", "")) as run:
+            with self.assertRaisesRegex(GhError, "cocoDB-bot"):
+                Gh(config_dir="/isolated/human").request("POST", "repos/example/repo/issues", {})
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("user", run.call_args.args[0])
+
+    def test_config_default_and_environment_override(self):
+        with patch("v2.github_sync.os.getenv", side_effect=lambda name: {
+                "COCODB_GH_CONFIG_DIR": "/configured/bot"}.get(name)):
+            self.assertEqual(Gh().env["GH_CONFIG_DIR"], "/configured/bot")
+        with patch("v2.github_sync.os.getenv", return_value=None):
+            self.assertEqual(Gh().env["GH_CONFIG_DIR"], "/home/cclt/.config/gh-cocodb-agent")
 
 
 class GithubContractTests(unittest.TestCase):
@@ -156,3 +196,148 @@ class GithubContractTests(unittest.TestCase):
         self.assertEqual(event["number"], 2)
         self.assertEqual(event["actor"], "other")
         self.assertEqual(route_event(event, exists=True).action, "ignore")
+
+
+class ChildIssueContractTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.gh = FakeGh()
+        self.hub = FakeHub(Clock())
+        self.core = Controller(self.store, HapiClient(self.hub), GithubSync(self.store, self.gh))
+        self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
+        self.parent = self.gh.add_issue(1, "Root")
+
+    def writes(self):
+        return [call for call in self.gh.calls if call[0] in ("POST", "PATCH", "DELETE")]
+
+    def create(self, op, kind="worktree_coder"):
+        return self.core.reserve_child(self.root, op, kind, title="Fixture work",
+                                       body="Explicit scope", project_item="project-item")
+
+    def test_all_five_kinds_create_link_and_deduplicate(self):
+        for kind in self.core.kinds.entries:
+            self.assertEqual(self.create(kind, kind)["state"], "pending")
+        self.assertEqual(self.gh.calls, [])
+        self.core.tick()
+        children = []
+        for kind, config in self.core.kinds.entries.items():
+            operation = self.store.child_op(kind)
+            self.assertEqual(operation["state"], "done")
+            task = self.store.task(operation["child"])
+            self.assertEqual(task["parent_id"], self.root)
+            self.assertEqual(task["kind"], kind)
+            self.assertEqual(task["title"], config["prefix"] + " Fixture work")
+            self.assertEqual(task["metadata"]["project_item_id"], "project-item")
+            child = self.gh.issues[task["number"]]
+            self.assertIn("Parent: example/repo#1", child["body"])
+            self.assertIn(f"<!-- cocodb:v2 child={kind} -->", child["body"])
+            children.append(child["id"])
+            self.assertEqual(self.create(kind, kind)["child"], task["id"])
+            self.assertEqual(route_event(dict(actor="cocoDB-bot", kind="issue", body=child["body"]),
+                                         exists=False).action, "ignore")
+        self.assertCountEqual(self.gh.sub_issues[self.parent["id"]], children)
+        self.core.tick()
+        self.assertEqual(len(self.writes()), 5)
+        self.assertTrue(all(call[2]["parent_issue_id"] == self.parent["id"] for call in self.writes()))
+        with self.assertRaises(ValueError):
+            self.core.reserve_child(self.root, "worktree_coder", "host_ops", title="Other", body="Other")
+
+    def test_lost_create_response_and_unlinked_create_are_reconciled(self):
+        self.gh.create_mode = "lost"
+        self.create("lost")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("lost")["state"], "done")
+        self.gh.create_mode = "unlinked"
+        self.gh.link_mode = "lost"
+        self.create("unlinked")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("unlinked")["state"], "done")
+        self.core.tick()
+        self.assertEqual(len([call for call in self.writes() if call[1].endswith("/issues")]), 2)
+        link = [call for call in self.writes() if call[1].endswith("/sub_issues")]
+        self.assertEqual(len(link), 1)
+        self.assertFalse(link[0][2]["replace_parent"])
+
+    def test_uncertain_create_never_replays_or_creates_local_child(self):
+        self.gh.create_mode = "lost-before"
+        self.create("unknown")
+        self.core.tick()
+        self.gh.create_mode = "ok"
+        self.core.tick()
+        self.core.tick()
+        operation = self.store.child_op("unknown")
+        self.assertTrue(operation["create_attempted"])
+        self.assertEqual(operation["state"], "waiting")
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(len(self.store.tasks()), 1)
+
+    def test_candidate_identity_is_pinned_after_uncertain_link(self):
+        self.gh.create_mode = "unlinked"
+        self.gh.link_mode = "lost-before"
+        self.create("pinned")
+        self.core.tick()
+        record = self.store.child_op("pinned")
+        self.assertEqual(record["state"], "waiting")
+        original = self.gh.issues[2]
+        self.gh.add_issue(3, original["title"], body=original["body"], login="cocoDB-bot")
+        original["body"] = "Edited after creation"
+        self.core.tick()
+        self.assertEqual(self.store.child_op("pinned")["state"], "needs-human")
+        self.assertEqual(len(self.writes()), 2)
+        self.assertIsNone(self.store.task("example/repo#3"))
+
+    def test_attach_existing_manual_issue_keeps_session_and_issue_content(self):
+        row = self.gh.add_issue(2, "[man] Existing session", body="Human-owned")
+        self.gh.link_mode = "lost"
+        self.core.reserve_child(self.root, "manual-link", "manual_attached", child="example/repo#2")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("manual-link")["child"], "example/repo#2")
+        self.assertEqual(self.gh.issues[2], row)
+        self.assertEqual(len(self.writes()), 1)
+        self.hub.add_session("human", path="/human/workspace")
+        self.core.attach_manual("example/repo#2", "manual-run", "human")
+        self.core.tick()
+        self.assertFalse(any(path.endswith("/spawn") for _, path, _ in self.hub.calls))
+        self.core.close("example/repo#2")
+        self.core.tick()
+        self.assertTrue(self.hub.sessions["human"]["active"])
+        self.assertEqual(self.store.task("example/repo#2")["state"], "closed")
+
+    def test_existing_parent_is_never_replaced_or_retried(self):
+        self.gh.add_issue(3, "Other root")
+        child = self.gh.add_issue(2, "[rev] Existing review")
+        self.gh.sub_issues[self.gh.issues[3]["id"]] = [child["id"]]
+        self.core.reserve_child(self.root, "conflict", "cross_reviewer", child="example/repo#2")
+        self.core.tick()
+        self.core.tick()
+        self.assertEqual(self.store.child_op("conflict")["state"], "waiting")
+        self.assertIsNone(self.store.task("example/repo#2"))
+        self.assertEqual(len(self.writes()), 1)
+        self.assertFalse(self.writes()[0][2]["replace_parent"])
+        self.assertEqual(self.gh.sub_issues[self.gh.issues[3]["id"]], [child["id"]])
+
+    def test_marker_conflict_and_nonbot_identity_fail_closed(self):
+        self.gh.add_issue(2, "[code] Other", body="<!-- cocodb:v2 child=conflict -->", login="cocoDB-bot")
+        self.create("conflict")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("conflict")["state"], "needs-human")
+        self.assertEqual(self.writes(), [])
+        self.gh.login = "oodavy41"
+        self.create("wrong-bot")
+        self.core.tick()
+        self.assertEqual(self.writes(), [])
+        self.assertFalse(self.store.child_op("wrong-bot")["create_attempted"])
+
+    def test_unverified_kind_title_and_closed_root_do_not_write(self):
+        self.gh.add_issue(2, "[ops] Wrong kind")
+        self.core.reserve_child(self.root, "wrong-kind", "advisor", child="example/repo#2")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("wrong-kind")["state"], "needs-human")
+        self.create("parked")
+        self.core.park(self.root)
+        self.core.tick()
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.store.child_op("parked")["state"], "waiting")

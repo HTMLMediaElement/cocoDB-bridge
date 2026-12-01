@@ -29,7 +29,9 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "ledger.sqlite"
             with Store(db) as store:
-                store.add_task("example/repo", 1, title="Root")
+                root = store.add_task("example/repo", 1, title="Root")
+                for number in (2, 3, 4):
+                    store.add_task("example/repo", number, title="[adv] Advice", parent=root["id"], kind="advisor")
             common = ["--db", str(db), "advisor-start"]
             spawn = json.dumps({"machine": "m1", "directory": "/runs/neon", "agent": "agy"})
             def reserve(number, run, extra):
@@ -46,6 +48,32 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(store.run("native")["spawn"]["_advisor"]["backend"], "hapi_agy")
                 for rid in ("webui", "web-explicit"):
                     self.assertEqual(store.run(rid)["spawn"]["_advisor"]["backend"], "webui_playwright")
+
+    def test_child_create_cli_reserves_then_tick_confirms_native_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ledger.sqlite"
+            with Store(db) as store:
+                store.add_task("example/repo", 1, title="Root")
+            hub, gh = FakeHub(Clock()), FakeGh()
+            parent = gh.add_issue(1, "Root")
+            common = ["--db", str(db), "--hub", "http://fake.invalid", "--gh-config-dir", "/fixture/bot"]
+            with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
+                    patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh) as client, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(common + ["child-create", "example/repo#1", "--op", "new-code",
+                                                "--kind", "worktree_coder", "--title", "Fix",
+                                                "--body", "Fixture body"]), 0)
+                self.assertEqual(gh.calls, [])
+                self.assertEqual(main(common + ["dispatch", "example/repo#2", "--parent", "example/repo#1",
+                                                "--kind", "worktree_coder", "--title", "Fix",
+                                                "--run-id", "before-link", "--prompt", "Fixture"]), 1)
+                self.assertEqual(main(common + ["tick"]), 0)
+                client.assert_called_with(config_dir=Path("/fixture/bot"))
+            with Store(db) as store:
+                op = store.child_op("new-code")
+                self.assertEqual(op["state"], "done")
+                self.assertEqual(store.task(op["child"])["parent_id"], "example/repo#1")
+                self.assertEqual(gh.sub_issues[parent["id"]], [op["github_issue_id"]])
 
     def test_owner_cli_reserves_intents_and_single_tick_executes(self):
         with tempfile.TemporaryDirectory() as tmp:

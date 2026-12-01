@@ -57,6 +57,7 @@ def parser():
     args.add_argument("--db", default=os.getenv("COCODB_V2_DB"), help="explicit SQLite ledger path")
     args.add_argument("--hub", default=os.getenv("COCODB_HAPI_URL"), help="HAPI base URL (JWT: COCODB_HAPI_TOKEN)")
     args.add_argument("--kinds", type=Path, help="kind registry override")
+    args.add_argument("--gh-config-dir", type=Path, help="isolated cocoDB-bot gh configuration")
     args.add_argument("--task-root", type=Path, help="optional Owner task directory root")
     args.add_argument("--max-thinking", type=int, default=4, help="static thinking-turn limit")
     args.add_argument("--advisor-mode", choices=("real", "off"),
@@ -76,6 +77,17 @@ def parser():
     attach.add_argument("issue", type=issue)
     binding_flags(attach)
     attach.add_argument("--session", required=True)
+    for name in ("child-create", "child-attach"):
+        child = sub.add_parser(name, help="reserve a native sub-Issue creation or attachment")
+        child.add_argument("parent", type=issue)
+        child.add_argument("--op", required=True, help="stable child operation id")
+        child.add_argument("--kind", required=True)
+        child.add_argument("--project-item", help="existing GitHub Project item ID")
+        if name == "child-create":
+            child.add_argument("--title", required=True)
+            text_flags(child, "body")
+        else:
+            child.add_argument("child", type=issue)
     post = sub.add_parser("post", help="reserve an idempotent marked comment")
     post.add_argument("issue", type=issue)
     post.add_argument("--op", required=True)
@@ -135,16 +147,7 @@ def bind_issue(args, controller):
             controller.store.set_task(args.issue, metadata={**existing["metadata"],
                                                            "project_item_id": args.project_item})
         return
-    if not args.parent:
-        raise ValueError("root Issue must first be admitted by the authorized GitHub signal")
-    default_kind = ("manual_attached" if args.command == "attach-manual" else
-                    "advisor" if args.command in ("advisor-start", "advisor-escalate") else None)
-    kind = args.kind or default_kind
-    if not kind or not args.title:
-        raise ValueError("a new child requires --parent, --kind and --title")
-    repo, number = args.issue.rsplit("#", 1)
-    controller.add_task(repo, int(number), parent=args.parent, kind=kind, title=args.title,
-                        metadata={"project_item_id": args.project_item} if args.project_item else {})
+    raise ValueError("Issue is not registered; admit the root or reserve child-create/child-attach and tick first")
 
 
 def advisor_selector(mode):
@@ -178,7 +181,7 @@ def main(argv=None):
     try:
         with Store(args.db) as store:
             kinds = Kinds(args.kinds)
-            github = GithubSync(store, Gh())
+            github = GithubSync(store, Gh(config_dir=args.gh_config_dir))
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
             controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
@@ -193,6 +196,11 @@ def main(argv=None):
                     bind_issue(args, controller)
                     value = controller.attach_manual(args.issue, args.run_id, args.session,
                                                      resources=args.resources_json)
+                case "child-create" | "child-attach":
+                    value = controller.reserve_child(
+                        args.parent, args.op, args.kind, title=getattr(args, "title", None),
+                        body=read_text(args, "body") if args.command == "child-create" else None,
+                        child=getattr(args, "child", None), project_item=args.project_item)
                 case "post":
                     task = controller.status(args.issue)["tasks"][0]
                     if task["state"] == "parked":

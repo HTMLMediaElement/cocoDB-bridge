@@ -160,6 +160,33 @@ class Store:
                 (key, dumps(value)),
             )
 
+    def child_op(self, op):
+        return self.get_kv("github:child:" + op)
+
+    def reserve_child(self, op, request):
+        with self.transaction():
+            old = self.child_op(op)
+            if old:
+                if old["request"] != request:
+                    raise ValueError("child operation id already used for a different request")
+                return old
+            row = {"op": op, "request": request, "state": "pending", "detail": "",
+                   "create_attempted": False, "link_attempted": False}
+            self.conn.execute("INSERT INTO kv(key,value) VALUES (?,?)",
+                              ("github:child:" + op, dumps(row)))
+            return row
+
+    def child_ops(self, *, pending=False):
+        rows = [json.loads(row[0]) for row in self.conn.execute(
+            "SELECT value FROM kv WHERE key LIKE 'github:child:%' ORDER BY rowid")]
+        return [row for row in rows if not pending or row["state"] in ("pending", "waiting")]
+
+    def set_child(self, op, **fields):
+        with self.transaction():
+            row = self.child_op(op)
+            row.update(fields)
+            self.conn.execute("UPDATE kv SET value=? WHERE key=?", (dumps(row), "github:child:" + op))
+
     def task(self, task_id):
         return self._one("SELECT * FROM tasks WHERE id=?", (task_id,))
 

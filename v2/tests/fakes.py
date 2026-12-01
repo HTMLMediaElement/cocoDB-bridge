@@ -168,6 +168,23 @@ class FakeGh:
         self.login = "cocoDB-bot"
         self.lost_response = False
         self.next_id = 100
+        self.sub_issues = {}
+        self.create_mode = "ok"
+        self.link_mode = "ok"
+
+    def add_issue(self, number, title, *, body="", login="oodavy41", repo="example/repo", ident=None):
+        row = {"number": number, "id": ident if ident is not None else 10000 + number,
+               "title": title, "body": body, "state": "open", "labels": [],
+               "repository_url": f"https://api.github.com/repos/{repo}",
+               "user": {"login": login, "type": "User"}}
+        self.issues[number] = row
+        return row
+
+    def require_bot(self):
+        from v2.github_sync import BOT, GhError
+        if self.request("GET", "user").get("login") != BOT:
+            raise GhError("automation writes require the cocoDB-bot identity")
+        return BOT
 
     def request(self, method, path, body=None):
         from v2.github_sync import GhError
@@ -205,8 +222,41 @@ class FakeGh:
             size = int(query.get("per_page", ["100"])[0])
             start = (page - 1) * size
             return deepcopy(self.issue_events.get(route, [])[start:start + size])
+        if route.endswith("/sub_issues"):
+            parent = self.issues[int(route.split("/")[-2])]["id"]
+            children = self.sub_issues.setdefault(parent, [])
+            if method == "POST":
+                assert body["replace_parent"] is False
+                child_id = body["sub_issue_id"]
+                if self.link_mode == "lost-before" or any(child_id in ids for root, ids in self.sub_issues.items()
+                                                          if root != parent):
+                    raise GhError("link not confirmed")
+                if child_id not in children:
+                    children.append(child_id)
+                if self.link_mode == "lost":
+                    raise GhError("link response lost")
+                return deepcopy(next(row for row in self.issues.values() if row["id"] == child_id))
+            return deepcopy([row for row in self.issues.values() if row["id"] in children])
         if route.endswith("/issues"):
-            return deepcopy(list(self.issues.values()))
+            if method == "POST":
+                if self.create_mode == "lost-before":
+                    raise GhError("create result unknown")
+                number = max(self.issues, default=0) + 1
+                row = self.add_issue(number, body["title"], body=body["body"], login=self.login,
+                                     repo=route.split("/")[1] + "/" + route.split("/")[2])
+                if self.create_mode != "unlinked":
+                    self.sub_issues.setdefault(body["parent_issue_id"], []).append(row["id"])
+                if self.create_mode == "lost":
+                    raise GhError("create response lost")
+                return deepcopy(row)
+            query = parse_qs(urlsplit(path).query)
+            rows = list(self.issues.values())
+            creator = query.get("creator", [None])[0]
+            if creator:
+                rows = [row for row in rows if row.get("user", {}).get("login") == creator]
+            page = int(query.get("page", [1])[0])
+            size = int(query.get("per_page", [100])[0])
+            return deepcopy(rows[(page - 1) * size:page * size])
         if route.startswith("repos/") and "/issues/" in route:
             return deepcopy(self.issues[int(route.rsplit("/", 1)[1])])
         raise AssertionError((method, path, body))

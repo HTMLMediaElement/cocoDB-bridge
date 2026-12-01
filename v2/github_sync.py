@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
+import os
 import re
 import subprocess
 from urllib.parse import urlencode
@@ -15,6 +16,7 @@ ADMISSION_LABEL = "agent"
 ISSUE_EVENT_PAGE_LIMIT = 5
 LOG = logging.getLogger(__name__)
 OP_MARKER = re.compile(r"<!--\s*cocodb:v2 op=([A-Za-z0-9_-]+)\s*-->")
+CHILD_MARKER = re.compile(r"<!--\s*cocodb:v2 child=([A-Za-z0-9_-]+)\s*-->")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 MENTION = re.compile(r"(?<![\w@-])@cocoDB-bot(?![\w-])", re.I)
 COMMAND = re.compile(r"/agent\s+(start|status|close|park|reclaim)(?:\s+(--reclaim))?")
@@ -25,23 +27,51 @@ class GhError(RuntimeError):
 
 
 class Gh:
-    """One gh outlet. The caller must configure the automation/bot account."""
+    """One isolated gh outlet; all mutation requires the canonical bot identity."""
 
-    def request(self, method, path, body=None):
-        args = ["gh", "api", "--method", method, path]
+    def __init__(self, config_dir=None):
+        directory = (config_dir or os.getenv("COCODB_GH_CONFIG_DIR") or os.getenv("GH_CONFIG_DIR")
+                     or "/home/cclt/.config/gh-cocodb-agent")
+        # Do not inherit GH/GITHUB tokens, endpoint overrides or debug flags.
+        # gh itself opens the explicitly selected credential configuration.
+        self.env = {key: value for key in ("PATH", "HOME", "LANG", "LC_ALL")
+                    if (value := os.getenv(key)) is not None}
+        self.env.update(GH_CONFIG_DIR=os.path.abspath(os.path.expanduser(str(directory))),
+                        GH_HOST="github.com", GH_PROMPT_DISABLED="1",
+                        GH_NO_UPDATE_NOTIFIER="1", GH_TELEMETRY="false")
+        self._bot_verified = False
+
+    def _call(self, method, path, body=None, *, jq=None):
+        args = ["gh", "api", "--hostname", "github.com", "--method", method,
+                "-H", "Accept: application/vnd.github+json",
+                "-H", "X-GitHub-Api-Version: 2026-03-10", path]
+        if jq:
+            args.extend(["--jq", jq])
         if body is not None:
             args.extend(["--input", "-"])
         try:
             result = subprocess.run(args, input=dumps(body) if body is not None else "",
-                                    text=True, capture_output=True, timeout=120)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise GhError("gh request unavailable") from exc
+                                    text=True, capture_output=True, timeout=120, env=self.env)
+        except (OSError, subprocess.TimeoutExpired):
+            raise GhError("gh request unavailable") from None
         if result.returncode:
             raise GhError(f"gh {method} failed ({result.returncode})")
+        return result.stdout
+
+    def require_bot(self):
+        if not self._bot_verified:
+            if self._call("GET", "user", jq=".login").strip() != BOT:
+                raise GhError("automation writes require the cocoDB-bot identity")
+            self._bot_verified = True
+        return BOT
+
+    def request(self, method, path, body=None):
+        if method not in ("GET", "HEAD"):
+            self.require_bot()
         try:
-            return json.loads(result.stdout)
-        except ValueError as exc:
-            raise GhError("gh returned invalid JSON") from exc
+            return json.loads(self._call(method, path, body))
+        except ValueError:
+            raise GhError("gh returned invalid JSON") from None
 
 
 @dataclass(frozen=True)
@@ -186,6 +216,15 @@ def _issue_path(task_id):
     return f"repos/{repo}/issues/{int(number)}"
 
 
+def issue_identity(row):
+    prefix = "https://api.github.com/repos/"
+    url = row.get("repository_url", "")
+    if (not isinstance(url, str) or not url.startswith(prefix)
+            or type(row.get("id")) is not int or row["id"] <= 0):
+        raise ValueError("GitHub Issue identity not confirmed")
+    return issue_key(url[len(prefix):], row["number"])
+
+
 def _epoch(value):
     return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000) if value else 0
 
@@ -213,9 +252,107 @@ class GithubSync:
     def comments(self, task_id):
         return list(self._pages(_issue_path(task_id) + "/comments"))
 
+    def issue(self, task_id):
+        row = self.gh.request("GET", _issue_path(task_id))
+        if issue_identity(row) != task_id:
+            raise ValueError("GitHub Issue identity changed")
+        return row
+
+    def reserve_child(self, op, parent, kind, prefix, *, title=None, body=None, child=None, project_item=None):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", op):
+            raise ValueError("child operation requires a stable id")
+        if child:
+            if (title is not None or body is not None or child == parent
+                    or child.split("/", 1)[0] != parent.split("/", 1)[0]):
+                raise ValueError("attach requires a distinct same-owner Issue, without changing its content")
+            _issue_path(child)
+        else:
+            if not title or not title.startswith(prefix + " ") or not body or not body.strip():
+                raise ValueError("new child requires a kind-prefixed title and body")
+            if CHILD_MARKER.search(body) or OP_MARKER.search(body):
+                raise ValueError("preexisting operation marker")
+            body = body.rstrip() + f"\n\nParent: {parent}\n\n<!-- cocodb:v2 child={op} -->"
+        return self.store.reserve_child(op, dict(parent=parent, kind=kind, prefix=prefix,
+                                                title=title, body=body, child=child, project_item=project_item))
+
+    def sync_child(self, op):
+        """Confirm a native sub-issue relation; never replay an uncertain create."""
+        record = self.store.child_op(op)
+        req = record["request"]
+        parent = self.issue(req["parent"])
+        if parent.get("state") != "open" or "pull_request" in parent:
+            raise ValueError("child parent is not an open Issue")
+        if req["child"]:
+            child = self.issue(req["child"])
+        else:
+            repo = req["parent"].rsplit("#", 1)[0]
+            endpoint = f"repos/{repo}/issues"
+
+            def matches():
+                return [row for row in self._pages(endpoint, state="all", creator=BOT)
+                        if _bot_comment(row) and op in CHILD_MARKER.findall(row.get("body") or "")]
+
+            rows = matches()
+            if not rows and not record["create_attempted"]:
+                self._require_bot()
+                self.store.set_child(op, state="waiting", create_attempted=True, detail="create readback pending")
+                try:
+                    self.gh.request("POST", endpoint, {"title": req["title"], "body": req["body"],
+                                                       "parent_issue_id": parent["id"]})
+                except GhError:
+                    pass
+                rows = matches()
+            if not rows:
+                self.store.set_child(op, state="waiting", detail="child creation unconfirmed; no replay")
+                return None
+            if len(rows) != 1:
+                raise ValueError("ambiguous child operation marker")
+            candidate_key = issue_identity(rows[0])
+            if candidate_key.rsplit("#", 1)[0] != repo:
+                raise ValueError("created child is outside the requested repository")
+            child = self.issue(candidate_key)
+            if (child["id"] != rows[0]["id"] or not _bot_comment(child)
+                    or child.get("title") != req["title"] or child.get("body") != req["body"]):
+                raise ValueError("created child marker or identity differs")
+
+        key = issue_identity(child)
+        if (key == req["parent"] or "pull_request" in child or child.get("state") != "open"
+                or not child.get("title", "").startswith(req["prefix"] + " ")):
+            raise ValueError("child Issue state or kind prefix differs")
+        existing = self.store.task(key)
+        if existing and ((existing["parent_id"], existing["kind"]) != (req["parent"], req["kind"])
+                         or existing["metadata"].get("github_issue_id", child["id"]) != child["id"]):
+            raise ValueError("child is already bound to a different root, kind or identity")
+
+        candidate = {"key": key, "id": child["id"], "parent_id": parent["id"]}
+        if record.get("candidate") and record["candidate"] != candidate:
+            raise ValueError("child identity changed during link reconciliation")
+        if not record.get("candidate"):
+            self.store.set_child(op, candidate=candidate)
+        endpoint = _issue_path(req["parent"]) + "/sub_issues"
+
+        def linked():
+            rows = [row for row in self._pages(endpoint) if row.get("id") == child["id"]]
+            if len(rows) > 1 or (rows and issue_identity(rows[0]) != key):
+                raise ValueError("ambiguous native child relation")
+            return bool(rows)
+
+        confirmed = linked()
+        if not confirmed and not record["link_attempted"]:
+            self._require_bot()
+            self.store.set_child(op, state="waiting", link_attempted=True, detail="parent link readback pending")
+            try:
+                self.gh.request("POST", endpoint, {"sub_issue_id": child["id"], "replace_parent": False})
+            except GhError:
+                pass
+            confirmed = linked()
+        if not confirmed:
+            self.store.set_child(op, state="waiting", detail="native parent link unconfirmed; no reparent or replay")
+            return None
+        return child
+
     def _require_bot(self):
-        if self.gh.request("GET", "user").get("login", "").casefold() != BOT.casefold():
-            raise GhError("automation writes require the cocoDB-bot identity")
+        self.gh.require_bot()
 
     def poll(self, repo, now):
         """Start at a new watermark, then poll updated issues, comments and label events."""

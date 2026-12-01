@@ -254,11 +254,17 @@ class AdvisorCliTests(unittest.TestCase):
             web.close.return_value = True
             selector = AdvisorSelector((WebUIPlaywrightBackend(web),))
             hub, gh = FakeHub(Clock()), FakeGh()
+            gh.add_issue(1, "Root")
+            gh.add_issue(2, "[adv] Topic")
             common = ["--db", db, "--hub", "http://fake.invalid"]
             with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
                     patch("v2.cli.advisor_selector", return_value=selector), \
                     patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh), \
                     contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(common + ["child-attach", "example/repo#1", "example/repo#2",
+                                                "--kind", "advisor", "--op", "link-advisor"]), 0)
+                self.assertEqual(gh.calls, [])
+                self.assertEqual(main(common + ["tick"]), 0)
                 self.assertEqual(main(common + ["advisor-start", "example/repo#2", "--parent", "example/repo#1",
                                                "--title", "Topic", "--run-id", "one", "--subject", "Decision",
                                                "--context", "Owner package", "--question", "Choose?",

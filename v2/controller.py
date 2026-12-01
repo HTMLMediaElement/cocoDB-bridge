@@ -13,7 +13,7 @@ from .advisor.routing import (MANAGED_BACKENDS, NATIVE_AGENTS, external_spawn, m
                               verified_reply)
 from .advisor.selector import NEON_PRIORITY
 from .advisor.webui_playwright import advisor_prompt
-from .github_sync import BOT, GhError, advisor_metadata, parts, route_event
+from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
@@ -53,6 +53,33 @@ class Controller:
             metadata["task_directory"] = str(directory)
         return self.store.add_task(repo, number, title=self.kinds.title(kind, title),
                                    parent=parent, kind=kind, metadata=metadata)
+
+    def reserve_child(self, parent, op, kind, *, title=None, body=None, child=None, project_item=None):
+        root = self._task(parent)
+        if root["parent_id"] or root["state"] != "open" or not kind or self.github is None:
+            raise ValueError("child operation requires an open root Issue and a registered kind")
+        prefix = self.kinds.get(kind)["prefix"]
+        return self.github.reserve_child(op, parent, kind, prefix,
+                                         title=self.kinds.title(kind, title) if title else None,
+                                         body=body, child=child, project_item=project_item)
+
+    def _advance_child(self, record):
+        op, req = record["op"], record["request"]
+        if self._task(req["parent"])["state"] != "open":
+            self.store.set_child(op, state="waiting", detail="root is not open")
+            return
+        row = self.github.sync_child(op)
+        if row is None:
+            return
+        key = issue_identity(row)
+        repo, number = key.rsplit("#", 1)
+        meta = {"github_issue_id": row["id"], "child_op": op}
+        if req["project_item"]:
+            meta["project_item_id"] = req["project_item"]
+        task = self.add_task(repo, int(number), title=row["title"], parent=req["parent"],
+                             kind=req["kind"], metadata=meta)
+        self.store.set_task(key, metadata={**task["metadata"], **meta})
+        self.store.set_child(op, state="done", detail="", child=key, github_issue_id=row["id"])
 
     def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None):
         task = self._task(task_id)
@@ -178,6 +205,8 @@ class Controller:
                        if not task_id or event["task_id"] == task_id],
             "outbound_posts": [post for post in self.store.posts()
                                if not task_id or post["task_id"] == task_id],
+            "child_operations": [row for row in self.store.child_ops()
+                                 if not task_id or row["request"]["parent"] == task_id or row.get("child") == task_id],
         }
 
     def _resolve_spawn(self, run):
@@ -674,6 +703,14 @@ class Controller:
                                              task_id=row["task_id"])
                     except sqlite3.Error as ledger_error:
                         LOG.warning("GitHub event %s ledger readback: %s", row["event_key"], ledger_error)
+        if self.github:
+            for record in self.store.child_ops(pending=True):
+                try:
+                    self._advance_child(record)
+                except GhError as exc:
+                    self.store.set_child(record["op"], state="waiting", detail=f"child readback pending: {exc}")
+                except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
+                    self.store.set_child(record["op"], state="needs-human", detail=str(exc))
         for task in self.store.tasks():
             try:
                 if task["state"] == "closing":

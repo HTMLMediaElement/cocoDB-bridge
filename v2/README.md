@@ -45,10 +45,12 @@ Provide a distinct database path (`--db` or `COCODB_V2_DB`). For native
 runtime operations supply `--hub` / `COCODB_HAPI_URL` and a caller-provided
 HAPI JWT via `COCODB_HAPI_TOKEN`. Native runtime commands reject missing
 configuration before constructing clients; no token discovery or issuance.
-Configure the single `gh` automation
-identity as `cocoDB-bot`; the write outlet checks that identity.
+The `gh` outlet defaults to `/home/cclt/.config/gh-cocodb-agent`, with
+`--gh-config-dir`, `COCODB_GH_CONFIG_DIR` or `GH_CONFIG_DIR` overrides.
+It does not inherit environment authentication or debug overrides; each
+process confirms the canonical `cocoDB-bot` identity before its first write.
 
-`dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
+`child-create`, `child-attach`, `dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
 the ledger. One `loop` performs I/O; `tick` is its one-shot equivalent.
 Do not run a second controller concurrently. `attach-manual` reads the
 known native session identity without spawning. `status` needs only the
@@ -59,6 +61,11 @@ Example command shapes (illustrative, not deployment instructions):
 ```sh
 python3 -m v2.cli --help
 python3 -m v2.cli --db /path/to/test-ledger.sqlite status
+python3 -m v2.cli --db /path/to/test-ledger.sqlite child-create example/repo#1 \
+  --op child-123 --kind worktree_coder --title 'Fix the build' --body-file /path/to/remit.md
+python3 -m v2.cli --db /path/to/test-ledger.sqlite child-attach example/repo#1 example/repo#3 \
+  --op attach-123 --kind manual_attached
+# Wait for the existing controller to read back the native sub-Issue relation.
 python3 -m v2.cli --db /path/to/test-ledger.sqlite dispatch example/repo#2 \
   --parent example/repo#1 --kind worktree_coder --title 'Fix the build' \
   --project-item PROJECT_ITEM_ID --run-id run-123 --prompt-file /path/to/remit.md \
@@ -70,9 +77,17 @@ python3 -m v2.cli --db /path/to/test-ledger.sqlite close example/repo#2 \
 python3 -m v2.cli --db /path/to/test-ledger.sqlite reclaim example/repo#2
 ```
 
-A new child requires its existing root, kind and actual Issue title. The
-registry supplies the displayed prefix; Owner uses the matching prefix on
-GitHub. A spawn uses the **already prepared, unique, canonical absolute
+A new child requires its admitted open root and registry kind. The controller
+creates a prefixed Issue with a unique body marker and native parent ID, or
+links an explicitly selected existing Issue whose title has the correct
+prefix. It never reparents an Issue or repeats an unknown create/link;
+`status` exposes the child operation and confirmed Issue binding. A child is
+registered for dispatch only after the native parent relation is read back.
+Use the same op to reconcile, not a new op to retry an uncertain result.
+`child-attach` does not edit existing content or launch a session;
+`attach-manual` binds the existing human HAPI session afterwards. Optional
+Project item IDs are Owner-supplied pointers, not a second projection.
+A spawn uses the **already prepared, unique, canonical absolute
 directory** and resolved native argument object (including any model and
 effort fields). Root Issues must already be admitted. Use the same Issue
 with a new run ID for a serialized follow-up; use a new spawn directory
@@ -141,7 +156,7 @@ resource stays visible, not silently deleted.
 
 ## Advisor Owner interface
 
-The Owner reserves new advisor generations on an advisor child of an admitted
+The Owner reserves new advisor generations on a previously linked advisor child of an admitted
 root. The same controller performs all I/O on its ticks; new backend preference
 is pinned at reservation, and the existing run table serializes subsequent
 inputs. No additional ledger tables or native HAPI lifecycle are introduced.
