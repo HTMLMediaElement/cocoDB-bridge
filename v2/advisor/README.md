@@ -73,7 +73,12 @@ and its auth/socket directory are released after login, timeout, or error.
 All real advisor/health/start/reply/close operations use the same Xvnc
 pseudo-headless mode, fixed 1280x900 geometry, isolated HOME/XDG runtime,
 locale, profile and Chrome launch flags as login, **without starting a
-Viewer**. No physical display or desktop DBus is passed to Chrome. The
+Viewer**. Login and all real operations use the explicit HTTP browser
+proxy `http://192.168.2.1:1090` by default. Override with a non-credential
+`COCODB_GEMINI_PROXY=scheme://host:port` when operating on a different
+authorized network. There is no automatic direct or alternate proxy
+fallback. This is a browser HTTP(S) transport setting, not an OS-level
+egress policy. No physical display or desktop DBus is passed to Chrome. The
 legacy offline fixture remains true headless.
 A nonblocking file lock serializes all profile access, and a
 private ownership marker prevents attaching to an existing unowned profile.
@@ -146,6 +151,8 @@ python3 -m unittest v2.advisor.tests.virtual_display_smoke -v
 python3 -m unittest v2.advisor.tests.vnc_viewer_smoke -v
 # Actual navigation-race smoke against intercepted sign-in pages only
 python3 -m unittest v2.advisor.tests.login_navigation_smoke -v
+# Standard proxy transport against a local non-forwarding fixture only
+python3 -m unittest v2.advisor.tests.proxy_smoke -v
 bash docker/test/run-tests.sh --smoke
 ```
 

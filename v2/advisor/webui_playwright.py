@@ -12,7 +12,7 @@ from uuid import uuid4
 from .base import (AdvisorAnswer, AdvisorTopic, AdvisorUnavailableError, AuthRequiredError,
                    GEMINI_APP, TopicClosedError, TransportAdvisorBackend, UnconfirmedCloseError,
                    gemini_chat_url)
-from .profile import DedicatedProfile, open_browser, start_playwright
+from .profile import DedicatedProfile, configured_browser_proxy, open_browser, start_playwright
 
 
 class WebUIPlaywrightBackend(TransportAdvisorBackend):
@@ -506,11 +506,12 @@ class GeminiTransport:
     """
 
     def __init__(self, *, profile_dir=None, selectors_path=None, model=None, executable_path=None,
-                 timeout=120, ready_timeout=20, stable_seconds=2.5, poll=0.2,
+                 proxy_server=None, timeout=120, ready_timeout=20, stable_seconds=2.5, poll=0.2,
                  _open_browser=open_browser, _clock=time.monotonic, _sleep=time.sleep):
         self.profile_dir, self.selectors_path = profile_dir, selectors_path
         self.model = model
         self.executable_path = executable_path
+        self.proxy_server = proxy_server
         self.options = dict(timeout=timeout, ready_timeout=ready_timeout, stable_seconds=stable_seconds,
                             poll=poll, clock=_clock, sleep=_sleep)
         if min(timeout, ready_timeout, poll) <= 0 or not 2 <= stable_seconds <= 3:
@@ -522,7 +523,8 @@ class GeminiTransport:
         try:
             selectors = load_selectors(self.selectors_path)
             profile = DedicatedProfile(self.profile_dir)
-            options = dict(headless=False, create=create, executable_path=self.executable_path)
+            options = dict(headless=False, create=create, executable_path=self.executable_path,
+                           proxy_server=configured_browser_proxy(self.proxy_server))
             if on_display is not None:
                 options["on_display"] = on_display
             with self._browser(profile, **options) as context:

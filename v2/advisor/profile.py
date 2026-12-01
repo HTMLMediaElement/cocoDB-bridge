@@ -3,12 +3,28 @@ from contextlib import contextmanager, ExitStack
 import fcntl
 import os
 from pathlib import Path
+import re
 
 from .base import AdvisorUnavailableError, AuthRequiredError
 from .virtual_display import virtual_display
 
 MARKER = ".cocodb-gemini-profile-v1"
 LOCK = ".cocodb-gemini-profile.lock"
+
+
+DEFAULT_GEMINI_PROXY = "http://192.168.2.1:1090"
+
+
+def configured_browser_proxy(value=None):
+    """A fixed, unauthenticated proxy for the dedicated real browser."""
+    value = value if value is not None else os.getenv("COCODB_GEMINI_PROXY", DEFAULT_GEMINI_PROXY)
+    # Reject userinfo, query strings, paths and credentials without logging
+    # the supplied text. No automatic direct/alternate route is configured.
+    match = re.fullmatch(r"(?:http|https|socks5)://(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):([0-9]{1,5})", value)
+    if match is None or not 1 <= int(match.group(1)) <= 65535:
+        raise AdvisorUnavailableError("invalid browser proxy; expected an unauthenticated scheme://host:port",
+                                      submitted=False)
+    return value
 
 
 def _default_profile():
@@ -105,7 +121,7 @@ def browser_environment(profile, *, display=None):
 
 @contextmanager
 def open_browser(profile, *, headless, create=False, executable_path=None, playwright_start=start_playwright,
-                 on_display=None):
+                 on_display=None, proxy_server=None):
     """A disposable virtual display for real Chrome; fixtures may use true headless."""
     with profile.locked(create=create) as path, ExitStack() as resources:
         display = resources.enter_context(virtual_display()) if not headless else None
@@ -113,6 +129,7 @@ def open_browser(profile, *, headless, create=False, executable_path=None, playw
         try:
             environment = browser_environment(path, display=display)
             driver = playwright_start()
+            network = {"proxy": {"server": proxy_server}} if proxy_server is not None else {}
             context = driver.chromium.launch_persistent_context(
                 user_data_dir=str(path),
                 executable_path=executable_path or os.getenv("COCODB_CHROME") or "/usr/bin/google-chrome",
@@ -124,6 +141,7 @@ def open_browser(profile, *, headless, create=False, executable_path=None, playw
                       "--disable-crash-reporter"] + (
                          ["--ozone-platform=x11", "--window-size=1280,900"] if display else []),
                 env=environment,
+                **network,
             )
             if display is not None and on_display is not None:
                 on_display(display)

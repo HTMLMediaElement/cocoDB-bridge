@@ -21,6 +21,8 @@ class AutoViewerFixtureSmoke(unittest.TestCase):
         @contextmanager
         def fixture_browser(profile, **options):
             self.assertFalse(options["headless"])
+            # Local request-intercepted fixture only; never contact the real proxy.
+            options['proxy_server'] = None
             with open_browser(profile, **options) as context:
                 def route(request):
                     if request.request.url == GEMINI_APP:

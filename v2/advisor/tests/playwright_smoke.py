@@ -59,6 +59,8 @@ class ChromiumFixtureSmoke(unittest.TestCase):
                 self.assertFalse(options["headless"])
                 self.assertNotIn("on_display", options)
                 # Intercept every request; no live Gemini/login/tunnel.
+                # Local request-intercepted fixture only; never contact the real proxy.
+                options['proxy_server'] = None
                 with open_browser(profile, **options) as context:
                     def route(request):
                         url = request.request.url

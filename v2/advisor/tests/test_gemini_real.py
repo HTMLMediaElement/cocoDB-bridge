@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 
 from v2.advisor.base import (AdvisorMetadata, AdvisorTopic, AdvisorUnavailableError, AuthRequiredError,
                              GEMINI_APP, UnconfirmedCloseError)
-from v2.advisor.profile import DedicatedProfile, MARKER, browser_environment, open_browser
+from v2.advisor.profile import (DedicatedProfile, MARKER, DEFAULT_GEMINI_PROXY,
+                                browser_environment, configured_browser_proxy, open_browser)
 from v2.advisor.virtual_display import VirtualDisplay
 from v2.advisor.webui_playwright import (GeminiTransport, WebUIPlaywrightBackend, _SELECTOR_KEYS,
                                          load_selectors)
@@ -189,7 +190,7 @@ class GeminiRealTests(unittest.TestCase):
                     raise RuntimeError("private close detail")
 
         transport = GeminiTransport(profile_dir=self.root / "profile", selectors_path=self.selectors,
-                                    model=model, ready_timeout=3, timeout=6, poll=.2,
+                                    model=model, proxy_server=DEFAULT_GEMINI_PROXY, ready_timeout=3, timeout=6, poll=.2,
                                     _open_browser=browser, _clock=clock, _sleep=clock.sleep)
         return transport, page, clock
 
@@ -281,6 +282,24 @@ class GeminiRealTests(unittest.TestCase):
         with self.assertRaisesRegex(AdvisorUnavailableError, "selector table"):
             load_selectors(self.selectors)
 
+    def test_all_real_operations_use_the_same_explicit_proxy(self):
+        for action in (lambda t: t.start(self.topic), lambda t: t.reply(CHAT, "Why?"),
+                       lambda t: t.close(CHAT), lambda t: t.health(),
+                       lambda t: t.login(timeout=3)):
+            transport, _, _ = self.transport()
+            action(transport)
+            self.assertEqual(self.opened[-1][1]["proxy_server"], DEFAULT_GEMINI_PROXY)
+        self.assertEqual(len(self.closed), 5)
+
+    def test_invalid_proxy_stops_before_browser_start(self):
+        transport, page, _ = self.transport()
+        transport.proxy_server = "http://userinfo@localhost:1090"
+        with self.assertRaisesRegex(AdvisorUnavailableError, "invalid browser proxy") as caught:
+            transport.start(self.topic)
+        self.assertNotIn("userinfo", str(caught.exception))
+        self.assertEqual(self.opened, [])
+        self.assertIsNone(page.prompt)
+
     def test_manual_sign_in_survives_playwright_navigation_probe_error(self):
         transport, page, clock = self.transport("manual_navigation")
         self.assertEqual(transport.login(timeout=3), "logged_in")
@@ -318,6 +337,16 @@ class GeminiRealTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
+    def test_proxy_configuration_is_explicit_and_credential_free(self):
+        with patch("v2.advisor.profile.os.getenv", side_effect=lambda name, default=None: default):
+            self.assertEqual(configured_browser_proxy(), DEFAULT_GEMINI_PROXY)
+        self.assertEqual(configured_browser_proxy("socks5://localhost:1080"), "socks5://localhost:1080")
+        for bad in ("", "direct", "localhost:1090", "http://localhost:0",
+                    "http://localhost:65536", "http://userinfo@localhost:1090",
+                    "http://localhost:1090/path"):
+            with self.assertRaises(AdvisorUnavailableError):
+                configured_browser_proxy(bad)
+
     def test_lock_create_release_and_reject_unowned_and_daily_paths(self):
         with tempfile.TemporaryDirectory(prefix="cocodb-gemini-lock-") as tmp:
             root = Path(tmp)
@@ -439,10 +468,12 @@ class ProfileTests(unittest.TestCase):
             launch.return_value.close.side_effect = RuntimeError("close error")
             driver.reset_mock()
             with self.assertRaises(RuntimeError):
-                with open_browser(profile, headless=True, playwright_start=lambda: driver):
+                with open_browser(profile, headless=True, playwright_start=lambda: driver,
+                                  proxy_server=DEFAULT_GEMINI_PROXY):
                     pass
             driver.stop.assert_called_once()
             options = launch.call_args.kwargs
+            self.assertEqual(options["proxy"], {"server": DEFAULT_GEMINI_PROXY})
             self.assertTrue(options["chromium_sandbox"])
             self.assertNotIn("--no-sandbox", options["args"])
             self.assertEqual(options["user_data_dir"], str(profile.path))
