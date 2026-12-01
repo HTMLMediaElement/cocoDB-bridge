@@ -471,3 +471,57 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(root["metadata"]["task_directory"], child["metadata"]["task_directory"])
         self.assertTrue((Path(root["metadata"]["task_directory"]) / "runs").is_dir())
         self.assertEqual(child["title"], "[ops] Work")
+
+    def test_dsh_spawn_applies_reasoning_effort_once_and_settles(self):
+        dsh_model = '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]'
+        dsh_spawn = {
+            "directory": "/runs/dsh-owner", "machine": "m1", "agent": "dsh",
+            "model": dsh_model, "effort": "high", "waitForReply": True,
+        }
+        # Hold max_thinking=1 busy on the first tick so set_model_reasoning_effort
+        # runs once, then re-tick once capacity frees to prove it is not re-sent.
+        busy = self.hub.add_session("busy", path="/runs/busy")
+        busy["thinking"] = True
+        self.dispatch(spawn=dsh_spawn)
+        self.core.tick()
+        spawn_call = next(c for c in self.hub.calls if "spawn" in c[1])
+        self.assertEqual(spawn_call[2], {
+            "directory": "/runs/dsh-owner", "agent": "dsh", "model": dsh_model,
+            "sessionType": "simple", "yolo": True,
+        })
+        effort_calls = [c for c in self.hub.calls if c[1].endswith("/model-reasoning-effort")]
+        self.assertEqual(len(effort_calls), 1)
+        self.assertEqual(effort_calls[0][2], {"modelReasoningEffort": "high"})
+        self.assertEqual(self.hub.sessions["s2"]["modelReasoningEffort"], "high")
+        self.assertEqual(self.store.run("one")["state"], "pending")
+        busy["thinking"] = False
+        self.core.tick()
+        self.assertEqual(len([c for c in self.hub.calls if c[1].endswith("/model-reasoning-effort")]), 1)
+        self.settle("one")
+        self.dispatch(run="two")
+        self.core.tick()
+        self.assertEqual(len([c for c in self.hub.calls if c[1].endswith("/model-reasoning-effort")]), 1)
+
+    def test_dsh_reasoning_effort_400_parks_and_409_retries_next_tick(self):
+        dsh_spawn = {
+            "directory": "/runs/dsh-err", "machine": "m1", "agent": "dsh",
+            "model": '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]', "effort": "high",
+        }
+        self.hub.effort_mode = "409"
+        self.dispatch(spawn=dsh_spawn)
+        self.core.tick()
+        run = self.store.run("one")
+        self.assertEqual(run["state"], "pending")
+        self.assertIn("effort", run["detail"])
+        self.assertFalse(any(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls))
+        self.hub.effort_mode = "ok"
+        self.core.tick()
+        self.assertEqual(self.store.run("one")["state"], "queued")
+        self.settle("one")
+
+        child = self.core.add_task("example/repo", 9, title="Bad effort", parent=self.root["id"], kind="host_ops")
+        self.hub.effort_mode = "400"
+        self.dispatch(child, run="bad-effort", spawn={**dsh_spawn, "directory": "/runs/dsh-bad"})
+        self.core.tick()
+        self.assertEqual(self.store.run("bad-effort")["state"], "needs-human")
+        self.assertIn("rejected", self.store.run("bad-effort")["detail"])

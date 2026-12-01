@@ -309,6 +309,30 @@ class Controller:
             if not is_idle(session):
                 self.store.set_run(rid, detail="waiting for previous native turn/background work")
                 return
+            if isinstance(run["spawn"], dict) and run["spawn"].get("agent") == "dsh":
+                desired_effort = run["spawn"].get("modelReasoningEffort") or run["spawn"].get("effort")
+                if isinstance(desired_effort, str) and desired_effort.strip():
+                    desired_effort = desired_effort.strip()
+                    if session.get("modelReasoningEffort") != desired_effort:
+                        try:
+                            self.hapi.set_model_reasoning_effort(sid, desired_effort)
+                        except HubError as exc:
+                            if exc.status == 400:
+                                self.store.set_run(rid, state="needs-human",
+                                                   detail="native dsh reasoning effort rejected")
+                            else:
+                                self.store.set_run(rid, detail="waiting to apply native dsh reasoning effort")
+                            return
+                        session = self.hapi.session(sid)
+                        if not owned(origin, session):
+                            self.store.set_run(rid, state="needs-human", detail="session ownership changed")
+                            return
+                        if session.get("active") is not True:
+                            self.store.set_run(rid, detail="native resume not yet active; no message sent")
+                            return
+                        if not is_idle(session):
+                            self.store.set_run(rid, detail="waiting for previous native turn/background work")
+                            return
             if sum(row.get("thinking") is True for row in self.hapi.sessions()) >= self.max_thinking:
                 self.store.set_run(rid, detail="waiting for static thinking-turn capacity")
                 return

@@ -258,3 +258,39 @@ class NativeHttpTests(unittest.TestCase):
                     self.assertFalse(thread.is_alive())
         self.assertTrue(reads)
         self.assertTrue(all(value is False for value in reads))
+
+    def test_spawn_and_model_reasoning_effort_wire_contracts(self):
+        dsh_model = '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]'
+        self.client.spawn({
+            "machine": "m1", "directory": "/runs/dsh", "agent": "dsh",
+            "model": dsh_model, "effort": "high", "permissionMode": "yolo", "waitForReply": True,
+        })
+        self.client.spawn({
+            "machine": "m1", "directory": "/runs/dsh-safe", "agent": "dsh",
+            "model": dsh_model, "yolo": False,
+        })
+        self.client.spawn({
+            "machine": "m1", "directory": "/runs/codex", "agent": "codex",
+            "model": "gpt-6.2-sol", "effort": "max", "waitForReply": True,
+        })
+        self.client.spawn({
+            "machine": "m1", "directory": "/runs/claude", "agent": "claude",
+            "model": "opus", "effort": "xhigh", "waitForReply": True,
+        })
+        spawn_bodies = [body for method, path, body in self.wire if method == "POST" and path == "/api/machines/m1/spawn"]
+        self.assertEqual(spawn_bodies[0], {
+            "directory": "/runs/dsh", "agent": "dsh", "model": dsh_model, "sessionType": "simple", "yolo": True,
+        })
+        self.assertEqual(spawn_bodies[1], {
+            "directory": "/runs/dsh-safe", "agent": "dsh", "model": dsh_model, "sessionType": "simple", "yolo": False,
+        })
+        self.assertEqual(spawn_bodies[2], {
+            "directory": "/runs/codex", "agent": "codex", "model": "gpt-6.2-sol",
+            "modelReasoningEffort": "max", "permissionMode": "yolo", "sessionType": "simple",
+        })
+        self.assertEqual(spawn_bodies[3], {
+            "directory": "/runs/claude", "agent": "claude", "model": "opus",
+            "effort": "xhigh", "permissionMode": "bypassPermissions", "sessionType": "simple",
+        })
+        self.assertEqual(self.client.set_model_reasoning_effort("s1", "high"), {"ok": True})
+        self.assertEqual(self.wire[-1], ("POST", "/api/sessions/s1/model-reasoning-effort", {"modelReasoningEffort": "high"}))

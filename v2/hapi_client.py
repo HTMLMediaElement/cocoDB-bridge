@@ -1,4 +1,4 @@
-"""HAPI v0.34.5 native REST facts. SSE never supplies a terminal state."""
+"""HAPI native REST facts (v0.34.5+ / v0.36.7). SSE never supplies a terminal state."""
 from urllib import error, parse, request
 from http.client import HTTPException
 import json
@@ -230,13 +230,34 @@ class HapiClient:
     def spawn(self, spec):
         machine = spec["machine"]
         body = {key: value for key, value in spec.items() if key != "machine"}
+        body.pop("waitForReply", None)
         # Owner supplies the resolved backend and an exact, already prepared directory.
         body["sessionType"] = "simple"
-        if body.get("agent") == "codex":
+        agent = body.get("agent")
+        if agent == "codex":
             body["permissionMode"] = "yolo"
-        elif body.get("agent") == "claude":
+            if body.get("effort") and not body.get("modelReasoningEffort"):
+                body["modelReasoningEffort"] = body.pop("effort")
+        elif agent == "claude":
             body["permissionMode"] = "bypassPermissions"
+        elif agent == "dsh":
+            # HAPI >=0.35.1 maps boolean yolo on /spawn to `hapi dsh --yolo`
+            # (DSH_PERMISSION_MODE=danger-full-access + AcpPermissionHandler),
+            # while rejecting permissionMode (empty flavor catalog) and spawn-time
+            # effort flags (effort is applied post-spawn via /model-reasoning-effort).
+            body.pop("permissionMode", None)
+            body.pop("effort", None)
+            body.pop("modelReasoningEffort", None)
+            if body.get("yolo") is not False:
+                body["yolo"] = True
         return self.transport.request("POST", f"/api/machines/{parse.quote(machine, safe='')}/spawn", body)
+
+    def set_model_reasoning_effort(self, session_id, effort):
+        return self.transport.request(
+            "POST",
+            session_path(session_id, "/model-reasoning-effort"),
+            {"modelReasoningEffort": effort},
+        )
 
     def spawn_matches(self, spec):
         return [session for session in self.sessions() if

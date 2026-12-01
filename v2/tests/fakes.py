@@ -27,6 +27,7 @@ class FakeHub:
         self.spawn_mode = "ok"
         self.archive_mode = "ok"
         self.resume_mode = "ok"
+        self.effort_mode = "ok"
         self.events = []
 
     def add_session(self, sid="s1", path="/runs/one", machine="m1", active=True):
@@ -88,7 +89,12 @@ class FakeHub:
             if self.spawn_mode == "lost-before":
                 raise HubError("response lost before registration")
             sid = f"s{len(self.sessions) + 1}"
-            self.add_session(sid, body["directory"], parts[3])["metadata"]["startedBy"] = "runner"
+            created = self.add_session(sid, body["directory"], parts[3])
+            created["metadata"]["startedBy"] = "runner"
+            if body.get("agent"):
+                created["metadata"]["flavor"] = body["agent"]
+            if body.get("model") is not None:
+                created["model"] = body["model"]
             if self.spawn_mode == "lost":
                 raise HubError("response lost")
             if self.spawn_mode == "twins":
@@ -121,6 +127,13 @@ class FakeHub:
             return {"ok": True}
         if tail == "abort":
             session["thinking"] = False
+            return {"ok": True}
+        if tail == "model-reasoning-effort":
+            if self.effort_mode == "400":
+                raise HubError("bad effort", status=400)
+            if self.effort_mode == "409":
+                raise HubError("transient", status=409)
+            session["modelReasoningEffort"] = body["modelReasoningEffort"]
             return {"ok": True}
         if tail == "messages/queued-state":
             assert "localIds" in body
