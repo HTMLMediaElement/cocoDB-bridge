@@ -19,17 +19,18 @@ class HubError(RuntimeError):
 
 
 class HttpTransport:
-    """A JWT is supplied by the caller; never discovers local HAPI credentials."""
+    """Use caller-provided HAPI authorization; never discover local credentials."""
 
     def __init__(self, base_url, token, timeout=100):
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self._jwt = None
         self.timeout = timeout
 
-    def _open(self, method, path, body=None, *, stream=False):
+    def _open(self, method, path, body=None, *, stream=False, _retry=True):
         headers = {"Accept": "text/event-stream" if stream else "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+        if (bearer := self._jwt or self.token) and path != "/api/auth":
+            headers["Authorization"] = f"Bearer {bearer}"
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -42,14 +43,21 @@ class HttpTransport:
             # provider error text (which may contain paths or sensitive data).
             code = None
             try:
-                body = json.loads(exc.read(4096))
-                candidate = body.get("code") if isinstance(body, dict) else None
+                failure = json.loads(exc.read(4096))
+                candidate = failure.get("code") if isinstance(failure, dict) else None
                 if isinstance(candidate, str) and candidate in _NATIVE_ERROR_CODES:
                     code = candidate
             except (ValueError, OSError, HTTPException):
                 pass
             finally:
                 exc.close()
+            if exc.code == 401 and path != "/api/auth" and self.token and _retry:
+                exchange = self.request("POST", "/api/auth", {"accessToken": self.token})
+                jwt = exchange.get("token") if isinstance(exchange, dict) else None
+                if not isinstance(jwt, str) or not jwt:
+                    raise HubError("HAPI auth exchange returned no token") from None
+                self._jwt = jwt
+                return self._open(method, path, body, stream=stream, _retry=False)
             detail = f"HAPI HTTP {exc.code}" + (f" ({code})" if code else "")
             raise HubError(detail, status=exc.code, code=code) from None
         except (OSError, HTTPException) as exc:

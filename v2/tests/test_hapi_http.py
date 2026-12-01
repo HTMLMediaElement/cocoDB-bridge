@@ -21,6 +21,8 @@ class NativeHttpTests(unittest.TestCase):
         self.overrides = {}
         self.streams = deque()
         self.wire = []
+        self.auth_headers = []
+        self.expected_bearer = None
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -37,7 +39,12 @@ class NativeHttpTests(unittest.TestCase):
                 size = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(size)) if size else None
                 fixture.wire.append((self.command, self.path, body))
-                if self.path == "/api/events?all=true":
+                bearer = self.headers.get("Authorization")
+                fixture.auth_headers.append(bearer)
+                if (self.path != "/api/auth" and fixture.expected_bearer is not None
+                        and bearer != fixture.expected_bearer):
+                    status, payload = 401, {"error": "fixture invalid bearer"}
+                elif self.path == "/api/events?all=true":
                     status, payload = fixture.streams.popleft() if fixture.streams else (503, {})
                 elif self.path in fixture.overrides:
                     status, payload = fixture.overrides[self.path]
@@ -73,6 +80,57 @@ class NativeHttpTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
+
+    def test_access_token_exchange_then_cached_jwt_on_native_requests(self):
+        self.client = HapiClient(HttpTransport(f"http://127.0.0.1:{self.server.server_port}",
+                                               "fixture-access", timeout=2))
+        self.expected_bearer = "Bearer fixture-jwt-a"
+        self.overrides["/api/auth"] = (200, {"token": "fixture-jwt-a"})
+        self.streams.append((200, 'data: {"type":"heartbeat"}\n\n'))
+        self.assertEqual(list(self.client.wakes()), [None])
+        self.assertEqual(self.client.session("s1")["id"], "s1")
+        self.assertEqual(self.wire, [
+            ("GET", "/api/events?all=true", None),
+            ("POST", "/api/auth", {"accessToken": "fixture-access"}),
+            ("GET", "/api/events?all=true", None),
+            ("GET", "/api/sessions/s1", None),
+        ])
+        self.assertEqual(self.auth_headers, ["Bearer fixture-access", None,
+                                             "Bearer fixture-jwt-a", "Bearer fixture-jwt-a"])
+
+    def test_expired_jwt_refresh_retries_original_post_once(self):
+        self.client = HapiClient(HttpTransport(f"http://127.0.0.1:{self.server.server_port}",
+                                               "fixture-access", timeout=2))
+        self.expected_bearer = "Bearer fixture-jwt-a"
+        self.overrides["/api/auth"] = (200, {"token": "fixture-jwt-a"})
+        self.client.session("s1")
+        # The Hub starts rejecting the previously valid JWT after expiry.
+        self.expected_bearer = "Bearer fixture-jwt-b"
+        self.overrides["/api/auth"] = (200, {"token": "fixture-jwt-b"})
+        self.wire.clear()
+        self.auth_headers.clear()
+        path = "/api/sessions/s1/messages/queued-state"
+        payload = {"localIds": ["fixture-input"]}
+        self.client.queued_state("s1", "fixture-input")
+        self.assertEqual(self.wire, [
+            ("POST", path, payload),
+            ("POST", "/api/auth", {"accessToken": "fixture-access"}),
+            ("POST", path, payload),
+        ])
+        self.assertEqual(self.auth_headers, ["Bearer fixture-jwt-a", None, "Bearer fixture-jwt-b"])
+        # If the refreshed JWT is also rejected, stop instead of looping.
+        self.expected_bearer = "Bearer fixture-jwt-c"
+        self.wire.clear()
+        self.auth_headers.clear()
+        with self.assertRaises(HubError) as caught:
+            self.client.queued_state("s1", "fixture-input")
+        self.assertEqual(caught.exception.status, 401)
+        self.assertEqual(self.wire, [
+            ("POST", path, payload),
+            ("POST", "/api/auth", {"accessToken": "fixture-access"}),
+            ("POST", path, payload),
+        ])
+        self.assertEqual(self.auth_headers, ["Bearer fixture-jwt-b", None, "Bearer fixture-jwt-b"])
 
     def test_resume_activity_queue_and_confirmed_archive_over_http(self):
         self.assertEqual(self.client.resume("s1"), {"type": "success", "sessionId": "s1"})
