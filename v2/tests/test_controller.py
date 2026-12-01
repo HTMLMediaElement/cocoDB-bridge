@@ -1,9 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from v2.controller import Controller
-from v2.github_sync import GithubSync
+from v2.github_sync import GhError, GithubSync
 from v2.hapi_client import HapiClient
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
@@ -28,6 +29,15 @@ class ControllerTests(unittest.TestCase):
 
     def dispatch(self, task=None, run="one", spawn=None):
         return self.core.dispatch((task or self.root)["id"], run, "Owner-decided work", spawn=spawn)
+
+    def settle(self, run_id):
+        run = self.store.run(run_id)
+        self.hub.invoke(run["session_id"], run["dispatch_local_id"])
+        self.hub.end(run["session_id"])
+        self.core.tick()
+        self.clock.advance(1000)
+        self.core.tick()
+        self.assertEqual(self.store.run(run_id)["state"], "settled")
 
     def test_spawn_lost_response_is_bound_once_by_unique_directory(self):
         self.hub.spawn_mode = "lost"
@@ -77,8 +87,44 @@ class ControllerTests(unittest.TestCase):
         self.core.close(child["id"])
         self.core.tick()
         self.assertEqual(self.store.task(child["id"])["state"], "closed")
+        self.assertEqual(self.store.run("attach-1")["state"], "closed")
+        self.assertEqual(self.store.runs(child["id"], unsettled=True), [])
         self.assertTrue(self.hub.sessions["manual"]["active"])
         self.assertFalse(any("/archive" in c[1] for c in self.hub.calls))
+
+    def test_attached_run_is_swept_until_archived_only_once(self):
+        child = self.core.add_task("example/repo", 2, title="Manual", parent=self.root["id"], kind="manual_attached")
+        session = self.hub.add_session("manual", path="/manual")
+        self.core.attach_manual(child["id"], "manual1", "manual")
+        self.assertEqual([r["id"] for r in self.store.runs(unsettled=True)], ["manual1"])
+        self.core.tick()
+        self.assertEqual(self.store.run("manual1")["state"], "attached")
+        session["active"] = False
+        session["metadata"]["lifecycleState"] = "archived"
+        self.core.tick()
+        origin = self.store.run("manual1")
+        self.assertEqual(origin["state"], "settled")
+        self.assertIsNone(origin["stopped_at"])
+        self.assertEqual(self.store.runs(unsettled=True), [])
+        calls = len(self.hub.calls)
+        self.core.tick()
+        self.assertEqual(len(self.hub.calls), calls)
+
+    def test_resuming_run_reconciles_inactive_session_before_send(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        self.hub.sessions["s1"]["active"] = False
+        self.hub.resume_mode = "waiting"
+        self.dispatch(run="two")
+        self.core.tick()
+        self.assertEqual(self.store.run("two")["state"], "resuming")
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 1)
+        self.hub.resume_mode = "ok"
+        self.core.tick()
+        self.assertEqual(self.store.run("two")["state"], "queued")
+        self.core.tick()
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 2)
 
     def test_close_conflict_is_not_stopped_and_close_does_not_reclaim(self):
         self.dispatch(spawn=self.spawn)
@@ -129,8 +175,79 @@ class ControllerTests(unittest.TestCase):
         self.clock.advance(1000)
         self.core.tick()
         self.core.tick()
-        self.assertEqual(self.store.events()[-1]["state"], "done")
+        self.assertEqual(self.store.events()[-1]["state"], "waiting")
         self.assertEqual(len(self.store.runs(self.root["id"])), 2)
+        self.settle(self.store.runs(self.root["id"])[-1]["id"])
+        self.core.tick()
+        self.assertEqual(self.store.events()[-1]["state"], "done")
+
+    def test_duplicate_event_dispatch_stays_waiting_until_run_settles(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        busy = self.hub.add_session("busy", path="/busy")
+        busy["thinking"] = True
+        self.store.record_event({"key": "comment:12", "repo": "example/repo", "number": 1,
+                                 "kind": "comment", "actor": "oodavy41", "body": "Follow-up"})
+        self.core.tick()
+        run_id = self.store.runs(self.root["id"])[-1]["id"]
+        self.assertEqual(self.store.run(run_id)["state"], "pending")
+        self.assertEqual(self.store.events()[-1]["state"], "waiting")
+        self.core.tick()
+        self.assertEqual(self.store.run(run_id)["state"], "pending")
+        self.assertEqual(self.store.events()[-1]["state"], "waiting")
+        self.assertEqual(len(self.store.runs(self.root["id"])), 2)
+        busy["thinking"] = False
+        self.core.tick()
+        self.assertEqual(self.store.run(run_id)["state"], "queued")
+        self.settle(run_id)
+        self.core.tick()
+        self.assertEqual(self.store.events()[-1]["state"], "done")
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 2)
+
+    def test_closed_issue_waits_for_inflight_reply_reconciliation(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        event = {"repo": "example/repo", "number": 1, "actor": "oodavy41"}
+        self.store.record_event(dict(event, key="comment:13", kind="comment", body="Please explain."))
+        self.store.record_event(dict(event, key="closed:14", kind="closed", issue_state="closed"))
+        self.core.tick()
+        run_id = self.store.runs(self.root["id"])[-1]["id"]
+        self.assertEqual(self.store.run(run_id)["state"], "queued")
+        self.assertEqual([e["state"] for e in self.store.events()], ["waiting", "waiting"])
+        self.assertEqual(self.store.task(self.root["id"])["state"], "open")
+        self.assertFalse(any("/archive" in c[1] for c in self.hub.calls))
+        self.settle(run_id)
+        self.assertFalse(any("/archive" in c[1] for c in self.hub.calls))
+        self.core.tick()
+        self.assertEqual([e["state"] for e in self.store.events()], ["done", "done"])
+        self.assertEqual(self.store.task(self.root["id"])["state"], "closed")
+        self.assertTrue(any("/archive" in c[1] for c in self.hub.calls))
+
+    def test_event_state_uses_control_vocabulary_and_detail(self):
+        event = {"repo": "example/repo", "number": 1, "kind": "comment"}
+        self.store.record_event(dict(event, key="comment:15", actor="cocoDB-bot", body="Bot output"))
+        self.store.record_event(dict(event, key="comment:16", actor="oodavy41",
+                                     body="> <!-- advisor=neon backend=agy session=missing -->\nWhy?"))
+        self.core.tick()
+        ignored, unmatched = self.store.events()
+        self.assertEqual(ignored["state"], "done")
+        self.assertIn("bot output", ignored["detail"])
+        self.assertEqual(unmatched["state"], "needs-human")
+        self.assertIn("canonical advisor", unmatched["detail"])
+        self.assertEqual(self.store.events(pending=True), [])
+        self.assertEqual(self.store.runs(), [])
+
+    def test_event_readback_error_is_waiting_with_reason(self):
+        self.store.record_event({"repo": "example/repo", "number": 1, "key": "comment:17",
+                                 "kind": "comment", "actor": "oodavy41", "body": "> Quote\nWhy?"})
+        with patch.object(self.github, "comments", side_effect=GhError("comment readback unavailable")):
+            self.core.tick()
+        event = self.store.events()[0]
+        self.assertEqual(event["state"], "waiting")
+        self.assertIn("comment readback unavailable", event["detail"])
+        self.assertEqual(len(self.store.events(pending=True)), 1)
 
     def test_closed_advisor_quote_is_sent_only_to_root_owner(self):
         self.dispatch(spawn=self.spawn)
@@ -204,6 +321,34 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("status=closed", self.github.comments(self.root["id"])[0]["body"])
         self.assertFalse(self.hub.sessions["s2"]["active"])
 
+    def test_external_advisor_backend_never_sends_to_bound_hapi_session(self):
+        self.dispatch(spawn=self.spawn)
+        self.core.tick()
+        self.settle("one")
+        child = self.core.add_task("example/repo", 6, title="Advice", parent=self.root["id"], kind="advisor")
+        spec = dict(self.spawn, directory="/runs/advisor", agent="agy")
+        self.dispatch(child, run="adv", spawn=spec)
+        # A persisted spawn whose native session identity collides with the
+        # external advisor's session id must still be routed by backend.
+        self.hub.add_session("web-7781", path=spec["directory"])
+        self.store.set_run("adv", state="spawning", attempted_at=self.clock(),
+                           evidence={"spawn_session_id": "web-7781"})
+        self.core.tick()
+        self.settle("adv")
+        self.assertEqual(self.store.bound_task("web-7781")["id"], child["id"])
+        for ident, backend in enumerate(("playwright", "opus_claude"), 90):
+            self.gh.add_comment(1, f"Answer {backend}.\n<!-- advisor=neon backend={backend} session=web-7781 -->",
+                                ident=ident)
+            self.store.record_event({"key": f"comment:{ident}", "repo": "example/repo", "number": 1,
+                                     "kind": "comment", "actor": "oodavy41", "body": f"> Answer {backend}.\nWhy?"})
+        self.core.tick()
+        self.core.tick()
+        self.assertEqual([e["state"] for e in self.store.events()], ["waiting", "waiting"])
+        self.assertIn("playwright", self.store.events()[0]["detail"])
+        self.assertIn("opus_claude", self.store.events()[1]["detail"])
+        self.assertEqual(len(self.store.runs()), 2)
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 2)
+
     def test_explicit_manual_close_reclaim_archives_only_requested_session(self):
         child = self.core.add_task("example/repo", 7, title="Manual", parent=self.root["id"], kind="manual_attached")
         self.hub.add_session("manual", path="/manual")
@@ -216,6 +361,25 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.hub.sessions["manual"]["active"])
         self.assertTrue(self.hub.sessions["unrelated"]["active"])
         self.assertEqual(self.store.origin(child["id"])["reclaim_result"]["state"], "retained")
+
+    def test_manual_close_reclaim_waits_for_gate_before_archive(self):
+        # Manual kinds can have Owner-supplied gates in an override registry.
+        self.core.kinds.entries["manual_attached"]["gate"] = {"required": ["approved"]}
+        child = self.core.add_task("example/repo", 7, title="Manual", parent=self.root["id"], kind="manual_attached")
+        session = self.hub.add_session("manual", path="/manual")
+        self.core.attach_manual(child["id"], "manual1", "manual")
+        self.core.close(child["id"], reclaim=True)
+        self.core.tick()
+        self.assertEqual(self.store.task(child["id"])["state"], "closing")
+        self.assertIsNone(self.store.origin(child["id"])["stopped_at"])
+        self.assertTrue(session["active"])
+        self.assertFalse(any("/archive" in call[1] for call in self.hub.calls))
+        self.core.close(child["id"], facts={"approved": True})
+        self.core.tick()
+        self.core.tick()
+        self.assertEqual(self.store.task(child["id"])["state"], "closed")
+        self.assertFalse(session["active"])
+        self.assertIsNotNone(self.store.origin(child["id"])["stopped_at"])
 
     def test_reclaim_will_not_stop_a_reopened_old_session(self):
         self.dispatch(spawn=self.spawn)

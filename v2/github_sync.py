@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import re
 import subprocess
 from urllib.parse import urlencode
@@ -11,6 +12,8 @@ from .store import dumps, issue_key
 OWNER = "oodavy41"
 BOT = "cocoDB-bot"
 ADMISSION_LABEL = "agent"
+ISSUE_EVENT_PAGE_LIMIT = 5
+LOG = logging.getLogger(__name__)
 OP_MARKER = re.compile(r"<!--\s*cocodb:v2 op=([A-Za-z0-9_-]+)\s*-->")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 MENTION = re.compile(r"(?<![\w@-])@cocoDB-bot(?![\w-])", re.I)
@@ -121,10 +124,12 @@ def route_quote(body, comments):
         if not meta:
             continue
         visible = HTML_COMMENT.sub("", original).strip()
-        if explicit:
-            match = str(comment["id"]) in explicit
-        elif embedded:
+        if explicit and str(comment["id"]) not in explicit:
+            continue
+        if embedded:
             match = all(embedded.get(k) == meta[k] for k in ("advisor", "backend", "session"))
+        elif explicit:
+            match = True
         else:
             match = any(q and HTML_COMMENT.sub("", q).strip()
                         and HTML_COMMENT.sub("", q).strip() in visible for q in quotes)
@@ -160,8 +165,12 @@ def route_event(event, *, exists, comments=()):
         return Route("ignore", detail="no explicit admission from the authorized human")
     if command:
         return Route(command)
-    if kind == "closed" and authorized:
-        return Route("close")
+    if kind == "closed":
+        if event.get("issue_state", "closed") != "closed":
+            return Route("ignore", detail="Issue snapshot is no longer closed")
+        if authorized:
+            return Route("close")
+        return Route("ignore", detail="Issue closure is not from the authorized human")
     if kind == "comment":
         return route_quote(body, comments) or Route("owner-followup", question=body)
     return Route("ignore")
@@ -186,15 +195,16 @@ class GithubSync:
         self.store = store
         self.gh = gh
 
-    def _pages(self, endpoint, **query):
+    def _pages(self, endpoint, *, max_pages=None, **query):
         page = 1
-        while True:
+        while max_pages is None or page <= max_pages:
             params = urlencode({**query, "page": page, "per_page": 100})
             rows = self.gh.request("GET", f"{endpoint}?{params}")
             yield from rows
             if len(rows) < 100:
                 return
             page += 1
+        LOG.warning("GitHub issue event page limit reached: %s", endpoint)
 
     def comments(self, task_id):
         return list(self._pages(_issue_path(task_id) + "/comments"))
@@ -221,9 +231,9 @@ class GithubSync:
         by_number = {row["number"]: row for row in issues}
         events = []
 
-        def record(issue, source, kind, actor, **fields):
+        def record(issue, source, kind, actor, *, event_key=None, **fields):
             events.append({
-                "key": f"{kind}:{source['id']}", "repo": repo, "number": issue["number"],
+                "key": event_key or f"{kind}:{source['id']}", "repo": repo, "number": issue["number"],
                 "kind": kind, "actor": (actor or {}).get("login", ""),
                 "actor_type": (actor or {}).get("type", "User"), "title": issue.get("title", ""),
                 "issue_state": issue.get("state"), "is_pr": "pull_request" in issue,
@@ -234,14 +244,38 @@ class GithubSync:
             if fresh(issue):
                 record(issue, issue, "issue", issue.get("user"), body=issue.get("body"),
                        labels=[row["name"] for row in issue.get("labels", [])])
-            for event in self._pages(f"repos/{repo}/issues/{issue['number']}/events"):
+            endpoint = f"repos/{repo}/issues/{issue['number']}"
+            closed_at = issue.get("closed_at")
+            close_event = None
+            for event in self._pages(endpoint + "/events", max_pages=ISSUE_EVENT_PAGE_LIMIT):
                 if not fresh(event):
                     continue
                 if event.get("event") == "labeled":
                     record(issue, event, "label", event.get("actor"),
                            label=(event.get("label") or {}).get("name"))
-                elif event.get("event") == "closed":
-                    record(issue, event, "closed", event.get("actor"))
+                elif (event.get("event") == "closed" and issue.get("state") == "closed"
+                      and (not closed_at or _epoch(event["created_at"]) == _epoch(closed_at))):
+                    if (close_event is None or
+                            (_epoch(event["created_at"]), event["id"]) >
+                            (_epoch(close_event["created_at"]), close_event["id"])):
+                        close_event = event
+            closed_at = closed_at or (close_event or {}).get("created_at")
+            if issue.get("state") == "closed" and fresh({"created_at": closed_at}):
+                # Current issue state and close time are authoritative, even if
+                # the bounded event history doesn't reach the closure.
+                snapshot = issue
+                actor = issue.get("closed_by") or (close_event or {}).get("actor")
+                if not actor:
+                    snapshot = self.gh.request("GET", endpoint)
+                    if (snapshot.get("state") != "closed"
+                            or _epoch(snapshot.get("closed_at")) != _epoch(closed_at)):
+                        continue
+                    actor = snapshot.get("closed_by")
+                if not actor:
+                    LOG.warning("GitHub Issue closure actor unconfirmed: %s", endpoint)
+                source = close_event or {"id": issue["id"], "created_at": closed_at}
+                record(snapshot, source, "closed", actor,
+                       event_key=f"closed:{issue['id']}:{_epoch(closed_at)}")
         for comment in self._pages(f"repos/{repo}/issues/comments", since=_iso(since)):
             if not fresh(comment):
                 continue
@@ -249,7 +283,8 @@ class GithubSync:
             issue = by_number.get(number) or self.gh.request("GET", f"repos/{repo}/issues/{number}")
             record(issue, comment, "comment", comment.get("user"), body=comment.get("body"))
         # Route lifecycle commands in observed timestamp order, not feed-type order.
-        events.sort(key=lambda event: (_epoch(event["raw"].get("created_at")), event["raw"]["id"]))
+        events.sort(key=lambda event: (_epoch(event["raw"].get("created_at")),
+                                      event["kind"] == "closed", event["raw"]["id"]))
         count = sum(self.store.record_event(event) for event in events)
         # Advance only after the events have been committed. Overlap is de-duplicated in SQLite.
         self.store.set_kv(key, {"baseline": window["baseline"], "cursor": now})

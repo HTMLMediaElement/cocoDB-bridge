@@ -196,7 +196,11 @@ class FakeGh:
                 return deepcopy(replies)
             return deepcopy(self.comments.get(route, []))
         if route.endswith("/events"):
-            return deepcopy(self.issue_events.get(route, []))
+            query = parse_qs(urlsplit(path).query)
+            page = int(query.get("page", ["1"])[0])
+            size = int(query.get("per_page", ["100"])[0])
+            start = (page - 1) * size
+            return deepcopy(self.issue_events.get(route, [])[start:start + size])
         if route.endswith("/issues"):
             return deepcopy(list(self.issues.values()))
         if route.startswith("repos/") and "/issues/" in route:

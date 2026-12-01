@@ -288,7 +288,6 @@ class Reconciler:
         invocation = invoked[0]
         facts["invokedAt"] = invocation
         activity = self.hapi.activity(sid, min(attempted_at, invocation) - 1, now)
-        latest = max(activity["turns"], key=lambda item: item["start"], default=None)
         turns = [turn for turn in activity["turns"]
                  if turn["end"] is None or turn["end"] >= invocation]
         turn = max(turns, key=lambda item: item["start"], default=None)
@@ -297,10 +296,10 @@ class Reconciler:
             return self._observation("invoked", "native turn or background work still active", facts)
         if any(wait["end"] is None for wait in activity["waits"]):
             return self._observation("invoked", "native input/permission wait is still open", facts)
-        if latest and latest["endReason"] == "hub_restart" and now - latest["end"] < RESTART_WINDOW_MS:
-            return self._observation("recovering", "hub_restart recovery window", facts)
-        if latest and latest["endReason"] == "expired" and session.get("active") is not True:
-            return self._observation("recovering", "expired is not terminal; awaiting reconnect", facts)
+        recovery = turn["endReason"] if turn and turn["endReason"] in ("hub_restart", "expired") else None
+        if recovery and now - turn["end"] < RESTART_WINDOW_MS:
+            # Use the relevant ended REST turn, not a deadline restarted on each poll.
+            return self._observation("recovering", f"{recovery} recovery window", facts)
 
         messages, problem = self.hapi.messages_after(sid, run["before"])
         inputs = [row for row in messages if envelope(row).get("role") == "user"]
@@ -319,8 +318,8 @@ class Reconciler:
             problem = problem or "input/result association is ambiguous"
         if not outputs:
             problem = problem or "no attributable output or error"
-        if turn and turn["endReason"] == "hub_restart" and session.get("active") is not True:
-            problem = problem or "restart window elapsed without a live readback"
+        if recovery and session.get("active") is not True:
+            problem = problem or f"{recovery} recovery window elapsed without a live readback"
         # Check the native level again so the interval wasn't read across a new turn.
         after = self.hapi.session(sid)
         if (not is_idle(after) or after.get("active") != session.get("active")

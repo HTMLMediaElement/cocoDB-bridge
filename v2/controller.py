@@ -12,6 +12,7 @@ from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
 
 LOG = logging.getLogger(__name__)
+HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh"})
 
 
 class Controller:
@@ -133,6 +134,12 @@ class Controller:
         task = self._task(run["task_id"])
         if run["state"] == "needs-human":
             return
+        if run["state"] == "attached":
+            session = self.hapi.session(run["session_id"])
+            if owned(run, session) and is_archived(session):
+                self.store.set_run(rid, expected="attached", state="settled",
+                                   detail="native attached session archived")
+            return
         if run["state"] in ("pending", "spawning", "resuming"):
             if task["state"] != "open":
                 return
@@ -168,6 +175,8 @@ class Controller:
                     if not self.store.set_run(rid, expected="pending", require_open=True, state="resuming",
                                               attempted_at=self.clock(), detail="waiting for native resume"):
                         return
+                    run = self.store.run(rid)
+                if run["state"] == "resuming":
                     resume_error = False
                     try:
                         resumed = self.hapi.resume(sid)
@@ -185,8 +194,9 @@ class Controller:
                 if session.get("active") is not True:
                     self.store.set_run(rid, detail="native resume not yet active; no message sent")
                     return
-            if run["state"] == "resuming" or self.store.run(rid)["state"] == "resuming":
-                self.store.set_run(rid, state="pending", detail="")
+            if run["state"] == "resuming":
+                if not self.store.set_run(rid, expected="resuming", require_open=True, state="pending", detail=""):
+                    return
             if not is_idle(session):
                 self.store.set_run(rid, detail="waiting for previous native turn/background work")
                 return
@@ -254,6 +264,10 @@ class Controller:
             return
         origin = self.store.origin(task["id"])
         if not config.get("archive_on_close") or origin is None:
+            if (origin and config.get("explicit_reclaim_only")
+                    and not task["metadata"].get("reclaim_requested")):
+                self.store.set_run(origin["id"], reclaim_result=result(
+                    "retained", "manual session/workspace kept by default"))
             self.store.finish_close(task["id"], stopped=False, at=self.clock())
             return
         if not origin["session_id"]:
@@ -281,6 +295,8 @@ class Controller:
             self.store.set_task(task["id"], detail="reclaim waiting for confirmed stop")
             return
         else:
+            # _stop also confirms an already archived, owned manual attachment.
+            # Record its stop only on the explicit reclaim path.
             if not origin["stopped_at"]:
                 self.store.set_run(origin["id"], stopped_at=self.clock())
                 origin = self.store.run(origin["id"])
@@ -316,24 +332,29 @@ class Controller:
     def _route(self, event):
         task_id = issue_key(event["repo"], event["number"])
         task = self.store.task(task_id)
-        body = event.get("body") or ""
-        comments = self.github.comments(task_id) if task and parts(body)[1] else []
-        route = route_event(event, exists=task is not None, comments=comments)
-        action = route.action
         key = hashlib.sha256((task_id + ":" + event["key"]).encode()).hexdigest()[:32]
 
         def finish(state="done", detail="", associated=None):
             self.store.set_event(event, state=state, detail=detail,
                                  task_id=associated if associated else task_id if self.store.task(task_id) else None)
 
-        if self.store.run(key):
-            return finish(detail="already reserved")
+        existing = self.store.run(key)
+        if existing:
+            state = "done" if existing["state"] in ("settled", "closed", "needs-human") else "waiting"
+            return finish(state, f"dispatch {existing['state']}: {existing['detail']}", existing["task_id"])
+
+        body = event.get("body") or ""
+        comments = self.github.comments(task_id) if task and parts(body)[1] else []
+        route = route_event(event, exists=task is not None, comments=comments)
+        action = route.action
         if action == "admit":
             self.add_task(event["repo"], event["number"], title=event.get("title", ""),
                           metadata={"admitted_by": event["actor"]})
             return finish(detail="admitted; awaiting resolved v4f Owner dispatch")
-        if action in ("ignore", "needs-human"):
-            return finish(action, route.detail)
+        if action == "ignore":
+            return finish(detail=route.detail or "ignored")
+        if action == "needs-human":
+            return finish("needs-human", route.detail)
         if action == "start":
             if task["state"] == "parked":
                 self.store.set_task(task_id, state="open", detail="")
@@ -346,6 +367,14 @@ class Controller:
                 self.github.post(key, task_id, text)
             return finish()
         if action in ("close", "close-reclaim"):
+            if event.get("kind") == "closed" and task["state"] in ("open", "parked"):
+                # An observed Issue closure must not cut off an already reserved
+                # reply. Explicit Owner close commands keep their stop semantics.
+                inflight = {"sending", "queued", "invoked", "recovering"}
+                if task["state"] == "open":
+                    inflight.update(("pending", "spawning", "resuming"))
+                if any(run["state"] in inflight for run in self.store.runs(task_id, unsettled=True)):
+                    return finish("waiting", "waiting for in-flight reply reconciliation")
             self.close(task_id, reclaim=action == "close-reclaim")
             return finish(detail="close requested")
         if action == "reclaim":
@@ -362,9 +391,12 @@ class Controller:
         target = self._task(task["parent_id"] or task_id)
         prompt = f"GitHub {task_id} {event['key']} from {event['actor']}:\n{body}"
         if action == "advisor-reply":
-            advisor = self.store.bound_task(route.advisor["session"])
+            meta = route.advisor
+            if meta["backend"] not in HAPI_BACKENDS:
+                return finish("waiting", "AdvisorBackend route pending: " + dumps(meta))
+            advisor = self.store.bound_task(meta["session"])
             if not advisor:
-                return finish("waiting", "AdvisorBackend route pending: " + dumps(route.advisor))
+                return finish("waiting", "AdvisorBackend route pending: " + dumps(meta))
             if (self.kinds.get(advisor["kind"]).get("close_hook") != "close_advisor"
                     or advisor["parent_id"] != target["id"]):
                 return finish("needs-human", "canonical advisor is not bound to this Owner")
@@ -373,6 +405,8 @@ class Controller:
             prompt = ("Closed advisor generation: use the recorded topic context and open a new generation; "
                       "do not resume the closed session.\n" + dumps(route.advisor) + "\n" + prompt)
         origin = self.store.origin(target["id"])
+        if action == "advisor-reply" and (not origin or origin["session_id"] != route.advisor["session"]):
+            return finish("needs-human", "canonical advisor session no longer matches its binding", target["id"])
         if target["state"] == "closed":
             return finish("needs-human", "Owner generation is closed; explicit new dispatch required", target["id"])
         if target["state"] != "open" or not origin or not origin["session_id"]:
@@ -381,7 +415,7 @@ class Controller:
             self.dispatch(target["id"], key, prompt)
         except sqlite3.IntegrityError:
             return finish("waiting", "previous input not yet reconciled", target["id"])
-        return finish(detail="dispatch reserved", associated=target["id"])
+        return finish("waiting", "dispatch reserved", target["id"])
 
     def tick(self, repos=()):
         """Poll and advance durable intents. Lost edges never prevent REST reconciliation."""
@@ -396,6 +430,12 @@ class Controller:
                     self._route(row["payload"])
                 except (GhError, ValueError, KeyError, sqlite3.Error, OSError) as exc:
                     LOG.warning("GitHub event %s: %s", row["event_key"], exc)
+                    state = "needs-human" if isinstance(exc, (ValueError, KeyError)) else "waiting"
+                    try:
+                        self.store.set_event(row["payload"], state=state, detail=f"{type(exc).__name__}: {exc}",
+                                             task_id=row["task_id"])
+                    except sqlite3.Error as ledger_error:
+                        LOG.warning("GitHub event %s ledger readback: %s", row["event_key"], ledger_error)
         for task in self.store.tasks():
             try:
                 if task["state"] == "closing":
@@ -410,7 +450,7 @@ class Controller:
             try:
                 self._advance_run(run)
                 # A long/silent run is an operator warning, never a state transition.
-                if self.clock() - run["created_at"] > 60 * 60_000 and run["state"] != "needs-human":
+                if self.clock() - run["created_at"] > 60 * 60_000 and run["state"] not in ("needs-human", "attached"):
                     LOG.warning("run %s has been unsettled for over an hour: %s", run["id"], run["state"])
             except (HubError, ValueError, KeyError, TypeError) as exc:
                 self.store.set_run(run["id"], detail=f"native readback pending: {exc}", stable_since=None)

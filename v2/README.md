@@ -17,6 +17,7 @@ and SSE and one `gh api` outlet; the tests inject both substitutes.
 - Partial unique indexes serialize unsettled inputs per task and per session,
   and enforce unique dispatch IDs, spawn directories, and GitHub event keys.
   Repeating an identical run/operation ID is a readback, not another send.
+  A GitHub dispatch event stays waiting until its reserved run is terminal.
 - The controller admits **only new explicit signals** from `oodavy41`.
   The first poll establishes a fresh baseline. New Issues with `agent`, an
   explicit mention or `/agent start`, and later authoritative label events
@@ -25,6 +26,10 @@ and SSE and one `gh api` outlet; the tests inject both substitutes.
   become inputs. Initial Owner dispatch is explicitly supplied with the
   existing role resolver's parameters for `flash_amd`/v4f; the controller
   does not select a model or produce another Owner.
+  Observed Issue closure waits for in-flight reply reconciliation.
+  Per-Issue event history is capped at five pages (with a warning at the
+  cap); closure is checked against the current Issue snapshot and confirmed
+  closer, not inferred from old events.
 - `--task-root` optionally creates a root's directory and `runs/` skeleton;
   children share it. Owner writes the actual README/LOG, maintains the
   GitHub Project relation, and makes acceptance/review/merge decisions.
@@ -87,10 +92,13 @@ no competing input, and two consistent snapshots separated by at least one
 second. Native waits remain visible. The 2,000-row interval cap is local to
 the dispatch, not a scan of historical conversation text. Indeterminate,
 contradictory/ambiguous consumption, unassignable output or history reset
-go visibly to `needs-human`. The 10-minute restart window and 15-second queue
-grace are native lifecycle semantics, not business timeout policies.
-Expiration is not an exit. Transport failures and long-running warnings do
-not mark a run failed. The concurrency cap counts only native `thinking`
+go visibly to `needs-human`. The 10-minute recovery window for `hub_restart`
+and `expired` is anchored to the relevant REST turn end; after it elapses,
+unconfirmed completion goes through the same snapshot/ambiguity checks.
+The 15-second queue grace is not proof of delivery. These are native lifecycle
+checks, not business timeout policies. Expiration alone is not an exit.
+Transport failures and long-running warnings do not mark a run failed.
+The concurrency cap counts only native `thinking`
 turns, not ledger rows or idle sessions.
 
 ## Kind hooks
@@ -120,7 +128,8 @@ session, other live owner, dirty tree, unverified branch, or unresolved
 resource stays visible, not silently deleted.
 
 Canonical advisor Quote routing uses the trusted bot comment and its
-`advisor/backend/session` HTML metadata. Open native HAPI advisors receive a
+`advisor/backend/session` HTML metadata. Only a matching bound session with
+a native HAPI backend (`agy`, `claude`, `codex`, or `dsh`) receives a
 serialized reply; closed generations route only to the current root Owner
 with a new-generation handoff. For a non-HAPI session the core records the
 exact backend route in a waiting event; the external AdvisorBackend
@@ -131,7 +140,7 @@ session or automatic failover in 2B.
 
 ```sh
 python3 -m compileall -q v2
-python3 -m unittest discover -s v2/tests -v
+python3 -m unittest discover -s v2/tests -t . -v
 python3 -m v2.cli --help
 ```
 

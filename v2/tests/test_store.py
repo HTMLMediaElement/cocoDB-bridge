@@ -51,3 +51,14 @@ class StoreTests(unittest.TestCase):
         with Store(self.path) as reopened:
             self.assertFalse(reopened.record_event(event))
             self.assertEqual(len(reopened.events()), 1)
+
+    def test_event_updates_reject_non_control_states(self):
+        event = {"key": "comment:43", "repo": "example/repo", "number": 1}
+        self.store.record_event(event)
+        for state in ("ignore", "close", "GhError"):
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                self.store.set_event(event, state=state)
+        for state in ("waiting", "needs-human", "done"):
+            self.store.set_event(event, state=state, detail="reason")
+            self.assertEqual(self.store.events()[0]["state"], state)
+            self.assertEqual(self.store.events()[0]["detail"], "reason")

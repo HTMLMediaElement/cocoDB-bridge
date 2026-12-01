@@ -3,7 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from v2.controller import Controller
+from v2.hapi_client import HapiClient
 from v2.reclaim import Kinds, Reclaimer
+from v2.store import Store
 from v2.tests.fakes import Clock, FakeHub
 
 
@@ -32,6 +35,42 @@ class ReclaimTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True)
+
+    def attach_manual(self):
+        store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(store.close)
+        core = Controller(store, HapiClient(self.fake), clock=self.fake.clock, reclaimer=self.reclaimer)
+        root = core.add_task("example/repo", 1)
+        child = core.add_task("example/repo", 2, parent=root["id"], kind="manual_attached", title="Manual")
+        core.attach_manual(child["id"], "manual1", "s1", resources=self.origin["resources"])
+        return core, store, child["id"]
+
+    def test_controller_manual_close_reclaim_uses_archived_owned_stop(self):
+        core, store, task_id = self.attach_manual()
+        self.assertIsNone(store.origin(task_id)["stopped_at"])
+        core.close(task_id, reclaim=True)
+        core.tick()
+        core.tick()
+        origin = store.origin(task_id)
+        self.assertEqual(store.task(task_id)["state"], "closed")
+        self.assertIsNotNone(origin["stopped_at"])
+        self.assertEqual(origin["reclaim_result"]["state"], "reclaimed")
+        self.assertFalse(self.worktree.exists())
+        self.assertNotIn("run-branch", self.git("branch", "--list").stdout)
+        self.assertFalse(any("/archive" in call[1] for call in self.fake.calls))
+
+    def test_controller_manual_close_without_reclaim_retains_worktree(self):
+        core, store, task_id = self.attach_manual()
+        core.close(task_id)
+        core.tick()
+        core.tick()
+        origin = store.origin(task_id)
+        self.assertEqual(store.task(task_id)["state"], "closed")
+        self.assertIsNone(origin["stopped_at"])
+        self.assertEqual(origin["reclaim_result"]["state"], "retained")
+        self.assertTrue(self.worktree.exists())
+        self.assertIn("run-branch", self.git("branch", "--list").stdout)
+        self.assertFalse(any("/archive" in call[1] for call in self.fake.calls))
 
     def test_manual_default_preserves_workspace(self):
         self.assertEqual(self.reclaimer.reclaim("manual_attached", self.origin, self.session)["state"], "retained")

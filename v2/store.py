@@ -6,7 +6,9 @@ import sqlite3
 import time
 
 SCHEMA_VERSION = 1
-UNSETTLED = "state NOT IN ('attached','settled','closed')"
+UNSETTLED = "state NOT IN ('settled','closed')"
+# An attachment is reconciled/closed too, but does not consume an input slot.
+UNSETTLED_INPUT = "state NOT IN ('attached','settled','closed')"
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
@@ -46,9 +48,9 @@ CREATE TABLE IF NOT EXISTS runs (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_run_per_task
-    ON runs(task_id) WHERE {UNSETTLED};
+    ON runs(task_id) WHERE {UNSETTLED_INPUT};
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_input_per_session
-    ON runs(session_id) WHERE session_id IS NOT NULL AND {UNSETTLED};
+    ON runs(session_id) WHERE session_id IS NOT NULL AND {UNSETTLED_INPUT};
 CREATE UNIQUE INDEX IF NOT EXISTS dispatch_identity
     ON runs(dispatch_local_id) WHERE dispatch_local_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS spawn_directory
@@ -344,6 +346,8 @@ class Store:
         return self._all("SELECT rowid,* FROM github_events" + where + " ORDER BY rowid")
 
     def set_event(self, event, *, state, detail="", task_id=None):
+        if state not in ("done", "waiting", "needs-human"):
+            raise ValueError("unsupported GitHub event state")
         with self.transaction():
             self.conn.execute(
                 "UPDATE github_events SET state=?,detail=?,task_id=? WHERE repo=? AND event_key=?",

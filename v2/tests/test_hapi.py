@@ -69,7 +69,7 @@ class HapiContractTests(unittest.TestCase):
         self.fake.invoke("s1", "input")
         self.fake.end("s1", reason="expired", active=False)
         self.assertEqual(self.step(), "recovering")
-        self.clock.advance(600_000)
+        self.clock.advance(599_999)
         self.assertEqual(self.step(), "recovering")
         self.fake.sessions["s1"].update(active=True, thinking=True)
         self.fake.turns["s1"][-1].update(end=None, endReason=None)
@@ -78,6 +78,31 @@ class HapiContractTests(unittest.TestCase):
         self.assertEqual(self.step(), "invoked")
         self.clock.advance(1000)
         self.assertEqual(self.step(), "settled")
+
+    def test_inactive_expired_recovery_has_a_rest_deadline(self):
+        self.fake.invoke("s1", "input")
+        # A partial reply does not confirm completion of an expired inactive turn.
+        self.fake.end("s1", reason="expired", active=False)
+        self.clock.advance(599_999)
+        self.assertEqual(self.step(), "recovering")
+        self.clock.advance(1)
+        self.assertEqual(self.step(), "invoked")
+        self.clock.advance(1000)
+        self.assertEqual(self.step(), "needs-human")
+        self.assertIn("expired", self.run["detail"])
+
+    def test_reopened_expired_turn_without_confirmed_output_reaches_deadline(self):
+        self.fake.invoke("s1", "input")
+        self.fake.end("s1", reason="expired", active=False, reply=None)
+        self.assertEqual(self.step(), "recovering")
+        self.clock.advance(599_999)
+        # The session reconnects but REST still has only the expired turn.
+        self.fake.sessions["s1"]["active"] = True
+        self.assertEqual(self.step(), "recovering")
+        self.clock.advance(1)
+        self.assertEqual(self.step(), "invoked")
+        self.clock.advance(1000)
+        self.assertEqual(self.step(), "needs-human")
 
     def test_batch_or_synthetic_invoked_without_result_cannot_settle(self):
         self.fake.invoke("s1", "input")
