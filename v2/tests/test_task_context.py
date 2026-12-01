@@ -1,0 +1,190 @@
+"""Owned-directory snapshots and the actual initial Owner prompt, entirely offline."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from v2.advisor.base import AdvisorAnswer, AdvisorTopic, GEMINI_APP
+from v2.advisor.selector import AdvisorSelector
+from v2.advisor.webui_playwright import WebUIPlaywrightBackend
+from v2.controller import Controller
+from v2.github_sync import GhError, GithubSync
+from v2.hapi_client import HapiClient
+from v2.store import Store
+from v2.task_context import OWNER_PROMPT
+from v2.tests.fakes import Clock, FakeGh, FakeHub
+
+
+class TaskContextTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        self.store = Store(self.path / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.clock = Clock()
+        self.hub, self.gh = FakeHub(self.clock), FakeGh()
+        self.github = GithubSync(self.store, self.gh)
+        self.core = Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
+                               task_root=self.path / "tasks")
+        self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
+        self.gh.add_issue(1, "Root", body="Original root request")
+        self.directory = Path(self.store.task(self.root)["metadata"]["task_directory"])
+        self.spawn = {"directory": "/fixture/owner", "machine": "m1", "agent": "dsh"}
+
+    def package(self, directory=None):
+        return json.loads(((directory or self.directory) / "context.json").read_text())
+
+    def raw(self, number=1, directory=None):
+        return json.loads(((directory or self.directory) / "raw/example/repo" / f"{number}.json").read_text())
+
+    def child(self, number, kind="worktree_coder"):
+        task = self.core.add_task("example/repo", number, parent=self.root, kind=kind, title="Child")
+        self.gh.add_issue(number, task["title"], body="Original child request")
+        return task["id"]
+
+    def test_owner_budget_and_package_precedes_initial_spawn(self):
+        rules = OWNER_PROMPT.read_text()
+        self.assertLessEqual(len(rules.encode("utf-8")), 1100)
+        self.assertIn("v4f", rules)
+        self.assertIn("2500", rules)
+        child = self.child(2)
+        other = self.core.add_task("example/repo", 3, title="Other root")
+        self.gh.add_issue(3, "Other root", body="UNRELATED_CONTEXT")
+        self.gh.add_comment(1, "Original comment", ident=10)
+        self.gh.add_comment(3, "Other root comment", ident=12)
+        (self.directory / "README.md").write_text("Owner readme")
+        (self.directory / "LOG.md").write_text("Owner log")
+        run = self.core.dispatch(self.root, "owner", "Explicit remit", spawn=self.spawn)
+        self.assertIn(rules.rstrip(), run["prompt"])
+        self.assertIn(str(self.directory / "context.json"), run["prompt"])
+        self.assertTrue(run["prompt"].endswith("Explicit remit"))
+        request = self.hub.request
+
+        def observed(method, path, body=None):
+            if method == "POST" and path.endswith("/spawn"):
+                self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "ready")
+                self.assertEqual(self.raw()["issue"]["body"], "Original root request")
+            return request(method, path, body)
+
+        with patch.object(self.hub, "request", side_effect=observed):
+            self.core.tick()
+        package = self.package()
+        self.assertEqual(package["root"], self.root)
+        self.assertEqual({task["id"] for task in package["tasks"]}, {self.root, child})
+        self.assertEqual(package["tasks"][0]["runs"][0]["state"], "queued")
+        self.assertEqual(self.raw()["issue"], self.gh.issues[1])
+        self.assertEqual(self.raw()["comments"], self.gh.comments["repos/example/repo/issues/1/comments"])
+        self.assertEqual(self.raw(2)["issue"], self.gh.issues[2])
+        self.assertNotIn("UNRELATED_CONTEXT", (self.directory / "context.json").read_text())
+        self.assertFalse((self.directory / "raw/example/repo/3.json").exists())
+        self.assertEqual(self.package(Path(other["metadata"]["task_directory"]))["root"], other["id"])
+        self.assertEqual((self.directory / "README.md").read_text(), "Owner readme")
+        self.assertEqual((self.directory / "LOG.md").read_text(), "Owner log")
+        self.assertEqual(self.core.dispatch(self.root, "owner", "Explicit remit", spawn=self.spawn)["prompt"],
+                         run["prompt"])
+        self.assertEqual(len([call for call in self.hub.calls if call[1].endswith("/messages") and call[0] == "POST"]), 1)
+
+    def test_initial_root_waits_for_authoritative_raw_snapshot(self):
+        self.core.dispatch(self.root, "owner", "Explicit remit", spawn=self.spawn)
+        request = self.gh.request
+
+        def unavailable(method, path, body=None):
+            if path == "repos/example/repo/issues/1":
+                raise GhError("fixture unavailable")
+            return request(method, path, body)
+
+        with patch.object(self.gh, "request", side_effect=unavailable):
+            self.core.tick()
+        self.assertEqual(self.store.run("owner")["state"], "pending")
+        self.assertIn("Context Package", self.store.run("owner")["detail"])
+        self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "pending")
+        self.assertFalse(any(call[1].endswith("/spawn") for call in self.hub.calls))
+        self.core.tick()
+        self.assertEqual(self.store.run("owner")["state"], "queued")
+        self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "ready")
+
+    def test_existing_snapshot_is_stable_and_refreshes_on_poll_observation(self):
+        self.gh.add_comment(1, "Old comment", ident=10, created="2025-01-01T00:00:00Z")
+        self.core.tick()
+        path = self.directory / "raw/example/repo/1.json"
+        manifest = self.directory / "context.json"
+        mtimes = (path.stat().st_mtime_ns, manifest.stat().st_mtime_ns)
+        calls = len(self.gh.calls)
+        self.core.tick()
+        self.assertEqual(len(self.gh.calls), calls)
+        self.assertEqual((path.stat().st_mtime_ns, manifest.stat().st_mtime_ns), mtimes)
+        self.core.tick(repos=["example/repo"])  # fresh baseline
+        self.gh.issues[1]["body"] = "Edited request"
+        self.gh.comments["repos/example/repo/issues/1/comments"][0]["body"] = "Edited comment"
+        self.core.tick(repos=["example/repo"])
+        self.assertEqual(self.raw()["issue"]["body"], "Edited request")
+        self.assertEqual(self.raw()["comments"][0]["body"], "Edited comment")
+        self.assertEqual(self.store.events(), [])  # edits are snapshots, not new input
+
+    def test_advisor_pointer_and_raw_closed_comment_are_refreshed(self):
+        child = self.child(2, "advisor")
+        web = Mock()
+        chat = GEMINI_APP + "/fixture-context"
+        web.start.return_value = (chat, AdvisorAnswer("Decision"))
+        web.close.return_value = True
+        self.core.advisors = AdvisorSelector((WebUIPlaywrightBackend(web),))
+        self.core.advisor_start(child, "adv", AdvisorTopic("Topic", "Package", "Question"),
+                                priority=("webui_playwright",))
+        self.core.tick()
+        pointer = self.package()["tasks"][1]["advisor"]
+        self.assertEqual(pointer["session"], chat)
+        self.assertEqual(pointer["backend"], "webui_playwright")
+        self.assertFalse(pointer["stopped"])
+        self.assertIn("<!-- advisor=neon", self.raw()["comments"][0]["body"])
+        self.core.advisor_close(child, "runs/handoff.md")
+        self.core.tick()
+        pointer = self.package()["tasks"][1]["advisor"]
+        self.assertTrue(pointer["stopped"])
+        self.assertEqual(pointer["handoff_path"], "runs/handoff.md")
+        self.assertIn("status=closed", self.raw()["comments"][0]["body"])
+
+    def test_failed_refresh_preserves_previous_raw_and_marks_pending(self):
+        self.core.tick()
+        old = self.raw()
+        self.github.snapshot_dirty.add(self.root)
+        request = self.gh.request
+
+        def unavailable(method, path, body=None):
+            if path == "repos/example/repo/issues/1":
+                raise GhError("fixture unavailable")
+            return request(method, path, body)
+
+        with patch.object(self.gh, "request", side_effect=unavailable):
+            self.core.tick()
+        self.assertEqual(self.raw(), old)
+        snapshot = self.package()["tasks"][0]["snapshot"]
+        self.assertEqual(snapshot["status"], "pending")
+        self.assertEqual(snapshot["path"], "raw/example/repo/1.json")
+        self.gh.issues[1]["body"] = "New request"
+        self.core.tick()
+        self.assertEqual(self.raw()["issue"]["body"], "New request")
+        self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "ready")
+
+    def test_raw_subdirectory_escape_never_writes_outside_task(self):
+        outside = self.path / "outside"
+        outside.mkdir()
+        (self.directory / "raw").rmdir()
+        (self.directory / "raw").symlink_to(outside, target_is_directory=True)
+        with self.assertLogs("v2.task_context", level="WARNING"):
+            self.core.tick()
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.directory / "context.json").exists())
+
+
+    def test_snapshot_alias_cannot_overwrite_owner_document(self):
+        readme = self.directory / "README.md"
+        readme.write_text("Owner keeps this")
+        raw = self.directory / "raw/example/repo"
+        raw.mkdir(parents=True)
+        (raw / "1.json").symlink_to(readme)
+        with self.assertLogs("v2.task_context", level="WARNING"):
+            self.core.tick()
+        self.assertEqual(readme.read_text(), "Owner keeps this")
+        self.assertFalse((self.directory / "context.json").exists())

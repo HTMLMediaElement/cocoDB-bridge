@@ -17,6 +17,7 @@ from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, 
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
+from .task_context import root_owner_prompt, sync_packages, task_directory
 
 LOG = logging.getLogger(__name__)
 HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh"})
@@ -44,13 +45,7 @@ class Controller:
             metadata["task_directory"] = root["metadata"]["task_directory"]
         # Only a directory skeleton, never Owner-authored README/LOG or a second ledger.
         elif self.task_root:
-            root_key = parent or issue_key(repo, number)
-            root_repo, root_number = root_key.rsplit("#", 1)
-            directory = (self.task_root / root_repo / root_number).resolve()
-            if not directory.is_relative_to(self.task_root):
-                raise ValueError("task directory escapes configured task root")
-            (directory / "runs").mkdir(parents=True, exist_ok=True)
-            metadata["task_directory"] = str(directory)
+            metadata["task_directory"] = str(task_directory(self.task_root, parent or issue_key(repo, number)))
         return self.store.add_task(repo, number, title=self.kinds.title(kind, title),
                                    parent=parent, kind=kind, metadata=metadata)
 
@@ -92,6 +87,18 @@ class Controller:
                     or str(directory) != spawn.get("directory")
                     or any(key in spawn for key in ("message", "prompt", "text", "_advisor"))):
                 raise ValueError("spawn requires a resolved agent, machine and unique absolute directory")
+        if spawn is not None and task["parent_id"] is None:
+            if not prompt.strip():
+                raise ValueError("root Owner requires an explicit remit")
+            if self.task_root:
+                directory = task_directory(self.task_root, task_id)
+                current = task["metadata"].get("task_directory")
+                if current and Path(current).resolve() != directory:
+                    raise ValueError("stored task directory differs from configured root")
+                if not current:
+                    task = self.store.set_task(task_id, metadata={**task["metadata"], "task_directory": str(directory)})
+            previous = self.store.run(run_id)
+            prompt = root_owner_prompt(task, prompt, previous["prompt"] if previous else None)
         if _advisor_plan:
             spawn = {**spawn, "_advisor": _advisor_plan}
         return self.store.reserve_dispatch(task_id, run_id, prompt, spawn=spawn, resources=resources,
@@ -721,8 +728,15 @@ class Controller:
                     self._advance_reclaim(task)
             except (HubError, GhError, ValueError, KeyError, AdvisorUnavailableError) as exc:
                 self.store.set_task(task["id"], detail=f"readback pending: {exc}")
+        context_ready = (sync_packages(self.store, self.github, self.task_root)
+                         if self.task_root and self.github else None)
         for run in self.store.runs(unsettled=True):
             try:
+                if (context_ready is not None and run["state"] == "pending" and run["spawn"]
+                        and self._task(run["task_id"])["parent_id"] is None
+                        and run["task_id"] not in context_ready):
+                    self.store.set_run(run["id"], detail="waiting for root Context Package")
+                    continue
                 self._advance_run(run)
                 # A long/silent run is an operator warning, never a state transition.
                 if self.clock() - run["created_at"] > 60 * 60_000 and run["state"] not in ("needs-human", "attached"):
@@ -741,6 +755,8 @@ class Controller:
                     self.github.sync_post(post["op"])
                 except GhError as exc:
                     LOG.warning("outbound %s: %s", post["op"], exc)
+        if self.task_root and self.github:
+            sync_packages(self.store, self.github, self.task_root)
 
     def loop(self, repos=(), *, interval=5):
         """SSE wakes periodic reconciliation; disconnect/reconnect also wakes it."""

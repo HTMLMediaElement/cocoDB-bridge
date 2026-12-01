@@ -237,6 +237,7 @@ class GithubSync:
     def __init__(self, store, gh):
         self.store = store
         self.gh = gh
+        self.snapshot_dirty = {row["id"] for row in store.tasks() if row["state"] != "closed"}
 
     def _pages(self, endpoint, *, max_pages=None, **query):
         page = 1
@@ -349,6 +350,7 @@ class GithubSync:
         if not confirmed:
             self.store.set_child(op, state="waiting", detail="native parent link unconfirmed; no reparent or replay")
             return None
+        self.snapshot_dirty.update((req["parent"], key))
         return child
 
     def _require_bot(self):
@@ -382,6 +384,9 @@ class GithubSync:
             })
 
         for issue in issues:
+            observed = issue_key(repo, issue["number"])
+            if self.store.task(observed):
+                self.snapshot_dirty.add(observed)
             if fresh(issue):
                 record(issue, issue, "issue", issue.get("user"), body=issue.get("body"),
                        labels=[row["name"] for row in issue.get("labels", [])])
@@ -418,9 +423,12 @@ class GithubSync:
                 record(snapshot, source, "closed", actor,
                        event_key=f"closed:{issue['id']}:{_epoch(closed_at)}")
         for comment in self._pages(f"repos/{repo}/issues/comments", since=_iso(since)):
+            number = int(comment["issue_url"].rsplit("/", 1)[1])
+            observed = issue_key(repo, number)
+            if self.store.task(observed):
+                self.snapshot_dirty.add(observed)
             if not fresh(comment):
                 continue
-            number = int(comment["issue_url"].rsplit("/", 1)[1])
             issue = by_number.get(number) or self.gh.request("GET", f"repos/{repo}/issues/{number}")
             record(issue, comment, "comment", comment.get("user"), body=comment.get("body"))
         # Route lifecycle commands in observed timestamp order, not feed-type order.
@@ -464,6 +472,8 @@ class GithubSync:
             rows = matches()
         if len(rows) == 1 and rows[0]["body"] == post["body"]:
             self.store.set_post(op, state="posted", detail="", comment_id=rows[0]["id"])
+            if self.store.task(post["target"]):
+                self.snapshot_dirty.add(post["target"])
         elif rows:
             self.store.set_post(op, state="needs-human", detail="ambiguous outbound marker readback")
         else:
@@ -496,4 +506,6 @@ class GithubSync:
                 row = next((row for row in self.comments(target) if row["id"] == comment["id"]), None)
                 if not row or not _bot_comment(row) or row["body"] != body:
                     return False
+                if self.store.task(target):
+                    self.snapshot_dirty.add(target)
         return True

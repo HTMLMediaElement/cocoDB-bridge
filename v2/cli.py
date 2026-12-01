@@ -58,7 +58,8 @@ def parser():
     args.add_argument("--hub", default=os.getenv("COCODB_HAPI_URL"), help="HAPI base URL (JWT: COCODB_HAPI_TOKEN)")
     args.add_argument("--kinds", type=Path, help="kind registry override")
     args.add_argument("--gh-config-dir", type=Path, help="isolated cocoDB-bot gh configuration")
-    args.add_argument("--task-root", type=Path, help="optional Owner task directory root")
+    args.add_argument("--task-root", type=Path, default=os.getenv("COCODB_V2_TASK_ROOT"),
+                      help="explicit local Owner task Context Package root")
     args.add_argument("--max-thinking", type=int, default=4, help="static thinking-turn limit")
     args.add_argument("--advisor-mode", choices=("real", "off"),
                       default=os.getenv("COCODB_ADVISOR_MODE") or "real",

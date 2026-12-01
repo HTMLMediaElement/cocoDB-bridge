@@ -1,4 +1,4 @@
-# Route A v1.1 — control core and advisor integration (Slices 2B–2D)
+# Route A v1.1 — control core and advisor integration (Slices 2B–2E)
 
 The v2 package is the mechanical layer, not an SA router, business state
 machine, role resolver, or second HAPI implementation. Python 3.10+ and the
@@ -33,11 +33,18 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   Per-Issue event history is capped at five pages (with a warning at the
   cap); closure is checked against the current Issue snapshot and confirmed
   closer, not inferred from old events.
-- `--task-root` optionally creates a root's directory and `runs/` skeleton;
-  children share it. Owner writes the actual README/LOG, maintains the
-  GitHub Project relation, and makes acceptance/review/merge decisions.
-  Incoming snapshots and existing Project item IDs are retained in the
-  ledger; there is no duplicate Project projection.
+- `--task-root` / `COCODB_V2_TASK_ROOT` configures a dedicated local Owner
+  package root. Each admitted root gets `<owner>/<repo>/<number>/`, with
+  `runs/`, `raw/<owner>/<repo>/<number>.json` (Issue + raw comments) and
+  `context.json` (current ledger state, child, run, session, advisor and
+  supplied Project pointers). Children share their root package. Raw JSON
+  refreshes at first observation, on poll observations and confirmed outbound
+  changes; failures preserve the last snapshot with a pending indicator.
+  The controller refreshes packages before initial Owner dispatch and after
+  reconciliation, writes only mechanical JSON/skeletons, and never authors
+  or overwrites README/LOG. Owner writes those via the designated vault
+  guard, maintains Project relations and decides acceptance/review/merge.
+  No duplicate Project projection or business state is introduced.
 
 ## Owner interface
 
@@ -91,8 +98,15 @@ A spawn uses the **already prepared, unique, canonical absolute
 directory** and resolved native argument object (including any model and
 effort fields). Root Issues must already be admitted. Use the same Issue
 with a new run ID for a serialized follow-up; use a new spawn directory
-only for an explicitly closed generation. Ordinary close never removes a
-workspace. `close --reclaim` additionally requests reclamation.
+only for an explicitly closed generation. Root origin reservations prepend
+the static [v4f Owner rules](prompts/v4f_owner.md) and root/Context Package
+pointer to the explicit remit; ordinary follow-ups and child dispatches do
+not repeat the rules. If a task root is configured, initial root dispatch
+waits for its mechanical package and root snapshot. Use the same configured
+task root for reservations and the controller. The unit template provides
+a local runtime package root, not a deployed service. The static rules are
+tested against the 1100-byte WORKFLOW budget. Ordinary close never removes
+a workspace. `close --reclaim` additionally requests reclamation.
 
 ## Native reconciliation
 
