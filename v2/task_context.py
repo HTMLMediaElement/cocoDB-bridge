@@ -67,7 +67,7 @@ def write_json(path, value):
             tmp.unlink(missing_ok=True)
 
 
-def _snapshot(github, directory, key, event_key):
+def _snapshot_pointer(github, directory, key, event_key):
     repo, number = key.rsplit("#", 1)
     path = inside(directory, directory / "raw" / repo / (number + ".json"))
     previous = read_json(path)
@@ -76,15 +76,13 @@ def _snapshot(github, directory, key, event_key):
                  and issue_identity(previous["issue"]) == key and isinstance(previous.get("comments"), list))
     except (ValueError, KeyError):
         valid = False
-    if not valid or previous.get("event_key") != event_key or key in github.snapshot_dirty:
-        try:
-            write_json(path, {"issue": github.issue(key), "comments": github.comments(key), "event_key": event_key})
-            github.snapshot_dirty.discard(key)
-        except (GhError, ValueError, KeyError, OSError):
-            github.snapshot_dirty.add(key)
-            return {"path": str(path.relative_to(directory)) if path.is_file() else None,
-                    "status": "pending"}
-    return {"path": str(path.relative_to(directory)), "status": "ready"}
+    refresh = not valid or previous.get("event_key") != event_key or key in github.snapshot_dirty
+    if refresh:
+        github.snapshot_dirty.add(key)
+    pointer = {"path": str(path.relative_to(directory)) if valid else None,
+               "status": "pending" if refresh else "ready",
+               "event_key": previous.get("event_key") if valid else None}
+    return path, pointer, refresh
 
 
 def sync_packages(store, github, task_root):
@@ -97,7 +95,7 @@ def sync_packages(store, github, task_root):
             continue
         try:
             directory = task_directory(task_root, root["id"])
-            entries = []
+            entries, refreshes = [], []
             for task in [root, *(child for child in tasks if child["parent_id"] == root["id"])]:
                 meta = task["metadata"]
                 current = meta.get("task_directory")
@@ -108,7 +106,10 @@ def sync_packages(store, github, task_root):
                 origin = store.origin(task["id"])
                 entry = {key: task[key] for key in ("id", "parent_id", "kind", "title", "state", "detail", "origin_id")}
                 entry["project_item_id"] = meta.get("project_item_id")
-                entry["snapshot"] = _snapshot(github, directory, task["id"], last_event.get(task["id"]))
+                event_key = last_event.get(task["id"])
+                path, entry["snapshot"], refresh = _snapshot_pointer(github, directory, task["id"], event_key)
+                if refresh:
+                    refreshes.append((task["id"], path, entry, event_key))
                 entry["runs"] = [{key: run[key] for key in ("id", "state", "session_id", "origin_id", "detail")}
                                  for run in store.runs(task["id"])]
                 plan = plan_for(origin)
@@ -117,14 +118,32 @@ def sync_packages(store, github, task_root):
                                         "session": origin["session_id"], "stopped": origin["stopped_at"] is not None,
                                         "handoff_path": (meta.get("close_facts") or {}).get("handoff_path")}
                 entries.append(entry)
-            write_json(inside(directory, directory / "context.json"),
-                       {"root": root["id"], "owner_prompt": "v2/prompts/v4f_owner.md",
-                        "readme": "README.md", "log": "LOG.md", "runs": "runs/",
-                        "tasks": entries,
-                        "child_operations": [{"op": row["op"], "state": row["state"], "child": row.get("child"),
-                                              "detail": row["detail"]} for row in store.child_ops()
-                                             if row["request"]["parent"] == root["id"]]})
-            if entries[0]["snapshot"]["status"] == "ready":
+            manifest = inside(directory, directory / "context.json")
+            package = {"root": root["id"], "owner_prompt": str(OWNER_PROMPT.resolve()),
+                       "readme": "README.md", "log": "LOG.md", "runs": "runs/",
+                       "tasks": entries,
+                       "child_operations": [{"op": row["op"], "state": row["state"], "child": row.get("child"),
+                                             "detail": row["detail"]} for row in store.child_ops()
+                                            if row["request"]["parent"] == root["id"]]}
+            # Publish the stale/pending boundary before replacing any raws.
+            # A crash before the final manifest cannot advertise new ready data.
+            if refreshes:
+                write_json(manifest, package)
+            completed = set()
+            for key, path, entry, event_key in refreshes:
+                try:
+                    issue, comments = github.issue(key), github.comments(key)
+                    if not isinstance(comments, list):
+                        raise ValueError("invalid comment snapshot")
+                    write_json(path, {"issue": issue, "comments": comments, "event_key": event_key})
+                except (GhError, ValueError, KeyError, OSError):
+                    continue
+                entry["snapshot"] = {"path": str(path.relative_to(directory)), "status": "ready",
+                                     "event_key": event_key}
+                completed.add(key)
+            write_json(manifest, package)
+            github.snapshot_dirty.difference_update(completed)
+            if all(entry["snapshot"]["status"] == "ready" for entry in entries):
                 ready.add(root["id"])
         except (OSError, ValueError, KeyError) as exc:
             LOG.warning("context package %s pending: %s", root["id"], type(exc).__name__)

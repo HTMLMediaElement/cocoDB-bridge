@@ -728,12 +728,14 @@ class Controller:
                     self._advance_reclaim(task)
             except (HubError, GhError, ValueError, KeyError, AdvisorUnavailableError) as exc:
                 self.store.set_task(task["id"], detail=f"readback pending: {exc}")
+        runs = self.store.runs(unsettled=True)
+        root_starts = {run["task_id"] for run in runs if run["state"] == "pending" and run["spawn"]
+                       and self._task(run["task_id"])["parent_id"] is None}
         context_ready = (sync_packages(self.store, self.github, self.task_root)
-                         if self.task_root and self.github else None)
-        for run in self.store.runs(unsettled=True):
+                         if self.task_root and self.github and root_starts else None)
+        for run in runs:
             try:
-                if (context_ready is not None and run["state"] == "pending" and run["spawn"]
-                        and self._task(run["task_id"])["parent_id"] is None
+                if (context_ready is not None and run["task_id"] in root_starts
                         and run["task_id"] not in context_ready):
                     self.store.set_run(run["id"], detail="waiting for root Context Package")
                     continue

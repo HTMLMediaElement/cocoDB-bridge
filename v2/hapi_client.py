@@ -245,7 +245,10 @@ class HapiClient:
             if exc.status not in (None, 409):
                 raise
             failure = exc
-        observed = self.session(session_id)
+        try:
+            observed = self.session(session_id)
+        except HubError:
+            return False  # receipt or conflict without readback is unconfirmed
         # v0.34.5 can mark the row archived before Runner StopSession proves
         # process-tree exit. Retry native archive, not just the cached state.
         if failure and (require_receipt or runner_owned(observed) or failure.code in ARCHIVE_CLEANUP_ERRORS):

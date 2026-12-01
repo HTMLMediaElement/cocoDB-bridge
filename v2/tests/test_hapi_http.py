@@ -125,6 +125,13 @@ class NativeHttpTests(unittest.TestCase):
         del self.overrides[path]
         self.assertTrue(self.client.archive("s1"))
 
+    def test_archive_receipt_without_available_readback_is_unconfirmed(self):
+        self.overrides["/api/sessions/s1"] = (401, {"error": "fixture authorization expired"})
+        for status, body in ((409, {"code": "archive-cleanup-unconfirmed"}), (200, {"ok": True})):
+            with self.subTest(status=status):
+                self.overrides["/api/sessions/s1/archive"] = (status, body)
+                self.assertFalse(self.client.archive("s1", require_receipt=True))
+
     def test_archive_cleanup_conflict_not_confirmed_even_without_runner_marker(self):
         del self.session["metadata"]["startedBy"]
         self.session["metadata"]["lifecycleState"] = "archived"

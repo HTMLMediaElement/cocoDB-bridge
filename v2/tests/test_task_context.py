@@ -12,7 +12,7 @@ from v2.controller import Controller
 from v2.github_sync import GhError, GithubSync
 from v2.hapi_client import HapiClient
 from v2.store import Store
-from v2.task_context import OWNER_PROMPT
+from v2.task_context import OWNER_PROMPT, write_json
 from v2.tests.fakes import Clock, FakeGh, FakeHub
 
 
@@ -79,7 +79,10 @@ class TaskContextTests(unittest.TestCase):
         self.assertEqual(self.raw(2)["issue"], self.gh.issues[2])
         self.assertNotIn("UNRELATED_CONTEXT", (self.directory / "context.json").read_text())
         self.assertFalse((self.directory / "raw/example/repo/3.json").exists())
-        self.assertEqual(self.package(Path(other["metadata"]["task_directory"]))["root"], other["id"])
+        other_directory = Path(other["metadata"]["task_directory"])
+        self.assertEqual(self.package(other_directory)["root"], other["id"])
+        self.assertEqual(self.raw(3, other_directory)["issue"]["body"], "UNRELATED_CONTEXT")
+        self.assertEqual(self.raw(3, other_directory)["comments"][0]["body"], "Other root comment")
         self.assertEqual((self.directory / "README.md").read_text(), "Owner readme")
         self.assertEqual((self.directory / "LOG.md").read_text(), "Owner log")
         self.assertEqual(self.core.dispatch(self.root, "owner", "Explicit remit", spawn=self.spawn)["prompt"],
@@ -104,6 +107,24 @@ class TaskContextTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.store.run("owner")["state"], "queued")
         self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "ready")
+
+    def test_initial_root_waits_if_related_child_snapshot_is_pending(self):
+        self.child(2)
+        self.core.dispatch(self.root, "owner", "Explicit remit", spawn=self.spawn)
+        request = self.gh.request
+
+        def unavailable(method, path, body=None):
+            if path.startswith("repos/example/repo/issues/2/comments"):
+                raise GhError("fixture child comments unavailable")
+            return request(method, path, body)
+
+        with patch.object(self.gh, "request", side_effect=unavailable):
+            self.core.tick()
+        self.assertEqual([t["snapshot"]["status"] for t in self.package()["tasks"]], ["ready", "pending"])
+        self.assertEqual(self.store.run("owner")["state"], "pending")
+        self.assertFalse(any(call[1].endswith("/spawn") for call in self.hub.calls))
+        self.core.tick()
+        self.assertEqual(self.store.run("owner")["state"], "queued")
 
     def test_existing_snapshot_is_stable_and_refreshes_on_poll_observation(self):
         self.gh.add_comment(1, "Old comment", ident=10, created="2025-01-01T00:00:00Z")
@@ -166,6 +187,42 @@ class TaskContextTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.raw()["issue"]["body"], "New request")
         self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "ready")
+
+    def test_interrupted_manifest_publication_leaves_pending_not_ready(self):
+        self.core.tick()
+        self.gh.issues[1]["body"] = "Changed during refresh"
+        self.github.snapshot_dirty.add(self.root)
+
+        def fail_ready_manifest(path, value):
+            if path.name == "context.json" and value["tasks"][0]["snapshot"]["status"] == "ready":
+                raise OSError("fixture publication interrupted")
+            return write_json(path, value)
+
+        with patch("v2.task_context.write_json", side_effect=fail_ready_manifest):
+            with self.assertLogs("v2.task_context", level="WARNING"):
+                self.core.tick()
+        self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "pending")
+        self.assertIn(self.root, self.github.snapshot_dirty)
+        self.core.tick()
+        self.assertEqual(self.raw()["issue"]["body"], "Changed during refresh")
+        self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "ready")
+
+    def test_comments_failure_after_issue_read_never_claims_fresh_snapshot(self):
+        self.core.tick()
+        old = self.raw()
+        self.gh.issues[1]["body"] = "Changed but comments unavailable"
+        self.github.snapshot_dirty.add(self.root)
+        request = self.gh.request
+
+        def comments_unavailable(method, path, body=None):
+            if path.startswith("repos/example/repo/issues/1/comments"):
+                raise GhError("fixture comments unavailable")
+            return request(method, path, body)
+
+        with patch.object(self.gh, "request", side_effect=comments_unavailable):
+            self.core.tick()
+        self.assertEqual(self.raw(), old)
+        self.assertEqual(self.package()["tasks"][0]["snapshot"]["status"], "pending")
 
     def test_raw_subdirectory_escape_never_writes_outside_task(self):
         outside = self.path / "outside"

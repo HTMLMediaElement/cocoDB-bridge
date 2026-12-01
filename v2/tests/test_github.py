@@ -274,6 +274,40 @@ class ChildIssueContractTests(unittest.TestCase):
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(len(self.store.tasks()), 1)
 
+    def test_untrusted_marker_is_visible_conflict_not_a_new_create(self):
+        record = self.create("untrusted")
+        self.gh.add_issue(2, record["request"]["title"], body=record["request"]["body"], login="oodavy41")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("untrusted")["state"], "needs-human")
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(len(self.store.tasks()), 1)
+
+    def test_marker_on_later_page_is_read_back_without_new_write(self):
+        record = self.create("later-page")
+        for number in range(2, 103):
+            self.gh.add_issue(number, "Unrelated")
+        child = self.gh.add_issue(103, record["request"]["title"],
+                                  body=record["request"]["body"], login="cocoDB-bot")
+        self.gh.sub_issues[self.parent["id"]] = [child["id"]]
+        self.core.tick()
+        self.assertEqual(self.store.child_op("later-page")["child"], "example/repo#103")
+        self.assertEqual(self.writes(), [])
+
+    def test_expected_line_ending_normalization_keeps_bot_create_identity(self):
+        self.create("normalized")
+        request = self.gh.request
+
+        def normalized(method, path, body=None):
+            result = request(method, path, body)
+            if method == "POST" and path.endswith("/issues"):
+                self.gh.issues[result["number"]]["body"] = body["body"].replace("\n", "\r\n") + "\r\n"
+            return result
+
+        with patch.object(self.gh, "request", side_effect=normalized):
+            self.core.tick()
+        self.assertEqual(self.store.child_op("normalized")["state"], "done")
+        self.assertEqual(len(self.writes()), 1)
+
     def test_candidate_identity_is_pinned_after_uncertain_link(self):
         self.gh.create_mode = "unlinked"
         self.gh.link_mode = "lost-before"

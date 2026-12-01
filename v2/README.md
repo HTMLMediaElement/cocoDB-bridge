@@ -39,7 +39,9 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   `context.json` (current ledger state, child, run, session, advisor and
   supplied Project pointers). Children share their root package. Raw JSON
   refreshes at first observation, on poll observations and confirmed outbound
-  changes; failures preserve the last snapshot with a pending indicator.
+  changes. A pending manifest is published before raw replacement, and only
+  validated Issue + comment readback followed by successful manifest publication
+  makes a refreshed snapshot ready. Failures preserve pending status and retry.
   The controller refreshes packages before initial Owner dispatch and after
   reconciliation, writes only mechanical JSON/skeletons, and never authors
   or overwrites README/LOG. Owner writes those via the designated vault
@@ -87,7 +89,9 @@ python3 -m v2.cli --db /path/to/test-ledger.sqlite reclaim example/repo#2
 A new child requires its admitted open root and registry kind. The controller
 creates a prefixed Issue with a unique body marker and native parent ID, or
 links an explicitly selected existing Issue whose title has the correct
-prefix. It never reparents an Issue or repeats an unknown create/link;
+prefix. Marker reconciliation reads all repository Issue pages and refuses
+ambiguous or untrusted markers; only ordinary line-ending/trailing whitespace
+normalization is accepted when comparing the recorded creation body. It never reparents an Issue or repeats an unknown create/link;
 `status` exposes the child operation and confirmed Issue binding. A child is
 registered for dispatch only after the native parent relation is read back.
 Use the same op to reconcile, not a new op to retry an uncertain result.
@@ -102,7 +106,7 @@ only for an explicitly closed generation. Root origin reservations prepend
 the static [v4f Owner rules](prompts/v4f_owner.md) and root/Context Package
 pointer to the explicit remit; ordinary follow-ups and child dispatches do
 not repeat the rules. If a task root is configured, initial root dispatch
-waits for its mechanical package and root snapshot. Use the same configured
+waits for its mechanical package and all related Issue snapshots. Use the same configured
 task root for reservations and the controller. The unit template provides
 a local runtime package root, not a deployed service. The static rules are
 tested against the 1100-byte WORKFLOW budget. Ordinary close never removes

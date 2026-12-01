@@ -237,7 +237,7 @@ class GithubSync:
     def __init__(self, store, gh):
         self.store = store
         self.gh = gh
-        self.snapshot_dirty = {row["id"] for row in store.tasks() if row["state"] != "closed"}
+        self.snapshot_dirty = {row["id"] for row in store.tasks()}
 
     def _pages(self, endpoint, *, max_pages=None, **query):
         page = 1
@@ -290,8 +290,10 @@ class GithubSync:
             endpoint = f"repos/{repo}/issues"
 
             def matches():
-                return [row for row in self._pages(endpoint, state="all", creator=BOT)
-                        if _bot_comment(row) and op in CHILD_MARKER.findall(row.get("body") or "")]
+                # Examine all pages, including untrusted markers. A copied
+                # marker is an explicit conflict, not authority to create or bind.
+                return [row for row in self._pages(endpoint, state="all")
+                        if op in CHILD_MARKER.findall(row.get("body") or "")]
 
             rows = matches()
             if not rows and not record["create_attempted"]:
@@ -306,14 +308,19 @@ class GithubSync:
             if not rows:
                 self.store.set_child(op, state="waiting", detail="child creation unconfirmed; no replay")
                 return None
-            if len(rows) != 1:
-                raise ValueError("ambiguous child operation marker")
+            if len(rows) != 1 or not _bot_comment(rows[0]):
+                raise ValueError("ambiguous or untrusted child operation marker")
             candidate_key = issue_identity(rows[0])
             if candidate_key.rsplit("#", 1)[0] != repo:
                 raise ValueError("created child is outside the requested repository")
             child = self.issue(candidate_key)
+
+            def normalized(text):
+                return (text or "").replace("\r\n", "\n").rstrip()
+
             if (child["id"] != rows[0]["id"] or not _bot_comment(child)
-                    or child.get("title") != req["title"] or child.get("body") != req["body"]):
+                    or child.get("title") != req["title"]
+                    or normalized(child.get("body")) != normalized(req["body"])):
                 raise ValueError("created child marker or identity differs")
 
         key = issue_identity(child)
