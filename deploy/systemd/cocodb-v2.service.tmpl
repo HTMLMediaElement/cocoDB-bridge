@@ -1,0 +1,24 @@
+# Template for an operator-managed systemd --user unit; not installed or enabled.
+# Set COCODB_V2_DB, COCODB_HAPI_URL, COCODB_V2_REPO and separately provide the
+# authorized runtime configuration in the private EnvironmentFile. Do not
+# store authentication material in this tracked template.
+[Unit]
+Description=cocoDB Route A v2 single controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/soft/cocodb-worktrees/v2
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=%h/.config/cocodb-v2/controller.env
+ExecStart=/usr/bin/python3 -m v2.cli loop --repo ${COCODB_V2_REPO}
+Restart=on-failure
+RestartSec=5s
+# Give Python's finally blocks the opportunity to close a browser context.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=default.target
