@@ -78,6 +78,8 @@ class Page:
     def url(self):
         if self.scenario == "manual_login" and self.clock() >= 1:
             return GEMINI_APP
+        if self.scenario == "manual_refused" and self.clock() >= .6:
+            return "https://accounts.google.com/signin?ignored=opaque"
         if self.scenario == "manual_navigation":
             if .6 <= self.clock() < 1.4:
                 return "https://accounts.google.com/signin"
@@ -120,7 +122,10 @@ class Page:
             return ["node"] if ready and not (name == "account" and self.scenario == "guest") else []
         if name == "login":
             return ["login"] if (self.scenario == "login_wall"
-                                 or self.scenario == "manual_navigation" and self.clock() < 1.4) else []
+                                 or self.scenario == "manual_navigation" and self.clock() < 1.4
+                                 or self.scenario == "manual_refused") else []
+        if name == "auth_refused":
+            return ["refusal banner"] if self.scenario == "manual_refused" else []
         if name == "error":
             return ["error"] if self.scenario == "limit_banner" else []
         if name == "consent":
@@ -282,6 +287,13 @@ class GeminiRealTests(unittest.TestCase):
         with self.assertRaisesRegex(AdvisorUnavailableError, "selector table"):
             load_selectors(self.selectors)
 
+    def test_pre_existing_custom_selector_table_keeps_default_refusal_check(self):
+        table = json.loads(self.selectors.read_text())
+        del table["auth_refused"]
+        self.selectors.write_text(json.dumps(table))
+        self.assertEqual(load_selectors(self.selectors)["auth_refused"],
+                         load_selectors()["auth_refused"])
+
     def test_all_real_operations_use_the_same_explicit_proxy(self):
         for action in (lambda t: t.start(self.topic), lambda t: t.reply(CHAT, "Why?"),
                        lambda t: t.close(CHAT), lambda t: t.health(),
@@ -307,6 +319,18 @@ class GeminiRealTests(unittest.TestCase):
         self.assertGreaterEqual(clock(), 1.4)
         self.assertIsNone(page.prompt)
         self.assertEqual(len(self.closed), 1)
+
+    def test_manual_login_stops_on_explicit_google_signin_refusal(self):
+        transport, page, clock = self.transport("manual_refused")
+        with self.assertRaisesRegex(AuthRequiredError, "Google sign-in was refused") as caught:
+            transport.login(timeout=600)
+        self.assertEqual(caught.exception.code, "auth_required")
+        self.assertFalse(caught.exception.submitted)
+        self.assertIn("accounts.google.com/<login>", str(caught.exception))
+        self.assertNotIn("opaque", str(caught.exception))
+        self.assertLess(clock(), 3)
+        self.assertIsNone(page.prompt)
+        self.assertEqual(self.closed, [page])
 
     def test_manual_login_wait_is_bounded_and_provider_errors_are_not_hidden(self):
         transport, page, clock = self.transport("login")

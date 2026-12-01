@@ -22,6 +22,9 @@
     "a:has-text('登录')",
     "button:has-text('登录')"
   ],
+  "auth_refused": [
+    "text=/This browser or app may not be secure/i"
+  ],
   "consent": [
     "[role=dialog]:has-text('Before you continue')",
     "[role=dialog]:has-text('继续之前')"

@@ -188,24 +188,31 @@ class PlaywrightFixtureTransport:
 
 
 _SELECTOR_KEYS = frozenset({
-    "input", "send", "account", "login", "consent", "error", "model_menu",
+    "input", "send", "account", "login", "auth_refused", "consent", "error", "model_menu",
     "model_pro", "model_neon", "selected_pro", "selected_neon", "stop", "tool_busy",
     "response", "complete", "new_chat",
 })
 
 
+class _GoogleSigninRefused(AuthRequiredError):
+    """A public Google sign-in rejection, rather than a pending manual login."""
+
+
 def load_selectors(path=None):
-    path = Path(path or os.getenv("COCODB_GEMINI_SELECTORS") or
-                Path(__file__).with_name("gemini_selectors.json"))
+    defaults = Path(__file__).with_name("gemini_selectors.json")
+    path = Path(path or os.getenv("COCODB_GEMINI_SELECTORS") or defaults)
     try:
         table = json.loads(path.read_text(encoding="utf-8"))
+        # Existing custom tables predate the public denial-banner selector.
+        if isinstance(table, dict) and "auth_refused" not in table and path != defaults:
+            table["auth_refused"] = json.loads(defaults.read_text(encoding="utf-8"))["auth_refused"]
         if not isinstance(table, dict) or any(
             not isinstance(table.get(name), list) or not table[name]
             or any(not isinstance(s, str) or not s.strip() for s in table[name])
             for name in _SELECTOR_KEYS
         ):
             raise ValueError
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         raise AdvisorUnavailableError("missing or invalid Gemini selector table", submitted=False) from None
     return table
 
@@ -309,6 +316,12 @@ class GeminiUI:
         if host == "consent.google.com":
             raise AdvisorUnavailableError("manual consent is required", submitted=self.submitted)
         if host == "accounts.google.com":
+            # Match only the fixed public refusal warning. Never read an
+            # account label, credential-entry field or raw auth-page content.
+            if self.first("auth_refused") is not None:
+                raise _GoogleSigninRefused(
+                    "Google sign-in was refused for this browser; stop and use a supported authentication flow",
+                    submitted=self.submitted)
             raise AuthRequiredError("manual Gemini login is required", submitted=self.submitted)
         if host != "gemini.google.com":
             raise AdvisorUnavailableError("unexpected Gemini navigation", submitted=self.submitted)
@@ -619,11 +632,19 @@ class GeminiTransport:
                     pages = []
                 for page in reversed(pages):
                     try:
-                        if page.is_closed() or urlsplit(page.url).hostname != "gemini.google.com":
+                        if page.is_closed():
+                            continue
+                        host = urlsplit(page.url).hostname
+                        if host not in ("accounts.google.com", "gemini.google.com"):
                             continue
                         ui.page = page
+                        if host == "accounts.google.com":
+                            ui._check_wall()
+                            continue
                         if ui.ready():
                             return "logged_in"
+                    except _GoogleSigninRefused:
+                        raise
                     except AuthRequiredError:
                         pass
                     except AdvisorUnavailableError as exc:

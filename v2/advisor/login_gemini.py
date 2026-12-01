@@ -17,7 +17,7 @@ def announce(display):
     print("Remote viewer (use your usual SSH host if different):")
     print(f"  ssh -N -L 127.0.0.1:15905:{endpoint} {getpass.getuser()}@{socket.gethostname()}")
     print("  vncviewer 127.0.0.1::15905", flush=True)
-    print("Complete Google sign-in in this virtual desktop; it closes after login or timeout.",
+    print("Complete Google sign-in in this virtual desktop; it closes after login, refusal or timeout.",
           flush=True)
 
 

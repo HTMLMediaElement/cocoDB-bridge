@@ -49,11 +49,16 @@ opens only the dedicated profile
 `~/.local/state/cocodb-v2/playwright-gemini-profile` and waits for the user to
 complete Google login/consent normally. During manual sign-in, navigation,
 tab replacement and transient Playwright DOM observation errors are waited
-through within the login timeout; the tool only checks the Gemini composer,
-not credential-entry fields. It returns `logged_in` only when the signed-in
-composer is ready and the browser closes cleanly. It does not
-type credentials or solve login challenges. `--timeout 300` controls the
-manual wait. Chrome never uses the physical X11/Wayland desktop, even if
+through within the login timeout. The tool checks the Gemini composer and
+matches only the fixed public "This browser or app may not be secure" warning
+on the Google Accounts host, never credential-entry fields or raw page text.
+It returns `logged_in` only when the signed-in composer is ready and the browser
+closes cleanly. An explicit Google sign-in refusal returns `auth_required`
+with exit 2 rather than waiting for the remaining timeout. Do not retry
+against a security refusal; use a supported authentication integration.
+See [Google's supported-browser guidance](https://support.google.com/accounts/answer/7675428).
+The tool does not type credentials or solve login challenges.
+`--timeout 300` controls the manual wait. Chrome never uses the physical X11/Wayland desktop, even if
 the shell has a DISPLAY; it receives only its temporary Xvnc display and
 new display-local Xauthority. By default the command automatically starts
 a VNC Viewer window attached to the private socket on the caller's graphical
