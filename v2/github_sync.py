@@ -163,6 +163,10 @@ def route_event(event, *, exists, comments=()):
                 and not event.get("is_pr") and (labelled or command == "start" or MENTION.search(own))):
             return Route("admit")
         return Route("ignore", detail="no explicit admission from the authorized human")
+    if kind == "comment":
+        quoted = route_quote(body, comments)
+        if quoted:
+            return quoted
     if command:
         return Route(command)
     if kind == "closed":
@@ -172,7 +176,7 @@ def route_event(event, *, exists, comments=()):
             return Route("close")
         return Route("ignore", detail="Issue closure is not from the authorized human")
     if kind == "comment":
-        return route_quote(body, comments) or Route("owner-followup", question=body)
+        return Route("owner-followup", question=body)
     return Route("ignore")
 
 
