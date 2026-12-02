@@ -72,6 +72,20 @@ command, with a stable operation ID and reply-file path; the running
 controller publishes and reconciles the comment. Lifecycle operations remain
 CLI commands or a native authorized GitHub Issue close, not chat commands.
 
+New outbound comments include a display-only **任务用量 / 当前用量** footer.
+The task line uses the root and its children in the existing ledger: distinct
+bound Owner/child sessions, registered dispatches and observed native turn
+spans (including waits). HAPI v0.36.7 has no public per-task token total, so
+that field is `N/A`. The current line uses native `/api/usage/summary?range=7d`
+and `/api/usage/quotas` (Owner machine, 5h/weekly used percentages, maximum
+when several buckets share a window). These are HAPI observations, not
+estimated task costs, scheduling budgets or a quota gate. Only the controller
+reads them, with a short timeout, one-minute in-memory cache and `N/A` on
+unavailable fields; account labels and provider error text are never posted.
+The full footer is frozen in the existing post body when the pending send is
+claimed; retries compare the original source and read back the exact published
+body with the op marker last. Previously sent/unconfirmed bodies are unchanged.
+
 `child-create`, `child-attach`, `dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
 the ledger. One `loop` performs I/O; `tick` is its one-shot equivalent.
 Do not run a second controller concurrently. `attach-manual` reads the

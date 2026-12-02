@@ -191,8 +191,9 @@ def main(argv=None):
     try:
         with Store(args.db) as store:
             kinds = Kinds(args.kinds)
-            github = GithubSync(store, Gh(config_dir=args.gh_config_dir))
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
+            github = GithubSync(store, Gh(config_dir=args.gh_config_dir),
+                                usage_reader=hapi.usage_request if hapi else None)
             controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
                                     owner_spawn=default_owner_spawn(args.local_machine) if args.command in ("tick", "loop") else None,

@@ -2,6 +2,7 @@
 from urllib import error, parse, request
 from http.client import HTTPException
 import json
+import time
 
 QUEUE_GRACE_MS = 15_000
 RESTART_WINDOW_MS = 10 * 60_000
@@ -27,7 +28,7 @@ class HttpTransport:
         self._jwt = None
         self.timeout = timeout
 
-    def _open(self, method, path, body=None, *, stream=False, _retry=True):
+    def _open(self, method, path, body=None, *, stream=False, _retry=True, timeout=None):
         headers = {"Accept": "text/event-stream" if stream else "application/json"}
         if (bearer := self._jwt or self.token) and path != "/api/auth":
             headers["Authorization"] = f"Bearer {bearer}"
@@ -37,7 +38,8 @@ class HttpTransport:
             data = json.dumps(body).encode("utf-8")
         req = request.Request(self.base_url + path, method=method, data=data, headers=headers)
         try:
-            return request.urlopen(req, timeout=30 if stream else self.timeout)
+            deadline = self.timeout if timeout is None else timeout
+            return request.urlopen(req, timeout=30 if stream else deadline)
         except error.HTTPError as exc:
             # Retain only known native machine-readable error codes, not raw
             # provider error text (which may contain paths or sensitive data).
@@ -52,20 +54,20 @@ class HttpTransport:
             finally:
                 exc.close()
             if exc.code == 401 and path != "/api/auth" and self.token and _retry:
-                exchange = self.request("POST", "/api/auth", {"accessToken": self.token})
+                exchange = self.request("POST", "/api/auth", {"accessToken": self.token}, timeout=timeout)
                 jwt = exchange.get("token") if isinstance(exchange, dict) else None
                 if not isinstance(jwt, str) or not jwt:
                     raise HubError("HAPI auth exchange returned no token") from None
                 self._jwt = jwt
-                return self._open(method, path, body, stream=stream, _retry=False)
+                return self._open(method, path, body, stream=stream, _retry=False, timeout=timeout)
             detail = f"HAPI HTTP {exc.code}" + (f" ({code})" if code else "")
             raise HubError(detail, status=exc.code, code=code) from None
         except (OSError, HTTPException) as exc:
             raise HubError("HAPI transport unavailable") from exc
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, *, timeout=None, auth_retry=True):
         try:
-            with self._open(method, path, body) as response:
+            with self._open(method, path, body, timeout=timeout, _retry=auth_retry) as response:
                 return json.load(response)
         except (ValueError, OSError, HTTPException) as exc:
             raise HubError("HAPI response unavailable or invalid") from exc
@@ -158,6 +160,20 @@ def has_output(row):
 class HapiClient:
     def __init__(self, transport):
         self.transport = transport
+        self._usage_cache = {}
+
+    def usage_request(self, path):
+        """Optional native dashboard facts: short timeout, no auth refresh or busy retry."""
+        now = time.monotonic()
+        previous = self._usage_cache.get(path)
+        if previous is not None and now - previous[0] < 60:
+            return previous[1]
+        try:
+            value = self.transport.request("GET", path, timeout=2, auth_retry=False)
+        except HubError:
+            value = None
+        self._usage_cache[path] = (now, value)
+        return value
 
     def sessions(self):
         return self.transport.request("GET", "/api/sessions")["sessions"]

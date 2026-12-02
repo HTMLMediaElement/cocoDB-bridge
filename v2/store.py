@@ -5,6 +5,8 @@ import re
 import sqlite3
 import time
 
+from .usage import source_body
+
 SCHEMA_VERSION = 1
 UNSETTLED = "state NOT IN ('settled','closed')"
 # An attachment is reconciled/closed too, but does not consume an input slot.
@@ -395,9 +397,19 @@ class Store:
                 (op, task_id, target, body),
             )
             post = self.post(op)
-            if (post["task_id"], post["target"], post["body"]) != (task_id, target, body):
+            if (post["task_id"], post["target"], source_body(post["body"], op)) != (task_id, target, body):
                 raise ValueError("outbound operation id already used for a different post")
             return post
+
+    def begin_post(self, op, source, body):
+        # Claim the pending side effect and freeze the exact fully formatted
+        # body in the same transaction, before any GitHub mutation.
+        if source_body(body, op) != source:
+            raise ValueError("outbound formatting changed the reserved source")
+        with self.transaction():
+            cursor = self.conn.execute("UPDATE outbound_posts SET state='sending',body=? "
+                                       "WHERE op=? AND state='pending' AND body=?", (body, op, source))
+            return cursor.rowcount == 1
 
     def set_post(self, op, *, expected=None, **fields):
         return self._update(

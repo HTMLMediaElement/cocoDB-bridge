@@ -8,7 +8,8 @@ import re
 import subprocess
 from urllib.parse import urlencode
 
-from .store import dumps, issue_key
+from .store import dumps, issue_key, now_ms
+from .usage import USAGE_MARKER, footer, with_footer
 
 OWNER = "oodavy41"
 BOT = "cocoDB-bot"
@@ -204,9 +205,10 @@ def _iso(ms):
 
 
 class GithubSync:
-    def __init__(self, store, gh):
+    def __init__(self, store, gh, usage_reader=None):
         self.store = store
         self.gh = gh
+        self.usage_reader = usage_reader
         self.snapshot_dirty = {row["id"] for row in store.tasks()}
 
     def _pages(self, endpoint, *, max_pages=None, **query):
@@ -417,7 +419,7 @@ class GithubSync:
         return count
 
     def reserve_post(self, op, task_id, body, *, target=None):
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", op) or OP_MARKER.search(body):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", op) or OP_MARKER.search(body) or USAGE_MARKER in body:
             raise ValueError("invalid outbound operation id or preexisting marker")
         target = target or task_id
         _issue_path(target)
@@ -440,7 +442,16 @@ class GithubSync:
         rows = matches()
         if not rows and post["state"] == "pending":
             self._require_bot()
-            if self.store.set_post(op, expected="pending", state="sending"):
+            # Only the controller needs native credentials. A CLI reservation
+            # stays credential-free; sample once at the first publication.
+            try:
+                usage = footer(self.store, post["task_id"], self.usage_reader, now=now_ms())
+            except Exception as exc:
+                LOG.warning("outbound usage unavailable: %s", type(exc).__name__)
+                usage = "**任务用量**：N/A\n\n**当前用量**：N/A"
+            claimed = self.store.begin_post(op, post["body"], with_footer(post["body"], op, usage))
+            post = self.store.post(op)
+            if claimed:
                 try:
                     self.gh.request("POST", _issue_path(post["target"]) + "/comments",
                                     {"body": post["body"]})

@@ -29,6 +29,8 @@ class FakeHub:
         self.resume_mode = "ok"
         self.effort_mode = "ok"
         self.events = []
+        self.usage_summary = None
+        self.usage_quotas = None
 
     def add_session(self, sid="s1", path="/runs/one", machine="m1", active=True):
         self.sessions[sid] = {
@@ -72,12 +74,17 @@ class FakeHub:
     def position(msg):
         return msg["invokedAt"] or msg["createdAt"], msg["seq"]
 
-    def request(self, method, url, body=None):
+    def request(self, method, url, body=None, **_options):
         from v2.hapi_client import HubError
         self.calls.append((method, url, deepcopy(body)))
         parsed = urlsplit(url)
         parts = parsed.path.split("/")
         query = parse_qs(parsed.query)
+        if parsed.path in ("/api/usage/summary", "/api/usage/quotas"):
+            value = self.usage_summary if parsed.path.endswith("summary") else self.usage_quotas
+            if value is None:
+                raise HubError("usage fixture unavailable", status=403)
+            return deepcopy(value)
         if parsed.path == "/api/sessions":
             return {"sessions": deepcopy(list(self.sessions.values()))}
         if parsed.path == "/api/activity":

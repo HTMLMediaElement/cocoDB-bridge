@@ -81,6 +81,15 @@ class NativeHttpTests(unittest.TestCase):
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
 
+    def test_optional_usage_auth_error_does_not_exchange_or_retry(self):
+        self.client = HapiClient(HttpTransport(f"http://127.0.0.1:{self.server.server_port}",
+                                               "fixture-access", timeout=100))
+        self.expected_bearer = "Bearer fixture-jwt"
+        path = "/api/usage/summary?range=7d"
+        self.assertIsNone(self.client.usage_request(path))
+        self.assertIsNone(self.client.usage_request(path))
+        self.assertEqual(self.wire, [("GET", path, None)])
+
     def test_access_token_exchange_then_cached_jwt_on_native_requests(self):
         self.client = HapiClient(HttpTransport(f"http://127.0.0.1:{self.server.server_port}",
                                                "fixture-access", timeout=2))

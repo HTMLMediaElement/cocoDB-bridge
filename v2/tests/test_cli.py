@@ -11,6 +11,7 @@ from unittest.mock import patch
 from v2.cli import default_owner_spawn, main
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.usage import source_body, USAGE_MARKER
 
 
 class CliTests(unittest.TestCase):
@@ -41,6 +42,10 @@ class CliTests(unittest.TestCase):
             db = Path(tmp) / "ledger.sqlite"
             task_root = Path(tmp) / "tasks"
             hub, gh = FakeHub(Clock()), FakeGh()
+            hub.usage_summary = {"totals": {"totalTokens": 123, "requests": 4}, "updatedAt": hub.clock()}
+            hub.usage_quotas = {"machines": [{"machineId": "m1", "supported": True, "fetchedAt": hub.clock(),
+                                              "accounts": [{"agent": "codex", "status": "ok", "buckets": [
+                                                  {"window": "5h", "usedPercent": 20}]}]}]}
             issue = gh.add_issue(90, "New issue", body="Please check the facts")
             with Store(db) as store:
                 store.record_event({"repo": "example/repo", "number": 90, "key": "issue:10090",
@@ -68,16 +73,27 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(post_args, ["--db", str(db), "post", "example/repo#90",
                                              "--op", op, "--body-file", str(reply)])
                 # Emulate the Owner's CLI reservation; only the loop has credentials/I/O.
+                native_calls = len(hub.calls)
                 with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": ""}):
                     self.assertEqual(main(post_args), 0)
+                self.assertEqual(len(hub.calls), native_calls)
+                with Store(db) as store:
+                    self.assertNotIn(USAGE_MARKER, store.post(op)["body"])
                 self.assertFalse(any(call[0] == "POST" for call in gh.calls))
                 self.assertEqual(main(args), 0)
                 self.assertEqual(main(args), 0)
                 with Store(db) as store:
-                    self.assertEqual(store.post(op)["state"], "posted")
+                    post = store.post(op)
+                    self.assertEqual(post["state"], "posted")
                     self.assertEqual(len(store.runs("example/repo#90")), 1)
-                self.assertEqual(gh.comments["repos/example/repo/issues/90/comments"][0]["body"],
-                                 f"A substantive answer\n\n<!-- cocodb:v2 op={op} -->")
+                body = gh.comments["repos/example/repo/issues/90/comments"][0]["body"]
+                self.assertEqual(body, post["body"])
+                self.assertEqual(source_body(body, op), f"A substantive answer\n\n<!-- cocodb:v2 op={op} -->")
+                self.assertIn("**任务用量**", body)
+                self.assertIn("**当前用量**：HAPI 7日 tokens 123", body)
+                self.assertIn("Codex 5h 20% / 7d N/A", body)
+                with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": ""}):
+                    self.assertEqual(main(post_args), 0)  # same source even after formatting
                 self.assertEqual(sum(call[0] == "POST" for call in gh.calls), 1)
 
     def test_default_advisor_is_native_and_env_override_restores_webui(self):
