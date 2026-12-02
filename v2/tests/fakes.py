@@ -194,6 +194,7 @@ class FakeGh:
         self.link_mode = "ok"
         self.repository_labels = []
         self.label_mode = "ok"
+        self.reactions = []
 
     def add_issue(self, number, title, *, body="", login="oodavy41", repo="example/repo", ident=None):
         row = {"number": number, "id": ident if ident is not None else 10000 + number,
@@ -239,6 +240,11 @@ class FakeGh:
                         replies.extend(comments)
                 return deepcopy(replies)
             return deepcopy(self.comments.get(route, []))
+        if route.endswith("/reactions"):
+            if method == "POST":
+                self.reactions.append((route, body["content"]))
+                return {"id": len(self.reactions), "content": body["content"]}
+            return []
         if route.endswith("/events"):
             query = parse_qs(urlsplit(path).query)
             page = int(query.get("page", ["1"])[0])

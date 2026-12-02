@@ -74,12 +74,13 @@ class CliTests(unittest.TestCase):
                                              "--op", op, "--body-file", str(reply)])
                 # Emulate the Owner's CLI reservation; only the loop has credentials/I/O.
                 native_calls = len(hub.calls)
+                github_calls = len(gh.calls)
                 with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": ""}):
                     self.assertEqual(main(post_args), 0)
                 self.assertEqual(len(hub.calls), native_calls)
+                self.assertEqual(len(gh.calls), github_calls)
                 with Store(db) as store:
                     self.assertNotIn(USAGE_MARKER, store.post(op)["body"])
-                self.assertFalse(any(call[0] == "POST" for call in gh.calls))
                 self.assertEqual(main(args), 0)
                 self.assertEqual(main(args), 0)
                 with Store(db) as store:
@@ -94,7 +95,8 @@ class CliTests(unittest.TestCase):
                 self.assertIn("Codex 5h 20% / 7d N/A", body)
                 with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": ""}):
                     self.assertEqual(main(post_args), 0)  # same source even after formatting
-                self.assertEqual(sum(call[0] == "POST" for call in gh.calls), 1)
+                self.assertEqual(sum(call[1].endswith("/comments") for call in gh.calls), 1)
+                self.assertEqual(gh.reactions, [("repos/example/repo/issues/90/reactions", "eyes")])
 
     def test_default_advisor_is_native_and_env_override_restores_webui(self):
         with tempfile.TemporaryDirectory() as tmp:

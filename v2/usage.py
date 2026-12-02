@@ -67,9 +67,20 @@ def _task_usage(store, task_id, now):
         minutes, seconds = divmod(rest, 60)
         duration = f"{hours}h {minutes}m {seconds}s"
     origin = store.origin(root_id) or store.origin(task_id) or {}
+    own = store.origin(task_id) if task_id != root_id else origin
+    spawn = (own or {}).get("spawn") or {}
+    agent = spawn.get("agent") if isinstance(spawn.get("agent"), str) else None
+    effort = spawn.get("effort") if isinstance(spawn.get("effort"), str) else None
+    role = "Owner" if task["parent_id"] is None else (task["kind"] or "子任务")
+    executor = "/".join(part for part in (agent, effort) if part) or "N/A"
+    # Only this root's registered children, in the order they were admitted.
+    numbers = [t["number"] for t in store.tasks() if t["parent_id"] == root_id]
+    scope = f"子 Issue {' '.join(f'#{n}' for n in numbers[:3])}"
+    scope += f" 等 {len(numbers)} 个" if len(numbers) > 3 else ""
     return (f"Owner/子任务会话 {len(owners)}/{len(children)}（累计） · "
             f"登记派发 {sum(bool(r['dispatch_local_id']) for r in runs)} · "
-            f"已记录回合时长 {duration}（含等待） · 任务 tokens N/A", origin.get("machine_id"))
+            f"执行 {role} {executor}" + (f" · {scope}" if numbers else "") +
+            f" · 已记录回合时长 {duration}（含等待） · 任务 tokens N/A", origin.get("machine_id"))
 
 
 def _quota(response, machine):

@@ -63,16 +63,23 @@ process confirms the canonical `cocoDB-bot` identity before its first write.
 For automatic initial Owner dispatch, configure `COCODB_V2_TASK_ROOT` and
 `COCODB_OWNER_AGENT`, `COCODB_OWNER_MODEL`, `COCODB_OWNER_EFFORT`, and
 `COCODB_OWNER_MACHINE` (or `COCODB_LOCAL_MACHINE`). For v4f these are the
-resolved `dsh`, `["provider/model","model-label"]` (JSON string), and `high`
-arguments. Without the default specification, initial dispatch stays manual.
+resolved `dsh`, `["provider/model","model-label"]` (JSON string), and
+`medium` (the tier below this model's registry default; `low` if turns still
+overrun). Without the default specification, initial dispatch stays manual.
 The first run uses the task's `runs/owner-1` directory and waits for the
 Context Package. Its remit contains the Issue and triggering comment, if any.
-Owner-directed GitHub turns include an explicit, credential-free `v2.cli post`
-command, with a stable operation ID and reply-file path; the running
-controller publishes and reconciles the comment. Lifecycle operations remain
-CLI commands or a native authorized GitHub Issue close, not chat commands.
+Owner-directed GitHub turns include two explicit, credential-free `v2.cli post`
+commands, with stable operation IDs and reply-file paths: an `ack-<key>` plan
+(to be written within a minute for work that will outlast it) and the final
+`reply-<key>`. The running controller publishes both in reservation order and
+reconciles them; lifecycle operations remain CLI commands or a native
+authorized GitHub Issue close, not chat commands. At admission the controller
+also adds a best-effort `eyes` reaction to the triggering Issue or comment as a
+zero-model receipt; an unconfirmed reaction is logged and never blocks dispatch.
 
-New outbound comments include a display-only **任务用量 / 当前用量** footer.
+New outbound comments include a display-only **任务用量 / 当前用量** footer; the
+task line names the acting role and its recorded `agent/effort`, so a comment
+shows who executed it without opening the Context Package.
 The task line uses the root and its children in the existing ledger: distinct
 bound Owner/child sessions, registered dispatches and observed native turn
 spans (including waits). HAPI v0.36.7 has no public per-task token total, so

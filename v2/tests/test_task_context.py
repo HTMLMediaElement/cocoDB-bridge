@@ -110,7 +110,8 @@ class TaskContextTests(unittest.TestCase):
                 task_id = f"example/repo#{number}"
                 event = {"key": f"comment:{number}", "repo": "example/repo", "number": number,
                          "kind": "comment", "actor": "oodavy41", "issue_state": "open",
-                         "body": "Additional instruction", "issue_snapshot": issue, "title": issue["title"]}
+                         "body": "Additional instruction", "issue_snapshot": issue, "title": issue["title"],
+                         "raw": {"id": 555}}
                 self.store.record_event(event)
                 core.tick()
                 core.tick()
@@ -123,6 +124,29 @@ class TaskContextTests(unittest.TestCase):
                 self.assertEqual(len(self.store.runs(task_id)), 1)
                 self.assertEqual(self.hub.sessions[run["session_id"]]["modelReasoningEffort"], "high")
         self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 2)
+        # Both ack and reply are offered, ack first; the receipt is a bot reaction
+        # on the triggering comment, never on a different Issue.
+        self.assertIn("--op ack-", run["prompt"])
+        self.assertLess(run["prompt"].index("--op ack-"), run["prompt"].index("--op reply-"))
+        self.assertNotIn("COCODB_HAPI_TOKEN", run["prompt"])
+        self.assertEqual({path for path, _ in self.gh.reactions},
+                         {"repos/example/repo/issues/comments/555/reactions"})
+        self.assertEqual({content for _, content in self.gh.reactions}, {"eyes"})
+
+    def test_admission_reaction_is_best_effort_and_never_blocks_owner(self):
+        core = self.automatic_controller()
+        issue = self.gh.add_issue(20, "Root request", body="Original requirement")
+        event = {"key": "comment:20", "repo": "example/repo", "number": 20, "kind": "comment",
+                 "actor": "oodavy41", "issue_state": "open", "body": "Additional instruction",
+                 "issue_snapshot": issue, "title": issue["title"], "raw": {"id": 777}}
+        self.store.record_event(event)
+        with patch.object(self.github, "react", side_effect=GhError("reaction unavailable")):
+            with self.assertLogs("v2.controller", level="WARNING"):
+                core.tick()
+                core.tick()
+        run = self.store.origin("example/repo#20")
+        self.assertEqual(run["state"], "queued")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
 
     def test_owner_budget_and_package_precedes_initial_spawn(self):
         rules = OWNER_PROMPT.read_text()

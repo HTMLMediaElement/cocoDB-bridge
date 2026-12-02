@@ -40,7 +40,8 @@ class UsageTests(unittest.TestCase):
         return self.summary if "summary" in path else self.quotas
 
     def run_fixture(self, task, rid, sid, seconds, *, spawn=True):
-        spec = {"machine": "m1", "agent": "dsh", "directory": "/runs/" + rid} if spawn else None
+        spec = ({"machine": "m1", "agent": "dsh", "effort": "high", "directory": "/runs/" + rid}
+                if spawn else None)
         self.store.reserve_dispatch(task, rid, "Work", spawn=spec)
         if spawn:
             self.store.set_run(rid, state="spawning")
@@ -56,7 +57,9 @@ class UsageTests(unittest.TestCase):
         self.run_fixture(other, "unrelated", "s3", 99)
         text = footer(self.store, self.child, self.read, now=self.now)
         self.assertIn("**任务用量**：Owner/子任务会话 1/1（累计） · 登记派发 3", text)
-        self.assertIn("已记录回合时长 0h 0m 10s（含等待） · 任务 tokens N/A", text)
+        self.assertIn("执行 host_ops dsh/high · 子 Issue #2 · 已记录回合时长 0h 0m 10s（含等待）", text)
+        root_text = footer(self.store, self.root, self.read, now=self.now)
+        self.assertIn("执行 Owner dsh/high", root_text)
         self.assertIn("**当前用量**：HAPI 7日 tokens 12,345 · 请求 7", text)
         self.assertIn("Claude 5h 12.5% / 7d 20%", text)
         self.assertIn("Codex 5h 0% / 7d 30%", text)

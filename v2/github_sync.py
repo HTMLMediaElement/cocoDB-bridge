@@ -505,6 +505,16 @@ class GithubSync:
         self.store.set_kv(key, {"baseline": window["baseline"], "cursor": now})
         return count
 
+    def react(self, task_id, content, *, comment_id=None):
+        """Best-effort admission receipt on the triggering Issue or comment."""
+        if not re.fullmatch(r"[a-z_+-]{1,32}", content or ""):
+            raise ValueError("invalid reaction content")
+        self._require_bot()
+        repo = _issue_path(task_id).rsplit("/issues/", 1)[0]
+        path = (f"{repo}/issues/comments/{int(comment_id)}/reactions" if comment_id is not None
+                else _issue_path(task_id) + "/reactions")
+        return self.gh.request("POST", path, {"content": content})
+
     def reserve_post(self, op, task_id, body, *, target=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", op) or OP_MARKER.search(body) or USAGE_MARKER in body:
             raise ValueError("invalid outbound operation id or preexisting marker")

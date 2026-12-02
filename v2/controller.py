@@ -652,20 +652,48 @@ class Controller:
                     detail = "parked; abort/turn stop unconfirmed"
         self.store.set_task(task["id"], detail=detail)
 
-    def _owner_post_instruction(self, task_id, key, *, target=None):
+    def _owner_post_instruction(self, task_id, key, *, target=None, ack=False):
         if not self.task_root:
             return ""
         # The runner need not inherit controller.env (or any runtime credentials).
         db = self.store.conn.execute("PRAGMA database_list").fetchone()["file"]
         directory = task_directory(self.task_root, task_id)
-        answer = directory / "runs" / f"reply-{key}.md"
-        command = [sys.executable, "-B", "-m", "v2.cli", "--db", db, "post", task_id,
-                   "--op", f"reply-{key}", "--body-file", str(answer)]
-        if target and target != task_id:
-            command.extend(("--target", target))
-        return (f"\n\n完成后将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
-                "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n"
-                f"cd {shlex.quote(str(Path(__file__).resolve().parent.parent))} && {shlex.join(command)}")
+        root = shlex.quote(str(Path(__file__).resolve().parent.parent))
+
+        def command(op):
+            path = directory / "runs" / f"{op}.md"
+            argv = [sys.executable, "-B", "-m", "v2.cli", "--db", db, "post", task_id,
+                    "--op", op, "--body-file", str(path)]
+            if target and target != task_id:
+                argv.extend(("--target", target))
+            return path, f"cd {root} && {shlex.join(argv)}"
+
+        answer, reply = command(f"reply-{key}")
+        cli = f"cd {root} && {shlex.quote(sys.executable)} -B -m v2.cli --db {shlex.quote(str(db))}"
+        text = ("\n\n子 Issue/派发同样免凭据，正文与 prompt 先写文件再引用：\n"
+                f"{cli} child-create {task_id} --op child-<key> --kind <worktree_coder|host_ops|cross_reviewer> "
+                "--title <标题> --body-file <路径>\n"
+                f"{cli} dispatch <子Issue> --run-id <key> --kind <kind> --parent "
+                f"{target or task_id} --spawn-json '<resolve 结果>' --prompt-file <路径>")
+        if ack:
+            plan, brief = command(f"ack-{key}")
+            text += (f"\n\n本事件预计超过 1 分钟：先在两分钟内把计划与已建子 Issue 链接写入 {plan}，"
+                     "执行以下命令预留 ack（随后再用 reply 收尾，两条都会按序发布）：\n" + brief)
+        text += (f"\n\n完成后将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
+                 "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n" + reply)
+        return text
+
+    def _acknowledge(self, event):
+        """Mechanical admission receipt: zero-model latency, best effort only."""
+        if self.github is None:
+            return
+        raw = event.get("raw") or {}
+        comment_id = raw.get("id") if event.get("kind") == "comment" else None
+        try:
+            self.github.react(issue_key(event["repo"], event["number"]), "eyes",
+                              comment_id=comment_id)
+        except (GhError, ValueError, KeyError, TypeError) as exc:
+            LOG.warning("admission reaction unconfirmed: %s", type(exc).__name__)
 
     def _reserve_owner(self, task, event, key):
         task_id = task["id"]
@@ -680,7 +708,7 @@ class Controller:
                   f"正文:\n{snapshot.get('body', event.get('body')) or ''}")
         if event["kind"] == "comment":
             prompt += f"\n\n触发评论 {event['key']} from {event['actor']}:\n{event.get('body') or ''}"
-        prompt += self._owner_post_instruction(task_id, key)
+        prompt += self._owner_post_instruction(task_id, key, ack=True)
         return self.dispatch(task_id, key, prompt, spawn={**self.owner_spawn, "directory": str(run_dir)})
 
     def _route(self, event):
@@ -721,6 +749,7 @@ class Controller:
         if (action in ("admit", "owner-followup") and self.owner_spawn is not None
                 and task["parent_id"] is None and task["state"] == "open"
                 and not task["origin_id"] and event.get("issue_state") == "open"):
+            self._acknowledge(event)
             self._reserve_owner(task, event, key)
             return finish("waiting", "admitted; v4f Owner dispatch reserved")
         if action == "ignore":
@@ -796,7 +825,8 @@ class Controller:
         if target["state"] != "open" or not origin or not origin["session_id"]:
             return finish("waiting", "waiting for the existing Owner/advisor binding", target["id"])
         if action in ("owner-followup", "owner-advisor-new-generation"):
-            prompt += self._owner_post_instruction(target["id"], key, target=task_id)
+            self._acknowledge(event)
+            prompt += self._owner_post_instruction(target["id"], key, target=task_id, ack=True)
         try:
             self.dispatch(target["id"], key, prompt)
         except sqlite3.IntegrityError:
