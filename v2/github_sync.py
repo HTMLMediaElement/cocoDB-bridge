@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import subprocess
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from . import labels
 from .store import dumps, issue_key, now_ms
@@ -340,6 +340,14 @@ class GithubSync:
         self.snapshot_dirty.update((req["parent"], key))
         return child
 
+    def _label_exists(self, repository, name):
+        """Whether a repository label exists, used to tell a benign race from a failure."""
+        try:
+            rows = self.gh.request("GET", f"{repository}/labels/{quote(name, safe='')}")
+        except GhError:
+            return False
+        return str((rows or {}).get("name", "")).lower() == name.lower()
+
     def attach_labels(self, task_id, desired_labels):
         """Attach the labels an Issue is missing; never remove one, never duplicate work.
 
@@ -353,16 +361,22 @@ class GithubSync:
         repository = f"repos/{repo}"
         # Compare the way the bridge compares: case, separators and aliases all fold, so
         # ``proj:VM_dev`` reuses an existing ``proj:vmdev`` instead of twinning it.
-        existing = {}
+        existing, seen = {}, 0
         for row in self._pages(f"{repository}/labels", max_pages=LABEL_PAGES):
+            seen += 1
             name = str(row.get("name", ""))
             dimension, _, value = name.partition(":")
             if dimension in LABEL_DIMENSIONS and value:
                 existing.setdefault(labels.normalize(value, dimension), name)
+        # The listing stops at the bound: if it filled every page we cannot prove a label
+        # is absent, so creating one risks a twin. Refuse and record why instead.
+        complete = seen < LABEL_PAGES * 100
         skipped, wanted = [], []
         for label in desired:
             dimension, _, value = label.partition(":")
             same = existing.get(labels.normalize(value, dimension))
+            if same is None and not complete:
+                raise GhError("repository label list truncated; cannot prove the label is absent")
             if same is None:
                 self._require_bot()
                 try:
@@ -370,9 +384,10 @@ class GithubSync:
                                     {"name": label,
                                      "color": LABEL_COLORS.get(label.split(":", 1)[0], "ededed")})
                 except GhError:
-                    # A concurrent create of the same label is not a reason to fail the
-                    # attach; re-read so the next step sees the winner's spelling.
-                    pass
+                    # Only "already exists" is benign here; anything else means the label
+                    # was not created, so attaching it now would fail obscurely.
+                    if not self._label_exists(repository, label):
+                        raise
                 existing[labels.normalize(value, dimension)] = label
             elif same != label:
                 # Same meaning, another spelling: reuse it rather than create a twin.

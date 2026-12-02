@@ -152,6 +152,28 @@ class ChildLabelTests(unittest.TestCase):
         self.assertEqual(self.gh.repository_labels.count("proj:soft"), 1)
 
 
+    def test_truncated_repository_listing_refuses_to_create_a_twin(self):
+        self.gh.label_mode = "truncated"
+        self.reserve()
+        self.core.tick()
+        record = self.store.child_op("child-1")
+        self.assertEqual(record["state"], "waiting")
+        self.assertIn("truncated", record["labels"]["error"])
+        # The child Issue is created; no label is created or attached on a guess.
+        self.assertEqual([c for c in self.gh.calls if c[0] == "POST" and "/labels" in c[1]], [])
+
+    def test_a_lost_create_race_is_benign_when_the_label_exists(self):
+        self.gh.label_mode = "exists-race"
+        self.reserve()
+        self.core.tick()
+        record = self.store.child_op("child-1")
+        # The label appeared anyway, so the attach succeeded and no error is recorded.
+        self.assertEqual(record["state"], "done")
+        self.assertEqual(record["labels"]["error"], "")
+        self.assertIn("proj:soft", self.gh.issues[
+            int(record["child"].rsplit("#", 1)[1])]["labels"])
+
+
 class LabelRetryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
