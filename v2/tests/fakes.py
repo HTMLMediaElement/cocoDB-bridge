@@ -294,6 +294,9 @@ class FakeGh:
             if self.label_mode == "exists-race" and method == "POST" and "/issues/" not in route:
                 self.repository_labels.append(body["name"])
                 raise GhError("label already exists")
+            if self.label_mode == "create-failed" and method == "POST" and "/issues/" not in route:
+                # The create fails and the label really is absent: not a benign race.
+                raise GhError("label create rejected")
             if method == "POST" and "/issues/" in route:
                 number = int(route.split("/")[-2])
                 issue = self.issues[number]

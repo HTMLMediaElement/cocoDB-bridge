@@ -162,6 +162,16 @@ class ChildLabelTests(unittest.TestCase):
         # The child Issue is created; no label is created or attached on a guess.
         self.assertEqual([c for c in self.gh.calls if c[0] == "POST" and "/labels" in c[1]], [])
 
+    def test_a_failed_create_is_not_mistaken_for_a_benign_race(self):
+        self.gh.label_mode = "create-failed"
+        self.reserve()
+        self.core.tick()
+        record = self.store.child_op("child-1")
+        # The label was never created, so the attach must not be attempted or claimed.
+        self.assertIn("label create rejected", record["labels"]["error"])
+        self.assertEqual(record["labels"]["attached"], [])
+        self.assertEqual([c for c in self.gh.calls if "/issues/" in c[1] and c[1].endswith("/labels")], [])
+
     def test_a_lost_create_race_is_benign_when_the_label_exists(self):
         self.gh.label_mode = "exists-race"
         self.reserve()
