@@ -191,6 +191,8 @@ class FakeGh:
         self.sub_issues = {}
         self.create_mode = "ok"
         self.link_mode = "ok"
+        self.repository_labels = []
+        self.label_mode = "ok"
 
     def add_issue(self, number, title, *, body="", login="oodavy41", repo="example/repo", ident=None):
         row = {"number": number, "id": ident if ident is not None else 10000 + number,
@@ -277,6 +279,22 @@ class FakeGh:
             page = int(query.get("page", [1])[0])
             size = int(query.get("per_page", [100])[0])
             return deepcopy(rows[(page - 1) * size:page * size])
+        if route.endswith("/labels"):
+            if self.label_mode == "lost":
+                raise GhError("label response lost")
+            if method == "POST" and "/issues/" in route:
+                number = int(route.split("/")[-2])
+                issue = self.issues[number]
+                for name in body["labels"]:
+                    if name not in issue["labels"]:
+                        issue["labels"].append(name)
+                return deepcopy(issue["labels"])
+            if method == "POST":
+                if body["name"] in self.repository_labels:
+                    raise GhError("label already exists")
+                self.repository_labels.append(body["name"])
+                return {"name": body["name"]}
+            return [{"name": name} for name in self.repository_labels]
         if route.startswith("repos/") and "/issues/" in route:
             return deepcopy(self.issues[int(route.rsplit("/", 1)[1])])
         raise AssertionError((method, path, body))

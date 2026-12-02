@@ -87,8 +87,14 @@ def parser():
         if name == "child-create":
             child.add_argument("--title", required=True)
             text_flags(child, "body")
+            child.add_argument("--workspace", help="project workspace; supplies the proj: label")
+            child.add_argument("--branch", help="product branch; supplies the branch: label")
         else:
             child.add_argument("child", type=issue)
+    backfill = sub.add_parser(
+        "labels-backfill", help="re-attach the labels recorded child operations already prove")
+    backfill.add_argument("--apply", action="store_true",
+                          help="write the labels; without it this is a read-only plan")
     post = sub.add_parser("post", help="reserve an idempotent marked comment")
     post.add_argument("issue", type=issue)
     post.add_argument("--op", required=True)
@@ -208,11 +214,15 @@ def main(argv=None):
                     bind_issue(args, controller)
                     value = controller.attach_manual(args.issue, args.run_id, args.session,
                                                      resources=args.resources_json)
+                case "labels-backfill":
+                    value = controller.backfill_labels(apply=args.apply)
                 case "child-create" | "child-attach":
                     value = controller.reserve_child(
                         args.parent, args.op, args.kind, title=getattr(args, "title", None),
                         body=read_text(args, "body") if args.command == "child-create" else None,
-                        child=getattr(args, "child", None), project_item=args.project_item)
+                        child=getattr(args, "child", None), project_item=args.project_item,
+                        workspace=getattr(args, "workspace", None),
+                        branch=getattr(args, "branch", None))
                 case "post":
                     task = controller.status(args.issue)["tasks"][0]
                     if task["state"] == "parked":

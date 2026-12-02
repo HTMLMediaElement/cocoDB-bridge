@@ -18,7 +18,7 @@ import re
 from bridge import issue_tree
 
 DIMENSIONS = ("proj", "branch", "type")
-TYPES = ("sa-dev", "review", "regression")
+TYPES = ("sa-dev", "review", "regression", "ops")
 COLORS = {"proj": "1d76db", "branch": "5319e7", "type": "fbca04"}
 MAX_NAME = 50  # GitHub rejects longer label names
 

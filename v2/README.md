@@ -125,6 +125,14 @@ Use the same op to reconcile, not a new op to retry an uncertain result.
 `child-attach` does not edit existing content or launch a session;
 `attach-manual` binds the existing human HAPI session afterwards. Optional
 Project item IDs are Owner-supplied pointers, not a second projection.
+A new child also gets the orthogonal labels its own fields prove: `type:` from
+the registered kind, `proj:` from `--workspace`, `branch:` from `--branch`.
+A dimension with no field adds nothing, so omitting both flags keeps the old
+behaviour. Labels are attached after the Issue exists, never removed, and only
+when missing, so a repeated tick writes nothing. A failed attach leaves the
+child operation `waiting` for a retry instead of withholding the Issue, and the
+receipt records it. Labels never feed admission or routing: `label` events stay
+ignored.
 A spawn uses the **already prepared, unique, canonical absolute
 directory** and resolved native argument object (including any model and
 effort fields). Root Issues must already be admitted. Use the same Issue

@@ -1,0 +1,223 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from v2 import labels
+from v2.controller import Controller
+from v2.github_sync import GithubSync
+from v2.hapi_client import HapiClient
+from v2.store import Store
+from v2.tests.fakes import Clock, FakeGh, FakeHub
+
+
+class LabelSpecTests(unittest.TestCase):
+    def test_type_projects_only_delivery_kinds(self):
+        self.assertEqual(labels.type_of("worktree_coder"), "sa-dev")
+        self.assertEqual(labels.type_of("cross_reviewer"), "review")
+        # Operations work got its own type by the maintainer's decision on cocoDB#95.
+        self.assertEqual(labels.type_of("host_ops"), "ops")
+        # A consult or a borrowed human session is not a delivery; guessing a type for
+        # them is exactly what the design forbids.
+        for kind in ("advisor", "manual_attached", None, "unknown"):
+            self.assertIsNone(labels.type_of(kind))
+
+    def test_project_skips_worktrees_container_not_just_its_name(self):
+        cases = {
+            "/home/cclt/soft/cocodb-worktrees/p10-agy-capacity-fix": "soft",
+            "/home/cclt/soft/cocodb-worktrees/owner/ab12cd34ef567890": "soft",
+            "/home/cclt/soft/cocodb-worktrees/v2": "soft",
+            "/home/cclt/dev/VM_dev/qemu-xen": "qemu-xen",
+            "/home/cclt/soft/cocodb-bridge": "cocodb-bridge",
+        }
+        for path, project in cases.items():
+            self.assertEqual(labels.project_of(path), project, path)
+
+    def test_branch_needs_a_known_product(self):
+        self.assertEqual(labels.branch_of("cosdb-vas3-dom0-20261023"), "vas3")
+        self.assertEqual(labels.branch_of("auto-vas2.0"), "vas2")
+        self.assertIsNone(labels.branch_of("agent/cocodb-95-auto-label"))
+
+    def test_compose_adds_only_known_dimensions(self):
+        self.assertEqual(
+            labels.compose("/home/cclt/soft/cocodb-worktrees/v2", "amd-temp-vas-staging", "worktree_coder"),
+            ["proj:soft", "branch:vas", "type:sa-dev"])
+        self.assertEqual(labels.compose("/home/cclt/soft/cocodb-worktrees/v2", None, "host_ops"),
+                         ["proj:soft", "type:ops"])
+
+    def test_check_rejects_bad_dimensions(self):
+        for bad in ("PROJ:Soft", "complexity:high", "type:unknown-kind", "proj:", "proj:a b"):
+            with self.assertRaises(ValueError, msg=bad):
+                labels.check(bad)
+
+    def test_an_unlabelable_value_is_dropped_not_retried(self):
+        # A project segment longer than GitHub's 50-character limit can never become a
+        # legal label; dropping it keeps the child operation from retrying forever.
+        self.assertEqual(labels.compose("/home/cclt/" + "x" * 60, None, "worktree_coder"),
+                         ["type:sa-dev"])
+
+
+class ChildLabelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.clock = Clock()
+        self.gh = FakeGh()
+        self.github = GithubSync(self.store, self.gh)
+        self.core = Controller(self.store, HapiClient(FakeHub(self.clock)), self.github,
+                               clock=self.clock, max_thinking=1)
+        self.root = self.core.add_task("example/repo", 1, title="[code] Root")
+        self.gh.add_issue(1, "[code] Root")
+
+    def reserve(self, op="child-1", **fields):
+        return self.core.reserve_child(
+            self.root["id"], op, "worktree_coder", title="work", body="Body",
+            workspace="/home/cclt/soft/cocodb-worktrees/v2", **fields)
+
+    def tick_until_child(self):
+        for _ in range(3):
+            self.core.tick()
+            if self.store.child_op("child-1")["state"] == "done":
+                return
+        self.fail(self.store.child_op("child-1"))
+
+    def test_child_gets_one_label_per_known_dimension(self):
+        self.reserve(branch="amd-temp-vas-staging")
+        self.tick_until_child()
+        child = self.store.child_op("child-1")
+        self.assertEqual(child["labels"]["attached"], ["proj:soft", "branch:vas", "type:sa-dev"])
+        number = int(child["child"].rsplit("#", 1)[1])
+        self.assertEqual(self.gh.issues[number]["labels"], ["proj:soft", "branch:vas", "type:sa-dev"])
+
+    def test_unmapped_kind_attaches_only_what_it_can_prove(self):
+        self.core.reserve_child(self.root["id"], "child-1", "host_ops", title="ops", body="Body",
+                                workspace="/home/cclt/soft/cocodb-worktrees/v2")
+        self.tick_until_child()
+        self.assertEqual(self.store.child_op("child-1")["labels"]["attached"],
+                         ["proj:soft", "type:ops"])
+
+    def test_second_tick_attaches_nothing_new(self):
+        self.reserve()
+        self.tick_until_child()
+        before = list(self.gh.calls)
+        self.core.tick()
+        writes = [call for call in self.gh.calls[len(before):] if call[0] == "POST"]
+        self.assertEqual(writes, [])
+        self.assertEqual(self.store.child_op("child-1")["labels"]["attached"], ["proj:soft", "type:sa-dev"])
+
+    def test_label_failure_keeps_the_child_and_retries_once(self):
+        self.gh.label_mode = "lost"
+        self.reserve()
+        self.core.tick()
+        record = self.store.child_op("child-1")
+        # A failed projection stays revisitable; the child itself already exists.
+        self.assertEqual(record["state"], "waiting")
+        self.assertEqual(self.store.task(record["child"])["parent_id"], self.root["id"])
+        self.assertTrue(record["labels"]["error"])
+        self.gh.label_mode = "ok"
+        self.core.tick()
+        record = self.store.child_op("child-1")
+        self.assertEqual(record["state"], "done")
+        self.assertEqual(record["labels"]["error"], "")
+        self.assertEqual(record["labels"]["tries"], 1)
+        number = int(record["child"].rsplit("#", 1)[1])
+        self.assertEqual(self.gh.issues[number]["labels"], ["proj:soft", "type:sa-dev"])
+        # The retry attaches labels; it never creates a second child.
+        creates = [call for call in self.gh.calls if call[0] == "POST" and call[1].endswith("/issues")]
+        self.assertEqual(len(creates), 1)
+        before = len(self.gh.calls)
+        self.core.tick()
+        self.assertEqual([call for call in self.gh.calls[before:] if call[0] == "POST"], [])
+
+    def test_existing_spelling_is_reused_not_duplicated(self):
+        self.gh.repository_labels.append("proj:soft")
+        self.reserve()
+        self.tick_until_child()
+        # The label already existed by that spelling: it is attached, not re-created.
+        self.assertEqual(self.store.child_op("child-1")["labels"]["attached"], ["proj:soft", "type:sa-dev"])
+        self.assertEqual(self.gh.repository_labels.count("proj:soft"), 1)
+
+
+class LabelRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.gh = FakeGh()
+        self.gh.label_mode = "lost"
+        self.core = Controller(self.store, HapiClient(FakeHub(Clock())),
+                               GithubSync(self.store, self.gh), max_thinking=1)
+        self.root = self.core.add_task("example/repo", 1, title="Root")
+        self.gh.add_issue(1, "Root")
+        self.core.reserve_child(self.root["id"], "child-1", "worktree_coder", title="w", body="b",
+                                workspace="/home/cclt/soft/cocodb-worktrees/v2")
+
+    def test_a_permanently_failing_attach_finishes_with_a_recorded_error(self):
+        for _ in range(6):
+            self.core.tick()
+        record = self.store.child_op("child-1")
+        self.assertEqual(record["state"], "done")
+        self.assertTrue(record["labels"]["error"])
+        self.assertEqual(record["labels"]["tries"], 3)
+        creates = [call for call in self.gh.calls if call[0] == "POST" and call[1].endswith("/issues")]
+        self.assertEqual(len(creates), 1)
+
+    def test_a_partial_attach_still_reports_the_labels_it_created(self):
+        self.gh.label_mode = "ok"
+        real = self.gh.request
+
+        def fail_attach(method, path, body=None):
+            if method == "POST" and path.endswith("/labels") and "/issues/" in path:
+                from v2.github_sync import GhError
+                raise GhError("attach rejected")
+            return real(method, path, body)
+
+        self.gh.request = fail_attach
+        self.core.tick()
+        record = self.store.child_op("child-1")
+        self.assertTrue(record["labels"]["error"])
+        # The labels do exist in the repository now, so the receipt names them even
+        # though the attach itself failed; otherwise a retry would under-report.
+        self.assertEqual(record["labels"]["attached"], ["proj:soft", "type:sa-dev"])
+
+
+class BackfillTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.gh = FakeGh()
+        self.core = Controller(self.store, HapiClient(FakeHub(Clock())),
+                               GithubSync(self.store, self.gh), max_thinking=1)
+        self.root = self.core.add_task("example/repo", 1, title="Root")
+        self.gh.add_issue(1, "Root")
+
+    def test_plan_writes_nothing_and_apply_is_idempotent(self):
+        self.core.reserve_child(self.root["id"], "old", "worktree_coder", title="w", body="b",
+                                workspace="/home/cclt/soft/cocodb-worktrees/v2")
+        self.core.tick()
+        number = int(self.store.child_op("old")["child"].rsplit("#", 1)[1])
+        self.gh.issues[number]["labels"] = []
+        before = len(self.gh.calls)
+        plan = self.core.backfill_labels()
+        self.assertFalse(plan["applied"])
+        self.assertEqual(len(self.gh.calls), before)
+        self.assertEqual(plan["plan"][0]["labels"], ["proj:soft", "type:sa-dev"])
+        done = self.core.backfill_labels(apply=True)
+        self.assertEqual(done["plan"][0]["attached"], ["proj:soft", "type:sa-dev"])
+        self.assertEqual(self.gh.issues[number]["labels"], ["proj:soft", "type:sa-dev"])
+        again = self.core.backfill_labels(apply=True)
+        self.assertEqual(again["plan"][0]["attached"], [])
+
+    def test_an_operation_without_source_fields_is_not_guessed(self):
+        self.core.reserve_child(self.root["id"], "bare", "worktree_coder", title="w", body="b")
+        self.core.tick()
+        # No workspace and no branch means only type: is provable, never a made-up proj:.
+        self.assertEqual(self.core.backfill_labels()["plan"][0]["labels"], ["type:sa-dev"])
+
+
+if __name__ == "__main__":
+    unittest.main()

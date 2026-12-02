@@ -17,6 +17,7 @@ from .advisor.selector import NEON_PRIORITY
 from .advisor.webui_playwright import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
+from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
 from .task_context import inside, root_owner_prompt, sync_packages, task_directory
@@ -24,6 +25,10 @@ from .task_context import inside, root_owner_prompt, sync_packages, task_directo
 LOG = logging.getLogger(__name__)
 HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh"})
 RECONCILE_DEADLINE_MS = 15 * 60 * 1000
+# Label projection is a receipt field, never a reason to hold an Issue open. Three
+# attempts ride out a transient failure; after that the error is recorded and the child
+# operation finishes, so a permanently impossible attach cannot poll forever.
+LABEL_ATTEMPTS = 3
 
 
 class Controller:
@@ -56,14 +61,16 @@ class Controller:
         return self.store.add_task(repo, number, title=self.kinds.title(kind, title),
                                    parent=parent, kind=kind, metadata=metadata)
 
-    def reserve_child(self, parent, op, kind, *, title=None, body=None, child=None, project_item=None):
+    def reserve_child(self, parent, op, kind, *, title=None, body=None, child=None, project_item=None,
+                      workspace=None, branch=None):
         root = self._task(parent)
         if root["parent_id"] or root["state"] != "open" or not kind or self.github is None:
             raise ValueError("child operation requires an open root Issue and a registered kind")
         prefix = self.kinds.get(kind)["prefix"]
         return self.github.reserve_child(op, parent, kind, prefix,
                                          title=self.kinds.title(kind, title) if title else None,
-                                         body=body, child=child, project_item=project_item)
+                                         body=body, child=child, project_item=project_item,
+                                         workspace=workspace, branch=branch)
 
     def _advance_child(self, record):
         op, req = record["op"], record["request"]
@@ -81,7 +88,56 @@ class Controller:
         task = self.add_task(repo, int(number), title=row["title"], parent=req["parent"],
                              kind=req["kind"], metadata=meta)
         self.store.set_task(key, metadata={**task["metadata"], **meta})
-        self.store.set_child(op, state="done", detail="", child=key, github_issue_id=row["id"])
+        # Project labels from the child's own fields. The create stands even when the
+        # attach fails, so a failed projection stays ``waiting``: that is the only state
+        # the poll revisits, which is what makes the retry real. An empty projection
+        # (a kind with no type and no workspace) is a success, not a pending write.
+        previous = record.get("labels") or {}
+        tries = int(previous.get("tries") or 0)
+        receipt = {"attached": list(previous.get("attached") or []),
+                   "skipped": list(previous.get("skipped") or []), "error": "", "tries": tries}
+        if (previous.get("error") or not previous) and tries < LABEL_ATTEMPTS:
+            try:
+                result = self.github.attach_labels(
+                    key, labels.compose(req.get("workspace"), req.get("branch"), req["kind"]))
+                receipt["attached"] = list(dict.fromkeys(receipt["attached"] + result["attached"]))
+                receipt["skipped"] = list(dict.fromkeys(receipt["skipped"] + result["skipped"]))
+            except (GhError, ValueError, KeyError) as exc:
+                receipt["tries"] = tries + 1
+                receipt["attached"] = list(dict.fromkeys(
+                    receipt["attached"] + list(getattr(exc, "attached", ()))))
+                receipt["error"] = f"{type(exc).__name__}: {exc}"
+                LOG.warning("child %s label attach (%d/%d): %s", op, receipt["tries"],
+                            LABEL_ATTEMPTS, exc)
+        exhausted = receipt["error"] and receipt["tries"] >= LABEL_ATTEMPTS
+        self.store.set_child(op, state="done" if not receipt["error"] or exhausted else "waiting",
+                             detail=receipt["error"], child=key, github_issue_id=row["id"],
+                             labels=receipt)
+
+    def backfill_labels(self, *, apply=False):
+        """Attach the labels already-recorded child operations prove, and nothing guessed.
+
+        Only a child operation stores the fields a dimension needs, so this is the only
+        historical source that satisfies "a value exists before the label does".
+        ``apply=False`` returns the same plan without writing.
+        """
+        plan = []
+        for record in self.store.child_ops():
+            req, labels_now = record.get("request") or {}, record.get("labels") or {}
+            child = record.get("child")
+            if not child or record.get("state") != "done" or labels_now.get("error"):
+                continue
+            desired = labels.compose(req.get("workspace"), req.get("branch"), req.get("kind"))
+            if not desired:
+                continue
+            plan.append({"child": child, "op": record["op"], "labels": desired})
+        if not apply:
+            return {"applied": False, "plan": plan}
+        applied = []
+        for item in plan:
+            result = self.github.attach_labels(item["child"], item["labels"])
+            applied.append({**item, **result})
+        return {"applied": True, "plan": applied}
 
     def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None):
         task = self._task(task_id)

@@ -231,6 +231,10 @@ class ChildIssueContractTests(unittest.TestCase):
     def writes(self):
         return [call for call in self.gh.calls if call[0] in ("POST", "PATCH", "DELETE")]
 
+    def creates(self):
+        """Issue and sub-Issue writes only; label projection is a separate idempotent step."""
+        return [call for call in self.writes() if "/labels" not in call[1]]
+
     def create(self, op, kind="worktree_coder"):
         return self.core.reserve_child(self.root, op, kind, title="Fixture work",
                                        body="Explicit scope", project_item="project-item")
@@ -258,8 +262,8 @@ class ChildIssueContractTests(unittest.TestCase):
                                          exists=False).action, "ignore")
         self.assertCountEqual(self.gh.sub_issues[self.parent["id"]], children)
         self.core.tick()
-        self.assertEqual(len(self.writes()), 5)
-        self.assertTrue(all(call[2]["parent_issue_id"] == self.parent["id"] for call in self.writes()))
+        self.assertEqual(len(self.creates()), 5)
+        self.assertTrue(all(call[2]["parent_issue_id"] == self.parent["id"] for call in self.creates()))
         with self.assertRaises(ValueError):
             self.core.reserve_child(self.root, "worktree_coder", "host_ops", title="Other", body="Other")
 
@@ -309,7 +313,7 @@ class ChildIssueContractTests(unittest.TestCase):
         self.gh.sub_issues[self.parent["id"]] = [child["id"]]
         self.core.tick()
         self.assertEqual(self.store.child_op("later-page")["child"], "example/repo#103")
-        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.creates(), [])
 
     def test_expected_line_ending_normalization_keeps_bot_create_identity(self):
         self.create("normalized")
@@ -324,7 +328,7 @@ class ChildIssueContractTests(unittest.TestCase):
         with patch.object(self.gh, "request", side_effect=normalized):
             self.core.tick()
         self.assertEqual(self.store.child_op("normalized")["state"], "done")
-        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(len(self.creates()), 1)
 
     def test_candidate_identity_is_pinned_after_uncertain_link(self):
         self.gh.create_mode = "unlinked"
