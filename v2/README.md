@@ -150,9 +150,10 @@ pointer to the explicit remit; ordinary follow-ups and child dispatches do
 not repeat the rules. If a task root is configured, initial root dispatch
 waits for its mechanical package and all related Issue snapshots. Use the same configured
 task root for reservations and the controller. The unit template provides
-a local runtime package root, not a deployed service. The static rules are
-tested against the 1100-byte WORKFLOW budget. Ordinary close never removes
-a workspace. `close --reclaim` additionally requests reclamation.
+a local runtime package root, not a deployed service. The static Owner prompt
+is tested against a 1100-byte budget; the 2500-character limit applies to the
+explicit remit, not to these shared rules. Ordinary close never removes a
+workspace. `close --reclaim` additionally requests reclamation.
 
 ## Native reconciliation
 
