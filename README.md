@@ -131,7 +131,7 @@ router/owner/worker 经 bridge 发评论（task-message、resign）时，引用�
 | --- | --- | --- |
 | `proj:` | workspace 路径段：从末段向上取第一个能代表项目的段，跳过工单哈希、纯数字段和 `work`、`owner`、`worker`、`worktrees`、`*-worktrees` 等容器段，不取家目录和用户名 | `/home/cclt/dev/VM_dev/qemu-xen` → `proj:qemu-xen`；`~/soft/cocodb-worktrees/owner/<工单>` → `proj:soft` |
 | `branch:` | 分支名中的产品词元：`vas`、`vasN`、`ecarx`、`eap`。分支名里没有已知产品时不加该维度，避免产生一次性标签 | `amd-temp-vas-staging` → `branch:vas`；`cosdb-vas3-dom0-20261023` → `branch:vas3` |
-| `type:` | 固定集合：`sa-dev`、`review`、`regression` | `type:sa-dev` |
+| `type:` | 固定集合：`sa-dev`、`review`、`regression`、`ops` | `type:sa-dev` |
 
 新增产品词元、类型或别名，须修改 `bridge/labels.py` 并走 PR。
 

@@ -1,6 +1,7 @@
 """Native-shaped fixtures; no credentials, network, shared paths or real hub."""
 from copy import deepcopy
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
 
 class Clock:
@@ -191,6 +192,8 @@ class FakeGh:
         self.sub_issues = {}
         self.create_mode = "ok"
         self.link_mode = "ok"
+        self.repository_labels = []
+        self.label_mode = "ok"
 
     def add_issue(self, number, title, *, body="", login="oodavy41", repo="example/repo", ident=None):
         row = {"number": number, "id": ident if ident is not None else 10000 + number,
@@ -277,6 +280,36 @@ class FakeGh:
             page = int(query.get("page", [1])[0])
             size = int(query.get("per_page", [100])[0])
             return deepcopy(rows[(page - 1) * size:page * size])
+        if "/labels/" in route:
+            name = unquote(route.rsplit("/", 1)[1])
+            if name not in self.repository_labels:
+                raise GhError("label not found")
+            return {"name": name}
+        if self.label_mode == "truncated" and route.endswith("/labels"):
+            # A full page that never ends: the reader must not treat it as complete.
+            return [{"name": f"pad-{index}-{uuid4().hex}"} for index in range(100)]
+        if route.endswith("/labels"):
+            if self.label_mode == "lost":
+                raise GhError("label response lost")
+            if self.label_mode == "exists-race" and method == "POST" and "/issues/" not in route:
+                self.repository_labels.append(body["name"])
+                raise GhError("label already exists")
+            if self.label_mode == "create-failed" and method == "POST" and "/issues/" not in route:
+                # The create fails and the label really is absent: not a benign race.
+                raise GhError("label create rejected")
+            if method == "POST" and "/issues/" in route:
+                number = int(route.split("/")[-2])
+                issue = self.issues[number]
+                for name in body["labels"]:
+                    if name not in issue["labels"]:
+                        issue["labels"].append(name)
+                return deepcopy(issue["labels"])
+            if method == "POST":
+                if body["name"] in self.repository_labels:
+                    raise GhError("label already exists")
+                self.repository_labels.append(body["name"])
+                return {"name": body["name"]}
+            return [{"name": name} for name in self.repository_labels]
         if route.startswith("repos/") and "/issues/" in route:
             return deepcopy(self.issues[int(route.rsplit("/", 1)[1])])
         raise AssertionError((method, path, body))
