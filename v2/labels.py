@@ -14,6 +14,10 @@ moving the others. A dimension with no value adds nothing.
 
 import re
 
+# Comparison (case, separators, aliases) is the bridge's spec, imported rather than
+# re-implemented: a copy would drift and then silently skip or twin a real label.
+from bridge.labels import key, normalize
+
 DIMENSIONS = ("proj", "branch", "type")
 TYPES = ("sa-dev", "review", "regression", "ops")
 MAX_NAME = 50  # GitHub rejects longer label names
@@ -31,10 +35,6 @@ KIND_TYPES = {"worktree_coder": "sa-dev", "cross_reviewer": "review", "host_ops"
 CONTAINERS = {"work", "worktrees", "owner", "worker", "tmp", "~"}
 INSTANCE = re.compile(r"[0-9a-f]{12,}|[0-9]+")
 PRODUCT = re.compile(r"(?<![a-z0-9])(vas[0-9]*|ecarx|eap)(?![a-z])")
-
-
-def key(value):
-    return re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
 
 
 def project_of(workspace):

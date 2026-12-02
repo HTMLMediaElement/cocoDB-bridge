@@ -104,8 +104,8 @@ class Controller:
                 receipt["skipped"] = list(dict.fromkeys(receipt["skipped"] + result["skipped"]))
             except (GhError, ValueError, KeyError) as exc:
                 receipt["tries"] = tries + 1
-                receipt["attached"] = list(dict.fromkeys(
-                    receipt["attached"] + list(getattr(exc, "attached", ()))))
+                receipt["created"] = list(dict.fromkeys(
+                    list(receipt.get("created") or []) + list(getattr(exc, "created", ()))))
                 receipt["error"] = f"{type(exc).__name__}: {exc}"
                 LOG.warning("child %s label attach (%d/%d): %s", op, receipt["tries"],
                             LABEL_ATTEMPTS, exc)

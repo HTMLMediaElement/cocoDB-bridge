@@ -8,6 +8,7 @@ import re
 import subprocess
 from urllib.parse import urlencode
 
+from . import labels
 from .store import dumps, issue_key, now_ms
 from .usage import USAGE_MARKER, footer, with_footer
 
@@ -20,6 +21,9 @@ CHILD_MARKER = re.compile(r"<!--\s*cocodb:v2 child=([A-Za-z0-9_-]+)\s*-->")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 # Same colours the bridge uses, so one dimension looks the same wherever it is attached.
 LABEL_COLORS = {"proj": "1d76db", "branch": "5319e7", "type": "fbca04"}
+LABEL_DIMENSIONS = ("proj", "branch", "type")
+# A repository label list is small; three pages of 100 is a bound, not a guess.
+LABEL_PAGES = 3
 
 
 class GhError(RuntimeError):
@@ -336,28 +340,40 @@ class GithubSync:
         self.snapshot_dirty.update((req["parent"], key))
         return child
 
-    def attach_labels(self, task_id, labels):
+    def attach_labels(self, task_id, desired_labels):
         """Attach the labels an Issue is missing; never remove one, never duplicate work.
 
         A label projects a machine-readable field, so a failure here is a receipt field
         and not a reason to withhold the Issue itself. Returns the applied result.
         """
-        desired = [label for label in labels or () if label]
+        desired = [label for label in desired_labels or () if label]
         if not desired:
             return {"attached": [], "skipped": []}
         repo, number = task_id.rsplit("#", 1)
         repository = f"repos/{repo}"
-        existing = {str(row.get("name", "")).lower(): row.get("name")
-                    for row in self._pages(f"{repository}/labels")}
+        # Compare the way the bridge compares: case, separators and aliases all fold, so
+        # ``proj:VM_dev`` reuses an existing ``proj:vmdev`` instead of twinning it.
+        existing = {}
+        for row in self._pages(f"{repository}/labels", max_pages=LABEL_PAGES):
+            name = str(row.get("name", ""))
+            dimension, _, value = name.partition(":")
+            if dimension in LABEL_DIMENSIONS and value:
+                existing.setdefault(labels.normalize(value, dimension), name)
         skipped, wanted = [], []
         for label in desired:
-            same = existing.get(label.lower())
+            dimension, _, value = label.partition(":")
+            same = existing.get(labels.normalize(value, dimension))
             if same is None:
                 self._require_bot()
-                self.gh.request("POST", f"{repository}/labels",
-                                {"name": label,
-                                 "color": LABEL_COLORS.get(label.split(":", 1)[0], "ededed")})
-                existing[label.lower()] = label
+                try:
+                    self.gh.request("POST", f"{repository}/labels",
+                                    {"name": label,
+                                     "color": LABEL_COLORS.get(label.split(":", 1)[0], "ededed")})
+                except GhError:
+                    # A concurrent create of the same label is not a reason to fail the
+                    # attach; re-read so the next step sees the winner's spelling.
+                    pass
+                existing[labels.normalize(value, dimension)] = label
             elif same != label:
                 # Same meaning, another spelling: reuse it rather than create a twin.
                 skipped.append(label)
@@ -366,17 +382,24 @@ class GithubSync:
         row = self.issue(task_id)
         # GitHub returns label objects here, but a plain string list is also valid input
         # for this helper; accept both rather than guessing one shape.
-        present = {str(item.get("name", "") if isinstance(item, dict) else item).lower()
-                   for item in row.get("labels", [])}
-        todo = [label for label in wanted if label.lower() not in present]
+        # GitHub returns label objects here, but a plain string list is also valid input
+        # for this helper; accept both rather than guessing one shape.
+        present = set()
+        for item in row.get("labels", []):
+            name = str(item.get("name", "") if isinstance(item, dict) else item)
+            dimension, _, value = name.partition(":")
+            present.add(labels.normalize(value, dimension) if dimension in LABEL_DIMENSIONS
+                        else labels.key(name))
+        todo = [label for label in wanted
+                if labels.normalize(label.partition(":")[2], label.partition(":")[0]) not in present]
         if todo:
             self._require_bot()
             try:
                 self.gh.request("POST", f"{repository}/issues/{int(number)}/labels", {"labels": todo})
             except GhError as exc:
-                # The labels now exist in the repository even though this attach failed;
-                # report them so a retry does not under-report what is already in place.
-                exc.attached = todo
+                # The repository labels exist but none were attached: name them as
+                # created, not attached, so the receipt does not claim a write that failed.
+                exc.created = todo
                 exc.skipped = skipped
                 raise
         return {"attached": todo, "skipped": skipped}

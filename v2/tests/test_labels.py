@@ -71,9 +71,9 @@ class ChildLabelTests(unittest.TestCase):
         self.gh.add_issue(1, "[code] Root")
 
     def reserve(self, op="child-1", **fields):
+        fields.setdefault("workspace", "/home/cclt/soft/cocodb-worktrees/v2")
         return self.core.reserve_child(
-            self.root["id"], op, "worktree_coder", title="work", body="Body",
-            workspace="/home/cclt/soft/cocodb-worktrees/v2", **fields)
+            self.root["id"], op, "worktree_coder", title="work", body="Body", **fields)
 
     def tick_until_child(self):
         for _ in range(3):
@@ -130,6 +130,19 @@ class ChildLabelTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual([call for call in self.gh.calls[before:] if call[0] == "POST"], [])
 
+    def test_case_and_alias_fold_so_no_twin_label_is_created(self):
+        # The bridge compares case/separators/aliases; v2 must fold the same way, or an
+        # existing proj:vmdev would be silently skipped and proj:VM_dev created beside it.
+        self.gh.repository_labels.extend(["proj:vmdev", "proj:VM_dev"])
+        self.reserve(workspace="/home/cclt/dev/VM_dev")
+        self.tick_until_child()
+        record = self.store.child_op("child-1")
+        # VM_dev folds onto the existing vmdev spelling: nothing new is attached or created.
+        self.assertEqual(record["labels"]["attached"], ["type:sa-dev"])
+        self.assertEqual(record["labels"]["skipped"], ["proj:VM_dev"])
+        self.assertEqual(self.gh.repository_labels.count("proj:VM_dev"), 1)
+        self.assertEqual(self.gh.repository_labels.count("proj:vmdev"), 1)
+
     def test_existing_spelling_is_reused_not_duplicated(self):
         self.gh.repository_labels.append("proj:soft")
         self.reserve()
@@ -178,9 +191,10 @@ class LabelRetryTests(unittest.TestCase):
         self.core.tick()
         record = self.store.child_op("child-1")
         self.assertTrue(record["labels"]["error"])
-        # The labels do exist in the repository now, so the receipt names them even
-        # though the attach itself failed; otherwise a retry would under-report.
-        self.assertEqual(record["labels"]["attached"], ["proj:soft", "type:sa-dev"])
+        # The repository labels exist but the attach did not happen: the receipt must not
+        # claim they were attached, and a retry re-attaches them.
+        self.assertEqual(record["labels"]["attached"], [])
+        self.assertEqual(record["labels"]["created"], ["proj:soft", "type:sa-dev"])
 
 
 class BackfillTests(unittest.TestCase):
