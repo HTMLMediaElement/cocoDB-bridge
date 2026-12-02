@@ -31,8 +31,8 @@ def check_core_routes(open_reply, closed_session):
     """Exercise the real 2B routing seam, with only in-memory GitHub events."""
     from v2.github_sync import route_event
 
-    human = {"kind": "comment", "actor": "oodavy41", "actor_type": "User"}
-    assert route_event(dict(human, body="/agent start"), exists=False).action == "admit"
+    human = {"kind": "comment", "actor": "oodavy41", "actor_type": "User", "issue_state": "open"}
+    assert route_event(dict(human, body="New request"), exists=False).action == "admit"
     comment = {"id": 42, "user": {"login": "cocoDB-bot"}, "body": open_reply.to_comment()}
     quote = dict(human, body="> fixture decision\n\nFollow-up?")
     route = route_event(quote, exists=True, comments=[comment])

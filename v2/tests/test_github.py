@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 from subprocess import CompletedProcess
 
-from v2.github_sync import Gh, GhError, GithubSync, route_event, parse_command
+from v2.github_sync import Gh, GhError, GithubSync, route_event
 from v2.store import Store
 from v2.controller import Controller
 from v2.hapi_client import HapiClient
@@ -60,18 +60,35 @@ class GithubContractTests(unittest.TestCase):
         self.sync = GithubSync(self.store, self.gh)
 
     def event(self, text, actor="oodavy41", **fields):
-        return dict(key="comment:5", kind="comment", repo="example/repo", number=1,
-                    actor=actor, actor_type="User", body=text, **fields)
+        return {"key": "comment:5", "kind": "comment", "repo": "example/repo", "number": 1,
+                "actor": actor, "actor_type": "User", "body": text, "issue_state": "open", **fields}
 
-    def test_admission_and_commands_are_deterministic(self):
-        self.assertEqual(route_event(self.event("/agent start"), exists=False).action, "admit")
-        self.assertEqual(route_event(self.event("@cocoDB-bot hi", "someone"), exists=False).action, "ignore")
-        self.assertEqual(route_event(self.event("ordinary", "oodavy41"), exists=False).action, "ignore")
-        self.assertEqual(route_event(self.event("@cocoDB-bot hi"), exists=False).action, "admit")
-        self.assertEqual(route_event(self.event("/agent close --reclaim", "someone"), exists=True).action, "ignore")
-        self.assertEqual(parse_command("/agent close --reclaim"), "close-reclaim")
-        self.assertIsNone(parse_command("> /agent start\nOrdinary follow-up"))
-        self.assertIsNone(parse_command("```sh\n/agent close\n```"))
+    def test_open_owner_issues_and_comments_admit_without_commands(self):
+        for kind in ("issue", "comment"):
+            with self.subTest(kind=kind):
+                self.assertEqual(route_event(self.event("Ordinary request", "OoDaVy41", kind=kind),
+                                             exists=False).action, "admit")
+                self.assertEqual(route_event(self.event("Closed", kind=kind, issue_state="closed"),
+                                             exists=False).action, "ignore")
+        self.assertEqual(route_event(self.event("", kind="label", label="agent"), exists=False).action, "ignore")
+        self.assertEqual(route_event(self.event("Old issue", kind="issue"), exists=True).action, "ignore")
+        for body in ("Ordinary follow-up", "/agent close --reclaim", "@cocoDB-bot hi"):
+            route = route_event(self.event(body), exists=True)
+            self.assertEqual((route.action, route.question), ("owner-followup", body))
+
+    def test_other_actors_bots_and_pull_requests_never_route(self):
+        for exists in (False, True):
+            for fields in ({"actor": "someone"}, {"actor": "COCODB-BOT"},
+                           {"actor": "app[bot]"}, {"actor_type": "Bot"}, {"is_pr": True}):
+                event = self.event("@cocoDB-bot /agent start\n> Advisor answer", **fields)
+                with self.subTest(exists=exists, fields=fields):
+                    self.assertEqual(route_event(event, exists=exists).action, "ignore")
+        closed = self.event("", kind="closed", issue_state="closed")
+        self.assertEqual(route_event(closed, exists=True).action, "close")
+        self.assertEqual(route_event(dict(closed, actor="someone"), exists=True).action, "ignore")
+        self.assertEqual(route_event(dict(closed, is_pr=True), exists=True).action, "ignore")
+        self.assertEqual(route_event(dict(closed, issue_state="open"), exists=True).action, "ignore")
+        self.assertEqual(route_event(closed, exists=False).action, "ignore")
 
     def test_outbound_readback_dedup_and_self_loop(self):
         self.gh.lost_response = True
@@ -92,6 +109,7 @@ class GithubContractTests(unittest.TestCase):
         self.assertEqual(route.action, "advisor-reply")
         self.assertEqual(route.advisor["session"], "adv-1")
         self.assertEqual(route.question, "Why?")
+        self.assertEqual(route_event(dict(quote, actor="someone"), exists=True, comments=[comment]).action, "ignore")
         self.assertTrue(self.sync.close_advisor("adv-1", [self.task["id"]]))
         closed = self.sync.comments(self.task["id"])
         self.assertIn("status=closed", closed[0]["body"])
@@ -99,11 +117,10 @@ class GithubContractTests(unittest.TestCase):
         self.assertEqual(route.action, "owner-advisor-new-generation")
         self.assertEqual(route.advisor["backend"], "agy")
 
-    def test_canonical_advisor_quote_takes_precedence_over_close_command(self):
+    def test_canonical_advisor_quote_treats_legacy_command_as_question(self):
         text = "Use X.\n\n<!-- advisor=neon backend=agy session=adv-1 -->"
         comment = self.gh.add_comment(1, text, ident=42)
         quote = self.event("> Use X.\n\n/agent close")
-        self.assertEqual(parse_command(quote["body"]), "close")
         route = route_event(quote, exists=True, comments=[comment])
         self.assertEqual(route.action, "advisor-reply")
         self.assertEqual(route.advisor["session"], "adv-1")
@@ -130,7 +147,7 @@ class GithubContractTests(unittest.TestCase):
         now = 1_800_000_000_000
         iso = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
         self.gh.issues[7] = {
-            "id": 7, "number": 7, "title": "Old", "state": "open", "body": "", "labels": [{"name": "agent"}],
+            "id": 7, "number": 7, "title": "Old", "state": "open", "body": "", "labels": [],
             "user": {"login": "oodavy41", "type": "User"}, "created_at": iso(now - 60_000),
         }
         self.assertEqual(self.sync.poll("example/repo", now), 0)
@@ -138,6 +155,7 @@ class GithubContractTests(unittest.TestCase):
         self.assertEqual(self.sync.poll("example/repo", now + 3000), 1)
         self.assertEqual(self.sync.poll("example/repo", now + 4000), 0)
         self.assertEqual([e["payload"]["number"] for e in self.store.events()], [8])
+        self.assertEqual(route_event(self.store.events()[0]["payload"], exists=False).action, "admit")
 
     def test_poll_bounds_issue_event_pages_and_reads_closed_snapshot(self):
         now = 1_800_000_000_000

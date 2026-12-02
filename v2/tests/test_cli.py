@@ -2,12 +2,13 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from v2.cli import main
+from v2.cli import default_owner_spawn, main
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
 
@@ -24,6 +25,60 @@ class CliTests(unittest.TestCase):
             store.assert_not_called()
             http.assert_not_called()
             gh.assert_not_called()
+
+    def test_default_owner_machine_resolves_from_environment(self):
+        with patch.dict(os.environ, {f"COCODB_OWNER_{name}": "" for name in ("AGENT", "MODEL", "EFFORT", "MACHINE")}):
+            self.assertIsNone(default_owner_spawn("local"))
+            with patch.dict(os.environ, {"COCODB_OWNER_AGENT": "dsh", "COCODB_OWNER_MODEL": "resolved-v4f",
+                                         "COCODB_OWNER_EFFORT": "high"}):
+                self.assertEqual(default_owner_spawn("local"), {"agent": "dsh", "model": "resolved-v4f",
+                                                                "effort": "high", "machine": "local"})
+                with patch.dict(os.environ, {"COCODB_OWNER_MACHINE": "explicit"}):
+                    self.assertEqual(default_owner_spawn("local")["machine"], "explicit")
+
+    def test_auto_owner_can_reserve_marked_reply_without_runtime_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ledger.sqlite"
+            task_root = Path(tmp) / "tasks"
+            hub, gh = FakeHub(Clock()), FakeGh()
+            issue = gh.add_issue(90, "New issue", body="Please check the facts")
+            with Store(db) as store:
+                store.record_event({"repo": "example/repo", "number": 90, "key": "issue:10090",
+                                    "kind": "issue", "actor": "oodavy41", "issue_state": "open",
+                                    "title": issue["title"], "body": issue["body"], "issue_snapshot": issue})
+            env = {"COCODB_HAPI_TOKEN": "fixture-only", "COCODB_OWNER_AGENT": "dsh",
+                   "COCODB_OWNER_MODEL": '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]',
+                   "COCODB_OWNER_EFFORT": "high", "COCODB_OWNER_MACHINE": "", "COCODB_LOCAL_MACHINE": "m1"}
+            args = ["--db", str(db), "--hub", "http://fake.invalid", "--task-root", str(task_root), "tick"]
+            with patch.dict(os.environ, env), patch("v2.cli.HttpTransport", return_value=hub), \
+                    patch("v2.cli.Gh", return_value=gh), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(args), 0)
+                with Store(db) as store:
+                    run = store.origin("example/repo#90")
+                    self.assertEqual(run["spawn"]["model"], env["COCODB_OWNER_MODEL"])
+                    self.assertEqual(run["spawn"]["agent"], "dsh")
+                    self.assertEqual(run["state"], "queued")
+                    self.assertEqual(store.events()[0]["state"], "waiting")
+                self.assertEqual(run["spawn"]["machine"], "m1")
+                op = "reply-" + run["id"]
+                reply = task_root / "example/repo/90/runs" / (op + ".md")
+                reply.write_text("A substantive answer", encoding="utf-8")
+                command = shlex.split(run["prompt"].splitlines()[-1])
+                post_args = command[command.index("v2.cli") + 1:]
+                self.assertEqual(post_args, ["--db", str(db), "post", "example/repo#90",
+                                             "--op", op, "--body-file", str(reply)])
+                # Emulate the Owner's CLI reservation; only the loop has credentials/I/O.
+                with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": ""}):
+                    self.assertEqual(main(post_args), 0)
+                self.assertFalse(any(call[0] == "POST" for call in gh.calls))
+                self.assertEqual(main(args), 0)
+                self.assertEqual(main(args), 0)
+                with Store(db) as store:
+                    self.assertEqual(store.post(op)["state"], "posted")
+                    self.assertEqual(len(store.runs("example/repo#90")), 1)
+                self.assertEqual(gh.comments["repos/example/repo/issues/90/comments"][0]["body"],
+                                 f"A substantive answer\n\n<!-- cocodb:v2 op={op} -->")
+                self.assertEqual(sum(call[0] == "POST" for call in gh.calls), 1)
 
     def test_default_advisor_is_native_and_env_override_restores_webui(self):
         with tempfile.TemporaryDirectory() as tmp:

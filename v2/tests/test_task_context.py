@@ -1,5 +1,6 @@
 """Owned-directory snapshots and the actual initial Owner prompt, entirely offline."""
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -43,6 +44,85 @@ class TaskContextTests(unittest.TestCase):
         task = self.core.add_task("example/repo", number, parent=self.root, kind=kind, title="Child")
         self.gh.add_issue(number, task["title"], body="Original child request")
         return task["id"]
+
+    def automatic_controller(self):
+        return Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
+                          task_root=self.path / "tasks", owner_spawn={
+                              "machine": "m1", "agent": "dsh", "effort": "high",
+                              "model": '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]',
+                          })
+
+    def test_auto_admission_recovers_interrupted_reservation_and_waits_for_package(self):
+        core = self.automatic_controller()
+        core.tick(("example/repo",))  # no backfill
+        self.clock.advance(2000)
+        issue = self.gh.add_issue(10, "Fresh root", body="Fresh requirement")
+        issue["created_at"] = datetime.fromtimestamp(self.clock() / 1000, timezone.utc).isoformat()
+        with patch.object(core, "dispatch", side_effect=OSError("reservation interrupted")):
+            with self.assertLogs("v2.controller", level="WARNING"):
+                core.tick(("example/repo",))
+        task_id = "example/repo#10"
+        self.assertIsNotNone(self.store.task(task_id))
+        self.assertIsNone(self.store.origin(task_id))
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+
+        directory = self.path / "tasks/example/repo/10"
+        request = self.gh.request
+
+        def unavailable(method, path, body=None):
+            if path == "repos/example/repo/issues/10":
+                raise GhError("fixture snapshot unavailable")
+            return request(method, path, body)
+
+        self.github.snapshot_dirty.add(task_id)
+        with patch.object(self.gh, "request", side_effect=unavailable):
+            core.tick()
+        self.assertEqual(self.store.origin(task_id)["state"], "pending")
+        self.assertFalse(any(call[1].endswith("/spawn") for call in self.hub.calls))
+
+        native = self.hub.request
+
+        def observed(method, path, body=None):
+            if path.endswith("/spawn"):
+                self.assertEqual(self.package(directory)["tasks"][0]["snapshot"]["status"], "ready")
+                self.assertTrue(Path(body["directory"]).is_dir())
+                self.assertEqual(body["directory"], str(directory / "runs/owner-1"))
+            return native(method, path, body)
+
+        with patch.object(self.hub, "request", side_effect=observed):
+            core.tick(("example/repo",))
+            core.tick(("example/repo",))
+        run = self.store.origin(task_id)
+        self.assertEqual(run["state"], "queued")
+        self.assertIn("Fresh requirement", run["prompt"])
+        self.assertIn(OWNER_PROMPT.read_text().rstrip(), run["prompt"])
+        self.assertEqual(len(self.store.runs(task_id)), 1)
+        self.assertEqual(len(self.store.events()), 1)
+        self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 1)
+
+    def test_comment_admission_and_existing_unbound_root_get_one_owner(self):
+        core = self.automatic_controller()
+        for number, existing in ((10, False), (11, True)):
+            with self.subTest(existing=existing):
+                issue = self.gh.add_issue(number, "Root request", body="Original requirement")
+                if existing:
+                    core.add_task("example/repo", number, title=issue["title"], metadata={"admitted_by": "oodavy41"})
+                task_id = f"example/repo#{number}"
+                event = {"key": f"comment:{number}", "repo": "example/repo", "number": number,
+                         "kind": "comment", "actor": "oodavy41", "issue_state": "open",
+                         "body": "Additional instruction", "issue_snapshot": issue, "title": issue["title"]}
+                self.store.record_event(event)
+                core.tick()
+                core.tick()
+                self.assertFalse(self.store.record_event(event))
+                run = self.store.origin(task_id)
+                self.assertEqual(run["state"], "queued")
+                self.assertIn("Root request", run["prompt"])
+                self.assertIn("Original requirement", run["prompt"])
+                self.assertIn("Additional instruction", run["prompt"])
+                self.assertEqual(len(self.store.runs(task_id)), 1)
+                self.assertEqual(self.hub.sessions[run["session_id"]]["modelReasoningEffort"], "high")
+        self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 2)
 
     def test_owner_budget_and_package_precedes_initial_spawn(self):
         rules = OWNER_PROMPT.read_text()

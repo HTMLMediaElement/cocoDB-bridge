@@ -18,14 +18,15 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   and enforce unique dispatch IDs, spawn directories, and GitHub event keys.
   Repeating an identical run/operation ID is a readback, not another send.
   A GitHub dispatch event stays waiting until its reserved run is terminal.
-- The controller admits **only new explicit signals** from `oodavy41`.
-  The first poll establishes a fresh baseline. New Issues with `agent`, an
-  explicit mention or `/agent start`, and later authoritative label events
-  can admit an Issue. Existing human follow-ups route via the root Owner
-  (except deterministic advisor Quote routing). A bot's own comments do not
-  become inputs. Initial Owner dispatch is explicitly supplied with the
-  existing role resolver's parameters for `flash_amd`/v4f; the controller
-  does not select a model or produce another Owner.
+- The controller admits new open Issues and comments from `oodavy41`
+  (case-insensitive), without labels, mentions or commands. The first poll
+  establishes a fresh baseline; existing watermarks prevent bulk admission
+  of old Issues. Other actors, bots and pull requests are ignored. Authorized
+  follow-ups route via the root Owner (except deterministic advisor Quote
+  routing). With a configured default Owner, admission reserves the first
+  v4f run automatically, including on an admitted root still lacking an
+  Owner when its next authorized open-Issue comment arrives. The controller
+  uses the supplied resolved model specification, not a second role resolver.
   Observed Issue closure waits for in-flight reply reconciliation. If an
   already authorized Issue closure waits beyond 15 minutes, record
   `needs-human` with unsettled runs and advance the explicit close request;
@@ -58,6 +59,18 @@ The `gh` outlet defaults to `/home/cclt/.config/gh-cocodb-agent`, with
 `--gh-config-dir`, `COCODB_GH_CONFIG_DIR` or `GH_CONFIG_DIR` overrides.
 It does not inherit environment authentication or debug overrides; each
 process confirms the canonical `cocoDB-bot` identity before its first write.
+
+For automatic initial Owner dispatch, configure `COCODB_V2_TASK_ROOT` and
+`COCODB_OWNER_AGENT`, `COCODB_OWNER_MODEL`, `COCODB_OWNER_EFFORT`, and
+`COCODB_OWNER_MACHINE` (or `COCODB_LOCAL_MACHINE`). For v4f these are the
+resolved `dsh`, `["provider/model","model-label"]` (JSON string), and `high`
+arguments. Without the default specification, initial dispatch stays manual.
+The first run uses the task's `runs/owner-1` directory and waits for the
+Context Package. Its remit contains the Issue and triggering comment, if any.
+Owner-directed GitHub turns include an explicit, credential-free `v2.cli post`
+command, with a stable operation ID and reply-file path; the running
+controller publishes and reconciles the comment. Lifecycle operations remain
+CLI commands or a native authorized GitHub Issue close, not chat commands.
 
 `child-create`, `child-attach`, `dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
 the ledger. One `loop` performs I/O; `tick` is its one-shot equivalent.

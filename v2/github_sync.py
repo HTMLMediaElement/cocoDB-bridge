@@ -12,14 +12,11 @@ from .store import dumps, issue_key
 
 OWNER = "oodavy41"
 BOT = "cocoDB-bot"
-ADMISSION_LABEL = "agent"
 ISSUE_EVENT_PAGE_LIMIT = 5
 LOG = logging.getLogger(__name__)
 OP_MARKER = re.compile(r"<!--\s*cocodb:v2 op=([A-Za-z0-9_-]+)\s*-->")
 CHILD_MARKER = re.compile(r"<!--\s*cocodb:v2 child=([A-Za-z0-9_-]+)\s*-->")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
-MENTION = re.compile(r"(?<![\w@-])@cocoDB-bot(?![\w-])", re.I)
-COMMAND = re.compile(r"/agent\s+(start|status|close|park|reclaim)(?:\s+(--reclaim))?")
 
 
 class GhError(RuntimeError):
@@ -84,7 +81,7 @@ class Route:
 
 
 def parts(body, *, preserve_code=False):
-    """Unquoted, non-code control text and contiguous Markdown quote blocks."""
+    """Unquoted text and contiguous Markdown quote blocks."""
     own, quotes, block = [], [], []
     fence = None
     for line in body.splitlines():
@@ -110,19 +107,6 @@ def parts(body, *, preserve_code=False):
     if block:
         quotes.append("\n".join(block).strip())
     return "\n".join(own).strip(), quotes
-
-
-def parse_command(body):
-    own, _ = parts(body)
-    own = HTML_COMMENT.sub("", own)
-    commands = [COMMAND.fullmatch(line.strip()) for line in own.splitlines()]
-    commands = [match for match in commands if match]
-    if len(commands) != 1:
-        return None
-    cmd, option = commands[0].groups()
-    if option and cmd != "close":
-        return None
-    return "close-reclaim" if option else cmd
 
 
 def advisor_metadata(body):
@@ -178,35 +162,21 @@ def route_event(event, *, exists, comments=()):
     actor = event.get("actor", "").casefold()
     if actor == BOT.casefold() or event.get("actor_type") == "Bot" or actor.endswith("[bot]"):
         return Route("ignore", detail="bot output is not input")
+    if event.get("is_pr"):
+        return Route("ignore", detail="pull requests are not Issue inputs")
+    if actor != OWNER.casefold():
+        return Route("ignore", detail="input is not from the authorized human")
     body = event.get("body") or ""
-    own, _ = parts(body)
-    own = HTML_COMMENT.sub("", own)
-    command = parse_command(body)
-    authorized = actor == OWNER.casefold()
     kind = event.get("kind")
-    if command and not authorized:
-        return Route("ignore", detail="control command is not from the authorized human")
     if not exists:
-        labelled = (kind == "issue" and ADMISSION_LABEL in event.get("labels", [])) or (
-            kind == "label" and event.get("label") == ADMISSION_LABEL)
-        if (authorized and event.get("issue_state", "open") == "open"
-                and not event.get("is_pr") and (labelled or command == "start" or MENTION.search(own))):
+        if event.get("issue_state") == "open" and kind in ("issue", "comment"):
             return Route("admit")
-        return Route("ignore", detail="no explicit admission from the authorized human")
-    if kind == "comment":
-        quoted = route_quote(body, comments)
-        if quoted:
-            return quoted
-    if command:
-        return Route(command)
+        return Route("ignore", detail="not an open Issue or comment admission")
     if kind == "closed":
-        if event.get("issue_state", "closed") != "closed":
-            return Route("ignore", detail="Issue snapshot is no longer closed")
-        if authorized:
-            return Route("close")
-        return Route("ignore", detail="Issue closure is not from the authorized human")
+        return (Route("close") if event.get("issue_state") == "closed" else
+                Route("ignore", detail="Issue snapshot is no longer closed"))
     if kind == "comment":
-        return Route("owner-followup", question=body)
+        return route_quote(body, comments) or Route("owner-followup", question=body)
     return Route("ignore")
 
 

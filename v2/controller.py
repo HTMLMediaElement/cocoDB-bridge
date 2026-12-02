@@ -3,7 +3,9 @@ from dataclasses import asdict, replace
 import hashlib
 import logging
 from pathlib import Path, PurePosixPath
+import shlex
 import sqlite3
+import sys
 import threading
 import time
 
@@ -17,7 +19,7 @@ from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, 
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
-from .task_context import root_owner_prompt, sync_packages, task_directory
+from .task_context import inside, root_owner_prompt, sync_packages, task_directory
 
 LOG = logging.getLogger(__name__)
 HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh"})
@@ -26,7 +28,8 @@ RECONCILE_DEADLINE_MS = 15 * 60 * 1000
 
 class Controller:
     def __init__(self, store, hapi, github=None, *, kinds=None, reclaimer=None,
-                 clock=now_ms, max_thinking=4, settle_ms=1000, task_root=None, advisors=None):
+                 clock=now_ms, max_thinking=4, settle_ms=1000, task_root=None, advisors=None,
+                 owner_spawn=None):
         if max_thinking < 1:
             raise ValueError("max_thinking must be positive")
         self.store, self.hapi, self.github = store, hapi, github
@@ -35,6 +38,10 @@ class Controller:
         self.reclaimer = reclaimer or Reclaimer(self.kinds)
         self.clock, self.max_thinking = clock, max_thinking
         self.task_root = Path(task_root).resolve() if task_root else None
+        self.owner_spawn = dict(owner_spawn) if owner_spawn is not None else None
+        if self.owner_spawn is not None and (not self.task_root or not all(
+                self.owner_spawn.get(field) for field in ("machine", "agent", "model", "effort"))):
+            raise ValueError("automatic Owner requires task root and resolved machine, agent, model and effort")
         self.reconciler = Reconciler(hapi, settle_ms=settle_ms)
         self.close_hooks = {"post_review": self._post_review, "close_advisor": self._close_advisor}
 
@@ -589,6 +596,37 @@ class Controller:
                     detail = "parked; abort/turn stop unconfirmed"
         self.store.set_task(task["id"], detail=detail)
 
+    def _owner_post_instruction(self, task_id, key, *, target=None):
+        if not self.task_root:
+            return ""
+        # The runner need not inherit controller.env (or any runtime credentials).
+        db = self.store.conn.execute("PRAGMA database_list").fetchone()["file"]
+        directory = task_directory(self.task_root, task_id)
+        answer = directory / "runs" / f"reply-{key}.md"
+        command = [sys.executable, "-B", "-m", "v2.cli", "--db", db, "post", task_id,
+                   "--op", f"reply-{key}", "--body-file", str(answer)]
+        if target and target != task_id:
+            command.extend(("--target", target))
+        return (f"\n\n完成后将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
+                "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n"
+                f"cd {shlex.quote(str(Path(__file__).resolve().parent.parent))} && {shlex.join(command)}")
+
+    def _reserve_owner(self, task, event, key):
+        task_id = task["id"]
+        directory = task_directory(self.task_root, task_id)
+        run_dir = inside(directory, directory / "runs" / "owner-1")
+        run_dir.mkdir(exist_ok=True)
+        snapshot = event.get("issue_snapshot") or {}
+        if event["kind"] == "comment" and "body" not in snapshot:
+            snapshot = self.github.issue(task_id)
+        prompt = (f"GitHub Issue: https://github.com/{event['repo']}/issues/{event['number']}\n"
+                  f"标题: {snapshot.get('title', task['title'])}\n"
+                  f"正文:\n{snapshot.get('body', event.get('body')) or ''}")
+        if event["kind"] == "comment":
+            prompt += f"\n\n触发评论 {event['key']} from {event['actor']}:\n{event.get('body') or ''}"
+        prompt += self._owner_post_instruction(task_id, key)
+        return self.dispatch(task_id, key, prompt, spawn={**self.owner_spawn, "directory": str(run_dir)})
+
     def _route(self, event):
         task_id = issue_key(event["repo"], event["number"])
         task = self.store.task(task_id)
@@ -609,32 +647,34 @@ class Controller:
             return finish(state, f"dispatch {existing['state']}: {existing['detail']}", existing["task_id"])
 
         body = event.get("body") or ""
-        comments = self.github.comments(task_id) if task and parts(body)[1] else []
-        route = route_event(event, exists=task is not None, comments=comments)
+        # Retry the same admission if interrupted between task and dispatch
+        # reservation; never reinterpret other historical Issue create events.
+        retry_admission = (self.owner_spawn is not None and task and task["state"] == "open"
+                           and not task["origin_id"] and task["metadata"].get("admission_event") == event["key"])
+        route = route_event(event, exists=task is not None and not retry_admission)
+        if task and route.action in ("owner-followup", "needs-human") and parts(body)[1]:
+            route = route_event(event, exists=True, comments=self.github.comments(task_id))
         action = route.action
         if action == "admit":
-            self.add_task(event["repo"], event["number"], title=event.get("title", ""),
-                          metadata={"admitted_by": event["actor"]})
-            return finish(detail="admitted; awaiting resolved v4f Owner dispatch")
+            task = self.add_task(event["repo"], event["number"], title=event.get("title", ""),
+                                 metadata={"admitted_by": event["actor"], "admission_event": event["key"]})
+            if self.owner_spawn is None:
+                return finish(detail="admitted; awaiting resolved v4f Owner dispatch")
+        # Also accept the next authorized comment on an already admitted root
+        # that never received its first Owner (no new generation or bulk scan).
+        if (action in ("admit", "owner-followup") and self.owner_spawn is not None
+                and task["parent_id"] is None and task["state"] == "open"
+                and not task["origin_id"] and event.get("issue_state") == "open"):
+            self._reserve_owner(task, event, key)
+            return finish("waiting", "admitted; v4f Owner dispatch reserved")
         if action == "ignore":
             return finish(detail=route.detail or "ignored")
         if action == "needs-human":
             return finish("needs-human", route.detail)
-        if action == "start":
-            if task["state"] == "parked":
-                self.store.set_task(task_id, state="open", detail="")
-            return finish(detail="already admitted; closed generations require explicit new dispatch")
-        if action == "status":
-            if not self.store.post(key):
-                summary = self.status(task_id)
-                text = f"Issue {task_id}: {task['state']} {task['detail']}\n"
-                text += "\n".join(f"- {r['id']}: {r['state']} {r['detail']}" for r in summary["runs"])
-                self.github.post(key, task_id, text)
-            return finish()
-        if action in ("close", "close-reclaim"):
-            if event.get("kind") == "closed" and task["state"] in ("open", "parked"):
+        if action == "close":
+            if task["state"] in ("open", "parked"):
                 # An observed Issue closure must not cut off an already reserved
-                # reply. Explicit Owner close commands keep their stop semantics.
+                # reply. Explicit CLI close keeps its stop semantics.
                 inflight = {"sending", "queued", "invoked", "recovering"}
                 if task["state"] == "open":
                     inflight.update(("pending", "spawning", "resuming"))
@@ -647,20 +687,10 @@ class Controller:
                         return finish("waiting", "waiting for in-flight reply reconciliation")
                     detail = "closed after reconcile deadline; unsettled: " + ",".join(
                         f"{run['id']}:{run['state']}" for run in pending)
-                    self.close(task_id, reclaim=action == "close-reclaim")
+                    self.close(task_id)
                     return finish("needs-human", detail)
-            self.close(task_id, reclaim=action == "close-reclaim")
+            self.close(task_id)
             return finish(detail="close requested")
-        if action == "reclaim":
-            if task["state"] != "closed":
-                return finish("needs-human", "close the Issue first")
-            self.reclaim(task_id)
-            return finish(detail="reclaim requested")
-        if action == "park":
-            if task["state"] not in ("open", "parked"):
-                return finish("needs-human", "Issue cannot be parked")
-            self.park(task_id)
-            return finish(detail="park requested")
 
         target = self._task(task["parent_id"] or task_id)
         prompt = f"GitHub {task_id} {event['key']} from {event['actor']}:\n{body}"
@@ -709,6 +739,8 @@ class Controller:
             return finish("needs-human", "Owner generation is closed; explicit new dispatch required", target["id"])
         if target["state"] != "open" or not origin or not origin["session_id"]:
             return finish("waiting", "waiting for the existing Owner/advisor binding", target["id"])
+        if action in ("owner-followup", "owner-advisor-new-generation"):
+            prompt += self._owner_post_instruction(target["id"], key, target=task_id)
         try:
             self.dispatch(target["id"], key, prompt)
         except sqlite3.IntegrityError:

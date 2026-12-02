@@ -160,6 +160,15 @@ def advisor_selector(mode):
     return AdvisorSelector(backends)
 
 
+def default_owner_spawn(local_machine):
+    spec = {field: os.getenv(f"COCODB_OWNER_{field.upper()}")
+            for field in ("agent", "model", "effort", "machine")}
+    if not any(spec.values()):
+        return None  # Manual dispatch remains available without a default Owner.
+    spec["machine"] = spec["machine"] or local_machine
+    return spec
+
+
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
@@ -186,6 +195,7 @@ def main(argv=None):
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
             controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
+                                    owner_spawn=default_owner_spawn(args.local_machine) if args.command in ("tick", "loop") else None,
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
                                                         local_machine_id=args.local_machine))
             match args.command:

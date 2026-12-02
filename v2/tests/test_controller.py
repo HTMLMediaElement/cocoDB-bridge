@@ -188,9 +188,9 @@ class ControllerTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.store.run("one")["state"], "queued")
 
-    def test_control_event_admission_dedup_and_followup(self):
+    def test_event_admission_without_default_owner_dedup_and_followup(self):
         event = {"key": "comment:10", "repo": "example/repo", "number": 2,
-                 "kind": "comment", "actor": "oodavy41", "body": "/agent start"}
+                 "kind": "comment", "actor": "oodavy41", "issue_state": "open", "body": "New request"}
         self.store.record_event(event)
         self.store.record_event(event)
         self.core.tick()
