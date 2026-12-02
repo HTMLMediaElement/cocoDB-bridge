@@ -58,6 +58,12 @@ class UsageTests(unittest.TestCase):
         text = footer(self.store, self.child, self.read, now=self.now)
         self.assertIn("**任务用量**：Owner/子任务会话 1/1（累计） · 登记派发 3", text)
         self.assertIn("执行 host_ops dsh/high · 子 Issue #2 · 已记录回合时长 0h 0m 10s（含等待）", text)
+        many = [self.store.add_task("example/repo", number, parent=self.root, kind="host_ops")["id"]
+                for number in (30, 10, 20)]
+        for index, task in enumerate(many):
+            self.run_fixture(task, "w" + task.rsplit("#", 1)[1] + "x", f"w{index}", 1)
+        ordered = footer(self.store, self.root, self.read, now=self.now)
+        self.assertIn("子 Issue #2 #10 #20 等 4 个", ordered)
         root_text = footer(self.store, self.root, self.read, now=self.now)
         self.assertIn("执行 Owner dsh/high", root_text)
         self.assertIn("**当前用量**：HAPI 7日 tokens 12,345 · 请求 7", text)

@@ -677,7 +677,7 @@ class Controller:
                 f"{target or task_id} --spawn-json '<resolve 结果>' --prompt-file <路径>")
         if ack:
             plan, brief = command(f"ack-{key}")
-            text += (f"\n\n本事件预计超过 1 分钟：先在两分钟内把计划与已建子 Issue 链接写入 {plan}，"
+            text += (f"\n\n本事件预计超过 1 分钟：先在一分钟内把计划（子 Issue 可稍后补链接）写入 {plan}，"
                      "执行以下命令预留 ack（随后再用 reply 收尾，两条都会按序发布）：\n" + brief)
         text += (f"\n\n完成后将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
                  "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n" + reply)

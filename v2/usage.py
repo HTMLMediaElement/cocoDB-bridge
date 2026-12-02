@@ -74,7 +74,7 @@ def _task_usage(store, task_id, now):
     role = "Owner" if task["parent_id"] is None else (task["kind"] or "子任务")
     executor = "/".join(part for part in (agent, effort) if part) or "N/A"
     # Only this root's registered children, in the order they were admitted.
-    numbers = [t["number"] for t in store.tasks() if t["parent_id"] == root_id]
+    numbers = sorted(t["number"] for t in store.tasks() if t["parent_id"] == root_id)
     scope = f"子 Issue {' '.join(f'#{n}' for n in numbers[:3])}"
     scope += f" 等 {len(numbers)} 个" if len(numbers) > 3 else ""
     return (f"Owner/子任务会话 {len(owners)}/{len(children)}（累计） · "

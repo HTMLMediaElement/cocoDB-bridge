@@ -148,6 +148,33 @@ class TaskContextTests(unittest.TestCase):
         self.assertEqual(run["state"], "queued")
         self.assertEqual(self.store.events()[0]["state"], "waiting")
 
+    def test_child_comment_followup_publishes_to_the_child_from_the_owner(self):
+        core = self.automatic_controller()
+        self.gh.add_issue(1, "Root", body="Original root request")
+        child = self.child(5)
+        for number, task in ((1, self.root), (5, child)):
+            run = core.dispatch(task, f"owner{number}", "Seed", spawn={
+                **self.spawn, "directory": f"/fixture/owner-{number}"})
+            self.store.set_run(run["id"], state="spawning")
+            self.store.bind_session(run["id"], f"s{number}")
+            self.hub.add_session(f"s{number}", path=f"/fixture/owner-{number}", machine="m1")
+            self.store.set_run(run["id"], state="settled")
+        event = {"key": "comment:5", "repo": "example/repo", "number": 5, "kind": "comment",
+                 "actor": "oodavy41", "issue_state": "open", "body": "Please ship it",
+                 "issue_snapshot": self.gh.issues[5], "title": "Child", "raw": {"id": 901}}
+        self.store.record_event(event)
+        core.tick()
+        prompt = next(run["prompt"] for run in self.store.runs(self.root)
+                      if run["prompt"] and "--op ack-" in run["prompt"])
+        # The root Owner stays the executor; the reservation targets the child so
+        # the answer lands where the human asked.
+        self.assertIn("post 'example/repo#1'", prompt)
+        self.assertIn("--target 'example/repo#5'", prompt)
+        self.assertIn("--op ack-", prompt)
+        self.assertLess(prompt.index("--op ack-"), prompt.index("--op reply-"))
+        self.assertEqual({path for path, _ in self.gh.reactions},
+                         {"repos/example/repo/issues/comments/901/reactions"})
+
     def test_owner_budget_and_package_precedes_initial_spawn(self):
         rules = OWNER_PROMPT.read_text()
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
