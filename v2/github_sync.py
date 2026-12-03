@@ -518,6 +518,8 @@ class GithubSync:
     def reserve_post(self, op, task_id, body, *, target=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", op) or OP_MARKER.search(body) or USAGE_MARKER in body:
             raise ValueError("invalid outbound operation id or preexisting marker")
+        if not re.sub(r"[\s\ufeff\u200b\u200c\u200d]+", "", body):
+            raise ValueError("outbound post requires a substantive body")
         target = target or task_id
         _issue_path(target)
         marked = body.rstrip() + f"\n\n<!-- cocodb:v2 op={op} -->"

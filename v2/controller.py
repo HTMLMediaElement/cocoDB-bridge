@@ -688,7 +688,7 @@ class Controller:
 
     def _acknowledge(self, event):
         """Mechanical admission receipt: zero-model latency, best effort only."""
-        if self.github is None:
+        if self.github is None or event.get("acknowledged"):
             return
         raw = event.get("raw") or {}
         comment_id = raw.get("id") if event.get("kind") == "comment" else None
@@ -697,6 +697,11 @@ class Controller:
                               comment_id=comment_id)
         except (GhError, ValueError, KeyError, TypeError) as exc:
             LOG.warning("admission reaction unconfirmed: %s", type(exc).__name__)
+        event["acknowledged"] = True
+        try:
+            self.store.mark_event_acknowledged(event)
+        except sqlite3.Error as exc:
+            LOG.warning("admission reaction state unconfirmed: %s", type(exc).__name__)
 
     def _reserve_owner(self, task, event, key):
         task_id = task["id"]
@@ -714,7 +719,7 @@ class Controller:
         prompt += self._owner_post_instruction(task_id, key, ack=True)
         return self.dispatch(task_id, key, prompt, spawn={**self.owner_spawn, "directory": str(run_dir)})
 
-    def _route(self, event, *, first_route=True):
+    def _route(self, event):
         task_id = issue_key(event["repo"], event["number"])
         task = self.store.task(task_id)
         key = hashlib.sha256((task_id + ":" + event["key"]).encode()).hexdigest()[:32]
@@ -755,8 +760,7 @@ class Controller:
         if (action in ("admit", "owner-followup") and self.owner_spawn is not None
                 and task["parent_id"] is None and task["state"] == "open"
                 and not task["origin_id"] and event.get("issue_state") == "open"):
-            if first_route:
-                self._acknowledge(event)
+            self._acknowledge(event)
             self._reserve_owner(task, event, key)
             return finish("waiting", "admitted; v4f Owner dispatch reserved")
         if action == "ignore":
@@ -832,8 +836,7 @@ class Controller:
         if target["state"] != "open" or not origin or not origin["session_id"]:
             return finish("waiting", "waiting for the existing Owner/advisor binding", target["id"])
         if action in ("owner-followup", "owner-advisor-new-generation"):
-            if first_route:
-                self._acknowledge(event)
+            self._acknowledge(event)
             prompt += self._owner_post_instruction(target["id"], key, target=task_id, ack=True)
         try:
             self.dispatch(target["id"], key, prompt)
@@ -854,7 +857,7 @@ class Controller:
                     LOG.warning("GitHub poll %s: %s", repo, exc)
             for row in self.store.events(pending=True):
                 try:
-                    self._route(row["payload"], first_route=row["state"] == "pending")
+                    self._route(row["payload"])
                 except (GhError, ValueError, KeyError, sqlite3.Error, OSError) as exc:
                     LOG.warning("GitHub event %s: %s", row["event_key"], exc)
                     state = "needs-human" if isinstance(exc, (ValueError, KeyError)) else "waiting"

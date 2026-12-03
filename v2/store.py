@@ -383,6 +383,18 @@ class Store:
                 (state, detail, task_id, event["repo"].lower(), str(event["key"])),
             )
 
+    def mark_event_acknowledged(self, event):
+        with self.transaction():
+            row = self._one("SELECT payload FROM github_events WHERE repo=? AND event_key=?",
+                            (event["repo"].lower(), str(event["key"])))
+            if row is None or row["payload"].get("acknowledged"):
+                return
+            payload = {**row["payload"], "acknowledged": True}
+            self.conn.execute(
+                "UPDATE github_events SET payload=? WHERE repo=? AND event_key=?",
+                (dumps(payload), event["repo"].lower(), str(event["key"])),
+            )
+
     def post(self, op):
         return self._one("SELECT * FROM outbound_posts WHERE op=?", (op,))
 

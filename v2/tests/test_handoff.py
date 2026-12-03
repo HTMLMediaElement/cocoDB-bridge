@@ -7,11 +7,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from v2.controller import Controller
-from v2.github_sync import GithubSync, USAGE_MARKER
+from v2.github_sync import GhError, GithubSync, USAGE_MARKER
 from v2.handoff import notice
 from v2.hapi_client import HapiClient
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.usage import with_footer
 
 
 class HandoffTests(unittest.TestCase):
@@ -104,13 +105,14 @@ class HandoffTests(unittest.TestCase):
         run = self.assert_busy_followup(1, body="> Advice.\n\nWhy?")
         self.assertIn("Closed advisor generation", run["prompt"])
 
-    def test_admission_retry_reacts_only_on_first_route(self):
+    def test_admission_retry_reacts_once_after_dispatch_failure(self):
         self.gh.add_issue(3, "New request")
         key = self.record(3, kind="issue", body="Please handle this")
         with patch.object(self.core, "dispatch", side_effect=OSError("reservation interrupted")):
             with self.assertLogs("v2.controller", level="WARNING"):
                 self.core.tick()
         self.assertEqual(self.store.events()[0]["state"], "waiting")
+        self.assertTrue(self.store.events()[0]["payload"].get("acknowledged"))
         self.assertIsNone(self.store.origin("example/repo#3"))
         self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/3/reactions", "eyes")])
 
@@ -119,6 +121,86 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.store.origin("example/repo#3")["id"], key)
         self.assertEqual(self.store.run(key)["state"], "queued")
         self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/3/reactions", "eyes")])
+
+    def test_quoted_followup_retries_reaction_after_comments_read_failure(self):
+        self.start_owner()
+        self.settle("owner")
+        self.gh.add_comment(1, "Advice.\n<!-- advisor=neon backend=agy session=old status=closed -->", ident=19)
+        key = self.record(body="> Advice.\n\nWhy?")
+        original = self.gh.request
+        fail_comments = True
+
+        def request(method, path, body=None):
+            nonlocal fail_comments
+            if fail_comments and method == "GET" and path.startswith("repos/example/repo/issues/1/comments?"):
+                fail_comments = False
+                raise GhError("fixture comments read failure")
+            return original(method, path, body)
+
+        with patch.object(self.gh, "request", side_effect=request):
+            with self.assertLogs("v2.controller", level="WARNING"):
+                self.core.tick()
+            event = self.store.events()[0]
+            self.assertEqual(event["state"], "waiting")
+            self.assertIn("GhError: fixture comments read failure", event["detail"])
+            self.assertFalse(event["payload"].get("acknowledged"))
+            self.assertEqual(self.gh.reactions, [])
+            self.assertIsNone(self.store.run(key))
+
+            self.core.tick()
+            self.assertEqual(self.store.run(key)["state"], "queued")
+            self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/comments/42/reactions", "eyes")])
+            self.assertTrue(self.store.events()[0]["payload"].get("acknowledged"))
+            for _ in range(3):
+                self.core.tick()
+            self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/comments/42/reactions", "eyes")])
+
+    def test_unbound_owner_retries_reaction_after_binding(self):
+        self.core.dispatch(self.root, "owner", "Initial work",
+                           spawn={**self.spawn, "directory": str(self.path / "owner")})
+        self.core.park(self.root)
+        key = self.record()
+        self.core.tick()
+        event = self.store.events()[0]
+        self.assertEqual(event["state"], "waiting")
+        self.assertEqual(event["detail"], "waiting for the existing Owner/advisor binding")
+        self.assertFalse(event["payload"].get("acknowledged"))
+        self.assertIsNone(self.store.origin(self.root)["session_id"])
+        self.assertEqual(self.gh.reactions, [])
+
+        self.store.set_task(self.root, state="open")
+        self.core.tick()
+        self.assertEqual(self.store.origin(self.root)["session_id"], "s1")
+        self.assertEqual(self.gh.reactions, [])
+        self.settle("owner")
+        self.core.tick()
+        self.assertEqual(self.store.run(key)["state"], "queued")
+        self.assertTrue(self.store.events()[0]["payload"].get("acknowledged"))
+        self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/comments/42/reactions", "eyes")])
+        for _ in range(3):
+            self.core.tick()
+        self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/comments/42/reactions", "eyes")])
+
+    def test_admission_reaction_persists_across_store_reopen(self):
+        self.start_owner()
+        self.settle("owner")
+        key = self.record()
+        # Restart between the receipt and any dispatch or event-state advancement.
+        self.core._acknowledge(self.store.events()[0]["payload"])
+        self.assertEqual(self.store.events()[0]["state"], "pending")
+        self.assertIsNone(self.store.run(key))
+        self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/comments/42/reactions", "eyes")])
+        self.store.close()
+        self.store = Store(self.path / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.github = GithubSync(self.store, self.gh, self.usage_reader)
+        self.core = Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
+                               task_root=self.path / "tasks", owner_spawn=self.spawn)
+        self.assertTrue(self.store.events()[0]["payload"].get("acknowledged"))
+        for _ in range(3):
+            self.core.tick()
+        self.assertEqual(self.store.run(key)["state"], "queued")
+        self.assertEqual(self.gh.reactions, [("repos/example/repo/issues/comments/42/reactions", "eyes")])
 
     def followup(self, number=1):
         self.start_owner()
@@ -133,21 +215,26 @@ class HandoffTests(unittest.TestCase):
     def reply_path(self, owner, key):
         return Path(self.store.task(owner)["metadata"]["task_directory"]) / "runs" / f"reply-{key}.md"
 
-    def assert_pickup(self, owner, key, number):
-        self.assertIsNone(self.store.post(f"reply-{key}"))
-        self.reply_path(owner, key).write_text("Substantive answer", encoding="utf-8")
+    def assert_pickup(self, owner, key, number, *, text="Substantive answer", encoding="utf-8"):
+        op = f"reply-{key}"
+        self.assertIsNone(self.store.post(op))
+        self.reply_path(owner, key).write_text(text, encoding=encoding)
         self.core.tick()
-        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+        self.assertEqual(self.store.events()[0]["detail"], f"dispatch settled: {op} picked up; awaiting publication")
         self.assertEqual(self.store.events()[0]["task_id"], owner)
         self.assertIsNone(self.store.run(f"nudge-{key}"))
-        post = self.store.post(f"reply-{key}")
+        post = self.store.post(op)
         self.assertIsNotNone(post)
         self.assertEqual((post["state"], post["task_id"], post["target"]),
                          ("posted", owner, f"example/repo#{number}"))
-        self.assertTrue(post["body"].startswith("Substantive answer\n"))
+        self.assertTrue(post["body"].startswith(text + "\n"))
         self.assertIn(USAGE_MARKER, post["body"])
         self.usage_reader.assert_called()
         self.core.tick()
+        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertEqual(self.store.events()[0]["detail"], f"dispatch settled: {op} posted")
+        self.assertIsNone(self.store.run(f"nudge-{key}"))
         self.assertEqual(self.comment_posts(), [("POST", f"repos/example/repo/issues/{number}/comments",
                                                  {"body": post["body"]})])
 
@@ -185,9 +272,19 @@ class HandoffTests(unittest.TestCase):
     def assert_one_nudge(self, key):
         self.assertEqual([r["id"] for r in self.store.runs() if r["id"].startswith("nudge-")], [f"nudge-{key}"])
 
-    def assert_nudge(self, key, number=1):
+    def test_reply_only_owner_post_instruction(self):
+        key = "fixture"
+        prompt = self.core._owner_post_instruction(self.root, key, reply_only=True)
+        self.assertTrue(prompt.startswith("将面向用户的实质答复写入"))
+        self.assertIn("无需读取凭据", prompt)
+        self.assertEqual(prompt.count("cd "), 1)
+        for forbidden in ("子 Issue/派发", "ack-", "child-create", "dispatch"):
+            self.assertNotIn(forbidden, prompt)
+
+    def assert_nudge(self, key, number=1, *, advance=True):
         nudge_id = f"nudge-{key}"
-        self.core.tick()
+        if advance:
+            self.core.tick()
         self.assertEqual(self.store.events()[0]["state"], "waiting")
         self.assertEqual(self.store.events()[0]["detail"], f"delivery nudge reserved: {nudge_id}")
         nudge = self.store.run(nudge_id)
@@ -225,6 +322,28 @@ class HandoffTests(unittest.TestCase):
 
     def test_whitespace_reply_file_nudges(self):
         self.assert_rejected_contents(b" \n\t")
+
+    def test_bom_only_reply_file_nudges(self):
+        self.assert_rejected_contents(b"\xef\xbb\xbf")
+
+    def test_bom_and_whitespace_reply_file_nudges(self):
+        self.assert_rejected_contents(b"\xef\xbb\xbf \n\t")
+
+    def test_zero_width_only_reply_file_nudges(self):
+        self.assert_rejected_contents("\u200b\u200c\u200d ".encode("utf-8"))
+
+    def test_reply_file_strips_bom_prefix(self):
+        key = self.followup()
+        self.assert_pickup(self.root, key, 1, text="Real answer", encoding="utf-8-sig")
+
+    def test_reserve_post_rejects_non_substantive_bodies(self):
+        bodies = ("", " \n\t", "\ufeff", "\ufeff \n\t", "\u200b\u200c\u200d ")
+        for index, body in enumerate(bodies):
+            op = f"empty-body-{index}"
+            with self.subTest(body=body):
+                with self.assertRaises(ValueError):
+                    self.github.reserve_post(op, self.root, body)
+                self.assertIsNone(self.store.post(op))
 
     def test_invalid_utf8_reply_file_nudges(self):
         self.assert_rejected_contents(b"\xff")
@@ -283,14 +402,25 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(self.store.events()[0]["detail"], f"waiting for Owner session to reserve nudge-{key}")
             self.assertIsNone(self.store.run(f"nudge-{key}"))
         self.settle("other")
-        nudge_id = self.assert_nudge(key, 2)
-        self.github.reserve_post(f"reply-{key}", self.root, "Answer", target=child)
+        nudge_id = f"nudge-{key}"
+        self.assertIsNone(self.store.run(nudge_id))
+        self.core.tick()
+        self.assertEqual(self.store.run(nudge_id)["state"], "queued")
+        self.assert_nudge(key, 2, advance=False)
+        op = f"reply-{key}"
+        self.assertEqual(self.github.reserve_post(op, self.root, "Answer", target=child)["state"], "pending")
+        self.core.tick()
+        self.assertEqual(self.store.post(op)["state"], "posted")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+        self.assertEqual(self.store.run(nudge_id)["state"], "queued")
         self.core.tick()
         self.assertEqual(self.store.events()[0]["state"], "done")
         self.assertEqual(self.store.run(nudge_id)["state"], "queued")
         self.settle(nudge_id)
         self.core.tick()
         self.assertIsNone(self.store.post(f"sys-noreply-{key}"))
+        self.assertEqual(self.comment_posts(), [("POST", "repos/example/repo/issues/2/comments",
+                                                 {"body": self.store.post(op)["body"]})])
         self.assert_one_nudge(key)
 
     def test_reply_file_waits_until_nudge_settles_then_delivers(self):
@@ -302,10 +432,92 @@ class HandoffTests(unittest.TestCase):
         self.assertIsNone(self.store.post(f"reply-{key}"))
         self.settle(nudge_id)
         self.core.tick()
-        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
         self.assertEqual(self.store.post(f"reply-{key}")["state"], "posted")
+        self.core.tick()
+        self.assertEqual(self.store.events()[0]["state"], "done")
         self.assertIsNone(self.store.post(f"sys-noreply-{key}"))
+        self.assertEqual(len(self.comment_posts()), 1)
         self.assert_one_nudge(key)
+
+    def test_unconfirmed_reply_waits_until_publication_readback(self):
+        key = self.followup()
+        op = f"reply-{key}"
+        self.github.reserve_post(op, self.root, "Answer")
+        self.gh.lost_response = True
+        original = self.gh.request
+
+        def request(method, path, body=None):
+            result = original(method, path, body)
+            if method == "GET" and path.startswith("repos/example/repo/issues/1/comments?"):
+                return []
+            return result
+
+        with patch.object(self.gh, "request", side_effect=request):
+            for _ in range(3):
+                self.core.tick()
+                self.assertEqual(self.store.post(op)["state"], "sending")
+                self.assertEqual(self.store.events()[0]["state"], "waiting")
+                self.assertEqual(len(self.comment_posts()), 1)
+                self.assertIsNone(self.store.run(f"nudge-{key}"))
+            self.assertEqual(self.store.events()[0]["detail"], f"waiting for {op} publication (sending)")
+
+        self.core.tick()
+        self.assertEqual(self.store.post(op)["state"], "posted")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+        self.core.tick()
+        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertEqual(len(self.comment_posts()), 1)
+        self.assertIsNone(self.store.run(f"nudge-{key}"))
+
+    def test_ambiguous_reply_readback_needs_human(self):
+        key = self.followup()
+        op = f"reply-{key}"
+        post = self.github.reserve_post(op, self.root, "Answer")
+        for ident in (20, 21):
+            self.gh.add_comment(1, post["body"], ident=ident)
+        self.core.tick()
+        self.assertEqual(self.store.post(op)["state"], "needs-human")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+        for _ in range(3):
+            self.core.tick()
+            self.assertEqual(self.store.events()[0]["state"], "needs-human")
+        self.assertEqual(self.store.events()[0]["detail"], f"{op} needs-human: ambiguous outbound marker readback")
+        self.assertEqual(self.comment_posts(), [])
+        self.assertIsNone(self.store.run(f"nudge-{key}"))
+
+    def assert_no_substantive_reply(self, key):
+        op = f"reply-{key}"
+        for _ in range(3):
+            self.core.tick()
+            self.assertEqual(self.store.events()[0]["state"], "needs-human")
+        self.assertEqual(self.store.events()[0]["detail"], f"{op} has no substantive body")
+        self.assertIsNone(self.store.run(f"nudge-{key}"))
+        notice_op = f"sys-noreply-{key}"
+        post = self.store.post(notice_op)
+        self.assertIsNotNone(post)
+        self.assertEqual((post["state"], post["task_id"], post["target"]), ("posted", self.root, self.root))
+        self.assertEqual(post["body"], f"本轮预留答复无实质内容（run `{key}`），请人工查看或回复以重试。"
+                                      f"\n\n<!-- cocodb:v2 op={notice_op} -->")
+        self.assertEqual(self.comment_posts(), [("POST", "repos/example/repo/issues/1/comments",
+                                                 {"body": post["body"]})])
+
+    def test_corrupted_empty_reply_row_needs_human(self):
+        key = self.followup()
+        op = f"reply-{key}"
+        # Bypass admission validation to simulate an already persisted invalid row.
+        self.store.reserve_post(op, self.root, self.root, "")
+        self.store.set_post(op, state="posted")
+        self.assert_no_substantive_reply(key)
+
+    def test_usage_footer_without_substantive_reply_needs_human(self):
+        key = self.followup()
+        op = f"reply-{key}"
+        marked = f"\n\n<!-- cocodb:v2 op={op} -->"
+        self.store.reserve_post(op, self.root, self.root, marked)
+        self.assertTrue(self.store.begin_post(op, marked, with_footer(marked, op, "Usage only")))
+        self.store.set_post(op, state="posted")
+        self.assert_no_substantive_reply(key)
 
     def assert_no_reply_exit(self, terminal):
         key = self.followup()
@@ -351,6 +563,38 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.store.posts(), [])
         self.store.set_task(self.root, state="open")
         self.assert_nudge(key)
+
+    def assert_parked_reply_waits_for_publication(self, *, from_file):
+        key = self.followup()
+        op = f"reply-{key}"
+        self.core.park(self.root)
+        if from_file:
+            self.reply_path(self.root, key).write_text("Answer", encoding="utf-8")
+            self.assertIsNone(self.store.post(op))
+        else:
+            self.assertEqual(self.github.reserve_post(op, self.root, "Answer")["state"], "pending")
+        for _ in range(3):
+            self.core.tick()
+            self.assertEqual(self.store.post(op)["state"], "pending")
+            self.assertEqual(self.store.events()[0]["state"], "waiting")
+            self.assertEqual(self.comment_posts(), [])
+            self.assertIsNone(self.store.run(f"nudge-{key}"))
+        self.assertEqual(self.store.events()[0]["detail"], f"waiting for {op} publication (pending)")
+
+        self.store.set_task(self.root, state="open")
+        self.core.tick()
+        self.assertEqual(self.store.post(op)["state"], "posted")
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+        self.core.tick()
+        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertEqual(len(self.comment_posts()), 1)
+        self.assertIsNone(self.store.run(f"nudge-{key}"))
+
+    def test_parked_owner_reserved_reply_waits_for_publication(self):
+        self.assert_parked_reply_waits_for_publication(from_file=False)
+
+    def test_parked_owner_picked_up_reply_waits_for_publication(self):
+        self.assert_parked_reply_waits_for_publication(from_file=True)
 
     def test_unbound_open_owner_notifies_once_and_waits(self):
         key = self.record()

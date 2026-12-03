@@ -1,11 +1,25 @@
 """Mechanical Owner delivery checks and notices."""
 import logging
+import re
 import sqlite3
 
 from .github_sync import OP_MARKER, USAGE_MARKER
 from .task_context import inside, task_directory
+from .usage import source_body
 
 LOG = logging.getLogger(__name__)
+INVISIBLE_OR_SPACE = re.compile(r"[\s\ufeff\u200b\u200c\u200d]+")
+
+
+def has_content(text):
+    return bool(INVISIBLE_OR_SPACE.sub("", text))
+
+
+def substantive_reply(body, op):
+    src = source_body(body, op)
+    marker = f"\n\n<!-- cocodb:v2 op={op} -->"
+    plain = src[:-len(marker)] if src.endswith(marker) else src
+    return has_content(plain) and not OP_MARKER.search(plain) and USAGE_MARKER not in plain
 
 
 def notice(store, github, op, task_id, target, text):
@@ -21,10 +35,10 @@ def pickup_reply(store, github, task_root, owner_id, key, *, target):
         path = inside(directory, directory / "runs" / f"reply-{key}.md")
         if not path.exists() or path.is_symlink() or not path.is_file():
             return False
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, ValueError, RuntimeError):
         return False
-    if not text.strip():
+    if not has_content(text):
         return False
     if OP_MARKER.search(text) or USAGE_MARKER in text:
         LOG.warning("reply file %s contains an outbound marker", path)
@@ -40,13 +54,23 @@ def reconcile_delivery(controller, event, existing, key, target_issue):
     if owner_task is None or owner_task["parent_id"] is not None or github is None or task_root is None:
         return "done", f"dispatch {existing['state']}: {existing['detail']}"
     reply_op, nudge_id = f"reply-{key}", f"nudge-{key}"
-    if store.post(reply_op) is not None:
-        return "done", f"dispatch settled: {reply_op} reserved"
+    reply = store.post(reply_op)
+    if reply is not None:
+        if not substantive_reply(reply["body"], reply_op):
+            if owner_task["state"] != "closed":
+                notice(store, github, f"sys-noreply-{key}", owner_id, target_issue,
+                       f"本轮预留答复无实质内容（run `{key}`），请人工查看或回复以重试。")
+            return "needs-human", f"{reply_op} has no substantive body"
+        if reply["state"] == "posted":
+            return "done", f"dispatch settled: {reply_op} posted"
+        if reply["state"] == "needs-human":
+            return "needs-human", f"{reply_op} needs-human: {reply['detail']}"
+        return "waiting", f"waiting for {reply_op} publication ({reply['state']})"
     nudge = store.run(nudge_id)
     if nudge is not None and nudge["state"] not in ("settled", "closed", "needs-human"):
         return "waiting", f"delivery nudge {nudge['state']}: {nudge['detail']}"
     if pickup_reply(store, github, task_root, owner_id, key, target=target_issue):
-        return "done", f"dispatch settled: {reply_op} picked up from file"
+        return "waiting", f"dispatch settled: {reply_op} picked up; awaiting publication"
     if nudge is None:
         if owner_task["state"] == "parked":
             return "waiting", "Owner parked; waiting to resume delivery check"
