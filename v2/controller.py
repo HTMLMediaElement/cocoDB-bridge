@@ -16,6 +16,7 @@ from .advisor.routing import (MANAGED_BACKENDS, NATIVE_AGENTS, external_spawn, m
 from .advisor.selector import NEON_PRIORITY
 from .advisor.webui_playwright import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
+from .handoff import notice, reconcile_delivery
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
 from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
@@ -652,7 +653,7 @@ class Controller:
                     detail = "parked; abort/turn stop unconfirmed"
         self.store.set_task(task["id"], detail=detail)
 
-    def _owner_post_instruction(self, task_id, key, *, target=None, ack=False):
+    def _owner_post_instruction(self, task_id, key, *, target=None, ack=False, reply_only=False):
         if not self.task_root:
             return ""
         # The runner need not inherit controller.env (or any runtime credentials).
@@ -669,6 +670,10 @@ class Controller:
             return path, f"cd {root} && {shlex.join(argv)}"
 
         answer, reply = command(f"reply-{key}")
+        reply_instruction = (f"将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
+                             "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n" + reply)
+        if reply_only:
+            return reply_instruction
         cli = f"cd {root} && {shlex.quote(sys.executable)} -B -m v2.cli --db {shlex.quote(str(db))}"
         text = ("\n\n子 Issue/派发同样免凭据，正文与 prompt 先写文件再引用：\n"
                 f"{cli} child-create {task_id} --op child-<key> --kind <worktree_coder|host_ops|cross_reviewer> "
@@ -679,9 +684,7 @@ class Controller:
             plan, brief = command(f"ack-{key}")
             text += (f"\n\n本事件预计超过 1 分钟：先在一分钟内把计划（子 Issue 可稍后补链接）写入 {plan}，"
                      "执行以下命令预留 ack（随后再用 reply 收尾，两条都会按序发布）：\n" + brief)
-        text += (f"\n\n完成后将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
-                 "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n" + reply)
-        return text
+        return text + "\n\n完成后" + reply_instruction
 
     def _acknowledge(self, event):
         """Mechanical admission receipt: zero-model latency, best effort only."""
@@ -711,7 +714,7 @@ class Controller:
         prompt += self._owner_post_instruction(task_id, key, ack=True)
         return self.dispatch(task_id, key, prompt, spawn={**self.owner_spawn, "directory": str(run_dir)})
 
-    def _route(self, event):
+    def _route(self, event, *, first_route=True):
         task_id = issue_key(event["repo"], event["number"])
         task = self.store.task(task_id)
         key = hashlib.sha256((task_id + ":" + event["key"]).encode()).hexdigest()[:32]
@@ -722,7 +725,10 @@ class Controller:
 
         existing = self.store.run(key)
         if existing:
-            if existing["state"] in ("settled", "closed"):
+            if existing["state"] == "settled":
+                state, detail = reconcile_delivery(self, event, existing, key, task_id)
+                return finish(state, detail, existing["task_id"])
+            if existing["state"] == "closed":
                 state = "done"
             elif existing["state"] == "needs-human":
                 state = "needs-human"
@@ -749,7 +755,8 @@ class Controller:
         if (action in ("admit", "owner-followup") and self.owner_spawn is not None
                 and task["parent_id"] is None and task["state"] == "open"
                 and not task["origin_id"] and event.get("issue_state") == "open"):
-            self._acknowledge(event)
+            if first_route:
+                self._acknowledge(event)
             self._reserve_owner(task, event, key)
             return finish("waiting", "admitted; v4f Owner dispatch reserved")
         if action == "ignore":
@@ -825,11 +832,15 @@ class Controller:
         if target["state"] != "open" or not origin or not origin["session_id"]:
             return finish("waiting", "waiting for the existing Owner/advisor binding", target["id"])
         if action in ("owner-followup", "owner-advisor-new-generation"):
-            self._acknowledge(event)
+            if first_route:
+                self._acknowledge(event)
             prompt += self._owner_post_instruction(target["id"], key, target=task_id, ack=True)
         try:
             self.dispatch(target["id"], key, prompt)
         except sqlite3.IntegrityError:
+            if action in ("owner-followup", "owner-advisor-new-generation"):
+                notice(self.store, self.github, f"sys-busy-{key}", target["id"], task_id,
+                       "Owner 正在处理上一条输入，本条已排队，结束后自动送达。")
             return finish("waiting", "previous input not yet reconciled", target["id"])
         return finish("waiting", "dispatch reserved", target["id"])
 
@@ -843,7 +854,7 @@ class Controller:
                     LOG.warning("GitHub poll %s: %s", repo, exc)
             for row in self.store.events(pending=True):
                 try:
-                    self._route(row["payload"])
+                    self._route(row["payload"], first_route=row["state"] == "pending")
                 except (GhError, ValueError, KeyError, sqlite3.Error, OSError) as exc:
                     LOG.warning("GitHub event %s: %s", row["event_key"], exc)
                     state = "needs-human" if isinstance(exc, (ValueError, KeyError)) else "waiting"
