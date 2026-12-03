@@ -9,7 +9,7 @@ from v2.github_sync import Gh, GhError, GithubSync, route_event
 from v2.store import Store
 from v2.controller import Controller
 from v2.hapi_client import HapiClient
-from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
 
 
 class GhRuntimeTests(unittest.TestCase):
@@ -236,8 +236,10 @@ class ChildIssueContractTests(unittest.TestCase):
         return [call for call in self.writes() if "/labels" not in call[1]]
 
     def create(self, op, kind="worktree_coder"):
+        dispatch = (child_dispatch("run-" + op)
+                    if kind in ("worktree_coder", "host_ops", "cross_reviewer") else None)
         return self.core.reserve_child(self.root, op, kind, title="Fixture work",
-                                       body="Explicit scope", project_item="project-item")
+                                       body="Explicit scope", project_item="project-item", dispatch=dispatch)
 
     def test_all_five_kinds_create_link_and_deduplicate(self):
         for kind in self.core.kinds.entries:
@@ -265,7 +267,8 @@ class ChildIssueContractTests(unittest.TestCase):
         self.assertEqual(len(self.creates()), 5)
         self.assertTrue(all(call[2]["parent_issue_id"] == self.parent["id"] for call in self.creates()))
         with self.assertRaises(ValueError):
-            self.core.reserve_child(self.root, "worktree_coder", "host_ops", title="Other", body="Other")
+            self.core.reserve_child(self.root, "worktree_coder", "host_ops", title="Other", body="Other",
+                                    dispatch=child_dispatch("different-run"))
 
     def test_lost_create_response_and_unlinked_create_are_reconciled(self):
         self.gh.create_mode = "lost"
@@ -304,16 +307,18 @@ class ChildIssueContractTests(unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertEqual(len(self.store.tasks()), 1)
 
-    def test_marker_on_later_page_is_read_back_without_new_write(self):
+    def test_marker_on_later_page_links_existing_child_without_new_create(self):
         record = self.create("later-page")
         for number in range(2, 103):
             self.gh.add_issue(number, "Unrelated")
         child = self.gh.add_issue(103, record["request"]["title"],
                                   body=record["request"]["body"], login="cocoDB-bot")
-        self.gh.sub_issues[self.parent["id"]] = [child["id"]]
         self.core.tick()
         self.assertEqual(self.store.child_op("later-page")["child"], "example/repo#103")
-        self.assertEqual(self.creates(), [])
+        self.assertTrue(any(path.startswith("repos/example/repo/issues?") and "page=2" in path
+                            for method, path, _ in self.gh.calls if method == "GET"))
+        self.assertEqual(self.creates(), [("POST", "repos/example/repo/issues/1/sub_issues",
+                                          {"sub_issue_id": child["id"], "replace_parent": False})])
 
     def test_expected_line_ending_normalization_keeps_bot_create_identity(self):
         self.create("normalized")
@@ -366,7 +371,8 @@ class ChildIssueContractTests(unittest.TestCase):
         self.gh.add_issue(3, "Other root")
         child = self.gh.add_issue(2, "[rev] Existing review")
         self.gh.sub_issues[self.gh.issues[3]["id"]] = [child["id"]]
-        self.core.reserve_child(self.root, "conflict", "cross_reviewer", child="example/repo#2")
+        self.core.reserve_child(self.root, "conflict", "cross_reviewer", child="example/repo#2",
+                                dispatch=child_dispatch("run-conflict"))
         self.core.tick()
         self.core.tick()
         self.assertEqual(self.store.child_op("conflict")["state"], "waiting")

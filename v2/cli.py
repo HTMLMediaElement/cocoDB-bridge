@@ -37,8 +37,8 @@ def obj(value):
     raise argparse.ArgumentTypeError("expected a JSON object")
 
 
-def text_flags(parser, name):
-    group = parser.add_mutually_exclusive_group(required=True)
+def text_flags(parser, name, *, required=True):
+    group = parser.add_mutually_exclusive_group(required=required)
     group.add_argument(f"--{name}")
     group.add_argument(f"--{name}-file", type=Path)
 
@@ -84,6 +84,10 @@ def parser():
         child.add_argument("--op", required=True, help="stable child operation id")
         child.add_argument("--kind", required=True)
         child.add_argument("--project-item", help="existing GitHub Project item ID")
+        child.add_argument("--run-id", help="stable idempotency key for atomic dispatch")
+        child.add_argument("--spawn-json", type=obj, help="resolved native spawn object")
+        text_flags(child, "prompt", required=False)
+        child.add_argument("--resources-json", type=obj, help="explicit origin resource ownership")
         if name == "child-create":
             child.add_argument("--title", required=True)
             text_flags(child, "body")
@@ -217,12 +221,19 @@ def main(argv=None):
                 case "labels-backfill":
                     value = controller.backfill_labels(apply=args.apply)
                 case "child-create" | "child-attach":
+                    dispatch = None
+                    if any(value is not None for value in (args.run_id, args.spawn_json, args.prompt,
+                                                           args.prompt_file, args.resources_json)):
+                        dispatch = {"run_id": args.run_id, "spawn": args.spawn_json,
+                                    "prompt": read_text(args, "prompt") if (
+                                        args.prompt is not None or args.prompt_file is not None) else None,
+                                    "resources": args.resources_json}
                     value = controller.reserve_child(
                         args.parent, args.op, args.kind, title=getattr(args, "title", None),
                         body=read_text(args, "body") if args.command == "child-create" else None,
                         child=getattr(args, "child", None), project_item=args.project_item,
                         workspace=getattr(args, "workspace", None),
-                        branch=getattr(args, "branch", None))
+                        branch=getattr(args, "branch", None), dispatch=dispatch)
                 case "post":
                     task = controller.status(args.issue)["tasks"][0]
                     if task["state"] == "parked":

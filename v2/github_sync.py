@@ -15,6 +15,7 @@ from .usage import USAGE_MARKER, footer, with_footer
 OWNER = "oodavy41"
 BOT = "cocoDB-bot"
 ISSUE_EVENT_PAGE_LIMIT = 5
+CHILD_READBACK_TIMEOUT_MS = 10 * 60 * 1000
 LOG = logging.getLogger(__name__)
 OP_MARKER = re.compile(r"<!--\s*cocodb:v2 op=([A-Za-z0-9_-]+)\s*-->")
 CHILD_MARKER = re.compile(r"<!--\s*cocodb:v2 child=([A-Za-z0-9_-]+)\s*-->")
@@ -27,7 +28,9 @@ LABEL_PAGES = 3
 
 
 class GhError(RuntimeError):
-    pass
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class Gh:
@@ -59,7 +62,20 @@ class Gh:
         except (OSError, subprocess.TimeoutExpired):
             raise GhError("gh request unavailable") from None
         if result.returncode:
-            raise GhError(f"gh {method} failed ({result.returncode})")
+            match = re.search(r"\bHTTP\s+(\d{3})\b", result.stderr or "")
+            status = int(match[1]) if match else None
+            if status is None or not 400 <= status < 600:
+                status = None
+                try:
+                    payload = json.loads(result.stdout or "")
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    code = payload.get("status")
+                    if type(code) is int and 400 <= code < 600:
+                        status = code
+            raise GhError(f"gh {method} failed ({result.returncode})"
+                          + (f" HTTP {status}" if status else ""), status=status)
         return result.stdout
 
     def require_bot(self):
@@ -238,7 +254,7 @@ class GithubSync:
         return row
 
     def reserve_child(self, op, parent, kind, prefix, *, title=None, body=None, child=None, project_item=None,
-                      workspace=None, branch=None):
+                      workspace=None, branch=None, dispatch=None, at=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", op):
             raise ValueError("child operation requires a stable id")
         if child:
@@ -254,10 +270,11 @@ class GithubSync:
             body = body.rstrip() + f"\n\nParent: {parent}\n\n<!-- cocodb:v2 child={op} -->"
         return self.store.reserve_child(op, dict(parent=parent, kind=kind, prefix=prefix,
                                                 title=title, body=body, child=child, project_item=project_item,
-                                                workspace=workspace, branch=branch))
+                                                workspace=workspace, branch=branch, dispatch=dispatch), at=at)
 
-    def sync_child(self, op):
+    def sync_child(self, op, *, now=None):
         """Confirm a native sub-issue relation; never replay an uncertain create."""
+        now = now_ms() if now is None else now
         record = self.store.child_op(op)
         req = record["request"]
         parent = self.issue(req["parent"])
@@ -270,22 +287,45 @@ class GithubSync:
             endpoint = f"repos/{repo}/issues"
 
             def matches():
-                # Examine all pages, including untrusted markers. A copied
-                # marker is an explicit conflict, not authority to create or bind.
+                # Native parent membership is the first readback; the repository
+                # listing can lag a successful child creation (#98/#99).
+                rows = [row for row in self._pages(_issue_path(req["parent"]) + "/sub_issues")
+                        if op in CHILD_MARKER.findall(row.get("body") or "")]
+                if rows:
+                    return rows
+                # Fall back to all pages, including untrusted markers.
                 return [row for row in self._pages(endpoint, state="all")
                         if op in CHILD_MARKER.findall(row.get("body") or "")]
 
             rows = matches()
             if not rows and not record["create_attempted"]:
                 self._require_bot()
-                self.store.set_child(op, state="waiting", create_attempted=True, detail="create readback pending")
+                record["create_attempted_at"] = record.get("create_attempted_at") or now
+                self.store.set_child(op, state="waiting", create_attempted=True,
+                                     create_attempted_at=record["create_attempted_at"], detail="create readback pending")
+                created = None
                 try:
-                    self.gh.request("POST", endpoint, {"title": req["title"], "body": req["body"],
-                                                       "parent_issue_id": parent["id"]})
-                except GhError:
-                    pass
+                    created = self.gh.request("POST", endpoint, {"title": req["title"], "body": req["body"],
+                                                                 "parent_issue_id": parent["id"]})
+                except GhError as exc:
+                    if exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429):
+                        raise ValueError(f"child create rejected by GitHub (HTTP {exc.status})") from None
                 rows = matches()
+                if not rows and isinstance(created, dict) and created.get("url"):
+                    created_key = issue_identity(created)
+                    if created_key.rsplit("#", 1)[0] != repo:
+                        raise ValueError("created child is outside the requested repository")
+                    if op not in CHILD_MARKER.findall(created.get("body") or ""):
+                        raise ValueError("created child marker or identity differs")
+                    rows = [self.issue(created_key)]
+                    if rows[0]["id"] != created["id"]:
+                        raise ValueError("created child marker or identity differs")
             if not rows:
+                started = record.get("create_attempted_at")
+                if started is None:
+                    self.store.set_child(op, create_attempted_at=now)
+                elif now - started >= CHILD_READBACK_TIMEOUT_MS:
+                    raise ValueError("child creation unconfirmed after 10 minutes; no replay")
                 self.store.set_child(op, state="waiting", detail="child creation unconfirmed; no replay")
                 return None
             if len(rows) != 1 or not _bot_comment(rows[0]):
@@ -328,13 +368,21 @@ class GithubSync:
         confirmed = linked()
         if not confirmed and not record["link_attempted"]:
             self._require_bot()
-            self.store.set_child(op, state="waiting", link_attempted=True, detail="parent link readback pending")
+            record["link_attempted_at"] = record.get("link_attempted_at") or now
+            self.store.set_child(op, state="waiting", link_attempted=True,
+                                 link_attempted_at=record["link_attempted_at"], detail="parent link readback pending")
             try:
                 self.gh.request("POST", endpoint, {"sub_issue_id": child["id"], "replace_parent": False})
-            except GhError:
-                pass
+            except GhError as exc:
+                if exc.status is not None and 400 <= exc.status < 500 and exc.status not in (408, 429):
+                    raise ValueError(f"child parent link rejected by GitHub (HTTP {exc.status})") from None
             confirmed = linked()
         if not confirmed:
+            started = record.get("link_attempted_at")
+            if started is None:
+                self.store.set_child(op, link_attempted_at=now)
+            elif now - started >= CHILD_READBACK_TIMEOUT_MS:
+                raise ValueError("native parent link unconfirmed after 10 minutes; no reparent or replay")
             self.store.set_child(op, state="waiting", detail="native parent link unconfirmed; no reparent or replay")
             return None
         self.snapshot_dirty.update((req["parent"], key))

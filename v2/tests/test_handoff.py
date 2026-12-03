@@ -278,7 +278,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(prompt.startswith("将面向用户的实质答复写入"))
         self.assertIn("无需读取凭据", prompt)
         self.assertEqual(prompt.count("cd "), 1)
-        for forbidden in ("子 Issue/派发", "ack-", "child-create", "dispatch"):
+        for forbidden in ("原子建派", "ack-", "child-create", "dispatch"):
             self.assertNotIn(forbidden, prompt)
 
     def assert_nudge(self, key, number=1, *, advance=True):
@@ -290,7 +290,7 @@ class HandoffTests(unittest.TestCase):
         nudge = self.store.run(nudge_id)
         self.assertIsNotNone(nudge)
         self.assertEqual((nudge["task_id"], nudge["session_id"], nudge["state"]), (self.root, "s1", "queued"))
-        for forbidden in ("ack-", "child-create", "dispatch"):
+        for forbidden in ("原子建派", "ack-", "child-create", "dispatch"):
             self.assertNotIn(forbidden, nudge["prompt"])
         command = nudge["prompt"].splitlines()[-1]
         self.assertEqual(command, self.store.run(key)["prompt"].splitlines()[-1])

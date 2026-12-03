@@ -1,4 +1,5 @@
-"""Mechanical Owner delivery checks and notices."""
+"""Mechanical Owner delivery checks, notices and child callbacks."""
+import hashlib
 import logging
 import re
 import sqlite3
@@ -27,6 +28,63 @@ def notice(store, github, op, task_id, target, text):
         return None
     existing = store.post(op)
     return existing if existing is not None else github.reserve_post(op, task_id, text, target=target)
+
+
+def reconcile_callbacks(controller):
+    """Return terminal child evidence to the bound Owner, without a GitHub input event."""
+    store = controller.store
+    for run in store.runs():
+        if run["state"] not in ("settled", "needs-human"):
+            continue
+        task = store.task(run["task_id"])
+        if (task is None or task["parent_id"] is None or task["state"] == "closed"
+                or task["kind"] == "advisor"):
+            continue
+        root = store.task(task["parent_id"])
+        origin = store.origin(root["id"]) if root else None
+        if root is None or root["state"] != "open" or not origin or not origin["session_id"]:
+            continue
+        cb_id = "cb-" + hashlib.sha256(run["id"].encode()).hexdigest()[:32]
+        if store.run(cb_id) is not None:
+            continue
+        posts = "\n".join(f"- op={post['op']} state={post['state']} "
+                          f"comment_id={post['comment_id']} target={post['target']}"
+                          for post in store.posts() if post["task_id"] == task["id"])
+        prompt = ("子 Issue 运行终态回流：\n"
+                  f"child: {task['id']}\nkind: {task['kind']}\ntitle: {task['title']}\n"
+                  f"run_id: {run['id']}\nstate: {run['state']}\n"
+                  f"detail: {run['detail'] or '无'}\noutbound_posts:\n{posts or '无'}\n"
+                  f"task_directory: {task['metadata'].get('task_directory') or '无'}\n"
+                  "请验收并决定下一步。")
+        try:
+            controller.dispatch(root["id"], cb_id, prompt)
+        except sqlite3.IntegrityError:
+            # The Owner input slot is busy. Reconsider this callback next tick.
+            pass
+
+    for record in store.child_ops():
+        if record["state"] != "needs-human":
+            continue
+        req = record["request"]
+        root = store.task(req["parent"])
+        origin = store.origin(root["id"]) if root else None
+        if root is None or root["state"] != "open" or not origin or not origin["session_id"]:
+            continue
+        cb_id = "cb-" + hashlib.sha256(f"child-op:{record['op']}".encode()).hexdigest()[:32]
+        if store.run(cb_id) is not None:
+            continue
+        prompt = ("子 Issue 建派异常回流：\n"
+                  f"op: {record['op']}\nkind: {req.get('kind')}\n"
+                  f"child: {record.get('child') or req.get('child') or '未创建'}\n"
+                  f"title: {req.get('title') or '无'}\n"
+                  f"run_id: {(req.get('dispatch') or {}).get('run_id') or '无'}\n"
+                  f"state: needs-human\ndetail: {record.get('detail') or '无'}\n"
+                  f"task_directory: {root['metadata'].get('task_directory') or '无'}\n"
+                  "请验收并决定下一步。")
+        try:
+            controller.dispatch(root["id"], cb_id, prompt)
+        except sqlite3.IntegrityError:
+            pass
 
 
 def pickup_reply(store, github, task_root, owner_id, key, *, target):

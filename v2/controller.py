@@ -3,6 +3,7 @@ from dataclasses import asdict, replace
 import hashlib
 import logging
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import sqlite3
 import sys
@@ -16,7 +17,7 @@ from .advisor.routing import (MANAGED_BACKENDS, NATIVE_AGENTS, external_spawn, m
 from .advisor.selector import NEON_PRIORITY
 from .advisor.webui_playwright import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
-from .handoff import notice, reconcile_delivery
+from .handoff import notice, reconcile_callbacks, reconcile_delivery
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
 from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
@@ -62,23 +63,60 @@ class Controller:
         return self.store.add_task(repo, number, title=self.kinds.title(kind, title),
                                    parent=parent, kind=kind, metadata=metadata)
 
+    def _check_spawn(self, kind, spawn):
+        if self.kinds.get(kind).get("attach_only"):
+            raise ValueError("this kind only attaches a human-created session")
+        error = "spawn requires a resolved agent, machine and unique absolute directory"
+        if not isinstance(spawn, dict) or not isinstance(spawn.get("directory"), str):
+            raise ValueError(error)
+        directory = PurePosixPath(spawn["directory"])
+        if (not spawn.get("machine") or not spawn.get("agent")
+                or not directory.is_absolute() or ".." in directory.parts
+                or str(directory) != spawn.get("directory")
+                or any(key in spawn for key in ("message", "prompt", "text", "_advisor"))):
+            raise ValueError(error)
+
+    def _requires_child_dispatch(self, kind):
+        config = self.kinds.get(kind)
+        return not config.get("attach_only") and config.get("delegate", True)
+
     def reserve_child(self, parent, op, kind, *, title=None, body=None, child=None, project_item=None,
-                      workspace=None, branch=None):
+                      workspace=None, branch=None, dispatch=None):
         root = self._task(parent)
         if root["parent_id"] or root["state"] != "open" or not kind or self.github is None:
             raise ValueError("child operation requires an open root Issue and a registered kind")
         prefix = self.kinds.get(kind)["prefix"]
+        dispatch_spec = None
+        if self._requires_child_dispatch(kind):
+            if not isinstance(dispatch, dict) or not set(dispatch) <= {"run_id", "spawn", "prompt", "resources"}:
+                raise ValueError("this kind requires atomic child dispatch")
+            run_id, spawn = dispatch.get("run_id"), dispatch.get("spawn")
+            prompt, resources = dispatch.get("prompt"), dispatch.get("resources")
+            if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", run_id)
+                    or not isinstance(prompt, str) or not prompt.strip()):
+                raise ValueError("child dispatch requires a stable run id and nonempty prompt")
+            self._check_spawn(kind, spawn)
+            if resources is not None and not isinstance(resources, dict):
+                raise ValueError("child dispatch resources must be an object")
+            if self.store.child_op(op) is None and self.store.run(run_id) is not None:
+                raise ValueError("run id already used")
+            dispatch_spec = {"run_id": run_id, "spawn": spawn, "prompt": prompt}
+            if resources:
+                dispatch_spec["resources"] = resources
+        elif dispatch is not None:
+            raise ValueError("this kind does not accept atomic child dispatch")
         return self.github.reserve_child(op, parent, kind, prefix,
                                          title=self.kinds.title(kind, title) if title else None,
                                          body=body, child=child, project_item=project_item,
-                                         workspace=workspace, branch=branch)
+                                         workspace=workspace, branch=branch,
+                                         dispatch=dispatch_spec, at=self.clock())
 
     def _advance_child(self, record):
         op, req = record["op"], record["request"]
         if self._task(req["parent"])["state"] != "open":
             self.store.set_child(op, state="waiting", detail="root is not open")
             return
-        row = self.github.sync_child(op)
+        row = self.github.sync_child(op, now=self.clock())
         if row is None:
             return
         key = issue_identity(row)
@@ -89,6 +127,10 @@ class Controller:
         task = self.add_task(repo, int(number), title=row["title"], parent=req["parent"],
                              kind=req["kind"], metadata=meta)
         self.store.set_task(key, metadata={**task["metadata"], **meta})
+        self.store.set_child(op, child=key, github_issue_id=row["id"])
+        if spec := req.get("dispatch"):
+            self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
+                          resources=spec.get("resources"))
         # Project labels from the child's own fields. The create stands even when the
         # attach fails, so a failed projection stays ``waiting``: that is the only state
         # the poll revisits, which is what makes the retry real. An empty projection
@@ -112,8 +154,7 @@ class Controller:
                             LABEL_ATTEMPTS, exc)
         exhausted = receipt["error"] and receipt["tries"] >= LABEL_ATTEMPTS
         self.store.set_child(op, state="done" if not receipt["error"] or exhausted else "waiting",
-                             detail=receipt["error"], child=key, github_issue_id=row["id"],
-                             labels=receipt)
+                             detail=receipt["error"], labels=receipt)
 
     def backfill_labels(self, *, apply=False):
         """Attach the labels already-recorded child operations prove, and nothing guessed.
@@ -143,14 +184,7 @@ class Controller:
     def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None):
         task = self._task(task_id)
         if spawn is not None:
-            if self.kinds.get(task["kind"]).get("attach_only"):
-                raise ValueError("this kind only attaches a human-created session")
-            directory = PurePosixPath(spawn.get("directory", ""))
-            if (not spawn.get("machine") or not spawn.get("agent")
-                    or not directory.is_absolute() or ".." in directory.parts
-                    or str(directory) != spawn.get("directory")
-                    or any(key in spawn for key in ("message", "prompt", "text", "_advisor"))):
-                raise ValueError("spawn requires a resolved agent, machine and unique absolute directory")
+            self._check_spawn(task["kind"], spawn)
         if spawn is not None and task["parent_id"] is None:
             if not prompt.strip():
                 raise ValueError("root Owner requires an explicit remit")
@@ -675,14 +709,12 @@ class Controller:
         if reply_only:
             return reply_instruction
         cli = f"cd {root} && {shlex.quote(sys.executable)} -B -m v2.cli --db {shlex.quote(str(db))}"
-        text = ("\n\n子 Issue/派发同样免凭据，正文与 prompt 先写文件再引用：\n"
+        text = ("\n\n子 Issue 原子建派（免凭据，正文与 prompt 先写文件再引用）：\n"
                 f"{cli} child-create {task_id} --op child-<key> --kind <worktree_coder|host_ops|cross_reviewer> "
-                "--title <标题> --body-file <路径>\n"
-                f"{cli} dispatch <子Issue> --run-id <key> --kind <kind> --parent "
-                f"{target or task_id} --spawn-json '<resolve 结果>' --prompt-file <路径>")
+                "--title <标题> --body-file <路径> --run-id <key> --spawn-json '<resolve 结果>' --prompt-file <路径>")
         if ack:
             plan, brief = command(f"ack-{key}")
-            text += (f"\n\n本事件预计超过 1 分钟：先在一分钟内把计划（子 Issue 可稍后补链接）写入 {plan}，"
+            text += (f"\n\n若需派子单或预计超过 1 分钟：先在 1 分钟内把计划（子 Issue 可稍后补链接）写入 {plan}，"
                      "执行以下命令预留 ack（随后再用 reply 收尾，两条都会按序发布）：\n" + brief)
         return text + "\n\n完成后" + reply_instruction
 
@@ -884,6 +916,7 @@ class Controller:
                     self._advance_reclaim(task)
             except (HubError, GhError, ValueError, KeyError, AdvisorUnavailableError) as exc:
                 self.store.set_task(task["id"], detail=f"readback pending: {exc}")
+        reconcile_callbacks(self)
         runs = self.store.runs(unsettled=True)
         root_starts = {run["task_id"] for run in runs if run["state"] == "pending" and run["spawn"]
                        and self._task(run["task_id"])["parent_id"] is None}

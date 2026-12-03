@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from v2.cli import default_owner_spawn, main
 from v2.store import Store
-from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
 from v2.usage import source_body, USAGE_MARKER
 
 
@@ -130,13 +130,19 @@ class CliTests(unittest.TestCase):
             hub, gh = FakeHub(Clock()), FakeGh()
             parent = gh.add_issue(1, "Root")
             common = ["--db", str(db), "--hub", "http://fake.invalid", "--gh-config-dir", "/fixture/bot"]
+            spec = child_dispatch("first-child")
             with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
                     patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh) as client, \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(main(common + ["child-create", "example/repo#1", "--op", "new-code",
                                                 "--kind", "worktree_coder", "--title", "Fix",
-                                                "--body", "Fixture body"]), 0)
+                                                "--body", "Fixture body", "--run-id", spec["run_id"],
+                                                "--spawn-json", json.dumps(spec["spawn"]),
+                                                "--prompt", spec["prompt"]]), 0)
                 self.assertEqual(gh.calls, [])
+                with Store(db) as store:
+                    self.assertEqual(store.child_op("new-code")["request"]["dispatch"], spec)
+                    self.assertEqual(store.runs(), [])
                 self.assertEqual(main(common + ["dispatch", "example/repo#2", "--parent", "example/repo#1",
                                                 "--kind", "worktree_coder", "--title", "Fix",
                                                 "--run-id", "before-link", "--prompt", "Fixture"]), 1)
@@ -147,6 +153,62 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(op["state"], "done")
                 self.assertEqual(store.task(op["child"])["parent_id"], "example/repo#1")
                 self.assertEqual(gh.sub_issues[parent["id"]], [op["github_issue_id"]])
+                run = store.run(spec["run_id"])
+                self.assertEqual((run["task_id"], run["state"], run["prompt"]),
+                                 (op["child"], "queued", spec["prompt"]))
+
+    def test_child_cli_attach_prompt_file_resources_and_optional_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ledger.sqlite"
+            prompt = Path(tmp) / "prompt.md"
+            prompt.write_text("Review the fixture", encoding="utf-8")
+            with Store(db) as store:
+                store.add_task("example/repo", 1, title="Root")
+            gh, hub = FakeGh(), FakeHub(Clock())
+            gh.add_issue(1, "Root")
+            gh.add_issue(2, "[rev] Review", body="Keep original")
+            gh.add_issue(3, "[man] Human")
+            common = ["--db", str(db), "--hub", "http://fake.invalid"]
+            attach = common + ["child-attach", "example/repo#1", "example/repo#2",
+                               "--kind", "cross_reviewer", "--op", "review"]
+            create = common + ["child-create", "example/repo#1", "--kind", "host_ops",
+                               "--op", "ops", "--title", "Ops", "--body", "Scope"]
+            spec = child_dispatch("review-run")
+            resources = {"temporary": {"path": "/runs/review-run"}}
+            flags = ["--run-id", spec["run_id"], "--spawn-json", json.dumps(spec["spawn"]),
+                     "--prompt-file", str(prompt), "--resources-json", json.dumps(resources)]
+            manual = common + ["child-attach", "example/repo#1", "example/repo#3",
+                               "--kind", "manual_attached", "--op", "manual"]
+            with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
+                    patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for command in (attach, create):
+                    for partial in ([], ["--run-id", ""], ["--spawn-json", "{}"],
+                                    ["--prompt", "Scope"], ["--prompt-file", str(prompt)],
+                                    ["--resources-json", "{}"]):
+                        with self.subTest(command=command[4], partial=partial):
+                            self.assertEqual(main(command + partial), 1)
+                    with self.assertRaises(SystemExit) as caught:
+                        main(command + flags + ["--prompt", "Conflict"])
+                    self.assertEqual(caught.exception.code, 2)
+                self.assertEqual(main(manual + ["--resources-json", "{}"]), 1)
+                self.assertEqual(main(manual), 0)
+                self.assertEqual(main(attach + flags), 0)
+                self.assertEqual(gh.calls, [])
+                self.assertEqual(hub.calls, [])
+                with Store(db) as store:
+                    self.assertIsNone(store.child_op("ops"))
+                    self.assertIsNone(store.child_op("manual")["request"]["dispatch"])
+                    self.assertEqual(store.child_op("review")["request"]["dispatch"],
+                                     {**spec, "prompt": "Review the fixture", "resources": resources})
+                self.assertEqual(main(common + ["tick"]), 0)
+            with Store(db) as store:
+                run = store.run(spec["run_id"])
+                self.assertEqual((run["task_id"], run["prompt"], run["state"]),
+                                 ("example/repo#2", "Review the fixture", "queued"))
+                self.assertEqual(run["resources"], resources)
+                self.assertEqual(gh.issues[2]["body"], "Keep original")
+                self.assertEqual(store.runs("example/repo#3"), [])
 
     def test_owner_cli_reserves_intents_and_single_tick_executes(self):
         with tempfile.TemporaryDirectory() as tmp:

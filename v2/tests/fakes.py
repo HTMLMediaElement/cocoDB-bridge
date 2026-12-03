@@ -4,6 +4,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 
+def child_dispatch(run_id):
+    return {"run_id": run_id, "spawn": {"machine": "m1", "agent": "codex",
+                                       "directory": f"/runs/{run_id}"},
+            "prompt": "Fixture child work"}
+
+
 class Clock:
     def __init__(self):
         self.ms = 1_800_000_000_000
@@ -192,6 +198,7 @@ class FakeGh:
         self.sub_issues = {}
         self.create_mode = "ok"
         self.link_mode = "ok"
+        self.issues_mode = "ok"
         self.repository_labels = []
         self.label_mode = "ok"
         self.reactions = []
@@ -200,6 +207,7 @@ class FakeGh:
         row = {"number": number, "id": ident if ident is not None else 10000 + number,
                "title": title, "body": body, "state": "open", "labels": [],
                "repository_url": f"https://api.github.com/repos/{repo}",
+               "url": f"https://api.github.com/repos/{repo}/issues/{number}",
                "user": {"login": login, "type": "User"}}
         self.issues[number] = row
         return row
@@ -256,6 +264,8 @@ class FakeGh:
             children = self.sub_issues.setdefault(parent, [])
             if method == "POST":
                 assert body["replace_parent"] is False
+                if isinstance(self.link_mode, int):
+                    raise GhError("fixture link failed", status=self.link_mode)
                 child_id = body["sub_issue_id"]
                 if self.link_mode == "lost-before" or any(child_id in ids for root, ids in self.sub_issues.items()
                                                           if root != parent):
@@ -268,6 +278,8 @@ class FakeGh:
             return deepcopy([row for row in self.issues.values() if row["id"] in children])
         if route.endswith("/issues"):
             if method == "POST":
+                if isinstance(self.create_mode, int):
+                    raise GhError("fixture create failed", status=self.create_mode)
                 if self.create_mode == "lost-before":
                     raise GhError("create result unknown")
                 number = max(self.issues, default=0) + 1
@@ -278,6 +290,8 @@ class FakeGh:
                 if self.create_mode == "lost":
                     raise GhError("create response lost")
                 return deepcopy(row)
+            if self.issues_mode == "lag":
+                return []
             query = parse_qs(urlsplit(path).query)
             rows = list(self.issues.values())
             creator = query.get("creator", [None])[0]

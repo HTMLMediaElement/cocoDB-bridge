@@ -7,7 +7,7 @@ from v2.controller import Controller
 from v2.github_sync import GithubSync
 from v2.hapi_client import HapiClient
 from v2.store import Store
-from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
 
 
 class LabelSpecTests(unittest.TestCase):
@@ -73,7 +73,8 @@ class ChildLabelTests(unittest.TestCase):
     def reserve(self, op="child-1", **fields):
         fields.setdefault("workspace", "/home/cclt/soft/cocodb-worktrees/v2")
         return self.core.reserve_child(
-            self.root["id"], op, "worktree_coder", title="work", body="Body", **fields)
+            self.root["id"], op, "worktree_coder", title="work", body="Body",
+            dispatch=child_dispatch("run-" + op), **fields)
 
     def tick_until_child(self):
         for _ in range(3):
@@ -92,6 +93,7 @@ class ChildLabelTests(unittest.TestCase):
 
     def test_unmapped_kind_attaches_only_what_it_can_prove(self):
         self.core.reserve_child(self.root["id"], "child-1", "host_ops", title="ops", body="Body",
+                                dispatch=child_dispatch("run-child-1"),
                                 workspace="/home/cclt/soft/cocodb-worktrees/v2")
         self.tick_until_child()
         self.assertEqual(self.store.child_op("child-1")["labels"]["attached"],
@@ -197,6 +199,7 @@ class LabelRetryTests(unittest.TestCase):
         self.root = self.core.add_task("example/repo", 1, title="Root")
         self.gh.add_issue(1, "Root")
         self.core.reserve_child(self.root["id"], "child-1", "worktree_coder", title="w", body="b",
+                                dispatch=child_dispatch("run-child-1"),
                                 workspace="/home/cclt/soft/cocodb-worktrees/v2")
 
     def test_a_permanently_failing_attach_finishes_with_a_recorded_error(self):
@@ -243,6 +246,7 @@ class BackfillTests(unittest.TestCase):
 
     def test_plan_writes_nothing_and_apply_is_idempotent(self):
         self.core.reserve_child(self.root["id"], "old", "worktree_coder", title="w", body="b",
+                                dispatch=child_dispatch("run-old"),
                                 workspace="/home/cclt/soft/cocodb-worktrees/v2")
         self.core.tick()
         number = int(self.store.child_op("old")["child"].rsplit("#", 1)[1])
@@ -259,7 +263,8 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(again["plan"][0]["attached"], [])
 
     def test_an_operation_without_source_fields_is_not_guessed(self):
-        self.core.reserve_child(self.root["id"], "bare", "worktree_coder", title="w", body="b")
+        self.core.reserve_child(self.root["id"], "bare", "worktree_coder", title="w", body="b",
+                                dispatch=child_dispatch("run-bare"))
         self.core.tick()
         # No workspace and no branch means only type: is provable, never a made-up proj:.
         self.assertEqual(self.core.backfill_labels()["plan"][0]["labels"], ["type:sa-dev"])

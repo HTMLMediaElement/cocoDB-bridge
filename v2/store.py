@@ -165,7 +165,7 @@ class Store:
     def child_op(self, op):
         return self.get_kv("github:child:" + op)
 
-    def reserve_child(self, op, request):
+    def reserve_child(self, op, request, *, at=None):
         with self.transaction():
             old = self.child_op(op)
             if old:
@@ -173,7 +173,8 @@ class Store:
                     raise ValueError("child operation id already used for a different request")
                 return old
             row = {"op": op, "request": request, "state": "pending", "detail": "",
-                   "create_attempted": False, "link_attempted": False}
+                   "create_attempted": False, "link_attempted": False,
+                   "created_at": now_ms() if at is None else at}
             self.conn.execute("INSERT INTO kv(key,value) VALUES (?,?)",
                               ("github:child:" + op, dumps(row)))
             return row
