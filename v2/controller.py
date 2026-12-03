@@ -128,9 +128,13 @@ class Controller:
                              kind=req["kind"], metadata=meta)
         self.store.set_task(key, metadata={**task["metadata"], **meta})
         self.store.set_child(op, child=key, github_issue_id=row["id"])
+        dispatch_error = None
         if spec := req.get("dispatch"):
-            self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
-                          resources=spec.get("resources"))
+            try:
+                self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
+                              resources=spec.get("resources"))
+            except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
+                dispatch_error = exc
         # Project labels from the child's own fields. The create stands even when the
         # attach fails, so a failed projection stays ``waiting``: that is the only state
         # the poll revisits, which is what makes the retry real. An empty projection
@@ -152,6 +156,9 @@ class Controller:
                 receipt["error"] = f"{type(exc).__name__}: {exc}"
                 LOG.warning("child %s label attach (%d/%d): %s", op, receipt["tries"],
                             LABEL_ATTEMPTS, exc)
+        if dispatch_error is not None:
+            self.store.set_child(op, labels=receipt)
+            raise dispatch_error
         exhausted = receipt["error"] and receipt["tries"] >= LABEL_ATTEMPTS
         self.store.set_child(op, state="done" if not receipt["error"] or exhausted else "waiting",
                              detail=receipt["error"], labels=receipt)

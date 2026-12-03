@@ -63,17 +63,17 @@ class Gh:
             raise GhError("gh request unavailable") from None
         if result.returncode:
             match = re.search(r"\bHTTP\s+(\d{3})\b", result.stderr or "")
-            status = int(match[1]) if match else None
-            if status is None or not 400 <= status < 600:
-                status = None
+            code = int(match[1]) if match else None
+            status = code if code is not None and 400 <= code < 600 else None
+            if status is None:
                 try:
                     payload = json.loads(result.stdout or "")
                 except ValueError:
                     payload = None
                 if isinstance(payload, dict):
-                    code = payload.get("status")
-                    if type(code) is int and 400 <= code < 600:
-                        status = code
+                    out_code = payload.get("status")
+                    if type(out_code) is int and 400 <= out_code < 600:
+                        status = out_code
             raise GhError(f"gh {method} failed ({result.returncode})"
                           + (f" HTTP {status}" if status else ""), status=status)
         return result.stdout
@@ -298,7 +298,7 @@ class GithubSync:
                         if op in CHILD_MARKER.findall(row.get("body") or "")]
 
             rows = matches()
-            if not rows and not record["create_attempted"]:
+            if not rows and not record.get("create_attempted"):
                 self._require_bot()
                 record["create_attempted_at"] = record.get("create_attempted_at") or now
                 self.store.set_child(op, state="waiting", create_attempted=True,
@@ -366,7 +366,7 @@ class GithubSync:
             return bool(rows)
 
         confirmed = linked()
-        if not confirmed and not record["link_attempted"]:
+        if not confirmed and not record.get("link_attempted"):
             self._require_bot()
             record["link_attempted_at"] = record.get("link_attempted_at") or now
             self.store.set_child(op, state="waiting", link_attempted=True,

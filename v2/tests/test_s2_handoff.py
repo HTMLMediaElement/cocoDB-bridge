@@ -1,5 +1,6 @@
 """S2 atomic handoff and readback contracts, using a local ledger and fake services."""
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -152,16 +153,23 @@ class AtomicChildTests(S2Fixture):
         self.assertEqual(self.store.runs(), [])
         self.assertEqual(self.hub.calls, [])
 
-    def test_legacy_child_operation_without_dispatch_is_still_reconciled(self):
+    def test_legacy_child_operation_without_dispatch_or_attempt_flags_is_still_reconciled(self):
         row = self.github.reserve_child("legacy", self.root, "worktree_coder", "[code]",
                                         title="[code] Legacy", body="Old reservation")
         del row["request"]["dispatch"]
         row.pop("created_at", None)
+        row.pop("create_attempted", None)
+        row.pop("link_attempted", None)
         self.store.set_kv("github:child:legacy", row)
+        self.gh.create_mode = "unlinked"
         self.core.tick()
         record = self.store.child_op("legacy")
         self.assertEqual(record["state"], "done")
         self.assertEqual(record["child"], "example/repo#2")
+        self.assertTrue(record["create_attempted"])
+        self.assertTrue(record["link_attempted"])
+        self.assertEqual(len(self.writes("/issues")), 1)
+        self.assertEqual(len(self.writes("/sub_issues")), 1)
         self.assertEqual(self.store.runs(), [])
 
     def test_failed_label_projection_cannot_delay_or_duplicate_dispatch(self):
@@ -190,7 +198,9 @@ class AtomicChildTests(S2Fixture):
                          ("example/repo#2", self.gh.issues[2]["id"]))
         self.assertEqual(self.store.task(record["child"])["parent_id"], self.root)
         self.assertEqual(self.store.runs(record["child"]), [])
-        self.assertEqual(self.writes("/labels"), [])
+        self.assertEqual(self.gh.issues[2]["labels"], ["type:sa-dev"])
+        self.assertEqual(record["labels"], {"attached": ["type:sa-dev"], "skipped": [],
+                                            "error": "", "tries": 0})
         self.core.tick()
         self.assertEqual(len(self.writes("/issues")), 1)
 
@@ -212,6 +222,9 @@ class GhStatusTests(unittest.TestCase):
             ("private fixture", '{"status": 429, "message": "private fixture"}', 429),
             ("private fixture HTTP 503", "not JSON", 503),
             ("HTTP 200 private fixture", '{"status": 409}', 409),
+            ("HTTP 200 private fixture", '{"status": 503}', 503),
+            ("HTTP 200 private fixture", '{"status": 200}', None),
+            ("HTTP 200 private fixture", "not JSON", None),
             ("HTTP 399 private fixture", '{"status": 600}', None),
             ("HTTP 600 private fixture", '{"status": "403"}', None),
             ("private fixture", '{"status": 403.0}', None),
@@ -524,17 +537,44 @@ class CallbackTests(S2Fixture):
         self.assertEqual(self.store.events(), [])
         self.assertEqual(self.store.posts(), [])
 
-    def test_dispatch_failure_callback_retains_created_child_identity(self):
+    def test_needs_human_root_callback_does_not_recurse(self):
+        self.start_owner()
+        self.gh.create_mode = 422
+        self.reserve()
+        # A reserved callback cannot deliver to an Owner whose ownership changed.
+        self.hub.sessions["s1"]["metadata"]["path"] = "/runs/moved-owner"
+        self.core.tick()
+        cb_id = self.cb_id("child-op:atomic")
+        callback = self.store.run(cb_id)
+        self.assertEqual((callback["task_id"], callback["state"]), (self.root, "needs-human"))
+        self.assertEqual(callback["detail"], "session ownership changed")
+        for _ in range(3):
+            self.core.tick()
+            self.assertEqual([run["id"] for run in self.callbacks()], [cb_id])
+            self.assertEqual(self.store.run(cb_id), callback)
+        self.assertIsNone(self.store.run(self.cb_id(cb_id)))
+        self.assertEqual(self.store.posts(), [])
+
+    def test_dispatch_failure_callback_retains_created_child_identity_and_labels(self):
         self.start_owner()
         spec = child_dispatch("run-atomic")
         spec["spawn"]["directory"] = "/runs/owner"
-        self.reserve(dispatch=spec)
+        self.reserve(dispatch=spec, workspace="/home/fixture/soft/cocodb-worktrees/s2",
+                     branch="amd-temp-vas-staging")
         self.core.tick()
         record = self.store.child_op("atomic")
         self.assertEqual(record["state"], "needs-human")
-        self.assertEqual(record["child"], "example/repo#2")
+        self.assertIn("UNIQUE constraint failed: runs.directory", record["detail"])
+        self.assertEqual((record["child"], record["github_issue_id"]),
+                         ("example/repo#2", self.gh.issues[2]["id"]))
+        expected = ["proj:soft", "branch:vas", "type:sa-dev"]
+        self.assertEqual(self.gh.issues[2]["labels"], expected)
+        self.assertEqual(record["labels"], {"attached": expected, "skipped": [],
+                                            "error": "", "tries": 0})
+        self.assertIsNone(self.store.run("run-atomic"))
         callback = self.store.run(self.cb_id("child-op:atomic"))
-        self.assertEqual(callback["state"], "queued")
+        self.assertEqual((callback["task_id"], callback["session_id"], callback["state"]),
+                         (self.root, "s1", "queued"))
         self.assertIn("child: example/repo#2", callback["prompt"])
         self.assertIn(record["detail"], callback["prompt"])
         self.assertNotIn("未创建", callback["prompt"])
@@ -553,6 +593,78 @@ class CallbackTests(S2Fixture):
         for expected in ("kind: advisor", "child: example/repo#2", "title: 无", "run_id: 无"):
             self.assertIn(expected, callback["prompt"])
 
+    def test_failed_manual_child_attach_returns_callback_to_bound_owner(self):
+        self.start_owner()
+        self.gh.add_issue(2, "[man] Existing session")
+        self.gh.link_mode = 422
+        self.core.reserve_child(self.root, "child-attach", "manual_attached", child="example/repo#2")
+        self.core.tick()
+        record = self.store.child_op("child-attach")
+        self.assertEqual(record["state"], "needs-human")
+        self.assertIsNone(record["request"]["dispatch"])
+        self.assertIsNone(record.get("child"))
+        self.assertEqual(self.store.task(self.root)["state"], "open")
+        callback = self.store.run(self.cb_id("child-op:child-attach"))
+        self.assertEqual((callback["task_id"], callback["session_id"], callback["state"]),
+                         (self.root, self.store.origin(self.root)["session_id"], "queued"))
+        for expected in ("op: child-attach", "kind: manual_attached", "child: example/repo#2",
+                         "run_id: 无", "child parent link rejected by GitHub (HTTP 422)"):
+            self.assertIn(expected, callback["prompt"])
+
+    def test_nonbusy_callback_constraint_failure_is_warned(self):
+        self.start_owner()
+        self.start_child()
+        self.settle("run-atomic")
+        cb_id = self.cb_id("run-atomic")
+        # Inject a local dispatch identity collision, not a busy input slot.
+        self.store.conn.execute("UPDATE runs SET dispatch_local_id=? WHERE id=?",
+                                (f"cocodb-v2-{cb_id}", "run-atomic"))
+        with self.assertLogs("v2.handoff", level="WARNING") as captured:
+            self.core.tick()
+        self.assertEqual(captured.output, [
+            f"WARNING:v2.handoff:callback {cb_id} constraint failure: "
+            "UNIQUE constraint failed: runs.dispatch_local_id"])
+        self.assertIsNone(self.store.run(cb_id))
+        self.assertEqual(self.store.posts(), [])
+
+    def test_callback_busy_constraints_are_silent_and_retried(self):
+        self.start_owner()
+        self.gh.create_mode = 422
+        self.reserve()
+        # Exercise both possible SQLite error messages independent of index order.
+        for col in ("runs.task_id", "runs.session_id"):
+            with self.subTest(col=col), patch.object(
+                    self.core, "dispatch", side_effect=sqlite3.IntegrityError(f"UNIQUE constraint failed: {col}")):
+                with self.assertNoLogs("v2.handoff", level="WARNING"):
+                    self.core.tick()
+                self.assertEqual(self.callbacks(), [])
+                self.assertEqual(self.store.posts(), [])
+        self.assertEqual(self.store.child_op("atomic")["state"], "needs-human")
+        self.core.tick()
+        self.assertEqual(self.store.run(self.cb_id("child-op:atomic"))["state"], "queued")
+
+    def test_malformed_child_ops_cannot_starve_sibling_callback_or_run(self):
+        self.start_owner()
+        self.store.set_kv("github:child:malformed", {
+            "op": "malformed", "state": "needs-human"})
+        self.store.set_kv("github:child:missing-op", {
+            "state": "needs-human", "request": {"parent": self.root}})
+        self.store.set_kv("github:child:malformed-dispatch", {
+            "op": "malformed-dispatch", "state": "needs-human", "detail": "Invalid dispatch",
+            "request": {"parent": self.root, "dispatch": "invalid"}})
+        self.reserve("failed")
+        self.store.set_child("failed", state="needs-human", detail="Fixture failure")
+        self.reserve("progress")
+        with self.assertLogs("v2.handoff", level="WARNING") as captured:
+            self.core.tick()
+        self.assertEqual(len(captured.output), 3)
+        for warning in captured.output:
+            self.assertIn("callback reconciliation skipped:", warning)
+        callback = self.store.run(self.cb_id("child-op:failed"))
+        self.assertEqual((callback["task_id"], callback["session_id"], callback["state"]),
+                         (self.root, "s1", "queued"))
+        self.assertEqual(self.store.run("run-progress")["state"], "queued")
+
     def test_busy_owner_defers_both_callback_namespaces_without_busy_notice(self):
         self.start_owner(settled=False)
         self.start_child()
@@ -561,10 +673,11 @@ class CallbackTests(S2Fixture):
         # identifier; their callback namespaces must still be disjoint.
         self.gh.create_mode = 422
         self.reserve("run-atomic")
-        for _ in range(3):
-            self.core.tick()
-            self.assertEqual(self.callbacks(), [])
-            self.assertEqual(self.store.posts(), [])
+        with self.assertNoLogs("v2.handoff", level="WARNING"):
+            for _ in range(3):
+                self.core.tick()
+                self.assertEqual(self.callbacks(), [])
+                self.assertEqual(self.store.posts(), [])
         self.assertEqual(self.store.child_op("run-atomic")["state"], "needs-human")
         self.settle("owner")
         self.core.tick()
