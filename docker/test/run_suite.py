@@ -20,6 +20,10 @@ def main():
             # advisor even if the core worktree also contains an advisor tree.
             shutil.copytree("/input/core", v2, symlinks=True,
                             ignore=shutil.ignore_patterns("advisor", "__pycache__", "*.pyc"))
+            bridge_input = Path("/input/bridge")
+            if bridge_input.is_dir():
+                shutil.copytree(bridge_input, workspace / "bridge", symlinks=True,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             print("2B integration: core source mounted read-only; running core and advisor unit suites")
         else:
             v2.mkdir()

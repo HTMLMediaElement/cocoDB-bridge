@@ -31,6 +31,11 @@ if ! compgen -G "$core_source/tests/test_*.py" >/dev/null; then
 fi
 if [[ "$mode" == core ]]; then
     mounts+=(--mount "type=bind,source=$core_source,target=/input/core,readonly")
+    if [[ -d "$source_root/bridge" ]]; then
+        mounts+=(--mount "type=bind,source=$source_root/bridge,target=/input/bridge,readonly")
+    elif [[ -d "$repo_root/bridge" ]]; then
+        mounts+=(--mount "type=bind,source=$repo_root/bridge,target=/input/bridge,readonly")
+    fi
     echo "2B source: $source_root (core mode)"
 else
     echo "2B integration PENDING — $source_root has no complete core/test tree; using local fixture"
