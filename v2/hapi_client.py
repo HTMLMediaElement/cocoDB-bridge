@@ -1,7 +1,9 @@
 """HAPI native REST facts (v0.34.5+ / v0.36.7). SSE never supplies a terminal state."""
 from urllib import error, parse, request
+from enum import Enum
 from http.client import HTTPException
 import json
+import threading
 import time
 
 QUEUE_GRACE_MS = 15_000
@@ -10,13 +12,45 @@ ACTIVITY_WINDOW_MS = 31 * 24 * 60 * 60_000
 ARCHIVE_CLEANUP_ERRORS = frozenset({"archive-cleanup-unconfirmed", "archive-cleanup-unavailable",
                                     "archive-cleanup-timeout"})
 _NATIVE_ERROR_CODES = ARCHIVE_CLEANUP_ERRORS | {"session_inactive", "session_not_found", "access_denied",
-                                               "resume_unavailable", "resume_failed", "no_machine_online"}
+                                               "resume_unavailable", "resume_failed", "no_machine_online",
+                                               "runner_upgrade_required"}
+# The Hub allows 20s for the machine quota RPC. Leave room for the HTTP
+# exchange; a failed observation must not poison the one-minute success cache.
+USAGE_TIMEOUT = 25
+USAGE_SUCCESS_TTL = 60
+USAGE_FAILURE_TTL = 5
+USAGE_AUTH_TIMEOUT = 4
 
 
 class HubError(RuntimeError):
     def __init__(self, message, *, status=None, code=None):
         super().__init__(message)
         self.status, self.code = status, code
+
+
+class UsageFailure(str, Enum):
+    TIMEOUT = "timeout"
+    AUTH = "auth"
+    HTTP = "http"
+    UNSUPPORTED = "unsupported"
+
+
+def usage_failure(exc):
+    """Classify an optional read without carrying an exception/body into a receipt."""
+    if isinstance(exc, HubError):
+        if exc.status in (401, 403):
+            return UsageFailure.AUTH
+        if exc.code == "runner_upgrade_required" or exc.status in (404, 405, 501):
+            return UsageFailure.UNSUPPORTED
+        if exc.status in (408, 504):
+            return UsageFailure.TIMEOUT
+    cause = exc
+    while cause is not None:
+        if isinstance(cause, TimeoutError) or (
+                isinstance(cause, error.URLError) and isinstance(cause.reason, TimeoutError)):
+            return UsageFailure.TIMEOUT
+        cause = cause.__cause__
+    return UsageFailure.HTTP
 
 
 class HttpTransport:
@@ -27,8 +61,10 @@ class HttpTransport:
         self.token = token
         self._jwt = None
         self.timeout = timeout
+        self._auth_lock = threading.Lock()
 
     def _open(self, method, path, body=None, *, stream=False, _retry=True, timeout=None):
+        started = time.monotonic()
         headers = {"Accept": "text/event-stream" if stream else "application/json"}
         if (bearer := self._jwt or self.token) and path != "/api/auth":
             headers["Authorization"] = f"Bearer {bearer}"
@@ -54,12 +90,31 @@ class HttpTransport:
             finally:
                 exc.close()
             if exc.code == 401 and path != "/api/auth" and self.token and _retry:
-                exchange = self.request("POST", "/api/auth", {"accessToken": self.token}, timeout=timeout)
-                jwt = exchange.get("token") if isinstance(exchange, dict) else None
-                if not isinstance(jwt, str) or not jwt:
-                    raise HubError("HAPI auth exchange returned no token") from None
-                self._jwt = jwt
-                return self._open(method, path, body, stream=stream, _retry=False, timeout=timeout)
+                def remaining():
+                    if timeout is None:
+                        return None
+                    left = timeout - (time.monotonic() - started)
+                    if left <= 0:
+                        raise HubError("HAPI auth budget elapsed") from TimeoutError()
+                    return left
+
+                budget = remaining()
+                if not self._auth_lock.acquire(timeout=-1 if budget is None else budget):
+                    raise HubError("HAPI auth budget elapsed") from TimeoutError()
+                try:
+                    # SSE and optional reads can see the same expired JWT.
+                    # If another request refreshed it, reuse that exchange.
+                    if not self._jwt or self._jwt == bearer:
+                        budget = remaining()
+                        exchange = self.request("POST", "/api/auth", {"accessToken": self.token},
+                                                timeout=None if budget is None else min(USAGE_AUTH_TIMEOUT, budget))
+                        jwt = exchange.get("token") if isinstance(exchange, dict) else None
+                        if not isinstance(jwt, str) or not jwt:
+                            raise HubError("HAPI auth exchange returned no token", status=401) from None
+                        self._jwt = jwt
+                finally:
+                    self._auth_lock.release()
+                return self._open(method, path, body, stream=stream, _retry=False, timeout=remaining())
             detail = f"HAPI HTTP {exc.code}" + (f" ({code})" if code else "")
             raise HubError(detail, status=exc.code, code=code) from None
         except (OSError, HTTPException) as exc:
@@ -157,22 +212,132 @@ def has_output(row):
     return False
 
 
+def message_position(row):
+    return (row["invokedAt"] if row.get("invokedAt") is not None else row["createdAt"], row["seq"])
+
+
+def _messages_after(read, session_id, before, max_pages=10, *, until=None):
+    """Shared forward pagination for reconciliation and optional usage.
+
+    A pinned head and epoch bound the scan, including non-visible usage rows.
+    """
+    cursor = (before["at"], before["seq"])
+    messages = []
+    for _ in range(max_pages):
+        query = {"limit": 200, "afterAt": cursor[0], "afterSeq": cursor[1], "epoch": before["epoch"]}
+        if until is not None:
+            query.update(untilAt=until[0], untilSeq=until[1])
+        response = read(session_path(session_id, "/messages?" + parse.urlencode(query)))
+        if isinstance(response, UsageFailure):
+            return messages, "message interval unavailable"
+        page = response["page"]
+        if page["reset"] or page["epoch"] != before["epoch"]:
+            return messages, "message history epoch changed"
+        head = (page["snapshotHeadAt"], page["snapshotHeadSeq"])
+        if until is None:
+            until = head
+        elif head != until:
+            return messages, "message interval changed during readback"
+        messages.extend(response["messages"])
+        if not page["hasMore"]:
+            return messages, None
+        next_cursor = (page["nextAfterAt"], page["nextAfterSeq"])
+        if None in next_cursor or next_cursor <= cursor:
+            return messages, "message cursor did not advance"
+        cursor = next_cursor
+    return messages, "bounded message interval exceeds 2,000 rows"
+
+
+def usage_history(read, session_id):
+    """Read a fresh bounded transcript, retaining a valid prefix as partial.
+
+    Read from the beginning (including pre-binding rows for Codex baselines).
+    An observed epoch change invalidates the whole sample, not just its tail.
+    """
+    path = session_path(session_id, "/messages?limit=1")
+    first = read(path)
+    if not isinstance(first, dict):
+        return [], None, False
+    page = first["page"]
+    epoch = page["epoch"]
+    head = (page["snapshotHeadAt"], page["snapshotHeadSeq"])
+    if type(epoch) is not int or epoch < 0 or page["reset"]:
+        return [], None, False
+    if head == (None, None):
+        rows, problem = [], None
+    elif not all(type(value) is int and value >= 0 for value in head):
+        return [], None, False
+    else:
+        rows, problem = _messages_after(read, session_id, {"at": 0, "seq": 1, "epoch": epoch}, until=head)
+        if problem in ("message history epoch changed", "message interval changed during readback"):
+            return [], None, False
+
+    # Check the live epoch again, also detecting an in-place content revision
+    # or a head advance while the pages were read.
+    last = read(path)
+    complete = problem is None
+    if not isinstance(last, dict):
+        complete = False
+    else:
+        after = last["page"]
+        if after["reset"] or after["epoch"] != epoch:
+            return [], None, False
+        complete &= ((after["snapshotHeadAt"], after["snapshotHeadSeq"]) == head
+                     and after.get("readThroughRevision") == page.get("readThroughRevision"))
+    positions = [message_position(row) for row in rows]
+    if any(not all(type(value) is int for value in pos) for pos in positions):
+        return [], None, False
+    if (positions != sorted(set(positions)) or len({row["id"] for row in rows}) != len(rows)
+            or any(pos > head for pos in positions)):
+        return [], None, False
+    return rows, epoch, complete
+
+
 class HapiClient:
     def __init__(self, transport):
         self.transport = transport
         self._usage_cache = {}
+        self._usage_failures = {}
+        self._usage_lock = threading.Lock()
 
-    def usage_request(self, path):
-        """Optional native dashboard facts: short timeout, no auth refresh or busy retry."""
+    def usage_request(self, path, *, timeout=None):
+        """Optional controller observations; cache dashboard facts, not transcript pages.
+
+        Return native JSON on success or a whitelisted UsageFailure. Only one
+        bounded JWT refresh is allowed; neither 403 nor provider failures retry.
+        """
+        dashboard = path.startswith("/api/usage/") or path.endswith("/agent-quotas")
         now = time.monotonic()
-        previous = self._usage_cache.get(path)
-        if previous is not None and now - previous[0] < 60:
-            return previous[1]
+        if dashboard:
+            with self._usage_lock:
+                previous = self._usage_cache.get(path)
+                if previous is not None and now - previous[0] < USAGE_SUCCESS_TTL:
+                    return previous[1]
+                previous = self._usage_failures.get(path)
+                if previous is not None and now - previous[0] < USAGE_FAILURE_TTL:
+                    return previous[1]
         try:
-            value = self.transport.request("GET", path, timeout=2, auth_retry=False)
-        except HubError:
-            value = None
-        self._usage_cache[path] = (now, value)
+            budget = USAGE_TIMEOUT if timeout is None else min(timeout, USAGE_TIMEOUT)
+            if budget <= 0:
+                return UsageFailure.TIMEOUT
+            value = self.transport.request("GET", path, timeout=budget, auth_retry=True)
+            if not isinstance(value, dict):
+                value = UsageFailure.HTTP
+            elif ((path.startswith("/api/usage/summary") and not isinstance(value.get("totals"), dict))
+                  or (path.startswith("/api/usage/quotas") and not isinstance(value.get("machines"), list))
+                  or (path.endswith("/agent-quotas") and not isinstance(value.get("accounts"), list))):
+                value = UsageFailure.UNSUPPORTED
+        except (HubError, OSError, HTTPException, ValueError, TypeError, KeyError) as exc:
+            value = usage_failure(exc)
+        if dashboard:
+            with self._usage_lock:
+                observed = (time.monotonic(), value)
+                if isinstance(value, UsageFailure):
+                    self._usage_cache.pop(path, None)
+                    self._usage_failures[path] = observed
+                else:
+                    self._usage_failures.pop(path, None)
+                    self._usage_cache[path] = observed
         return value
 
     def sessions(self):
@@ -208,32 +373,7 @@ class HapiClient:
 
     def messages_after(self, session_id, before, max_pages=10):
         """Only the interval following the dispatch cursor, capped at 2,000 rows."""
-        cursor = (before["at"], before["seq"])
-        until = None
-        messages = []
-        for _ in range(max_pages):
-            query = {"limit": 200, "afterAt": cursor[0], "afterSeq": cursor[1], "epoch": before["epoch"]}
-            if until is not None:
-                query.update(untilAt=until[0], untilSeq=until[1])
-            response = self.transport.request(
-                "GET", session_path(session_id, "/messages?" + parse.urlencode(query)),
-            )
-            page = response["page"]
-            if page["reset"] or page["epoch"] != before["epoch"]:
-                return messages, "message history epoch changed"
-            head = (page["snapshotHeadAt"], page["snapshotHeadSeq"])
-            if until is None:
-                until = head
-            elif head != until:
-                return messages, "message interval changed during readback"
-            messages.extend(response["messages"])
-            if not page["hasMore"]:
-                return messages, None
-            next_cursor = (page["nextAfterAt"], page["nextAfterSeq"])
-            if None in next_cursor or next_cursor <= cursor:
-                return messages, "message cursor did not advance"
-            cursor = next_cursor
-        return messages, "bounded message interval exceeds 2,000 rows"
+        return _messages_after(lambda path: self.transport.request("GET", path), session_id, before, max_pages)
 
     def send(self, session_id, local_id, prompt):
         return self.transport.request("POST", session_path(session_id, "/messages"), {

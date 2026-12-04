@@ -80,15 +80,18 @@ zero-model receipt; an unconfirmed reaction is logged and never blocks dispatch.
 New outbound comments include a display-only **任务用量 / 当前用量** footer; the
 task line names the acting role and its recorded `agent/effort`, so a comment
 shows who executed it without opening the Context Package.
-The task line uses the root and its children in the existing ledger: distinct
-bound Owner/child sessions, registered dispatches and observed native turn
-spans (including waits). HAPI v0.36.7 has no public per-task token total, so
-that field is `N/A`. The current line uses native `/api/usage/summary?range=7d`
-and `/api/usage/quotas` (Owner machine, 5h/weekly used percentages, maximum
-when several buckets share a window). These are HAPI observations, not
-estimated task costs, scheduling budgets or a quota gate. Only the controller
-reads them, with a short timeout, one-minute in-memory cache and `N/A` on
-unavailable fields; account labels and provider error text are never posted.
+The task line uses the root and registered children in the ledger: distinct
+bound sessions, dispatches, observed turn spans and normalized HAPI message
+usage within binding intervals (partial coverage is marked); completed replies
+use native turn usage or an explicitly approximate stable-interval delta,
+and the mean includes only attributable replies.
+The current line uses native `/api/usage/summary?range=7d` and the Owner
+machine's `/api/machines/:id/agent-quotas` (global quotas only as fallback,
+5h/7d used percentages, max bucket and its reset, machine fetched time);
+controller-only bounded sampling caches dashboard successes for one minute
+and failures briefly, uses `N/A` for unavailable fields and never posts account
+labels or provider error text. These observations, including HAPI's statistical
+request counts, are not a billing ledger, scheduling budget or quota gate.
 The full footer is frozen in the existing post body when the pending send is
 claimed; retries compare the original source and read back the exact published
 body with the op marker last. Previously sent/unconfirmed bodies are unchanged.

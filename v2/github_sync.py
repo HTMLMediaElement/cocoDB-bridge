@@ -547,10 +547,10 @@ class GithubSync:
                 # Only the controller needs native credentials. A CLI reservation
                 # stays credential-free; sample once at the first publication.
                 try:
-                    usage = footer(self.store, post["task_id"], self.usage_reader, now=now_ms())
+                    usage = footer(self.store, post["task_id"], self.usage_reader, now=now_ms(), op=post["op"])
                 except Exception as exc:
                     LOG.warning("outbound usage unavailable: %s", type(exc).__name__)
-                    usage = "**任务用量**：N/A\n\n**当前用量**：N/A"
+                    usage = "**任务用量**：N/A\n\n**回复用量**：N/A\n\n**当前用量**：N/A"
                 claimed = self.store.begin_post(op, post["body"], with_footer(post["body"], op, usage))
             post = self.store.post(op)
             if claimed:

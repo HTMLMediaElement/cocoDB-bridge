@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch, call
 
 from v2.github_sync import GithubSync
-from v2.hapi_client import HapiClient, HubError
+from v2.hapi_client import HapiClient, HubError, USAGE_TIMEOUT, UsageFailure
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh
 from v2.usage import USAGE_MARKER, footer, source_body
@@ -99,9 +99,10 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(first["body"].count(USAGE_MARKER), 1)
         self.assertTrue(first["body"].endswith("<!-- cocodb:v2 op=reply -->"))
         self.assertIn("12,345", first["body"])
+        sampled = reader.call_count
         self.summary["totals"]["totalTokens"] = 987654
         self.assertEqual(sync.post("reply", self.root, "Answer"), first)
-        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(reader.call_count, sampled)
         self.assertEqual(sum(c[0] == "POST" for c in self.gh.calls), 1)
         with self.assertRaises(ValueError):
             sync.reserve_post("reply", self.root, "Different answer")
@@ -127,6 +128,16 @@ class UsageTests(unittest.TestCase):
         self.assertIn("Codex 5h 10% / 7d N/A", post["body"])
         self.assertIn("**任务用量**", post["body"])
 
+    def test_unrecognized_executor_labels_never_enter_footer(self):
+        child = self.store.add_task("example/repo", 9, parent=self.root, kind="private-role")["id"]
+        self.store.reserve_dispatch(child, "private", "Prompt", spawn={
+            "machine": "m1", "directory": "/runs/private", "agent": "private-agent", "effort": "private-effort"})
+        self.store.set_run("private", state="spawning")
+        self.store.bind_session("private", "s9")
+        text = footer(self.store, child, self.read, now=self.now)
+        self.assertIn("执行 子任务 N/A", text)
+        self.assertNotIn("private", text)
+
     def test_old_unconfirmed_body_is_never_reformatted(self):
         reader = Mock(side_effect=AssertionError("must not resample"))
         sync = GithubSync(self.store, self.gh, reader)
@@ -141,16 +152,21 @@ class UsageTests(unittest.TestCase):
         reader.assert_not_called()
         self.assertFalse(any(c[0] == "POST" for c in self.gh.calls))
 
-    def test_native_optional_read_has_short_timeout_and_caches_failure(self):
+    def test_native_optional_read_uses_rpc_budget_and_separate_failure_cache(self):
         transport = Mock()
         transport.request.side_effect = [HubError("forbidden", status=403), self.quotas]
         client = HapiClient(transport)
         summary = "/api/usage/summary?range=7d"
         quotas = "/api/usage/quotas"
-        self.assertIsNone(client.usage_request(summary))
-        self.assertIsNone(client.usage_request(summary))
+        self.assertEqual(client.usage_request(summary), UsageFailure.AUTH)
+        self.assertEqual(client.usage_request(summary), UsageFailure.AUTH)
         self.assertEqual(client.usage_request(quotas), self.quotas)
         self.assertEqual(transport.request.call_args_list, [
-            call("GET", summary, timeout=2, auth_retry=False),
-            call("GET", quotas, timeout=2, auth_retry=False),
+            call("GET", summary, timeout=USAGE_TIMEOUT, auth_retry=True),
+            call("GET", quotas, timeout=USAGE_TIMEOUT, auth_retry=True),
         ])
+        transport.request.side_effect = [self.summary]
+        with patch("v2.hapi_client.USAGE_FAILURE_TTL", 0):
+            self.assertEqual(client.usage_request(summary), self.summary)
+        self.assertEqual(client.usage_request(quotas), self.quotas)
+        self.assertEqual(transport.request.call_count, 3)
