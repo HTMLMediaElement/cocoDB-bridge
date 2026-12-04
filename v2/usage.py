@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
+import re
 import sqlite3
 import time
 from urllib.parse import quote
@@ -384,9 +385,12 @@ def _claude_round(row):
                 all(any(_as_count(usage.get(key)) is not None for key in keys) for keys in CLAUDE_KEYS[:2]))
 
     # modelUsage is a per-round delta in the converter, but may have empty
-    # entries before a baseline is established. Never sum it with raw usage.
+    # entries before a baseline is established. Do not replace untrusted
+    # model deltas with raw usage.
     models = list(_record(summary.get("modelUsage")).values())
-    if models and all(actual(model) for model in models):
+    if models:
+        if not all(actual(model) for model in models):
+            return None
         counts = tuple(map(sum, zip(*(_vector(model, {}, CLAUDE_ROUND_KEYS, excludes=True) for model in models))))
     elif actual(summary.get("usage")):
         counts = _vector(summary["usage"], data, CLAUDE_ROUND_KEYS, excludes=True)
@@ -604,22 +608,34 @@ def _quota(entry, now):
     fields = []
     for agent, label in (("claude", "Claude"), ("codex", "Codex"), ("agy", "agy")):
         windows = {"5h": [], "7d": []}
+        unshown = set()
         states = set()
+        has_ok = False
         for account in accounts:
             if not isinstance(account, dict) or account.get("agent") != agent:
                 continue
             status = account.get("status")
-            if status != "ok":
+            if status == "ok":
+                has_ok = True
+            else:
                 states.add(status if isinstance(status, str) and status in QUOTA_STATES else "unavailable")
-                continue
+                if agent != "claude":
+                    continue
             buckets = account.get("buckets")
             for bucket in buckets if isinstance(buckets, list) else []:
                 if not isinstance(bucket, dict):
                     continue
                 window = "7d" if bucket.get("window") in ("weekly", "7d") else bucket.get("window")
+                if not isinstance(window, str) or window not in windows:
+                    if window is None:
+                        unshown.add("缺省")
+                    elif isinstance(window, str) and re.fullmatch(r"[0-9]+[dhm]", window):
+                        unshown.add(f" {window} ")
+                    else:
+                        unshown.add("未知")
+                    continue
                 value = bucket.get("usedPercent")
-                if (isinstance(window, str) and window in windows and type(value) in (int, float)
-                        and 0 <= value <= 100 and math.isfinite(value)):
+                if type(value) in (int, float) and 0 <= value <= 100 and math.isfinite(value):
                     windows[window].append(bucket)
 
         def display(values):
@@ -634,8 +650,10 @@ def _quota(entry, now):
 
         five, five_reset = display(windows["5h"])
         week, week_reset = display(windows["7d"])
-        status = f"；{'/'.join(sorted(states or {'unavailable'}))}" if five == "N/A" or week == "N/A" else ""
-        fields.append(f"{label} 5h {five} / 7d {week}（reset 5h {five_reset} / 7d {week_reset}{status}）")
+        notes = "".join(f"；窗口{window}未展示" for window in sorted(unshown))
+        if not has_ok:
+            notes += f"；{'/'.join(sorted(states or {'unavailable'}))}"
+        fields.append(f"{label} 5h {five} / 7d {week}（reset 5h {five_reset} / 7d {week_reset}{notes}）")
     fetched = entry.get("fetchedAt")
     observed = _observed(fetched)
     if observed != "N/A" and now - fetched > QUOTA_FRESH_MS:

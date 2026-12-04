@@ -347,6 +347,20 @@ class NativeHttpTests(unittest.TestCase):
         self.assertIn("本轮 tokens 120 · uncachedTokens 70 · HAPI 统计请求数 N/A（原生）", text)
         self.assertNotIn("private-", text)
 
+    def test_untrusted_claude_model_usage_does_not_fall_back_to_raw_usage(self):
+        store, root = self.usage_store()
+        self.begin_reply(store, root, "owner", "claude")
+        self.finish_reply(store, "owner")
+        self.begin_reply(store, root, "resumed", "claude", follow=True)
+        self.event("s1", {"type": "system", "subtype": "turn_duration",
+                         "resultSummary": {"modelUsage": {"private-model": {"contextWindow": 200000}},
+                                           "usage": {"input_tokens": 1000, "output_tokens": 50}}},
+                   "output")
+        self.finish_reply(store, "resumed")
+        text = self.usage_footer(store, root, "reply-resumed")
+        self.assertIn("本轮 tokens N/A · uncachedTokens N/A · HAPI 统计请求数 N/A（归因未确认）", text)
+        self.assertIn("平均每回复 tokens N/A（已归因 0/1）", text)
+
     def test_followup_without_cumulative_baseline_never_uses_lifetime_total_as_reply(self):
         store, root = self.usage_store()
         self.begin_reply(store, root, "first", "codex")

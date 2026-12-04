@@ -74,6 +74,33 @@ class UsageTests(unittest.TestCase):
         self.assertNotIn("private-account", text)
         self.assertNotIn("99%", text)
 
+    def test_codex_24h_quota_reports_unshown_windows_without_status(self):
+        self.run_fixture(self.root, "owner", "s1", 2)
+        accounts = self.quotas["machines"][0]["accounts"]
+        buckets = accounts[1]["buckets"] = [
+            {"window": "24h", "usedPercent": 42}, {"window": "weekly", "usedPercent": 10},
+        ]
+        text = footer(self.store, self.root, self.read, now=self.now)
+        self.assertIn("Codex 5h N/A / 7d 10%（reset 5h N/A / 7d N/A；窗口 24h 未展示）", text)
+
+        buckets.extend([{"window": "24h", "usedPercent": 50}, {"window": None, "usedPercent": 20},
+                        {"window": "private-window", "usedPercent": 30}])
+        accounts.append({"agent": "codex", "status": "error", "buckets": []})
+        text = footer(self.store, self.root, self.read, now=self.now)
+        self.assertIn("Codex 5h N/A / 7d 10%（reset 5h N/A / 7d N/A"
+                      "；窗口 24h 未展示；窗口未知未展示；窗口缺省未展示）", text)
+        self.assertNotIn("private-window", text)
+
+    def test_claude_error_quota_keeps_buckets_and_status(self):
+        self.run_fixture(self.root, "owner", "s1", 2)
+        accounts = self.quotas["machines"][0]["accounts"]
+        for account in accounts:
+            account["status"] = "error"
+        text = footer(self.store, self.root, self.read, now=self.now)
+        self.assertIn("Claude 5h 12.5% / 7d 20%（reset 5h N/A / 7d N/A；error）", text)
+        for label in ("Codex", "agy"):
+            self.assertIn(f"{label} 5h N/A / 7d N/A（reset 5h N/A / 7d N/A；error）", text)
+
     def test_reservation_frozen_before_post_and_retry_ignores_changed_stats(self):
         self.run_fixture(self.root, "owner", "s1", 2)
         reader = Mock(side_effect=self.read)
