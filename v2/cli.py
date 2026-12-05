@@ -60,7 +60,7 @@ def parser():
     args.add_argument("--gh-config-dir", type=Path, help="isolated cocoDB-bot gh configuration")
     args.add_argument("--task-root", type=Path, default=os.getenv("COCODB_V2_TASK_ROOT"),
                       help="explicit local Owner task Context Package root")
-    args.add_argument("--max-thinking", type=int, default=4, help="static thinking-turn limit")
+    args.add_argument("--max-child-thinking", type=int, default=3, help="managed child thinking-turn limit")
     args.add_argument("--advisor-mode", choices=("real", "off"),
                       default=os.getenv("COCODB_ADVISOR_MODE") or "real",
                       help="keep isolated WebUI available for explicit selection, or disable it")
@@ -204,7 +204,7 @@ def main(argv=None):
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
             github = GithubSync(store, Gh(config_dir=args.gh_config_dir),
                                 usage_reader=hapi.usage_request if hapi else None)
-            controller = Controller(store, hapi, github, kinds=kinds, max_thinking=args.max_thinking,
+            controller = Controller(store, hapi, github, kinds=kinds, max_child_thinking=args.max_child_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
                                     owner_spawn=default_owner_spawn(args.local_machine) if args.command in ("tick", "loop") else None,
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,

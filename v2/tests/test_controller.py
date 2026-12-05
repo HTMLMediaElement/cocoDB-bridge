@@ -5,9 +5,10 @@ from unittest.mock import patch
 
 from v2.controller import Controller
 from v2.github_sync import GhError, GithubSync
-from v2.hapi_client import HapiClient
+from v2.hapi_client import HapiClient, HubError
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.usage import USAGE_MARKER
 
 
 class ControllerTests(unittest.TestCase):
@@ -22,7 +23,7 @@ class ControllerTests(unittest.TestCase):
         self.gh = FakeGh()
         self.github = GithubSync(self.store, self.gh)
         self.core = Controller(self.store, HapiClient(self.hub), self.github,
-                               clock=self.clock, max_thinking=1)
+                               clock=self.clock, max_child_thinking=1)
         self.root = self.core.add_task("example/repo", 1, title="Root")
         self.spawn = {"directory": "/runs/root", "machine": "m1", "agent": "codex",
                       "model": "resolved-model", "modelReasoningEffort": "max"}
@@ -176,18 +177,6 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNotNone(origin["stopped_at"])
         self.assertIsNone(origin["reclaim_result"])
 
-    def test_concurrency_counts_only_thinking(self):
-        self.hub.add_session("busy")["thinking"] = True
-        self.hub.add_session("idle1", path="/idle1")
-        self.hub.add_session("idle2", path="/idle2")
-        self.dispatch(spawn=self.spawn)
-        self.core.tick()
-        self.assertEqual(self.store.run("one")["state"], "pending")
-        self.assertIn("thinking", self.store.run("one")["detail"])
-        self.hub.sessions["busy"]["thinking"] = False
-        self.core.tick()
-        self.assertEqual(self.store.run("one")["state"], "queued")
-
     def test_event_admission_without_default_owner_dedup_and_followup(self):
         event = {"key": "comment:10", "repo": "example/repo", "number": 2,
                  "kind": "comment", "actor": "oodavy41", "issue_state": "open", "body": "New request"}
@@ -219,7 +208,8 @@ class ControllerTests(unittest.TestCase):
         self.dispatch(spawn=self.spawn)
         self.core.tick()
         self.settle("one")
-        busy = self.hub.add_session("busy", path="/busy")
+        # Only the Owner's own native input slot may delay a root follow-up.
+        busy = self.hub.sessions["s1"]
         busy["thinking"] = True
         self.store.record_event({"key": "comment:12", "repo": "example/repo", "number": 1,
                                  "kind": "comment", "actor": "oodavy41", "body": "Follow-up"})
@@ -478,11 +468,13 @@ class ControllerTests(unittest.TestCase):
             "directory": "/runs/dsh-owner", "machine": "m1", "agent": "dsh",
             "model": dsh_model, "effort": "high", "waitForReply": True,
         }
-        # Hold max_thinking=1 busy on the first tick so set_model_reasoning_effort
-        # runs once, then re-tick once capacity frees to prove it is not re-sent.
+        # Hold the managed child slot while effort is applied, then free it.
+        holder = self.core.add_task("example/repo", 7, parent=self.root["id"], kind="manual_attached")
         busy = self.hub.add_session("busy", path="/runs/busy")
         busy["thinking"] = True
-        self.dispatch(spawn=dsh_spawn)
+        self.core.attach_manual(holder["id"], "busy-attach", "busy")
+        child = self.core.add_task("example/repo", 8, parent=self.root["id"], kind="host_ops")
+        self.dispatch(child, spawn=dsh_spawn)
         self.core.tick()
         spawn_call = next(c for c in self.hub.calls if "spawn" in c[1])
         self.assertEqual(spawn_call[2], {
@@ -498,7 +490,7 @@ class ControllerTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(len([c for c in self.hub.calls if c[1].endswith("/model-reasoning-effort")]), 1)
         self.settle("one")
-        self.dispatch(run="two")
+        self.dispatch(child, run="two")
         self.core.tick()
         self.assertEqual(len([c for c in self.hub.calls if c[1].endswith("/model-reasoning-effort")]), 1)
 
@@ -525,3 +517,100 @@ class ControllerTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.store.run("bad-effort")["state"], "needs-human")
         self.assertIn("rejected", self.store.run("bad-effort")["detail"])
+
+
+class ChildConcurrencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(self.store.close)
+        self.clock = Clock()
+        self.hub = FakeHub(self.clock)
+        self.gh = FakeGh()
+        self.core = Controller(self.store, HapiClient(self.hub), GithubSync(self.store, self.gh),
+                               clock=self.clock)
+        self.root = self.core.add_task("example/repo", 1, title="Root")
+        self.gh.add_issue(1, "Root")
+
+    def bind_child(self, number, *, thinking=False):
+        child = self.core.add_task("example/repo", number, title="Attached",
+                                   parent=self.root["id"], kind="manual_attached")
+        self.gh.add_issue(number, child["title"])
+        sid = f"child-{number}"
+        self.hub.add_session(sid, path=f"/runs/{sid}")["thinking"] = thinking
+        self.core.attach_manual(child["id"], f"attach-{number}", sid)
+        return child
+
+    def send_child(self, child):
+        return self.core.dispatch(child["id"], f"run-{child['number']}", "Child work")
+
+    def test_root_is_exempt_at_capacity(self):
+        for number in range(2, 6):
+            self.bind_child(number, thinking=True)
+        self.core.dispatch(self.root["id"], "root-run", "Owner work",
+                           spawn={"directory": "/runs/root", "machine": "m1", "agent": "codex"})
+        self.core.tick()
+        self.assertEqual(self.store.run("root-run")["state"], "queued")
+        self.assertIsNone(self.store.post("sys-queued-root-run"))
+
+    def test_three_managed_thinking_children_queue_once_until_capacity_frees(self):
+        for number in range(2, 5):
+            self.bind_child(number, thinking=True)
+        child = self.bind_child(5)
+        self.send_child(child)
+        self.core.tick()
+        self.assertEqual(self.store.run("run-5")["state"], "pending")
+        self.assertIn("thinking capacity", self.store.run("run-5")["detail"])
+        self.core.tick()
+        replies = self.gh.comments["repos/example/repo/issues/5/comments"]
+        self.assertEqual(len(replies), 1)
+        body = replies[0]["body"]
+        for number in range(2, 5):
+            self.assertIn(f"example/repo#{number}", body)
+        self.assertIn("<!-- cocodb:v2 op=sys-queued-run-5 -->", body)
+        self.assertNotIn("**任务用量**", body)
+        self.assertNotIn(USAGE_MARKER, body)
+        self.hub.sessions["child-2"]["thinking"] = False
+        self.core.tick()
+        self.assertEqual(self.store.run("run-5")["state"], "queued")
+        self.assertEqual(len(self.gh.comments["repos/example/repo/issues/5/comments"]), 1)
+
+    def test_unmanaged_sessions_and_delegate_member_do_not_fill_child_slots(self):
+        self.core.dispatch(self.root["id"], "root-run", "Owner work",
+                           spawn={"directory": "/runs/root", "machine": "m1", "agent": "codex"})
+        self.core.tick()
+        root_sid = self.store.run("root-run")["session_id"]
+        self.assertTrue(self.hub.sessions[root_sid]["thinking"])
+        self.hub.add_session("human", path="/human")["thinking"] = True
+        member = self.hub.add_session("member", path="/runs/root")
+        member["metadata"]["groupLeaderId"] = root_sid
+        member["thinking"] = True
+        child = self.bind_child(2)
+        self.send_child(child)
+        self.core.tick()
+        self.assertEqual(self.store.run("run-2")["state"], "queued")
+        self.assertIsNone(self.store.post("sys-queued-run-2"))
+
+    def test_one_capacity_snapshot_and_local_sends_prevent_same_tick_overshoot(self):
+        for number in range(2, 6):
+            self.send_child(self.bind_child(number))
+        self.hub.calls.clear()
+        self.core.tick()
+        self.assertEqual([self.store.run(f"run-{n}")["state"] for n in range(2, 6)],
+                         ["queued", "queued", "queued", "pending"])
+        self.assertEqual(sum(c[:2] == ("GET", "/api/sessions") for c in self.hub.calls), 1)
+        self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 3)
+        self.assertIsNotNone(self.store.post("sys-queued-run-5"))
+
+    def test_failed_capacity_snapshot_is_not_repeated_in_same_tick(self):
+        for number in (2, 3):
+            self.send_child(self.bind_child(number))
+        with patch.object(self.core.hapi, "sessions", side_effect=HubError("snapshot unavailable")) as snapshot:
+            self.core.tick()
+            self.assertEqual(snapshot.call_count, 1)
+        self.assertEqual([self.store.run(f"run-{n}")["state"] for n in (2, 3)], ["pending", "pending"])
+        self.assertIsNone(self.store.post("sys-queued-run-2"))
+        self.assertIsNone(self.store.post("sys-queued-run-3"))
+        self.core.tick()
+        self.assertEqual([self.store.run(f"run-{n}")["state"] for n in (2, 3)], ["queued", "queued"])

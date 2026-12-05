@@ -8,13 +8,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from v2.cli import default_owner_spawn, main
+from v2.cli import default_owner_spawn, main, parser
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
 from v2.usage import source_body, USAGE_MARKER
 
 
 class CliTests(unittest.TestCase):
+    def test_managed_child_capacity_flag_default_and_override(self):
+        self.assertEqual(parser().parse_args(["status"]).max_child_thinking, 3)
+        self.assertEqual(parser().parse_args(["--max-child-thinking", "2", "status"]).max_child_thinking, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser().parse_args(["--max-thinking", "2", "status"])
+
     def test_runtime_requires_explicit_provisioned_auth_before_constructing_clients(self):
         with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": ""}), \
                 patch("v2.cli.Store") as store, patch("v2.cli.HttpTransport") as http, \

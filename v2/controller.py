@@ -35,15 +35,15 @@ LABEL_ATTEMPTS = 3
 
 class Controller:
     def __init__(self, store, hapi, github=None, *, kinds=None, reclaimer=None,
-                 clock=now_ms, max_thinking=4, settle_ms=1000, task_root=None, advisors=None,
+                 clock=now_ms, max_child_thinking=3, settle_ms=1000, task_root=None, advisors=None,
                  owner_spawn=None):
-        if max_thinking < 1:
-            raise ValueError("max_thinking must be positive")
+        if max_child_thinking < 1:
+            raise ValueError("max_child_thinking must be positive")
         self.store, self.hapi, self.github = store, hapi, github
         self.advisors = advisors
         self.kinds = kinds or Kinds()
         self.reclaimer = reclaimer or Reclaimer(self.kinds)
-        self.clock, self.max_thinking = clock, max_thinking
+        self.clock, self.max_child_thinking = clock, max_child_thinking
         self.task_root = Path(task_root).resolve() if task_root else None
         self.owner_spawn = dict(owner_spawn) if owner_spawn is not None else None
         if self.owner_spawn is not None and (not self.task_root or not all(
@@ -339,7 +339,16 @@ class Controller:
             return False
         return True
 
-    def _advance_run(self, run):
+    def _thinking_children(self):
+        slots = {}
+        for row in self.hapi.sessions():
+            if row.get("thinking") is True:
+                task = self.store.bound_task(row["id"])
+                if task and task["parent_id"] is not None:
+                    slots[row["id"]] = task["id"]
+        return slots
+
+    def _advance_run(self, run, child_slots):
         rid = run["id"]
         task = self._task(run["task_id"])
         if run["state"] == "needs-human":
@@ -438,9 +447,18 @@ class Controller:
                         if not is_idle(session):
                             self.store.set_run(rid, detail="waiting for previous native turn/background work")
                             return
-            if sum(row.get("thinking") is True for row in self.hapi.sessions()) >= self.max_thinking:
-                self.store.set_run(rid, detail="waiting for static thinking-turn capacity")
-                return
+            slots = None
+            if task["parent_id"] is not None:
+                slots = child_slots()
+                if slots is None:
+                    self.store.set_run(rid, detail="waiting for managed child thinking snapshot")
+                    return
+                if len(slots) >= self.max_child_thinking:
+                    self.store.set_run(rid, detail="waiting for managed child thinking capacity")
+                    notice(self.store, self.github, f"sys-queued-{rid}", task["id"], task["id"],
+                           f"受管子任务并发已满（{self.max_child_thinking}），排队等待；当前占槽："
+                           + ", ".join(sorted(slots.values())) + "。")
+                    return
             before = self.hapi.message_head(sid)
             if before["pending"]:
                 self.store.set_run(rid, detail="waiting for prior native queued inputs")
@@ -453,6 +471,9 @@ class Controller:
             if not self.store.set_run(rid, expected="pending", require_open=True, state="sending", before=before,
                                       attempted_at=self.clock(), evidence=None, stable_since=None):
                 return
+            if slots is not None:
+                # The native thinking bit can lag this tick's send/claim.
+                slots[sid] = task["id"]
             try:
                 self.hapi.send(sid, run["dispatch_local_id"], run["prompt"])
             except HubError:
@@ -929,13 +950,23 @@ class Controller:
                        and self._task(run["task_id"])["parent_id"] is None}
         context_ready = (sync_packages(self.store, self.github, self.task_root)
                          if self.task_root and self.github and root_starts else None)
+        # One lazy capacity snapshot per tick; spawn/reclaim keep their native readbacks.
+        slots, sampled = None, False
+
+        def child_slots():
+            nonlocal slots, sampled
+            if not sampled:
+                sampled = True
+                slots = self._thinking_children()
+            return slots
+
         for run in runs:
             try:
                 if (context_ready is not None and run["task_id"] in root_starts
                         and run["task_id"] not in context_ready):
                     self.store.set_run(run["id"], detail="waiting for root Context Package")
                     continue
-                self._advance_run(run)
+                self._advance_run(run, child_slots)
                 # A long/silent run is an operator warning, never a state transition.
                 if self.clock() - run["created_at"] > 60 * 60_000 and run["state"] not in ("needs-human", "attached"):
                     LOG.warning("run %s has been unsettled for over an hour: %s", run["id"], run["state"])

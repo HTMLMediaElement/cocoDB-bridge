@@ -66,7 +66,7 @@ class ChildLabelTests(unittest.TestCase):
         self.gh = FakeGh()
         self.github = GithubSync(self.store, self.gh)
         self.core = Controller(self.store, HapiClient(FakeHub(self.clock)), self.github,
-                               clock=self.clock, max_thinking=1)
+                               clock=self.clock, max_child_thinking=1)
         self.root = self.core.add_task("example/repo", 1, title="[code] Root")
         self.gh.add_issue(1, "[code] Root")
 
@@ -195,7 +195,7 @@ class LabelRetryTests(unittest.TestCase):
         self.gh = FakeGh()
         self.gh.label_mode = "lost"
         self.core = Controller(self.store, HapiClient(FakeHub(Clock())),
-                               GithubSync(self.store, self.gh), max_thinking=1)
+                               GithubSync(self.store, self.gh), max_child_thinking=1)
         self.root = self.core.add_task("example/repo", 1, title="Root")
         self.gh.add_issue(1, "Root")
         self.core.reserve_child(self.root["id"], "child-1", "worktree_coder", title="w", body="b",
@@ -240,7 +240,7 @@ class BackfillTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.gh = FakeGh()
         self.core = Controller(self.store, HapiClient(FakeHub(Clock())),
-                               GithubSync(self.store, self.gh), max_thinking=1)
+                               GithubSync(self.store, self.gh), max_child_thinking=1)
         self.root = self.core.add_task("example/repo", 1, title="Root")
         self.gh.add_issue(1, "Root")
 
