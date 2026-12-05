@@ -16,17 +16,11 @@ import re
 
 # Comparison (case, separators, aliases) is the bridge's spec, imported rather than
 # re-implemented: a copy would drift and then silently skip or twin a real label.
-from bridge.labels import key, normalize
+from bridge.labels import comparable
 
 DIMENSIONS = ("proj", "branch", "type")
 TYPES = ("sa-dev", "review", "regression", "ops")
 MAX_NAME = 50  # GitHub rejects longer label names
-
-# kind -> type. Only kinds whose work is a delivery get a type; an advisor is consulted
-# and a manually attached session is a human's, so neither claims a delivery type.
-# ``ops`` was added by the maintainer's decision on cocoDB#95: operations work is its
-# own delivery type, not a variety of ``sa-dev``.
-KIND_TYPES = {"worktree_coder": "sa-dev", "cross_reviewer": "review", "host_ops": "ops"}
 
 # A workspace under a worktrees container names its project by the segment *before* the
 # container; the worktree itself is an instance, not a project. ``bridge/labels.py``
@@ -76,11 +70,6 @@ def branch_of(name):
     return found[1] if found else None
 
 
-def type_of(kind):
-    """Delivery type of a registered kind, or None when the kind has no type."""
-    return KIND_TYPES.get(kind)
-
-
 def check(label):
     """Return ``label`` when it is a well-formed dimensioned label, else raise ValueError."""
     if not isinstance(label, str):
@@ -97,19 +86,29 @@ def check(label):
     return label
 
 
-def compose(workspace=None, branch=None, kind=None):
-    """The labels a child earns from its own fields; an empty dimension adds nothing.
+def compose(workspace=None, branch=None, type_label=None, parent_labels=()):
+    """Project root proj/branch and the child's own fields; valid own fields override.
 
-    A value that cannot form a legal label is dropped rather than raised: a field that
-    will never become valid must not leave the child operation retrying forever.
+    The type comes only from the child's kind registry entry. Unlabelable values are
+    dropped rather than retried forever.
     """
-    values = (("proj", project_of(workspace)), ("branch", branch_of(branch)), ("type", type_of(kind)))
-    result = []
+    result = {}
+    for item in parent_labels or ():
+        label = str(item.get("name", "") if isinstance(item, dict) else item)
+        dimension = label.partition(":")[0]
+        if dimension in ("proj", "branch"):
+            try:
+                result.setdefault(dimension, check(label))
+            except ValueError:
+                continue
+    type_value = (type_label.removeprefix("type:")
+                  if isinstance(type_label, str) and type_label.startswith("type:") else None)
+    values = (("proj", project_of(workspace)), ("branch", branch_of(branch)), ("type", type_value))
     for dimension, value in values:
         if not value or not value.strip():
             continue
         try:
-            result.append(check(dimension + ":" + re.sub(r"\s+", "-", value.strip())))
+            result[dimension] = check(dimension + ":" + re.sub(r"\s+", "-", value.strip()))
         except ValueError:
             continue
-    return result
+    return [result[dimension] for dimension in DIMENSIONS if dimension in result]

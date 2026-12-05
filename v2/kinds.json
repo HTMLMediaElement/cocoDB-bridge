@@ -1,6 +1,7 @@
 {
   "worktree_coder": {
     "prefix": "[code]",
+    "label": "type:sa-dev",
     "executors": {"default": "sol"},
     "gate": {
       "required": ["published"],
@@ -11,6 +12,7 @@
   },
   "host_ops": {
     "prefix": "[ops]",
+    "label": "type:ops",
     "executors": {"simple": "luna", "medium": "terra", "complex": "sol"},
     "gate": {"required": ["evidence_paths"]},
     "archive_on_close": true,
@@ -18,6 +20,7 @@
   },
   "cross_reviewer": {
     "prefix": "[rev]",
+    "label": "type:review",
     "executors": {"different_family": ["neon", "sol", "flash_amd"]},
     "gate": {"required": ["review_conclusion"], "default_review": "None"},
     "close_hook": "post_review",

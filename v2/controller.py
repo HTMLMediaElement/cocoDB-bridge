@@ -116,9 +116,10 @@ class Controller:
         if self._task(req["parent"])["state"] != "open":
             self.store.set_child(op, state="waiting", detail="root is not open")
             return
-        row = self.github.sync_child(op, now=self.clock())
-        if row is None:
+        confirmed = self.github.sync_child(op, now=self.clock())
+        if confirmed is None:
             return
+        row, parent_labels = confirmed
         key = issue_identity(row)
         repo, number = key.rsplit("#", 1)
         meta = {"github_issue_id": row["id"], "child_op": op}
@@ -135,10 +136,9 @@ class Controller:
                               resources=spec.get("resources"))
             except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
                 dispatch_error = exc
-        # Project labels from the child's own fields. The create stands even when the
-        # attach fails, so a failed projection stays ``waiting``: that is the only state
-        # the poll revisits, which is what makes the retry real. An empty projection
-        # (a kind with no type and no workspace) is a success, not a pending write.
+        # The confirmed child and its dispatch stand even when label projection fails.
+        # A failed attach stays ``waiting`` for the bounded retry; an empty projection
+        # is a success, not a pending write.
         previous = record.get("labels") or {}
         tries = int(previous.get("tries") or 0)
         receipt = {"attached": list(previous.get("attached") or []),
@@ -146,7 +146,8 @@ class Controller:
         if (previous.get("error") or not previous) and tries < LABEL_ATTEMPTS:
             try:
                 result = self.github.attach_labels(
-                    key, labels.compose(req.get("workspace"), req.get("branch"), req["kind"]))
+                    key, labels.compose(req.get("workspace"), req.get("branch"),
+                                        self.kinds.label(req["kind"]), parent_labels))
                 receipt["attached"] = list(dict.fromkeys(receipt["attached"] + result["attached"]))
                 receipt["skipped"] = list(dict.fromkeys(receipt["skipped"] + result["skipped"]))
             except (GhError, ValueError, KeyError) as exc:
@@ -176,7 +177,8 @@ class Controller:
             child = record.get("child")
             if not child or record.get("state") != "done" or labels_now.get("error"):
                 continue
-            desired = labels.compose(req.get("workspace"), req.get("branch"), req.get("kind"))
+            desired = labels.compose(req.get("workspace"), req.get("branch"),
+                                     self.kinds.label(req.get("kind")))
             if not desired:
                 continue
             plan.append({"child": child, "op": record["op"], "labels": desired})

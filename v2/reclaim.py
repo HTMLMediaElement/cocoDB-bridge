@@ -15,6 +15,9 @@ class Kinds:
         # Root Issue is the logical v4f Owner, not a sixth child kind.
         return self.entries[kind] if kind is not None else {"archive_on_close": True, "gate": {}}
 
+    def label(self, kind):
+        return self.entries.get(kind, {}).get("label")
+
     def title(self, kind, title):
         if kind is None:
             return title

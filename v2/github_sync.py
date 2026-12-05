@@ -273,7 +273,7 @@ class GithubSync:
                                                 workspace=workspace, branch=branch, dispatch=dispatch), at=at)
 
     def sync_child(self, op, *, now=None):
-        """Confirm a native sub-issue relation; never replay an uncertain create."""
+        """Confirm the native relation without replay; return child and root labels."""
         now = now_ms() if now is None else now
         record = self.store.child_op(op)
         req = record["request"]
@@ -386,7 +386,7 @@ class GithubSync:
             self.store.set_child(op, state="waiting", detail="native parent link unconfirmed; no reparent or replay")
             return None
         self.snapshot_dirty.update((req["parent"], key))
-        return child
+        return child, parent.get("labels", ())
 
     def _label_exists(self, repository, name):
         """Whether a repository label exists, used to tell a benign race from a failure."""
@@ -415,14 +415,14 @@ class GithubSync:
             name = str(row.get("name", ""))
             dimension, _, value = name.partition(":")
             if dimension in LABEL_DIMENSIONS and value:
-                existing.setdefault(labels.normalize(value, dimension), name)
+                existing.setdefault(labels.comparable(name), name)
         # The listing stops at the bound: if it filled every page we cannot prove a label
         # is absent, so creating one risks a twin. Refuse and record why instead.
         complete = seen < LABEL_PAGES * 100
         skipped, wanted = [], []
         for label in desired:
-            dimension, _, value = label.partition(":")
-            same = existing.get(labels.normalize(value, dimension))
+            comparison = labels.comparable(label)
+            same = existing.get(comparison)
             if same is None and not complete:
                 raise GhError("repository label list truncated; cannot prove the label is absent")
             if same is None:
@@ -436,25 +436,17 @@ class GithubSync:
                     # was not created, so attaching it now would fail obscurely.
                     if not self._label_exists(repository, label):
                         raise
-                existing[labels.normalize(value, dimension)] = label
+                existing[comparison] = label
             elif same != label:
                 # Same meaning, another spelling: reuse it rather than create a twin.
                 skipped.append(label)
                 continue
             wanted.append(label)
         row = self.issue(task_id)
-        # GitHub returns label objects here, but a plain string list is also valid input
-        # for this helper; accept both rather than guessing one shape.
-        # GitHub returns label objects here, but a plain string list is also valid input
-        # for this helper; accept both rather than guessing one shape.
-        present = set()
-        for item in row.get("labels", []):
-            name = str(item.get("name", "") if isinstance(item, dict) else item)
-            dimension, _, value = name.partition(":")
-            present.add(labels.normalize(value, dimension) if dimension in LABEL_DIMENSIONS
-                        else labels.key(name))
-        todo = [label for label in wanted
-                if labels.normalize(label.partition(":")[2], label.partition(":")[0]) not in present]
+        # GitHub returns label objects; the fixture also uses plain strings.
+        present = {labels.comparable(str(item.get("name", "") if isinstance(item, dict) else item))
+                   for item in row.get("labels", [])}
+        todo = [label for label in wanted if labels.comparable(label) not in present]
         if todo:
             self._require_bot()
             try:

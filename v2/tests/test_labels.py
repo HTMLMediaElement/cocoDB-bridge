@@ -6,20 +6,22 @@ from v2 import labels
 from v2.controller import Controller
 from v2.github_sync import GithubSync
 from v2.hapi_client import HapiClient
+from v2.reclaim import Kinds
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
 
 
 class LabelSpecTests(unittest.TestCase):
     def test_type_projects_only_delivery_kinds(self):
-        self.assertEqual(labels.type_of("worktree_coder"), "sa-dev")
-        self.assertEqual(labels.type_of("cross_reviewer"), "review")
+        kinds = Kinds()
+        self.assertEqual(kinds.label("worktree_coder"), "type:sa-dev")
+        self.assertEqual(kinds.label("cross_reviewer"), "type:review")
         # Operations work got its own type by the maintainer's decision on cocoDB#95.
-        self.assertEqual(labels.type_of("host_ops"), "ops")
+        self.assertEqual(kinds.label("host_ops"), "type:ops")
         # A consult or a borrowed human session is not a delivery; guessing a type for
         # them is exactly what the design forbids.
         for kind in ("advisor", "manual_attached", None, "unknown"):
-            self.assertIsNone(labels.type_of(kind))
+            self.assertIsNone(kinds.label(kind))
 
     def test_project_skips_worktrees_container_not_just_its_name(self):
         cases = {
@@ -39,10 +41,20 @@ class LabelSpecTests(unittest.TestCase):
 
     def test_compose_adds_only_known_dimensions(self):
         self.assertEqual(
-            labels.compose("/home/cclt/soft/cocodb-worktrees/v2", "amd-temp-vas-staging", "worktree_coder"),
+            labels.compose("/home/cclt/soft/cocodb-worktrees/v2", "amd-temp-vas-staging", "type:sa-dev"),
             ["proj:soft", "branch:vas", "type:sa-dev"])
-        self.assertEqual(labels.compose("/home/cclt/soft/cocodb-worktrees/v2", None, "host_ops"),
+        self.assertEqual(labels.compose("/home/cclt/soft/cocodb-worktrees/v2", None, "type:ops"),
                          ["proj:soft", "type:ops"])
+
+    def test_compose_inherits_only_missing_project_and_branch_dimensions(self):
+        parent = ["proj:VM_dev", "branch:vas3", "type:regression", "bug"]
+        self.assertEqual(labels.compose("/home/cclt/soft/cocodb-worktrees/v2",
+                                        None, "type:ops", parent),
+                         ["proj:soft", "branch:vas3", "type:ops"])
+        self.assertEqual(labels.compose(None, "auto-vas2.0", None, parent),
+                         ["proj:VM_dev", "branch:vas2"])
+        self.assertEqual(labels.compose(parent_labels=parent),
+                         ["proj:VM_dev", "branch:vas3"])
 
     def test_check_rejects_bad_dimensions(self):
         for bad in ("PROJ:Soft", "complexity:high", "type:unknown-kind", "proj:", "proj:a b"):
@@ -52,7 +64,7 @@ class LabelSpecTests(unittest.TestCase):
     def test_an_unlabelable_value_is_dropped_not_retried(self):
         # A project segment longer than GitHub's 50-character limit can never become a
         # legal label; dropping it keeps the child operation from retrying forever.
-        self.assertEqual(labels.compose("/home/cclt/" + "x" * 60, None, "worktree_coder"),
+        self.assertEqual(labels.compose("/home/cclt/" + "x" * 60, None, "type:sa-dev"),
                          ["type:sa-dev"])
 
 
@@ -90,6 +102,37 @@ class ChildLabelTests(unittest.TestCase):
         self.assertEqual(child["labels"]["attached"], ["proj:soft", "branch:vas", "type:sa-dev"])
         number = int(child["child"].rsplit("#", 1)[1])
         self.assertEqual(self.gh.issues[number]["labels"], ["proj:soft", "branch:vas", "type:sa-dev"])
+
+    def test_child_inherits_root_project_and_branch_after_create(self):
+        parent = ["proj:VM_dev", "branch:vas3", "type:regression", "bug"]
+        self.gh.issues[1]["labels"] = [{"name": name} for name in parent]
+        self.gh.repository_labels.extend(parent)
+        self.reserve(workspace=None)
+        self.tick_until_child()
+        child = self.store.child_op("child-1")
+        number = int(child["child"].rsplit("#", 1)[1])
+        expected = ["proj:VM_dev", "branch:vas3", "type:sa-dev"]
+        self.assertEqual(child["labels"]["attached"], expected)
+        self.assertEqual(self.gh.issues[number]["labels"], expected)
+        self.assertEqual(self.gh.issues[1]["labels"], [{"name": name} for name in parent])
+        creates = [call for call in self.gh.calls if call[0] == "POST" and call[1].endswith("/issues")]
+        self.assertEqual(len(creates), 1)
+        self.assertNotIn("labels", creates[0][2])
+
+    def test_child_type_comes_from_active_registry(self):
+        self.core.kinds.entries["worktree_coder"]["label"] = "type:review"
+        self.reserve(workspace=None)
+        self.tick_until_child()
+        self.assertEqual(self.store.child_op("child-1")["labels"]["attached"], ["type:review"])
+
+    def test_inherited_project_does_not_collide_with_child_type(self):
+        self.gh.issues[1]["labels"] = ["proj:ops"]
+        self.gh.repository_labels.append("proj:ops")
+        self.core.reserve_child(self.root["id"], "child-1", "host_ops", title="ops", body="Body",
+                                dispatch=child_dispatch("run-child-1"))
+        self.tick_until_child()
+        child = self.store.child_op("child-1")
+        self.assertEqual(child["labels"]["attached"], ["proj:ops", "type:ops"])
 
     def test_unmapped_kind_attaches_only_what_it_can_prove(self):
         self.core.reserve_child(self.root["id"], "child-1", "host_ops", title="ops", body="Body",
