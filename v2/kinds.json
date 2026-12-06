@@ -2,7 +2,7 @@
   "worktree_coder": {
     "prefix": "[code]",
     "label": "type:sa-dev",
-    "executors": {"default": "sol"},
+    "executors": {"default": "sol61"},
     "gate": {
       "required": ["published"],
       "when": {"android": "android_integrated", "review_required": "review_accepted"}
@@ -13,7 +13,7 @@
   "host_ops": {
     "prefix": "[ops]",
     "label": "type:ops",
-    "executors": {"simple": "luna", "medium": "terra", "complex": "sol"},
+    "executors": {"simple": "luna", "medium": "terra", "complex": "sol61"},
     "gate": {"required": ["evidence_paths"]},
     "archive_on_close": true,
     "reclaim_hook": "host"
@@ -21,7 +21,7 @@
   "cross_reviewer": {
     "prefix": "[rev]",
     "label": "type:review",
-    "executors": {"different_family": ["neon", "sol", "flash_amd"]},
+    "executors": {"different_family": ["astra", "neon", "flash_amd"]},
     "gate": {"required": ["review_conclusion"], "default_review": "None"},
     "close_hook": "post_review",
     "archive_on_close": true
