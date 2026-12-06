@@ -28,7 +28,7 @@ worktree tests. Like the existing repository Dockerfile, it takes Git and
 its local-library closure from the cached `GIT_IMAGE` tool image in a
 separate build stage. No persistent baseline or source-image container is
 mounted. With the two base images cached, the build and tests are offline.
-The Playwright protocol tests run with mocks; an optional real headless-browser smoke is documented in
+The Playwright protocol tests run with mocks; an advisor contract regressions is documented in
 `v2/advisor/README.md`.
 
 Each invocation builds its own `cocodb_run=<run-id>` labelled image, then runs

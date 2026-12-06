@@ -11,7 +11,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/soft/cocodb-worktrees/v2
 Environment=PYTHONDONTWRITEBYTECODE=1
-# WebUI sign-in is blocked; retain explicit opt-in through controller.env.
+# Neon uses the native HAPI advisor path.
 Environment=COCODB_ADVISOR_PRIORITY=hapi_agy
 # Runtime JSON packages; Owner-authored vault documents use the guard.
 Environment=COCODB_V2_TASK_ROOT=%h/.local/state/cocodb-v2/tasks
@@ -19,7 +19,7 @@ EnvironmentFile=%h/.config/cocodb-v2/controller.env
 ExecStart=/usr/bin/python3 -m v2.cli loop --repo ${COCODB_V2_REPO}
 Restart=on-failure
 RestartSec=5s
-# Give Python's finally blocks the opportunity to close a browser context.
+# Give the controller's finally blocks time to finish.
 KillSignal=SIGINT
 KillMode=mixed
 TimeoutStopSec=45s

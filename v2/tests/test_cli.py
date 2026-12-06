@@ -117,7 +117,7 @@ class CliTests(unittest.TestCase):
                 return main(common + [f"example/repo#{number}", "--parent", "example/repo#1",
                                       "--run-id", run, "--title", "Advice", "--subject", "Decision",
                                       "--context", "Package", "--question", "Choose?"] + extra)
-            with patch.dict(os.environ, {"COCODB_ADVISOR_MODE": "real", "COCODB_ADVISOR_PRIORITY": ""}), \
+            with patch.dict(os.environ, {"COCODB_ADVISOR_PRIORITY": ""}), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(reserve(2, "native", ["--spawn-json", spawn]), 0)
                 with patch.dict(os.environ, {"COCODB_ADVISOR_PRIORITY": "webui_playwright,hapi_agy"}):
