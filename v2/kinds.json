@@ -2,45 +2,68 @@
   "worktree_coder": {
     "prefix": "[code]",
     "label": "type:sa-dev",
-    "executors": {"default": "sol61"},
     "gate": {
-      "required": ["published"],
-      "when": {"android": "android_integrated", "review_required": "review_accepted"}
+      "required": [
+        "published"
+      ],
+      "when": {
+        "android": "android_integrated",
+        "review_required": "review_accepted"
+      }
     },
     "archive_on_close": true,
-    "reclaim_hook": "worktree"
+    "reclaim_hook": "worktree",
+    "role": "code",
+    "access": "write"
   },
   "host_ops": {
     "prefix": "[ops]",
     "label": "type:ops",
-    "executors": {"simple": "luna", "medium": "terra", "complex": "sol61"},
-    "gate": {"required": ["evidence_paths"]},
+    "gate": {
+      "required": [
+        "evidence_paths"
+      ]
+    },
     "archive_on_close": true,
-    "reclaim_hook": "host"
+    "reclaim_hook": "host",
+    "role": "host_ops",
+    "access": "write"
   },
   "cross_reviewer": {
     "prefix": "[rev]",
     "label": "type:review",
-    "executors": {"different_family": ["astra", "neon", "flash_amd"]},
-    "gate": {"required": ["review_conclusion"], "default_review": "None"},
+    "gate": {
+      "required": [
+        "review_conclusion"
+      ],
+      "default_review": "None"
+    },
     "close_hook": "post_review",
-    "archive_on_close": true
+    "archive_on_close": true,
+    "role": "crossreview_large",
+    "access": "read_only"
   },
   "advisor": {
     "prefix": "[adv]",
-    "executors": {"default": "neon", "backup": "opus_claude"},
     "delegate": false,
-    "gate": {"required": ["handoff_path"]},
+    "gate": {
+      "required": [
+        "handoff_path"
+      ]
+    },
     "close_hook": "close_advisor",
-    "archive_on_close": true
+    "archive_on_close": true,
+    "role": "decide",
+    "access": "read_only"
   },
   "manual_attached": {
     "prefix": "[man]",
-    "executors": {"source": "human"},
     "attach_only": true,
     "gate": {},
     "archive_on_close": false,
     "reclaim_hook": "worktree",
-    "explicit_reclaim_only": true
+    "explicit_reclaim_only": true,
+    "role": "code",
+    "access": "write"
   }
 }

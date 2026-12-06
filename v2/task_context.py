@@ -120,7 +120,7 @@ def sync_packages(store, github, task_root):
                 entries.append(entry)
             manifest = inside(directory, directory / "context.json")
             package = {"root": root["id"], "owner_prompt": str(OWNER_PROMPT.resolve()),
-                       "readme": "README.md", "log": "LOG.md", "runs": "runs/",
+                       "vault_task": root["metadata"].get("vault_task"), "runs": "runs/",
                        "tasks": entries,
                        "child_operations": [{"op": row["op"], "state": row["state"], "child": row.get("child"),
                                              "detail": row["detail"]} for row in store.child_ops()

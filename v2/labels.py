@@ -14,9 +14,15 @@ moving the others. A dimension with no value adds nothing.
 
 import re
 
-# Comparison (case, separators, aliases) is the bridge's spec, imported rather than
-# re-implemented: a copy would drift and then silently skip or twin a real label.
-from bridge.labels import comparable
+def comparable(label):
+    """Stable comparison spelling, including the two project aliases."""
+    dimension, sep, value = str(label).partition(":")
+    if not sep or dimension not in DIMENSIONS or not value:
+        dimension, value = "", str(label)
+    value = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    if dimension == "proj":
+        value = {"vmdev": "vm-dev", "qemuxen": "qemu-xen"}.get(value, value)
+    return f"{dimension}:{value}"
 
 DIMENSIONS = ("proj", "branch", "type")
 TYPES = ("sa-dev", "review", "regression", "ops")

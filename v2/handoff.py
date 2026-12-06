@@ -1,4 +1,9 @@
 """Mechanical Owner delivery checks, notices and child callbacks."""
+from difflib import SequenceMatcher
+from pathlib import Path
+
+from .advisor.routing import native_answer
+
 import hashlib
 import logging
 import re
@@ -45,6 +50,43 @@ def _deliver_callback(controller, root, cb_id, prompt):
         LOG.warning("callback %s constraint failure: %s", cb_id, exc)
 
 
+def harvest_result(run, metadata):
+    """Keep native final text beside its run, unless an authored delivery covers it."""
+    answer = native_answer(run["evidence"] or {})
+    directory = metadata.get("task_directory")
+    if not directory or answer is None:
+        return None
+    root = Path(directory).resolve()
+    folder = inside(root, root / "runs" / run["id"])
+    folder.mkdir(parents=True, exist_ok=True)
+    result = inside(folder, folder / "result.md")
+    if result.exists():
+        return str(result)
+    text = answer.conclusion
+    dispatched = (run["attempted_at"] or run["created_at"]) / 1000
+    def sample(value):
+        value = " ".join(value.split()).encode("utf-8")
+        return value[:4096] + value[-2048:]
+    for path in sorted(folder.glob("*.md")):
+        if path.name.startswith(("remit", "ack", "reply")):
+            continue
+        inside(folder, path)
+        if not path.is_file() or path.stat().st_mtime <= dispatched or not path.stat().st_size:
+            continue
+        authored = path.read_text(encoding="utf-8")
+        if not has_content(authored):
+            continue
+        if ((path.stat().st_size > 500 and (len(text.encode("utf-8")) < 500 or path.name in text))
+                or SequenceMatcher(None, sample(authored), sample(text)).ratio() >= 0.75):
+            return str(path)
+    try:
+        with result.open("x", encoding="utf-8") as out:
+            out.write(text + "\n")
+    except FileExistsError:
+        pass
+    return str(result)
+
+
 def reconcile_callbacks(controller):
     """Return terminal child evidence to the bound Owner, without a GitHub input event."""
     store = controller.store
@@ -61,6 +103,9 @@ def reconcile_callbacks(controller):
             metadata = task["metadata"]
             if not isinstance(metadata, dict):
                 raise TypeError("callback child metadata must be an object")
+            if store.run(cb_id) is not None:
+                continue
+            delivery = harvest_result(run, metadata)
             posts = "\n".join(f"- op={post['op']} state={post['state']} "
                               f"comment_id={post['comment_id']} target={post['target']}"
                               for post in store.posts() if post["task_id"] == task["id"])
@@ -69,9 +114,10 @@ def reconcile_callbacks(controller):
                       f"run_id: {run['id']}\nstate: {run['state']}\n"
                       f"detail: {run['detail'] or '无'}\noutbound_posts:\n{posts or '无'}\n"
                       f"task_directory: {metadata.get('task_directory') or '无'}\n"
+                      f"delivery_path: {delivery or '无'}\n"
                       "请验收并决定下一步。")
             _deliver_callback(controller, root, cb_id, prompt)
-        except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             LOG.warning("callback reconciliation skipped: %s", exc)
 
     for record in store.child_ops():

@@ -16,6 +16,7 @@ from .github_sync import Gh, GhError, GithubSync
 from .hapi_client import HapiClient, HttpTransport, HubError
 from .reclaim import Kinds, Reclaimer
 from .store import Store, issue_key
+from .task_context import read_json, write_json
 
 
 def issue(value):
@@ -129,6 +130,9 @@ def parser():
     advisor_close = sub.add_parser("advisor-close", help="request confirmed stop after the Owner handoff")
     advisor_close.add_argument("issue", type=issue)
     advisor_close.add_argument("--handoff-path", required=True)
+    annotate = sub.add_parser("annotate", help="link the root to its Vault task")
+    annotate.add_argument("root", type=issue)
+    annotate.add_argument("--vault-task", required=True, type=Path)
     status = sub.add_parser("status", help="read visible ledger evidence")
     status.add_argument("issue", nargs="?", type=issue)
     for name in ("tick", "loop"):
@@ -246,6 +250,18 @@ def main(argv=None):
                     value = controller.reclaim(args.issue)
                 case "park":
                     value = controller.park(args.issue)
+                case "annotate":
+                    task = store.task(args.root)
+                    if task is None or task["parent_id"] or not args.vault_task.is_absolute():
+                        raise ValueError("annotate requires an existing root and an absolute Vault path")
+                    value = str(args.vault_task)
+                    store.set_task(args.root, metadata={**task["metadata"], "vault_task": value})
+                    if directory := task["metadata"].get("task_directory"):
+                        manifest = Path(directory) / "context.json"
+                        if package := read_json(manifest):
+                            package.pop("readme", None)
+                            package.pop("log", None)
+                            write_json(manifest, {**package, "vault_task": value})
                 case "status":
                     value = controller.status(args.issue)
                 case "tick":

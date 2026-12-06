@@ -791,7 +791,7 @@ class OwnerInstructionTests(S2Fixture):
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
         for required in ("v4f", "2500", "仅限本前台 Owner", "原子 child-create 建派",
                          "派完即结束本轮等回流汇总",
-                         "约 5 分钟为外包经验参考，非硬杀，不限子单 sol/opus 时长与复杂度",
+                         "约 5 分钟为外包经验参考，非硬杀，不限子单时长与复杂度",
                          "需派子单或超 1 分钟先 ack 再 reply，短答直接 reply"):
             self.assertIn(required, rules)
 
