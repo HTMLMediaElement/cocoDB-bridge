@@ -1,3 +1,5 @@
+> v1 retirement (2026-12-07): `bridge/` and its dedicated launchers, units and SA assets have been removed. The supported controller is [`v2/`](v2/README.md). Legacy documentation and deployment/container examples below are retained for reference; they are not v2 startup instructions. Shared sync tooling, deployment files and Docker test scaffolding remain.
+
 # cocoDB bridge
 
 本仓库连接 SuperAgent（SA）、HAPI、GitHub 和本地 AGENTSDB。当前任务路径由 SA 接单、bridge 记录受管身份与投递状态、HAPI 承载 Owner 和 Worker；操作细节见 [WORKFLOW.md](WORKFLOW.md)。

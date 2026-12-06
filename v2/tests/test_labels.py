@@ -29,7 +29,7 @@ class LabelSpecTests(unittest.TestCase):
             "/home/cclt/soft/cocodb-worktrees/owner/ab12cd34ef567890": "soft",
             "/home/cclt/soft/cocodb-worktrees/v2": "soft",
             "/home/cclt/dev/VM_dev/qemu-xen": "qemu-xen",
-            "/home/cclt/soft/cocodb-bridge": "cocodb-bridge",
+            "/home/cclt/soft/cocodb": "cocodb",
         }
         for path, project in cases.items():
             self.assertEqual(labels.project_of(path), project, path)
@@ -176,7 +176,7 @@ class ChildLabelTests(unittest.TestCase):
         self.assertEqual([call for call in self.gh.calls[before:] if call[0] == "POST"], [])
 
     def test_case_and_alias_fold_so_no_twin_label_is_created(self):
-        # The bridge compares case/separators/aliases; v2 must fold the same way, or an
+        # Comparison folds case/separators/aliases consistently, or an
         # existing proj:vmdev would be silently skipped and proj:VM_dev created beside it.
         self.gh.repository_labels.extend(["proj:vmdev", "proj:VM_dev"])
         self.reserve(workspace="/home/cclt/dev/VM_dev")

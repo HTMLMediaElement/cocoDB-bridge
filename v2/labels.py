@@ -1,8 +1,6 @@
 """Issue label spec for the v2 controller: three orthogonal prefixed dimensions.
 
-The dimensions come from HTMLMediaElement/cocoDB#53, as implemented for the bridge in
-``bridge/labels.py``. v2 is a separate package, so the rules are restated here rather
-than imported: a label is a projection of a machine-readable field, never a model call.
+The dimensions come from HTMLMediaElement/cocoDB#53: a label is a projection of a machine-readable field, never a model call.
 
 - ``proj:<segment>``  project: workspace path segment (``soft``, ``VM_dev``)
 - ``branch:<token>``  product token in a branch name (``vas``, ``vas3``)
@@ -29,9 +27,7 @@ TYPES = ("sa-dev", "review", "regression", "ops")
 MAX_NAME = 50  # GitHub rejects longer label names
 
 # A workspace under a worktrees container names its project by the segment *before* the
-# container; the worktree itself is an instance, not a project. ``bridge/labels.py``
-# only skips container segments, so it reports ``proj:p10-agy-capacity-fix`` for a
-# worktree of that name -- the pitfall this function exists to avoid.
+# container; the worktree itself is an instance, not a project.
 CONTAINERS = {"work", "worktrees", "owner", "worker", "tmp", "~"}
 INSTANCE = re.compile(r"[0-9a-f]{12,}|[0-9]+")
 PRODUCT = re.compile(r"(?<![a-z0-9])(vas[0-9]*|ecarx|eap)(?![a-z])")

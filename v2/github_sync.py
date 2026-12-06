@@ -20,7 +20,7 @@ LOG = logging.getLogger(__name__)
 OP_MARKER = re.compile(r"<!--\s*cocodb:v2 op=([A-Za-z0-9_-]+)\s*-->")
 CHILD_MARKER = re.compile(r"<!--\s*cocodb:v2 child=([A-Za-z0-9_-]+)\s*-->")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
-# Same colours the bridge uses, so one dimension looks the same wherever it is attached.
+# Stable colours keep each dimension consistent wherever it is attached.
 LABEL_COLORS = {"proj": "1d76db", "branch": "5319e7", "type": "fbca04"}
 LABEL_DIMENSIONS = ("proj", "branch", "type")
 # A repository label list is small; three pages of 100 is a bound, not a guess.
@@ -407,7 +407,7 @@ class GithubSync:
             return {"attached": [], "skipped": []}
         repo, number = task_id.rsplit("#", 1)
         repository = f"repos/{repo}"
-        # Compare the way the bridge compares: case, separators and aliases all fold, so
+        # Compare normalized labels: case, separators and aliases all fold, so
         # ``proj:VM_dev`` reuses an existing ``proj:vmdev`` instead of twinning it.
         existing, seen = {}, 0
         for row in self._pages(f"{repository}/labels", max_pages=LABEL_PAGES):

@@ -1,5 +1,0 @@
-#!/bin/bash
-set -euo pipefail
-ROOT=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
-export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m bridge.owner_broker "$@"
