@@ -142,6 +142,9 @@ class FakeHub:
         if tail == "abort":
             session["thinking"] = False
             return {"ok": True}
+        if tail == "model":
+            session["model"] = body["model"]
+            return {"ok": True}
         if tail == "model-reasoning-effort":
             if self.effort_mode == "400":
                 raise HubError("bad effort", status=400)

@@ -11,7 +11,7 @@ from .advisor.base import AdvisorTopic, AdvisorUnavailableError
 from .advisor.hapi_agy import HapiAgyBackend
 from .advisor.opus_claude import OpusClaudeBackend
 from .advisor.selector import AdvisorSelector, NEON_BACKENDS, NEON_PRIORITY
-from .controller import Controller
+from .controller import Controller, OWNER_BACKUP_MODEL
 from .github_sync import Gh, GhError, GithubSync
 from .hapi_client import HapiClient, HttpTransport, HubError
 from .reclaim import Kinds, Reclaimer
@@ -191,6 +191,7 @@ def main(argv=None):
                                 usage_reader=hapi.usage_request if hapi else None)
             controller = Controller(store, hapi, github, kinds=kinds, max_child_thinking=args.max_child_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(),
+                                    owner_backup_model=os.getenv("COCODB_OWNER_BACKUP_MODEL") or OWNER_BACKUP_MODEL,
                                     owner_spawn=default_owner_spawn(args.local_machine) if args.command in ("tick", "loop") else None,
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
                                                         local_machine_id=args.local_machine))

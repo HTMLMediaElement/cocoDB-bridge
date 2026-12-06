@@ -340,7 +340,7 @@ class Store:
     def set_run(self, run_id, *, expected=None, require_open=False, **fields):
         return self._update(
             "runs", "id", run_id, fields,
-            {"state", "attempted_at", "before", "evidence", "stable_since",
+            {"state", "attempted_at", "before", "evidence", "stable_since", "dispatch_local_id",
              "stopped_at", "reclaim_result", "detail"},
             expected=expected,
             require_open=require_open,

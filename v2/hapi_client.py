@@ -196,6 +196,8 @@ def has_output(row):
         tag = data.get("type")
         if tag == "agy_message":
             return nonempty(data.get("content"))
+        if tag == "error":
+            return nonempty(data.get("message")) or isinstance(data.get("error"), dict)
         if tag == "result":
             return data.get("is_error") is True or nonempty(data.get("result"))
         if tag == "system":
@@ -407,6 +409,9 @@ class HapiClient:
             if body.get("yolo") is not False:
                 body["yolo"] = True
         return self.transport.request("POST", f"/api/machines/{parse.quote(machine, safe='')}/spawn", body)
+
+    def set_model(self, session_id, model):
+        return self.transport.request("POST", session_path(session_id, "/model"), {"model": model})
 
     def set_model_reasoning_effort(self, session_id, effort):
         return self.transport.request(

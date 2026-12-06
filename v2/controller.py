@@ -1,6 +1,7 @@
 """One mechanical control loop; the Owner decides work and business acceptance."""
 from dataclasses import asdict, replace
 import hashlib
+import json
 import logging
 from pathlib import Path, PurePosixPath
 import re
@@ -18,7 +19,7 @@ from .advisor.selector import NEON_PRIORITY
 from .advisor.base import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
 from .handoff import notice, reconcile_callbacks, reconcile_delivery
-from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned
+from .hapi_client import HubError, Reconciler, envelope, is_archived, is_idle, metadata, runner_owned
 from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
@@ -31,12 +32,16 @@ RECONCILE_DEADLINE_MS = 15 * 60 * 1000
 # attempts ride out a transient failure; after that the error is recorded and the child
 # operation finishes, so a permanently impossible attach cannot poll forever.
 LABEL_ATTEMPTS = 3
+OWNER_RETRIES = 5
+OWNER_BACKUP_MODEL = '["deepseek-official","deepseek-flash"]'
+TECHNICAL_OWNER_ERRORS = frozenset({"connection_error", "connection_timeout", "timeout", "rate_limit_exceeded",
+                                    "server_error", "service_unavailable", "overloaded_error"})
 
 
 class Controller:
     def __init__(self, store, hapi, github=None, *, kinds=None, reclaimer=None,
                  clock=now_ms, max_child_thinking=3, settle_ms=1000, task_root=None, advisors=None,
-                 owner_spawn=None):
+                 owner_spawn=None, owner_backup_model=OWNER_BACKUP_MODEL):
         if max_child_thinking < 1:
             raise ValueError("max_child_thinking must be positive")
         self.store, self.hapi, self.github = store, hapi, github
@@ -46,6 +51,9 @@ class Controller:
         self.clock, self.max_child_thinking = clock, max_child_thinking
         self.task_root = Path(task_root).resolve() if task_root else None
         self.owner_spawn = dict(owner_spawn) if owner_spawn is not None else None
+        if json.loads(owner_backup_model) != json.loads(OWNER_BACKUP_MODEL):
+            raise ValueError("Owner backup must be the configured official flash provider/model")
+        self.owner_backup_model = owner_backup_model
         if self.owner_spawn is not None and (not self.task_root or not all(
                 self.owner_spawn.get(field) for field in ("machine", "agent", "model", "effort"))):
             raise ValueError("automatic Owner requires task root and resolved machine, agent, model and effort")
@@ -350,12 +358,128 @@ class Controller:
                     slots[row["id"]] = task["id"]
         return slots
 
+    def _owner_failure(self, run, evidence):
+        """Only native machine errors; prose and tool-bearing turns cannot authorize replay."""
+        def error_data(row):
+            body = envelope(row).get("content") or {}
+            if not isinstance(body, dict):
+                return None
+            data = body.get("data") or {}
+            if not isinstance(data, dict):
+                return None
+            if body.get("type") == "output" and (data.get("type") == "error" or (data.get("type") == "result" and data.get("is_error") is True)
+                    or (data.get("type") == "system" and data.get("subtype") == "api_error")):
+                return data
+            return None
+
+        if not any(error_data(row) is not None for row in evidence.get("outputs", [])):
+            return None
+        failures = []
+        rows, problem = self.hapi.messages_after(run["session_id"], run["before"])
+        if problem:
+            return "unknown"
+        for row in rows:
+            message = envelope(row)
+            if message.get("role") not in ("agent", "assistant"):
+                continue
+            body = message.get("content") or {}
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, dict):
+                failures.append("non-replayable")
+                continue
+            tag = data.get("type")
+            if error_data(row) is not None:
+                error = data.get("error") if isinstance(data.get("error"), dict) else data
+                code = error.get("code") or error.get("type")
+                status = error.get("status") or error.get("status_code")
+                technical_status = status in (408, 429, 500, 502, 503, 504)
+                known = (code in TECHNICAL_OWNER_ERRORS and (status is None or technical_status)) or (
+                    code in (None, "error", "system", "result") and technical_status)
+                failures.append("technical" if known else "unknown-or-refused")
+            elif tag not in ("round-summary", "usage"):
+                # Any text, tool event or unrecognized output could mean work happened.
+                failures.append("non-replayable")
+        return "technical" if failures and all(v == "technical" for v in failures) else "unknown-or-refused"
+
+    def _apply_owner_retry(self, run, task, retry):
+        """Resume a durable decision; changing model configuration never re-sends a prompt."""
+        rid, sid = run["id"], run["session_id"]
+        if task["state"] != "open":
+            return
+        notice(self.store, self.github, retry["op"], task["id"], task["id"], retry["notice"])
+        origin = self.store.origin(task["id"])
+        session = self.hapi.session(sid)
+        if not owned(origin, session) or not is_idle(session) or session.get("active") is not True:
+            self.store.set_run(rid, state="needs-human", detail="Owner retry requires owned active idle session")
+            return
+        if session.get("model") != retry["model"]:
+            if session.get("model") != (origin["spawn"] or {}).get("model"):
+                self.store.set_run(rid, state="needs-human", detail="Owner model changed before retry")
+                return
+            try:
+                self.hapi.set_model(sid, retry["model"])
+            except HubError:
+                # Read back a lost configuration ACK; no prompt is sent on uncertainty.
+                pass
+            session = self.hapi.session(sid)
+            if (session.get("model") != retry["model"] or not owned(origin, session)
+                    or not is_idle(session) or session.get("active") is not True):
+                self.store.set_run(rid, state="needs-human", detail="Owner backup model switch unconfirmed or refused")
+                notice(self.store, self.github, f"sys-owner-stop-{rid}", task["id"], task["id"],
+                       "Owner 官方 flash 切换未获确认，已停止自动重试，请人工查看。")
+                return
+        self.store.set_run(rid, expected=run["state"], require_open=True, state="pending",
+                           dispatch_local_id=retry["next_local_id"], before=None, evidence=None,
+                           stable_since=None, attempted_at=None, detail=retry["notice"])
+
+    def _retry_owner(self, run, task, updates):
+        origin = self.store.origin(task["id"])
+        spec = (origin or {}).get("spawn") or {}
+        if task["parent_id"] is not None or spec.get("agent") != "dsh":
+            return False
+        try:
+            model = json.loads(spec.get("model", "null"))
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(model, list) or len(model) != 2 or model[0] != "amdai-deepseek-v4.1-flash":
+            return False
+        failure = self._owner_failure(run, updates["evidence"])
+        if failure is None:
+            return False
+        rid, sid = run["id"], run["session_id"]
+        old = self.store.get_kv("owner-retry:" + rid, {})
+        retries = old.get("retries", 0)
+        current = self.hapi.session(sid).get("model")
+        if failure != "technical" or current != spec["model"] or retries > OWNER_RETRIES:
+            updates.update(state="needs-human", detail="Owner failure: unknown/refused/non-replayable or backup failed")
+            notice(self.store, self.github, f"sys-owner-stop-{rid}", task["id"], task["id"],
+                   "Owner 失败已停靠：拒绝、未知/可能有副作用的错误或官方备援失败，不自动重试或换模型。")
+            return False
+        retries += 1
+        backup = retries > OWNER_RETRIES
+        tag = "backup" if backup else f"retry-{retries}"
+        retry = {"retries": retries, "failed_local_id": run["dispatch_local_id"],
+                 "failures": old.get("failures", []) + [{"local_id": run["dispatch_local_id"],
+                     "before": run["before"], "invokedAt": updates["evidence"].get("invokedAt"),
+                     "message_ids": updates["evidence"].get("message_ids"), "classification": "technical"}],
+                 "next_local_id": f"cocodb-v2-{rid}-{tag}",
+                 "model": self.owner_backup_model if backup else spec["model"],
+                 "op": f"sys-owner-{rid}-{tag}",
+                 "notice": ("Owner flash_amd 技术失败，5次重试已用尽；熔断并切换官方 flash，保留同一会话与输入。"
+                            if backup else f"Owner flash_amd 技术失败，准备确定性重试 {retries}/5；未切换模型。")}
+        self.store.set_kv("owner-retry:" + rid, retry)
+        self._apply_owner_retry(run, task, retry)
+        return True
+
     def _advance_run(self, run, child_slots):
         rid = run["id"]
         task = self._task(run["task_id"])
         if run["state"] == "needs-human":
             return
         origin = self.store.origin(task["id"])
+        retry = self.store.get_kv("owner-retry:" + rid)
+        if retry and retry["failed_local_id"] == run["dispatch_local_id"]:
+            return self._apply_owner_retry(run, task, retry)
         plan = plan_for(origin)
         if plan and not plan["native"]:
             return self._advance_advisor_run(run, task, origin)
@@ -484,6 +608,8 @@ class Controller:
 
         if run["state"] in ("sending", "queued", "invoked", "recovering"):
             updates = self.reconciler.observe(run, self.clock(), origin=self.store.origin(task["id"]))
+            if updates["state"] == "settled" and self._retry_owner(run, task, updates):
+                return
             if updates["state"] == "settled" and plan:
                 answer = native_answer(updates["evidence"])
                 if answer is None:

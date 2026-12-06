@@ -66,6 +66,19 @@ For automatic initial Owner dispatch, configure `COCODB_V2_TASK_ROOT` and
 resolved `dsh`, `["provider/model","model-label"]` (JSON string), and
 `medium` (the tier below this model's registry default; `low` if turns still
 overrun). Without the default specification, initial dispatch stays manual.
+For root DSH Owners on `flash_amd`, native, attributable technical errors
+with recognized provider codes/statuses and no preceding text/tool activity
+allow five retries after the initial attempt. Each retry has a durable distinct
+local ID and one `sys-owner-*` notice. After those five retries fail, the circuit
+switches the same idle session to `COCODB_OWNER_BACKUP_MODEL` (default
+`["deepseek-official","deepseek-flash"]`). The official flash tuple must match
+that configured provider/model; changing this policy is a separate decision.
+No new session is spawned. Refusals, unknown failures, ambiguous delivery,
+turns with possible effects and backup failure stop for human review. Native
+DSH errors containing only prose remain unknown; this does not classify prose
+or prove provider-side availability. Switching configuration is read back before
+reserving the next send. The existing D2 contract still governs delivery.
+
 The first run uses the task's `runs/owner-1` directory and waits for the
 Context Package. Its remit contains the Issue and triggering comment, if any.
 Owner-directed GitHub turns include two explicit, credential-free `v2.cli post`
