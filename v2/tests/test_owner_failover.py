@@ -38,13 +38,13 @@ class OwnerFailoverTests(unittest.TestCase):
         run = self.store.run("owner")
         self.hub.invoke("s1", run["dispatch_local_id"])
         if tool:
-            self.hub.add_message("s1", "agent", "", content={"type": "output", "data": {
+            self.hub.add_message("s1", "agent", "", content={"type": "codex", "data": {
                 "type": "tool-call", "callId": "side-effect", "name": "exec"}})
         self.hub.end("s1", reply=None)
         failure = {"code": code} if code is not None else {}
         if status is not None:
             failure["status"] = status
-        self.hub.add_message("s1", "agent", "", content={"type": "output", "data": {
+        self.hub.add_message("s1", "agent", "", content={"type": "codex", "data": {
             "type": "error", "message": "Provider error (fixture)", "error": failure}})
         self.core.tick()
         self.clock.advance(1000)
@@ -72,7 +72,11 @@ class OwnerFailoverTests(unittest.TestCase):
         self.assertEqual(len(set(ids)), 7)
         self.assertEqual(len(self.store.get_kv("owner-retry:owner")["failures"]), 6)
         self.assertEqual(len([c for c in self.hub.calls if c[1].endswith("/spawn")]), 1)
+        self.assertEqual(self.hub.sessions["s1"]["model"], BACKUP)
+        final_id = self.store.run("owner")["dispatch_local_id"]
         self.assertEqual(self.fail()["state"], "needs-human")
+        self.assertEqual(self.store.run("owner")["dispatch_local_id"], final_id)
+        self.assertEqual(self.store.get_kv("owner-retry:owner")["retries"], 6)
         self.core.tick()
         self.assertEqual(len(self.sends()), 7)
         posts = self.store.posts()
@@ -168,3 +172,17 @@ class OwnerFailoverTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(len(self.sends()), 7)
         self.assertEqual(self.hub.sessions["s1"]["model"], BACKUP)
+
+    def test_real_dsh_prose_only_error_is_fail_closed(self):
+        run = self.store.run("owner")
+        self.hub.invoke("s1", run["dispatch_local_id"])
+        self.hub.end("s1", reply=None)
+        self.hub.add_message("s1", "agent", "", content={"type": "codex", "data": {
+            "type": "error", "message": "connection timeout HTTP 503 (prose only)"}})
+        self.core.tick()
+        self.clock.advance(1000)
+        self.core.tick()
+        self.assertEqual(self.store.run("owner")["state"], "needs-human")
+        self.core.tick()
+        self.assertEqual(len(self.sends()), 1)
+        self.assertIsNone(self.store.get_kv("owner-retry:owner"))

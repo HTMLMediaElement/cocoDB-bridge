@@ -367,7 +367,7 @@ class Controller:
             data = body.get("data") or {}
             if not isinstance(data, dict):
                 return None
-            if body.get("type") == "output" and (data.get("type") == "error" or (data.get("type") == "result" and data.get("is_error") is True)
+            if body.get("type") in ("codex", "output") and (data.get("type") == "error" or (data.get("type") == "result" and data.get("is_error") is True)
                     or (data.get("type") == "system" and data.get("subtype") == "api_error")):
                 return data
             return None
@@ -461,7 +461,7 @@ class Controller:
         retry = {"retries": retries, "failed_local_id": run["dispatch_local_id"],
                  "failures": old.get("failures", []) + [{"local_id": run["dispatch_local_id"],
                      "before": run["before"], "invokedAt": updates["evidence"].get("invokedAt"),
-                     "message_ids": updates["evidence"].get("message_ids"), "classification": "technical"}],
+                     "message_ids": updates["evidence"].get("message_ids"), "classification": failure}],
                  "next_local_id": f"cocodb-v2-{rid}-{tag}",
                  "model": self.owner_backup_model if backup else spec["model"],
                  "op": f"sys-owner-{rid}-{tag}",

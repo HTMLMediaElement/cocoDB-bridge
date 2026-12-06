@@ -196,8 +196,6 @@ def has_output(row):
         tag = data.get("type")
         if tag == "agy_message":
             return nonempty(data.get("content"))
-        if tag == "error":
-            return nonempty(data.get("message")) or isinstance(data.get("error"), dict)
         if tag == "result":
             return data.get("is_error") is True or nonempty(data.get("result"))
         if tag == "system":
