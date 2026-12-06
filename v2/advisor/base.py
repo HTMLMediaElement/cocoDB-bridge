@@ -9,17 +9,6 @@ import re
 from typing import Literal, Protocol, runtime_checkable
 
 
-GEMINI_APP = "https://gemini.google.com/app"
-_GEMINI_CHAT = re.compile(r"(?:https://gemini\.google\.com)?/app/[A-Za-z0-9_-]{1,128}\Z")
-
-
-def gemini_chat_url(value: str) -> str:
-    """Only a canonical chat URL (or its /app/ path), never arbitrary navigation."""
-    if not _GEMINI_CHAT.fullmatch(value) or "--" in value:
-        raise ValueError("invalid Gemini chat session identity")
-    return value if value.startswith("https://") else "https://gemini.google.com" + value
-
-
 @dataclass(frozen=True)
 class AdvisorTopic:
     subject: str
@@ -41,9 +30,7 @@ class AdvisorMetadata:
         if not all(safe_token(value) for value in (self.advisor, self.backend)):
             raise ValueError("advisor metadata values must be HTML-comment-safe tokens")
         if not safe_token(self.session):
-            if self.backend != "webui_playwright":
-                raise ValueError("advisor session metadata must be an HTML-comment-safe token")
-            gemini_chat_url(self.session)
+            raise ValueError("advisor session metadata must be an HTML-comment-safe token")
         if self.status not in ("open", "closed"):
             raise ValueError("invalid advisor status")
 
@@ -190,3 +177,13 @@ class TransportAdvisorBackend:
         if self._require_transport().close(metadata.session) is not True:
             raise UnconfirmedCloseError("advisor transport did not confirm stop")
         return replace(session, metadata=replace(metadata, status="closed"))
+
+
+def advisor_prompt(topic, question):
+    if topic is None:
+        package = "Continue the recorded topic and its Context Package."
+    else:
+        package = f"Subject: {topic.subject}\nContext Package:\n{topic.context}"
+    return ("@mcp-aofc\nDecision-only advisor: use read-only context; do not dispatch execution, "
+            "modify records, or send external messages.\n" + package +
+            f"\nQuestion: {question}\nReturn the conclusion, evidence, and pending questions in Markdown.")

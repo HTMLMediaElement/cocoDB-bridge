@@ -104,7 +104,7 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(sum(call[1].endswith("/comments") for call in gh.calls), 1)
                 self.assertEqual(gh.reactions, [("repos/example/repo/issues/90/reactions", "eyes")])
 
-    def test_default_advisor_is_native_and_env_override_restores_webui(self):
+    def test_native_advisor_and_retired_backend_config_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "ledger.sqlite"
             with Store(db) as store:
@@ -121,12 +121,13 @@ class CliTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(reserve(2, "native", ["--spawn-json", spawn]), 0)
                 with patch.dict(os.environ, {"COCODB_ADVISOR_PRIORITY": "webui_playwright,hapi_agy"}):
-                    self.assertEqual(reserve(3, "webui", []), 0)
-                self.assertEqual(reserve(4, "web-explicit", ["--priority", "webui_playwright"]), 0)
+                    self.assertEqual(reserve(3, "webui", []), 1)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    reserve(4, "web-explicit", ["--priority", "webui_playwright"])
             with Store(db) as store:
                 self.assertEqual(store.run("native")["spawn"]["_advisor"]["backend"], "hapi_agy")
                 for rid in ("webui", "web-explicit"):
-                    self.assertEqual(store.run(rid)["spawn"]["_advisor"]["backend"], "webui_playwright")
+                    self.assertIsNone(store.run(rid))
 
     def test_child_create_cli_reserves_then_tick_confirms_native_parent(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from v2.advisor.base import AdvisorAnswer, AdvisorTopic, GEMINI_APP
+from v2.advisor.base import AdvisorAnswer, AdvisorTopic
+from v2.advisor.hapi_agy import HapiAgyBackend
 from v2.advisor.selector import AdvisorSelector
-from v2.advisor.webui_playwright import WebUIPlaywrightBackend
 from v2.controller import Controller
 from v2.github_sync import GhError, GithubSync
 from v2.hapi_client import HapiClient
@@ -278,16 +278,16 @@ class TaskContextTests(unittest.TestCase):
     def test_advisor_pointer_and_raw_closed_comment_are_refreshed(self):
         child = self.child(2, "advisor")
         web = Mock()
-        chat = GEMINI_APP + "/fixture-context"
+        chat = "neon-context"
         web.start.return_value = (chat, AdvisorAnswer("Decision"))
         web.close.return_value = True
-        self.core.advisors = AdvisorSelector((WebUIPlaywrightBackend(web),))
+        self.core.advisors = AdvisorSelector((HapiAgyBackend(web),))
         self.core.advisor_start(child, "adv", AdvisorTopic("Topic", "Package", "Question"),
-                                priority=("webui_playwright",))
+                                priority=("hapi_agy",))
         self.core.tick()
         pointer = self.package()["tasks"][1]["advisor"]
         self.assertEqual(pointer["session"], chat)
-        self.assertEqual(pointer["backend"], "webui_playwright")
+        self.assertEqual(pointer["backend"], "hapi_agy")
         self.assertFalse(pointer["stopped"])
         self.assertIn("<!-- advisor=neon", self.raw()["comments"][0]["body"])
         self.core.advisor_close(child, "runs/handoff.md")

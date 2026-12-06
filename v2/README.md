@@ -224,7 +224,6 @@ The Owner reserves new advisor generations on a previously linked advisor child 
 root. The same controller performs all I/O on its ticks; new backend preference
 is pinned at reservation, and the existing run table serializes subsequent
 inputs. No additional ledger tables or native HAPI lifecycle are introduced.
-External WebUI origins have no fake HAPI machine or directory.
 
 ```sh
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-start example/repo#2 \
@@ -235,19 +234,14 @@ python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-reply example/repo#2 
   --run-id advice-2 --question 'Why?'
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-close example/repo#2 \
   --handoff-path task/runs/advisor-handoff.md
-python3 -m v2.cli advisor-health
 ```
 
 The configured controller processes these reservations via its existing
-`tick` / `loop` (not a concurrent second controller). The real Gemini
-adapter opens an independent profile. The temporary default is native
-Priority 2 `hapi_agy` (requires the explicitly resolved `--spawn-json`).
-Override future reservations with `--priority webui_playwright --priority hapi_agy`
-or `COCODB_ADVISOR_PRIORITY=webui_playwright,hapi_agy`, without changing any existing
-binding. For explicit Owner backup use `advisor-escalate` with the
-new Context Package/handoff and resolved Claude spawn arguments. See
-[advisor/README.md](advisor/README.md) for login, model/selector config,
-health classification and fixture tests.
+`tick` / `loop` (not a concurrent second controller). Neon uses `hapi_agy` with
+explicitly resolved `--spawn-json`. For explicit Owner escalation use
+`advisor-escalate` with the Context Package/handoff and resolved Claude spawn
+arguments. Retired WebUI backend preferences are rejected; existing bindings
+are never rebound to another backend. See [advisor/README.md](advisor/README.md).
 
 Canonical advisor Quote routing uses trusted bot comments and exact
 `advisor/backend/session` metadata, constrained to the current root and

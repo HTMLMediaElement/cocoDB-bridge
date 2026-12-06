@@ -8,11 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from v2.advisor.base import AdvisorAnswer, AdvisorTopic, AuthRequiredError, GEMINI_APP
+from v2.advisor.base import AdvisorAnswer, AdvisorTopic, AuthRequiredError
 from v2.advisor.hapi_agy import HapiAgyBackend
 from v2.advisor.opus_claude import OpusClaudeBackend
 from v2.advisor.selector import AdvisorSelector
-from v2.advisor.webui_playwright import WebUIPlaywrightBackend
 from v2.cli import main
 from v2.controller import Controller
 from v2.github_sync import GithubSync, advisor_metadata
@@ -20,7 +19,7 @@ from v2.hapi_client import HapiClient
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
 
-CHAT = GEMINI_APP + "/fake-neon-chat"
+CHAT = "neon-fixture"
 TOPIC = AdvisorTopic("Decision", "Owner package", "Choose A or B?")
 
 
@@ -40,7 +39,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.opus = Mock()
         self.opus.start.return_value = ("opus-fixture", AdvisorAnswer("Backup advice"))
         self.opus.close.return_value = True
-        self.selector = AdvisorSelector((WebUIPlaywrightBackend(self.web), HapiAgyBackend(None),
+        self.selector = AdvisorSelector((HapiAgyBackend(self.web),
                                          OpusClaudeBackend(self.opus)))
         self.core = self.controller()
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
@@ -52,7 +51,7 @@ class AdvisorRoutingTests(unittest.TestCase):
                           advisors=self.selector)
 
     def start(self):
-        run = self.core.advisor_start(self.child, "neon-first", TOPIC, priority=("webui_playwright",))
+        run = self.core.advisor_start(self.child, "neon-first", TOPIC, priority=("hapi_agy",))
         self.assertEqual(run["state"], "pending")
         self.web.start.assert_not_called()
         self.core.tick()
@@ -82,12 +81,12 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.tick()
         return self.store.events()[-1]
 
-    def test_quote_pins_webui_session_and_closed_quote_only_dispatches_owner(self):
+    def test_quote_pins_advisor_session_and_closed_quote_only_dispatches_owner(self):
         self.owner()
         original = self.start()
         self.assertEqual(advisor_metadata(original["body"]),
-                         {"advisor": "neon", "backend": "webui_playwright", "session": CHAT})
-        # Simulate fresh controller process after the browser and previous turn ended.
+                         {"advisor": "neon", "backend": "hapi_agy", "session": CHAT})
+        # Simulate fresh controller process after the previous turn ended.
         self.core = self.controller()
         result = self.quote("comment:50", "> Initial advice\n\nWhy?")
         self.assertEqual(result["state"], "done")
@@ -123,11 +122,11 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.web.reply.assert_called_once()
         self.assertFalse(any("/archive" in call[1] for call in self.hub.calls))
 
-    def test_mismatched_backend_role_session_never_routes_native_or_webui(self):
+    def test_mismatched_backend_role_session_never_routes(self):
         self.start()
         for i, (advisor, backend, sid) in enumerate((
-                ("neon", "hapi_agy", CHAT), ("opus", "webui_playwright", CHAT),
-                ("neon", "unknown_backend", CHAT), ("neon", "webui_playwright", GEMINI_APP + "/another"),
+                ("neon", "webui_playwright", CHAT), ("opus", "hapi_agy", CHAT),
+                ("neon", "unknown_backend", CHAT), ("neon", "hapi_agy", "other-fixture"),
                 ("neon", "agy", CHAT))):
             self.gh.add_comment(1, f"Other advice {i}\n<!-- advisor={advisor} backend={backend} session={sid} -->",
                                 ident=200 + i)
@@ -146,7 +145,7 @@ class AdvisorRoutingTests(unittest.TestCase):
 
     def test_no_replay_or_fallback_when_start_result_lost_or_auth_required(self):
         self.web.start.side_effect = AuthRequiredError("manual login", submitted=False)
-        self.core.advisor_start(self.child, "auth", TOPIC, priority=("webui_playwright",))
+        self.core.advisor_start(self.child, "auth", TOPIC, priority=("hapi_agy",))
         self.core.tick()
         self.core.tick()
         failed = self.store.run("auth")
@@ -160,7 +159,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.store.task(self.child)["state"], "closed")
         self.web.start.side_effect = TimeoutError("lost response")
-        self.core.advisor_start(self.child, "lost", TOPIC, priority=("webui_playwright",))
+        self.core.advisor_start(self.child, "lost", TOPIC, priority=("hapi_agy",))
         self.core.tick()
         self.core.tick()
         failed = self.store.run("lost")
@@ -173,7 +172,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.opus.start.assert_not_called()
 
     def test_restart_after_result_write_before_binding_does_not_send_again(self):
-        self.core.advisor_start(self.child, "first", TOPIC, priority=("webui_playwright",))
+        self.core.advisor_start(self.child, "first", TOPIC, priority=("hapi_agy",))
         with patch.object(self.store, "bind_session", side_effect=SystemExit("simulated restart")):
             with self.assertRaises(SystemExit):
                 self.core.tick()
@@ -191,13 +190,14 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.advisor_close(self.child, "handoff")
         self.core.tick()
         self.assertEqual(self.store.task(self.child)["state"], "closed")
-        self.core.advisor_start(self.child, "second", TOPIC, priority=("webui_playwright",))
+        self.core.advisor_start(self.child, "second", TOPIC, priority=("hapi_agy",))
         self.core.tick()
         self.assertEqual(self.store.run("second")["state"], "needs-human")
         self.assertIsNone(self.store.run("second")["session_id"])
         self.assertEqual(len(self.github.comments(self.root)), 1)
 
     def test_default_native_and_explicit_opus_escalation(self):
+        self.core.advisors = AdvisorSelector((HapiAgyBackend(None), OpusClaudeBackend(None)))
         spec = {"directory": "/runs/neon-native", "machine": "m1", "agent": "agy"}
         run = self.core.advisor_start(self.child, "native", TOPIC, spawn=spec)
         self.assertEqual(run["spawn"]["_advisor"]["backend"], "hapi_agy")
@@ -223,6 +223,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.store.task(self.child)["state"], "closed")
         self.assertIn("status=closed", self.github.comments(self.root)[0]["body"])
+        self.core.advisors = self.selector
         self.core.advisor_start(self.child, "backup", AdvisorTopic("Upgrade", "Neon handoff", "Decide?"),
                                 backup=True)
         self.core.tick()
@@ -231,17 +232,11 @@ class AdvisorRoutingTests(unittest.TestCase):
 
 
 class AdvisorCliTests(unittest.TestCase):
-    def test_health_does_not_construct_ledger_hapi_or_github(self):
-        health = {"backend": "webui_playwright", "status": "auth_required", "detail": "manual login required"}
-        with patch("v2.cli.GeminiTransport") as gemini, patch("v2.cli.Store") as store, \
-                patch("v2.cli.HttpTransport") as http, patch("v2.cli.Gh") as gh, \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            gemini.return_value.health.return_value = health
-            self.assertEqual(main(["advisor-health"]), 2)
-            self.assertEqual(json.loads(output.getvalue()), health)
+    def test_retired_health_command_is_rejected_before_ledger_setup(self):
+        with patch("v2.cli.Store") as store, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                main(["advisor-health"])
             store.assert_not_called()
-            http.assert_not_called()
-            gh.assert_not_called()
 
     def test_owner_cli_advisor_intents_and_tick(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,7 +247,7 @@ class AdvisorCliTests(unittest.TestCase):
             web.start.return_value = (CHAT, AdvisorAnswer("Decision"))
             web.reply.return_value = AdvisorAnswer("Second")
             web.close.return_value = True
-            selector = AdvisorSelector((WebUIPlaywrightBackend(web),))
+            selector = AdvisorSelector((HapiAgyBackend(web),))
             hub, gh = FakeHub(Clock()), FakeGh()
             gh.add_issue(1, "Root")
             gh.add_issue(2, "[adv] Topic")
@@ -268,7 +263,7 @@ class AdvisorCliTests(unittest.TestCase):
                 self.assertEqual(main(common + ["advisor-start", "example/repo#2", "--parent", "example/repo#1",
                                                "--title", "Topic", "--run-id", "one", "--subject", "Decision",
                                                "--context", "Owner package", "--question", "Choose?",
-                                               "--priority", "webui_playwright"]), 0)
+                                               "--priority", "hapi_agy"]), 0)
                 web.start.assert_not_called()
                 self.assertEqual(main(common + ["tick"]), 0)
                 web.start.assert_called_once()

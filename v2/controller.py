@@ -15,7 +15,7 @@ from .advisor.routing import (MANAGED_BACKENDS, NATIVE_AGENTS, external_spawn, m
                               matches_session, native_answer, native_spec, plan_for, session_for,
                               verified_reply)
 from .advisor.selector import NEON_PRIORITY
-from .advisor.webui_playwright import advisor_prompt
+from .advisor.base import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
 from .handoff import notice, reconcile_callbacks, reconcile_delivery
 from .hapi_client import HubError, Reconciler, is_archived, is_idle, metadata, runner_owned

@@ -4,7 +4,7 @@ from dataclasses import asdict
 from .base import AdvisorAnswer, AdvisorMetadata, AdvisorReply, AdvisorSession, AdvisorTopic
 from ..hapi_client import envelope
 
-MANAGED_BACKENDS = frozenset({"webui_playwright", "hapi_agy", "opus_claude"})
+MANAGED_BACKENDS = frozenset({"hapi_agy", "opus_claude"})
 NATIVE_AGENTS = {"hapi_agy": "agy", "opus_claude": "claude"}
 
 

@@ -5,8 +5,7 @@ from typing import Iterable
 from .base import AdvisorBackend, AdvisorSession, AdvisorUnavailableError
 
 
-NEON_BACKENDS = ("webui_playwright", "hapi_agy")
-# Temporary Phase 2E default: WebUI remains opt-in while real sign-in is blocked.
+NEON_BACKENDS = ("hapi_agy",)
 NEON_PRIORITY = ("hapi_agy",)
 
 
@@ -30,6 +29,9 @@ class AdvisorSelector:
         Never catch a dispatch error and replay a topic on another backend.
         The caller can hot-change priority for subsequent new topics.
         """
+        priority = tuple(priority)
+        if any(backend_id not in NEON_BACKENDS for backend_id in priority):
+            raise BackendUnavailableError("unsupported Neon backend", submitted=False)
         unavailable_ids = set(unavailable)
         for backend_id in priority:
             backend = self._backends.get(backend_id)

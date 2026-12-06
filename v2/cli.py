@@ -11,7 +11,6 @@ from .advisor.base import AdvisorTopic, AdvisorUnavailableError
 from .advisor.hapi_agy import HapiAgyBackend
 from .advisor.opus_claude import OpusClaudeBackend
 from .advisor.selector import AdvisorSelector, NEON_BACKENDS, NEON_PRIORITY
-from .advisor.webui_playwright import GeminiTransport, WebUIPlaywrightBackend
 from .controller import Controller
 from .github_sync import Gh, GhError, GithubSync
 from .hapi_client import HapiClient, HttpTransport, HubError
@@ -61,9 +60,6 @@ def parser():
     args.add_argument("--task-root", type=Path, default=os.getenv("COCODB_V2_TASK_ROOT"),
                       help="explicit local Owner task Context Package root")
     args.add_argument("--max-child-thinking", type=int, default=3, help="managed child thinking-turn limit")
-    args.add_argument("--advisor-mode", choices=("real", "off"),
-                      default=os.getenv("COCODB_ADVISOR_MODE") or "real",
-                      help="keep isolated WebUI available for explicit selection, or disable it")
     args.add_argument("--temporary-root", type=Path, help="exclusive root for run-labelled temporary directories")
     args.add_argument("--local-machine", default=os.getenv("COCODB_LOCAL_MACHINE"),
                       help="HAPI machine id of the local resource host")
@@ -133,7 +129,6 @@ def parser():
     advisor_close = sub.add_parser("advisor-close", help="request confirmed stop after the Owner handoff")
     advisor_close.add_argument("issue", type=issue)
     advisor_close.add_argument("--handoff-path", required=True)
-    sub.add_parser("advisor-health", help="read-only Gemini profile/composer check (no DB, HAPI or GitHub)")
     status = sub.add_parser("status", help="read visible ledger evidence")
     status.add_argument("issue", nargs="?", type=issue)
     for name in ("tick", "loop"):
@@ -161,13 +156,8 @@ def bind_issue(args, controller):
     raise ValueError("Issue is not registered; admit the root or reserve child-create/child-attach and tick first")
 
 
-def advisor_selector(mode):
-    # Native descriptors use the original controller D2 run protocol; no
-    # second HAPI client/spawn loop. The browser imports Playwright lazily.
-    backends = [HapiAgyBackend(None), OpusClaudeBackend(None)]
-    if mode == "real":
-        backends.insert(0, WebUIPlaywrightBackend(GeminiTransport()))
-    return AdvisorSelector(backends)
+def advisor_selector():
+    return AdvisorSelector((HapiAgyBackend(None), OpusClaudeBackend(None)))
 
 
 def default_owner_spawn(local_machine):
@@ -182,11 +172,6 @@ def default_owner_spawn(local_machine):
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
-    if args.command == "advisor-health":
-        # Deliberately before any Store/client setup, including HAPI auth.
-        health = GeminiTransport().health()
-        print(json.dumps(health, indent=2, ensure_ascii=False))
-        return {"ready": 0, "auth_required": 2}.get(health["status"], 1)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
     needs_hapi = args.command in ("attach-manual", "tick", "loop")
@@ -205,7 +190,7 @@ def main(argv=None):
             github = GithubSync(store, Gh(config_dir=args.gh_config_dir),
                                 usage_reader=hapi.usage_request if hapi else None)
             controller = Controller(store, hapi, github, kinds=kinds, max_child_thinking=args.max_child_thinking,
-                                    task_root=args.task_root, advisors=advisor_selector(args.advisor_mode),
+                                    task_root=args.task_root, advisors=advisor_selector(),
                                     owner_spawn=default_owner_spawn(args.local_machine) if args.command in ("tick", "loop") else None,
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
                                                         local_machine_id=args.local_machine))
