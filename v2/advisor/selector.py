@@ -41,7 +41,7 @@ class AdvisorSelector:
 
     def select_opus(self) -> AdvisorBackend:
         """Only the Owner calls this after preparing the topic handoff."""
-        backend = self._backends.get("opus_claude")
+        backend = self._backends.get("opus_cursor")
         if backend is None or backend.advisor != "opus":
             raise BackendUnavailableError("Opus backup is not configured")
         return backend

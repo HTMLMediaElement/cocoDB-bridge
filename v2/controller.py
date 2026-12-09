@@ -26,7 +26,7 @@ from .store import dumps, issue_key, now_ms
 from .task_context import inside, root_owner_prompt, sync_packages, task_directory
 
 LOG = logging.getLogger(__name__)
-HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh"})
+HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh", "cursor"})
 RECONCILE_DEADLINE_MS = 15 * 60 * 1000
 # Label projection is a receipt field, never a reason to hold an Issue open. Three
 # attempts ride out a transient failure; after that the error is recorded and the child
@@ -217,7 +217,9 @@ class Controller:
         if _advisor_plan:
             spawn = {**spawn, "_advisor": _advisor_plan}
         return self.store.reserve_dispatch(task_id, run_id, prompt, spawn=spawn, resources=resources,
-                                           at=self.clock())
+                                           at=self.clock(), max_conversation_turns=(
+                                               3 if task["parent_id"] and task["kind"] in
+                                               ("advisor", "cross_reviewer") else None))
 
     def _advisor_task(self, task_id):
         task = self._task(task_id)
@@ -269,7 +271,7 @@ class Controller:
         if bool(getattr(backend, "native_runs", False)) != plan_for(origin)["native"]:
             raise AdvisorUnavailableError("advisor transport changed for the bound session", submitted=False)
         prompt = advisor_prompt(None, question) if plan_for(origin)["native"] else question
-        return self.store.reserve_dispatch(task_id, run_id, prompt, at=self.clock())
+        return self.store.reserve_dispatch(task_id, run_id, prompt, at=self.clock(), max_conversation_turns=3)
 
     def advisor_close(self, task_id, handoff_path):
         self._advisor_task(task_id)

@@ -4,8 +4,8 @@ from dataclasses import asdict
 from .base import AdvisorAnswer, AdvisorMetadata, AdvisorReply, AdvisorSession, AdvisorTopic
 from ..hapi_client import envelope
 
-MANAGED_BACKENDS = frozenset({"hapi_agy", "opus_claude"})
-NATIVE_AGENTS = {"hapi_agy": "agy", "opus_claude": "claude"}
+MANAGED_BACKENDS = frozenset({"hapi_agy", "opus_claude", "opus_cursor"})
+NATIVE_AGENTS = {"hapi_agy": "agy", "opus_claude": "claude", "opus_cursor": "cursor"}
 
 
 def plan_for(origin):

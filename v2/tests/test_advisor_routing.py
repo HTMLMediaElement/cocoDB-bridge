@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 
 from v2.advisor.base import AdvisorAnswer, AdvisorTopic, AuthRequiredError
 from v2.advisor.hapi_agy import HapiAgyBackend
-from v2.advisor.opus_claude import OpusClaudeBackend
+from v2.advisor.opus_claude import OpusClaudeBackend, OpusCursorBackend
 from v2.advisor.selector import AdvisorSelector
-from v2.cli import main
+from v2.cli import advisor_selector, main
 from v2.controller import Controller
 from v2.github_sync import GithubSync, advisor_metadata
 from v2.hapi_client import HapiClient
@@ -40,7 +40,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.opus.start.return_value = ("opus-fixture", AdvisorAnswer("Backup advice"))
         self.opus.close.return_value = True
         self.selector = AdvisorSelector((HapiAgyBackend(self.web),
-                                         OpusClaudeBackend(self.opus)))
+                                         OpusCursorBackend(self.opus)))
         self.core = self.controller()
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
         self.child = self.core.add_task("example/repo", 2, title="Advice", parent=self.root,
@@ -197,7 +197,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.assertEqual(len(self.github.comments(self.root)), 1)
 
     def test_default_native_and_explicit_opus_escalation(self):
-        self.core.advisors = AdvisorSelector((HapiAgyBackend(None), OpusClaudeBackend(None)))
+        self.core.advisors = AdvisorSelector((HapiAgyBackend(None), OpusCursorBackend(None)))
         spec = {"directory": "/runs/neon-native", "machine": "m1", "agent": "agy"}
         run = self.core.advisor_start(self.child, "native", TOPIC, spawn=spec)
         self.assertEqual(run["spawn"]["_advisor"]["backend"], "hapi_agy")
@@ -230,8 +230,73 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.opus.start.assert_called_once()
         self.assertEqual(advisor_metadata(self.github.comments(self.root)[1]["body"])["advisor"], "opus")
 
+    def test_advisor_reply_and_dispatch_share_three_turn_cap(self):
+        self.start()
+        self.core.advisor_reply(self.child, "reply-two", "Why?")
+        self.core.tick()
+        self.core.dispatch(self.child, "dispatch-three", "Last question")
+        self.core.tick()
+        self.assertEqual(self.store.run("dispatch-three")["state"], "settled")
+        self.assertEqual(self.core.advisor_reply(self.child, "reply-two", "Why?"),
+                         self.store.run("reply-two"))
+        self.assertEqual(self.core.dispatch(self.child, "dispatch-three", "Last question"),
+                         self.store.run("dispatch-three"))
+        for submit in (self.core.advisor_reply, self.core.dispatch):
+            with self.assertRaisesRegex(ValueError, "3 轮对话上限.*换代或结单"):
+                submit(self.child, "four", "One more?")
+        self.assertIsNone(self.store.run("four"))
+        self.assertEqual(len(self.store.runs(self.child)), 3)
+
+    def test_native_opus_uses_cursor_and_legacy_ledger_stays_pinned(self):
+        self.core.advisors = advisor_selector()
+        run = self.core.advisor_start(self.child, "cursor-opus", TOPIC, backup=True,
+                                     spawn={"agent": "cursor", "machine": "m1", "directory": "/runs/opus"})
+        self.assertEqual(run["spawn"]["_advisor"]["backend"], "opus_cursor")
+        self.core.tick()
+        self.settle_native("cursor-opus")
+        spawn = next(call[2] for call in self.hub.calls if call[1].endswith("/spawn"))
+        self.assertEqual(spawn["agent"], "cursor")
+        self.assertTrue(spawn["yolo"])
+        self.assertNotIn("effort", spawn)
+        self.assertNotIn("modelReasoningEffort", spawn)
+        self.assertEqual(advisor_metadata(self.github.comments(self.root)[0]["body"])["backend"], "opus_cursor")
+
+        # A pre-upgrade ledger is read with its original backend, never migrated.
+        legacy = self.core.add_task("example/repo", 3, parent=self.root, kind="advisor")["id"]
+        from v2.advisor.routing import make_plan, session_for
+        from v2.advisor.base import advisor_prompt
+        self.store.reserve_dispatch(legacy, "legacy", advisor_prompt(TOPIC, TOPIC.question), spawn={
+            "agent": "claude", "machine": "m1", "directory": "/runs/legacy",
+            "_advisor": make_plan(OpusClaudeBackend(None), TOPIC)}, at=self.clock())
+        self.core.tick()
+        self.settle_native("legacy")
+        session = session_for(self.store.origin(legacy))
+        self.assertEqual(self.core.advisors.for_session(session).backend_id, "opus_claude")
+        self.core.advisor_reply(legacy, "legacy-two", "Continue")
+        self.core.tick()
+        self.settle_native("legacy-two")
+        self.assertEqual(session_for(self.store.origin(legacy)).metadata.backend, "opus_claude")
+
 
 class AdvisorCliTests(unittest.TestCase):
+    def test_advisor_escalate_cli_routes_to_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "ledger.sqlite")
+            with Store(db) as store:
+                store.add_task("example/repo", 1)
+                store.add_task("example/repo", 2, parent="example/repo#1", kind="advisor")
+            with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
+                    patch("v2.cli.HttpTransport", return_value=FakeHub(Clock())), \
+                    patch("v2.cli.Gh", return_value=FakeGh()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", db, "--hub", "http://fake.invalid", "advisor-escalate",
+                                       "example/repo#2", "--run-id", "upgrade", "--subject", "Decision",
+                                       "--context", "Handoff", "--question", "Choose?", "--spawn-json",
+                                       json.dumps({"agent": "cursor", "machine": "m1", "directory": "/runs/opus"})]), 0)
+            with Store(db) as store:
+                spawn = store.run("upgrade")["spawn"]
+                self.assertEqual(spawn["agent"], "cursor")
+                self.assertEqual(spawn["_advisor"]["backend"], "opus_cursor")
+
     def test_retired_health_command_is_rejected_before_ledger_setup(self):
         with patch("v2.cli.Store") as store, contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

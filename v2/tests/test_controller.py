@@ -54,6 +54,47 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(spawn_call[2]["directory"], "/runs/root")
         self.assertEqual(spawn_call[2]["modelReasoningEffort"], "max")
 
+    def test_child_conversation_cap_and_generation_reset(self):
+        for number, kind in enumerate(("advisor", "cross_reviewer", "worktree_coder"), 2):
+            with self.subTest(kind=kind):
+                child = self.core.add_task("example/repo", number, parent=self.root["id"], kind=kind)
+                spec = {**self.spawn, "directory": f"/runs/{kind}"}
+                for turn in range(1, 4):
+                    rid = f"{kind}-{turn}"
+                    args = {"spawn": spec} if turn == 1 else {}
+                    self.dispatch(child, rid, **args)
+                    self.core.tick()
+                    self.settle(rid)
+                # Every existing input remains a readback after the cap.
+                for turn in range(1, 4):
+                    rid = f"{kind}-{turn}"
+                    args = {"spawn": spec} if turn == 1 else {}
+                    self.assertEqual(self.dispatch(child, rid, **args), self.store.run(rid))
+                fourth = f"{kind}-4"
+                if kind == "worktree_coder":
+                    self.dispatch(child, fourth)
+                    self.core.tick()
+                    self.settle(fourth)
+                else:
+                    with self.assertRaisesRegex(ValueError, "3 轮对话上限.*换代或结单"):
+                        self.dispatch(child, fourth)
+                    self.assertIsNone(self.store.run(fourth))
+                    self.store.set_task(child["id"], state="closed")
+                    self.store.set_run(f"{kind}-1", stopped_at=self.clock())
+                    self.dispatch(child, f"{kind}-new", spawn={**spec, "directory": spec["directory"] + "-new"})
+                    self.core.tick()
+                    self.settle(f"{kind}-new")
+                    self.dispatch(child, f"{kind}-new-2")
+                    self.core.tick()
+                    self.settle(f"{kind}-new-2")
+
+    def test_root_owner_has_no_conversation_cap(self):
+        for turn in range(1, 5):
+            rid = f"root-{turn}"
+            self.dispatch(run=rid, spawn=self.spawn if turn == 1 else None)
+            self.core.tick()
+            self.settle(rid)
+
     def test_ambiguous_spawn_never_retries(self):
         self.hub.spawn_mode = "twins"
         self.dispatch(spawn=self.spawn)

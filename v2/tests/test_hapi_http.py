@@ -771,6 +771,11 @@ class NativeHttpTests(unittest.TestCase):
             "machine": "m1", "directory": "/runs/claude", "agent": "claude",
             "model": "opus", "effort": "xhigh", "waitForReply": True,
         })
+        self.client.spawn({
+            "machine": "m1", "directory": "/runs/cursor", "agent": "cursor",
+            "model": "opus", "effort": "xhigh", "modelReasoningEffort": "max",
+            "permissionMode": "default", "yolo": False, "waitForReply": True,
+        })
         spawn_bodies = [body for method, path, body in self.wire if method == "POST" and path == "/api/machines/m1/spawn"]
         self.assertEqual(spawn_bodies[0], {
             "directory": "/runs/dsh", "agent": "dsh", "model": dsh_model, "sessionType": "simple", "yolo": True,
@@ -785,6 +790,10 @@ class NativeHttpTests(unittest.TestCase):
         self.assertEqual(spawn_bodies[3], {
             "directory": "/runs/claude", "agent": "claude", "model": "opus",
             "effort": "xhigh", "permissionMode": "bypassPermissions", "sessionType": "simple",
+        })
+        self.assertEqual(spawn_bodies[4], {
+            "directory": "/runs/cursor", "agent": "cursor", "model": "opus",
+            "yolo": True, "sessionType": "simple",
         })
         self.assertEqual(self.client.set_model_reasoning_effort("s1", "high"), {"ok": True})
         self.assertEqual(self.wire[-1], ("POST", "/api/sessions/s1/model-reasoning-effort", {"modelReasoningEffort": "high"}))

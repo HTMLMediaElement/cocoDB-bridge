@@ -291,3 +291,9 @@ temporary Git repositories/worktrees for the file preservation/removal
 seam. Docker cleanup is tested with a command substitute and exact labels.
 No production HAPI, GitHub credentials, L1 baseline, or real runtime
 deployment is required.
+
+`[adv]` Opus escalation uses the HAPI `cursor` backend; historical `opus_claude`
+bindings remain readable. `[adv]`/`[rev]` child generations allow 1–3 conversation
+turns (origin plus at most two continuations), counted from SQLite runs per origin.
+Existing run-id replay is idempotent; tool steps within each turn are unlimited.
+A fourth new turn requires closing or starting a new generation.

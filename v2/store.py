@@ -258,7 +258,8 @@ class Store:
         self.conn.execute("UPDATE tasks SET state='open', detail='', metadata=? WHERE id=?",
                           (dumps(meta), task["id"]))
 
-    def reserve_dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, at=None):
+    def reserve_dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, at=None,
+                         max_conversation_turns=None):
         """Commit a unique input before a side effect. Same key is a readback."""
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", run_id) or not prompt.strip():
             raise ValueError("a dispatch requires a stable run id and nonempty prompt")
@@ -285,6 +286,14 @@ class Store:
                 directory, machine = None, None
                 if resources:
                     raise ValueError("resources belong to the session's origin run")
+                # Count committed conversation inputs, including the origin, under
+                # the same transaction as insertion. Idempotent readback is above.
+                if max_conversation_turns is not None:
+                    turns = self.conn.execute(
+                        "SELECT count(*) FROM runs WHERE id=? OR origin_id=?", (origin_id, origin_id),
+                    ).fetchone()[0]
+                    if turns >= max_conversation_turns:
+                        raise ValueError(f"已达 {max_conversation_turns} 轮对话上限，需换代或结单")
             self.conn.execute(
                 """INSERT INTO runs(id,task_id,origin_id,session_id,directory,machine_id,spawn,resources,
                                     dispatch_local_id,prompt,created_at)

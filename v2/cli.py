@@ -9,7 +9,7 @@ import sys
 
 from .advisor.base import AdvisorTopic, AdvisorUnavailableError
 from .advisor.hapi_agy import HapiAgyBackend
-from .advisor.opus_claude import OpusClaudeBackend
+from .advisor.opus_claude import OpusClaudeBackend, OpusCursorBackend
 from .advisor.selector import AdvisorSelector, NEON_BACKENDS, NEON_PRIORITY
 from .controller import Controller, OWNER_BACKUP_MODEL
 from .github_sync import Gh, GhError, GithubSync
@@ -161,7 +161,7 @@ def bind_issue(args, controller):
 
 
 def advisor_selector():
-    return AdvisorSelector((HapiAgyBackend(None), OpusClaudeBackend(None)))
+    return AdvisorSelector((HapiAgyBackend(None), OpusCursorBackend(None), OpusClaudeBackend(None)))
 
 
 def default_owner_spawn(local_machine):

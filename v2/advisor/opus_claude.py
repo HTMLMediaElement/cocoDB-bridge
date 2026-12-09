@@ -4,5 +4,11 @@ from .base import TransportAdvisorBackend
 
 
 class OpusClaudeBackend(TransportAdvisorBackend):
+    """Legacy ledger identity; existing Claude sessions stay on Claude."""
     advisor = "opus"
     backend_id = "opus_claude"
+
+
+class OpusCursorBackend(TransportAdvisorBackend):
+    advisor = "opus"
+    backend_id = "opus_cursor"
