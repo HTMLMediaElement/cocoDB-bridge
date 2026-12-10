@@ -142,7 +142,7 @@ class Controller:
         if self._task(req["parent"])["state"] != "open":
             self.store.set_child(op, state="waiting", detail="root is not open")
             return
-        if spec := req.get("dispatch"):
+        if not record.get("child") and (spec := req.get("dispatch")):
             try:
                 self._check_spawn(req["kind"], spec["spawn"])
             except ProjectDirectoryError as exc:
@@ -164,9 +164,11 @@ class Controller:
         self.store.set_child(op, child=key, github_issue_id=row["id"])
         dispatch_error = None
         if spec := req.get("dispatch"):
+            existing = self.store.run(spec["run_id"])
             try:
-                self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
-                              resources=spec.get("resources"))
+                if not existing or existing["task_id"] != key:
+                    self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
+                                  resources=spec.get("resources"))
             except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
                 dispatch_error = exc
         # The confirmed child and its dispatch stand even when label projection fails.
@@ -538,8 +540,13 @@ class Controller:
             if run["state"] == "pending" and run["spawn"] is not None and not run["session_id"]:
                 if not self.store.begin_spawn(rid, at=self.clock()):
                     return
-                self.store.set_spawn_receipt(rid, spawn_before_session_ids=sorted(
-                    row["id"] for row in self.hapi.spawn_matches(run["spawn"])))
+                try:
+                    before = sorted(row["id"] for row in self.hapi.spawn_matches(run["spawn"]))
+                except HubError as exc:
+                    self.store.release_spawn(rid, run["dispatch_local_id"],
+                                             detail=f"pre-spawn session snapshot failed; spawn not sent: {exc}")
+                    return
+                self.store.set_spawn_receipt(rid, spawn_before_session_ids=before)
                 try:
                     response = self.hapi.spawn(native_spec(run["spawn"]))
                     self.store.set_spawn_receipt(rid, spawn_session_id=response.get("sessionId"),
@@ -949,12 +956,11 @@ class Controller:
         prompt += self._owner_post_instruction(task_id, key, ack=True)
         spawn = {**self.owner_spawn, "directory": str(run_dir)}
         if self.owner_project_cwd:
-            project = resolve_project_root(snapshot.get("workspace"), project=snapshot.get("project"),
-                                           issue_labels=snapshot.get("labels", ()), metadata=task["metadata"],
+            project = resolve_project_root(issue_labels=snapshot.get("labels", ()),
                                            project_roots=self.project_roots, agents_db=self.agents_db)
             if project is None:
                 raise directory_error(None, spawn["directory"], [
-                    "Issue proj: labels or workspace/project metadata did not resolve a registered project root"],
+                    "Issue proj: labels did not resolve a registered project root"],
                     project_roots=self.project_roots, agents_db=self.agents_db)
             spawn = {**spawn, "directory": project}
         return self.dispatch(task_id, key, prompt, spawn=spawn)

@@ -342,11 +342,24 @@ class Store:
                                   (f"waiting for spawn claim {conflict['id']}", run_id))
                 return False
             self.conn.execute(
-                "UPDATE runs SET state='spawning',attempted_at=?,evidence=?,detail='' WHERE id=?",
-                (now_ms() if at is None else at,
-                 dumps({"spawn_claim": run["dispatch_local_id"]}), run_id))
+                "UPDATE runs SET state='spawning',attempted_at=?,detail='' WHERE id=?",
+                (now_ms() if at is None else at, run_id))
             self.conn.execute("INSERT INTO kv(key,value) VALUES (?,?)",
                               ("spawn:" + run_id, dumps({"spawn_claim": run["dispatch_local_id"]})))
+            return True
+
+    def release_spawn(self, run_id, claim, *, detail):
+        """Release a failed pre-spawn snapshot read; the native spawn was not sent."""
+        with self.transaction():
+            run, receipt = self.run(run_id), self.spawn_receipt(run_id)
+            if (not run or run["state"] != "spawning" or run["session_id"] is not None
+                    or run["dispatch_local_id"] != claim or receipt.get("spawn_claim") != claim
+                    or "spawn_before_session_ids" in receipt):
+                return False
+            self.conn.execute(
+                "UPDATE runs SET state='pending',attempted_at=NULL,evidence=NULL,detail=? WHERE id=?",
+                (detail, run_id))
+            self.conn.execute("DELETE FROM kv WHERE key=?", ("spawn:" + run_id,))
             return True
 
     def spawn_receipt(self, run_id):
@@ -387,8 +400,6 @@ class Store:
     def bind_session(self, run_id, session_id):
         with self.transaction():
             run = self.run(run_id)
-            if run and run["session_id"] == session_id:
-                return run
             if not run or run["state"] != "spawning":
                 raise ValueError("only a preregistered spawn may be bound")
             bound = self.bound_task(session_id)

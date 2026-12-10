@@ -120,10 +120,9 @@ def validate_workspace(directory, *, agents_db=DEFAULT_AGENTS_DB, project=None):
     if (not isinstance(workspace, str) or not Path(workspace).is_absolute()
             or Path(workspace).resolve() != directory):
         failures.append(f"{env_path}: paths.workspace must normalize to {directory}")
-    # An explicit project still gives a useful expected target when its manifest
-    # is missing; discovery always supplies the canonical directory name.
-    name = actual_project or (str(project).removeprefix("proj:") if project else "<project>")
-    project_root = agents_db / "projects" / name
+    if actual_project is None:
+        return None, failures
+    project_root = agents_db / "projects" / actual_project
     for filename in ("PROJECT.md", "AGENTS.md"):
         if not (project_root / filename).is_file():
             failures.append(f"missing {project_root / filename}")
@@ -187,13 +186,11 @@ def _git_common(directory):
         return None
 
 
-def _matching_root(directory, roots, *, worktrees=True):
+def _matching_root(directory, roots):
     path = Path(directory).resolve()
     descendants = [root for root in roots.values() if path.is_relative_to(root)]
     if descendants:
         return max(descendants, key=lambda root: len(Path(root).parts))
-    if not worktrees:
-        return None
     for project, root in roots.items():
         root_path = Path(root)
         for name in (project.removeprefix("proj:"), root_path.name):
@@ -208,14 +205,9 @@ def _matching_root(directory, roots, *, worktrees=True):
     return None
 
 
-def resolve_project_root(workspace=None, *, project=None, issue_labels=(), metadata=None,
+def resolve_project_root(*, project=None, issue_labels=(),
                          project_roots=None, agents_db=DEFAULT_AGENTS_DB):
     roots, _ = workspace_registry(project_roots, agents_db=agents_db)
-    if _absolute(workspace):
-        if root := _matching_root(workspace, roots):
-            return root
-    elif isinstance(workspace, str) and workspace.startswith("proj:"):
-        project = project or workspace
     if project:
         return roots.get(comparable(project if project.startswith("proj:") else "proj:" + project))
     names = [name for item in issue_labels or ()
@@ -223,10 +215,6 @@ def resolve_project_root(workspace=None, *, project=None, issue_labels=(), metad
     if names:
         candidates = {roots.get(comparable(name)) for name in names}
         return candidates.pop() if len(candidates) == 1 and None not in candidates else None
-    if metadata:
-        return resolve_project_root(metadata.get("workspace"), project=metadata.get("project"),
-                                    issue_labels=metadata.get("labels", ()), project_roots=project_roots,
-                                    agents_db=agents_db)
     return None
 
 
@@ -251,11 +239,19 @@ def directory_error(kind, directory, reasons, *, project_roots=None, agents_db=D
 def validate_directory(kind, spawn, *, project_roots=None, agents_db=DEFAULT_AGENTS_DB):
     directory = spawn["directory"]
     roots, _ = workspace_registry(project_roots, agents_db=agents_db)
-    runtime = any(part in ("run", "runs", "runtime") for part in Path(directory).parts)
+    root = _matching_root(directory, roots)
+    path = Path(directory).resolve()
+    parts = path.parts
+    if root:
+        root_path = Path(root)
+        if path.is_relative_to(root_path):
+            parts = path.relative_to(root_path).parts
+        elif path.is_relative_to(root_path.parent):
+            parts = path.relative_to(root_path.parent).parts
+    runtime = any(part in ("run", "runs") for part in parts)
     exemption = (spawn.get("runtime_only") is True and all(
         isinstance(spawn.get(field), str) and spawn[field].strip()
         for field in ("runtime_only_actor", "runtime_only_source")))
-    root = _matching_root(directory, roots)
     malformed = "runtime_only" in spawn and not isinstance(spawn["runtime_only"], bool)
     if not malformed and kind is None:
         if directory in roots.values() and not runtime:

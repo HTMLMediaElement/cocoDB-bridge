@@ -69,7 +69,7 @@ resolved `dsh`, `["provider/model","model-label"]` (JSON string), and
 `medium` (the tier below this model's registry default; `low` if turns still
 overrun). Without the default specification, initial dispatch stays manual.
 Enable `--owner-project-cwd` / `COCODB_OWNER_PROJECT_CWD=1` to resolve the initial
-Owner directory from the Issue's `proj:` label or recorded workspace/project.
+Owner directory from the Issue's `proj:` label.
 Strict directory admission is enabled by default; automatic Owners otherwise
 still select their historical runtime directory and receive a visible
 `sys-admission-*` rejection. Correct the project registration or Issue metadata
@@ -192,9 +192,11 @@ manifest, mounted status, matching normalized workspace, `PROJECT.md` and
 `.codex`/`.claude -> .cursor` links and the canonical `CLAUDE.md` import.
 An explicit allowlist cannot replace registration. Owners require the exact
 registered root. Coders may use descendants or managed worktrees; ops and
-readers may also use explicit runtime `run`/`runs`/`runtime` directories with
+readers may also use explicit runtime `run`/`runs` directories with
 `runtime_only:true`, `runtime_only_actor` and `runtime_only_source` supplied.
-Owners and coders have no runtime exception. Errors identify missing invariants,
+Owners and coders have no runtime exception. A registered root's ancestors do
+not classify the root as runtime, and a normal `runtime` subdirectory is allowed.
+Errors identify missing invariants,
 legal roots and the corresponding Owner root; repair and retry the same `--op`,
 including with corrected spawn arguments. `--no-project-roots-strict` is an
 explicit compatibility switch for isolated tests.
@@ -216,6 +218,9 @@ response, exactly one new session in that directory may be claimed. An ambiguous
 or unconfirmed spawn is never replayed, and an unresolved claim holds subsequent
 spawns for operator reconciliation. Bound Owners remain concurrent. A lost send
 response is reconciled by the local ID.
+If the pre-spawn session-list read fails before any spawn request, the claim is
+released and the run stays pending for a safe retry; its detail retains the read
+error. A saved snapshot or any uncertain native spawn outcome prevents release.
 
 A `settled` run means the native turn has stopped with attributable reply/error
 evidence, not business success. This requires invocation, idle level,

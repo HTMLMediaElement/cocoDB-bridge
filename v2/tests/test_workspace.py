@@ -13,7 +13,7 @@ from unittest.mock import patch
 from v2.cli import main, parser
 from v2.controller import Controller, RECONCILE_DEADLINE_MS
 from v2.github_sync import GithubSync
-from v2.hapi_client import HapiClient
+from v2.hapi_client import HapiClient, HubError
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
 from v2.workspace import (ProjectDirectoryError, parse_project_roots, resolve_project_root,
@@ -127,6 +127,17 @@ class RegistrationTests(WorkspaceFixture):
         alias.symlink_to(self.root / ".cursor")
         self.assertIn("relative symlink", "; ".join(validate_workspace(self.root, agents_db=self.agents_db)[1]))
 
+    def test_missing_manifest_project_never_fabricates_a_normalized_canonical_path(self):
+        db, root, canonical = registered_workspace(self.base / "vm", "VM_dev", "vm")
+        manifest = canonical / "state/cursor/agents-env.md"
+        manifest.write_text(manifest.read_text().replace("project: VM_dev\n", ""))
+        core = Controller(None, None, agents_db=db, project_roots={"VM_dev": str(root)})
+        with self.assertRaises(ProjectDirectoryError) as caught:
+            core._check_spawn(None, self.spawn(root))
+        self.assertIn("missing valid project", str(caught.exception))
+        self.assertNotIn("projects/vm-dev", str(caught.exception))
+        self.assertNotIn("projects/<project>", str(caught.exception))
+
     def test_allowlist_never_registers_an_unregistered_directory(self):
         unregistered = self.base / "unregistered"
         unregistered.mkdir()
@@ -218,11 +229,27 @@ class DirectoryAdmissionTests(WorkspaceFixture):
             with self.subTest(kind=kind), self.assertRaises(ProjectDirectoryError):
                 self.core._check_spawn(kind, runtime)
         for kind in ("host_ops", "cross_reviewer", "advisor"):
-            with self.subTest(kind=kind), self.assertRaises(ProjectDirectoryError):
-                self.core._check_spawn(kind, {**runtime, "directory": str(self.base / "unknown")})
+            for directory in (self.base / "unknown", self.base / "runtime/unknown"):
+                with self.subTest(kind=kind, directory=directory), self.assertRaises(ProjectDirectoryError):
+                    self.core._check_spawn(kind, {**runtime, "directory": str(directory)})
         HapiClient(self.hub).spawn(runtime)
         body = next(call[2] for call in self.hub.calls if call[1].endswith("/spawn"))
         self.assertFalse(any(key.startswith("runtime_only") for key in body))
+
+    def test_runtime_classification_ignores_root_ancestors_and_allows_runtime_subdirectory(self):
+        db, root, _ = registered_workspace(self.base / "run/runs/runtime", "UnderRuns", "project")
+        core = Controller(None, None, agents_db=db)
+        core._check_spawn(None, self.spawn(root))
+        for kind in ("worktree_coder", "host_ops", "cross_reviewer", "advisor"):
+            with self.subTest(kind=kind):
+                core._check_spawn(kind, self.spawn(root / "runtime"))
+                core._check_spawn(kind, self.spawn(root.parent / "project-worktrees/job"))
+            for reserved in ("run", "runs"):
+                with self.subTest(kind=kind, reserved=reserved), self.assertRaises(ProjectDirectoryError):
+                    core._check_spawn(kind, self.spawn(root / reserved / "job"))
+                if kind != "worktree_coder":
+                    core._check_spawn(kind, self.spawn(root / reserved / "job", runtime_only=True,
+                                                      runtime_only_actor="operator", runtime_only_source="issue:178"))
 
     def test_malformed_runtime_flag_has_actionable_directory_diagnostics(self):
         with self.assertRaises(ProjectDirectoryError) as caught:
@@ -261,6 +288,25 @@ class DirectoryAdmissionTests(WorkspaceFixture):
         self.assertEqual(self.store.child_op("op")["state"], "rejected")
         self.assertFalse(any(method == "POST" for method, _, _ in self.gh.calls))
 
+    def test_label_retry_preserves_existing_child_and_dispatch_after_registration_changes(self):
+        root = self.root_task()
+        self.core.reserve_child(root, "op", "worktree_coder", title="Fix", body="Scope",
+                                dispatch={"run_id": "child", "spawn": self.spawn(), "prompt": "Work"})
+        self.gh.label_mode = "lost"
+        self.core.tick()
+        record = self.store.child_op("op")
+        self.assertEqual(record["state"], "waiting")
+        child, session = record["child"], self.store.run("child")["session_id"]
+        self.assertIsNotNone(session)
+        (self.root / "tasks").unlink()
+        self.gh.label_mode = "ok"
+        self.core.tick()
+        self.assertEqual(self.store.child_op("op")["state"], "done")
+        self.assertEqual(self.store.child_op("op")["child"], child)
+        self.assertEqual(self.store.run("child")["session_id"], session)
+        self.assertNotEqual(self.store.run("child")["state"], "needs-human")
+        self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 1)
+
     def test_cli_uses_injected_db_and_reports_rejection_before_external_writes(self):
         root = self.root_task()
         flags = ["--db", str(self.base / "ledger.sqlite"), "--agents-db", str(self.agents_db)]
@@ -289,7 +335,7 @@ class DirectoryAdmissionTests(WorkspaceFixture):
         self.assertIsNone(self.store.origin("example/repo#1"))
         self.assertEqual(self.store.events()[0]["state"], "needs-human")
         post = next(post for post in self.store.posts() if post["op"].startswith("sys-admission-"))
-        for expected in ("Issue proj: labels or workspace/project metadata", str(self.root), "same --op", "评论即可重试"):
+        for expected in ("Issue proj: labels did not resolve", str(self.root), "same --op", "评论即可重试"):
             self.assertIn(expected, post["body"])
         snapshot["labels"] = ["proj:Example"]
         event = {**event, "kind": "comment", "key": "comment:2", "body": "Retry", "issue_snapshot": snapshot}
@@ -301,6 +347,65 @@ class DirectoryAdmissionTests(WorkspaceFixture):
 
 
 class SameDirectoryTests(WorkspaceFixture):
+    def test_failed_pre_spawn_snapshot_releases_claim_and_allows_safe_retry(self):
+        self.core.dispatch(self.root_task(), "failed", "Own", spawn=self.spawn())
+        native, reads = self.hub.request, []
+        def first_snapshot_fails(method, path, body=None):
+            if method == "GET" and path == "/api/sessions" and not reads:
+                reads.append(path)
+                raise HubError("fixture session-list 503", status=503)
+            return native(method, path, body)
+        with patch.object(self.hub, "request", side_effect=first_snapshot_fails):
+            self.core.tick()
+            run = self.store.run("failed")
+            self.assertEqual(run["state"], "pending")
+            self.assertIsNone(run["attempted_at"])
+            self.assertIsNone(run["evidence"])
+            self.assertIsNone(self.store.get_kv("spawn:failed"))
+            self.assertIn("pre-spawn session snapshot failed; spawn not sent: fixture session-list 503", run["detail"])
+            self.assertFalse(any(method == "POST" for method, _, _ in self.hub.calls))
+            self.core.dispatch(self.root_task(2), "next-owner", "Own", spawn=self.spawn())
+            self.core._advance_run(self.store.run("next-owner"), lambda: {})
+            self.assertEqual(self.store.run("next-owner")["state"], "queued")
+            self.assertEqual(self.store.run("failed")["state"], "pending")
+            self.core.tick()
+        self.assertEqual(self.store.run("failed")["state"], "queued")
+        self.assertNotEqual(self.store.run("failed")["session_id"], self.store.run("next-owner")["session_id"])
+        self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 2)
+
+    def test_release_requires_unbound_current_claim_and_absent_snapshot(self):
+        self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
+        claim = self.store.run("owner")["dispatch_local_id"]
+        self.assertFalse(self.store.release_spawn("owner", claim, detail="not started"))
+        self.store.begin_spawn("owner", at=self.clock())
+        self.assertIsNone(self.store.run("owner")["evidence"])
+        self.assertFalse(self.store.release_spawn("owner", "wrong-claim", detail="stale"))
+        self.assertEqual(self.store.run("owner")["state"], "spawning")
+        self.assertEqual(self.store.spawn_receipt("owner"), {"spawn_claim": claim})
+        self.store.set_spawn_receipt("owner", spawn_before_session_ids=[])
+        self.assertFalse(self.store.release_spawn("owner", claim, detail="snapshot already saved"))
+        self.assertEqual(self.store.run("owner")["state"], "spawning")
+        self.store.bind_session("owner", "bound")
+        self.assertFalse(self.store.release_spawn("owner", claim, detail="already bound"))
+        self.assertEqual(self.store.run("owner")["session_id"], "bound")
+
+    def test_uncertain_native_spawn_is_never_released(self):
+        self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
+        self.hub.spawn_mode = "lost-before"
+        self.core.tick()
+        run = self.store.run("owner")
+        receipt = self.store.spawn_receipt("owner")
+        self.assertEqual(run["state"], "needs-human")
+        self.assertIn("spawn_before_session_ids", receipt)
+        self.assertTrue(receipt["spawn_response_finished"])
+        self.assertFalse(self.store.release_spawn("owner", run["dispatch_local_id"], detail="uncertain"))
+        self.assertEqual(self.store.run("owner"), run)
+        self.assertEqual(self.store.spawn_receipt("owner"), receipt)
+        self.core.dispatch(self.root_task(2), "next-owner", "Own", spawn=self.spawn())
+        self.core.tick()
+        self.assertEqual(self.store.run("next-owner")["state"], "pending")
+        self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 1)
+
     def test_old_directory_index_is_removed_on_open(self):
         self.store.conn.execute("CREATE UNIQUE INDEX spawn_directory ON runs(directory) WHERE spawn IS NOT NULL")
         with Store(self.base / "ledger.sqlite") as reopened:
@@ -417,7 +522,7 @@ class SameDirectoryTests(WorkspaceFixture):
             self.core.tick()
         self.assertEqual(self.store.run("owner")["session_id"], "s1")
 
-    def test_competing_readbacks_of_one_spawn_are_idempotent(self):
+    def test_stale_competing_readback_cannot_corrupt_an_already_bound_spawn(self):
         self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
         self.store.begin_spawn("owner", at=self.clock())
         self.store.set_spawn_receipt("owner", spawn_before_session_ids=[], spawn_response_finished=True)
@@ -426,7 +531,7 @@ class SameDirectoryTests(WorkspaceFixture):
         with Store(self.base / "ledger.sqlite") as reopened:
             other = self.controller(reopened)
             self.assertTrue(self.core._resolve_spawn(stale))
-            self.assertTrue(other._resolve_spawn(stale))
+            self.assertFalse(other._resolve_spawn(stale))
             self.assertEqual(reopened.run("owner")["state"], "pending")
             self.assertEqual(reopened.run("owner")["session_id"], "created")
 
