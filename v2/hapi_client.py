@@ -478,7 +478,7 @@ class Reconciler:
     def _observation(state, detail, evidence=None):
         return {"state": state, "detail": detail, "evidence": evidence, "stable_since": None}
 
-    def observe(self, run, now, *, origin=None):
+    def observe(self, run, now, *, origin=None, recover_indeterminate=False):
         sid, local_id = run["session_id"], run["dispatch_local_id"]
         attempted_at = run["attempted_at"]
         queue = self.hapi.queued_state(sid, local_id)
@@ -495,6 +495,22 @@ class Reconciler:
             return self._observation("needs-human", "native session identity changed", facts)
         invoked = [row["invokedAt"] for row in queue["invokedLocalMessages"]
                    if row["localId"] == local_id]
+        recovered = False
+        if (recover_indeterminate and local_id in queue["indeterminateLocalIds"]
+                and local_id not in queue["queuedLocalIds"]
+                and local_id not in queue.get("dispatchingLocalIds", [])):
+            # Explicit recovery may use the persisted native user message when
+            # the transient queue receipt remains indeterminate. Normal polling
+            # retains its existing stop; never synthesize or re-send an input.
+            rows, problem = self.hapi.messages_after(sid, run["before"])
+            inputs = [row for row in rows if envelope(row).get("role") == "user"]
+            ours = [row for row in inputs if row.get("localId") == local_id]
+            invocation = ours[0].get("invokedAt") if len(ours) == 1 else None
+            if (not problem and len(inputs) == 1 and type(invocation) is int
+                    and invocation >= attempted_at and (not invoked or invoked == [invocation])):
+                invoked = [invocation]
+                recovered = True
+                facts["recoveredInvocation"] = {"message_id": ours[0]["id"], "invokedAt": invocation}
         prior_invocation = (run.get("evidence") or {}).get("invokedAt")
         if prior_invocation is not None and invoked != [prior_invocation]:
             return self._observation("needs-human", "native invocation identity changed",
@@ -503,7 +519,7 @@ class Reconciler:
             if session.get("active") is False and now - attempted_at >= QUEUE_GRACE_MS:
                 return self._observation("needs-human", "delivery confirmation unavailable in inactive session", facts)
             return self._observation("sending", "native delivery confirmation pending", facts)
-        if local_id in queue["indeterminateLocalIds"]:
+        if local_id in queue["indeterminateLocalIds"] and not recovered:
             # Shared Codex dequeues before its userMessage projection can ACK consumption.
             meta = metadata(session)
             if (meta.get("flavor") == "codex" and (meta.get("capabilities") or {}).get("concurrentClients") is True

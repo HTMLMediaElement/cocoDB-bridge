@@ -183,7 +183,14 @@ def route_quote(body, comments):
 
 def route_event(event, *, exists, comments=()):
     actor = event.get("actor", "").casefold()
-    if actor == BOT.casefold() or event.get("actor_type") == "Bot" or actor.endswith("[bot]"):
+    # Closure is a GitHub state observation for an existing binding, not input
+    # admission. Bot-authored Issues/comments still cannot feed themselves.
+    bot = actor == BOT.casefold() or event.get("actor_type") == "Bot" or actor.endswith("[bot]")
+    if (event.get("kind") == "closed" and exists and not event.get("is_pr")
+            and (bot or actor == OWNER.casefold())):
+        return (Route("close") if event.get("issue_state") == "closed" else
+                Route("ignore", detail="Issue snapshot is no longer closed"))
+    if bot:
         return Route("ignore", detail="bot output is not input")
     if event.get("is_pr"):
         return Route("ignore", detail="pull requests are not Issue inputs")
@@ -195,9 +202,6 @@ def route_event(event, *, exists, comments=()):
         if event.get("issue_state") == "open" and kind in ("issue", "comment"):
             return Route("admit")
         return Route("ignore", detail="not an open Issue or comment admission")
-    if kind == "closed":
-        return (Route("close") if event.get("issue_state") == "closed" else
-                Route("ignore", detail="Issue snapshot is no longer closed"))
     if kind == "comment":
         return route_quote(body, comments) or Route("owner-followup", question=body)
     return Route("ignore")

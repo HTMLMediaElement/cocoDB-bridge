@@ -109,6 +109,31 @@ class OwnerFailoverTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(len(self.sends()), 2)
 
+    def test_default_empty_backup_stops_after_five_retries(self):
+        self.core = Controller(self.store, HapiClient(self.hub), self.github,
+                               clock=self.clock, project_roots_strict=False)
+        self.assertEqual(self.core.owner_backup_model, "")
+        for _ in range(5):
+            self.assertEqual(self.fail(None, 429)["state"], "pending")
+            self.core.tick()
+        self.assertEqual(self.fail(None, 503)["state"], "needs-human")
+        self.core.tick()
+        self.assertEqual(len(self.sends()), 6)
+        self.assertFalse(any(c[1].endswith("/model") for c in self.hub.calls))
+        self.assertIn("未配置备用模型", self.store.post("sys-owner-stop-owner")["body"])
+
+    def test_configured_backup_model_and_other_5xx_status(self):
+        backup = '["alternate-provider","alternate-model"]'
+        self.core.owner_backup_model = backup
+        for _ in range(5):
+            self.assertEqual(self.fail(None, 501)["state"], "pending")
+            self.core.tick()
+        self.assertEqual(self.fail(None, 599)["state"], "pending")
+        self.assertEqual(self.hub.sessions["s1"]["model"], backup)
+        self.core.tick()
+        self.assertEqual(len(self.sends()), 7)
+        self.assertIn("备用模型", self.store.post("sys-owner-owner-backup")["body"])
+
     def test_lost_send_ack_does_not_retry_or_switch_provider(self):
         self.core.tick()
         self.core.tick()

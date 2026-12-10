@@ -146,6 +146,8 @@ def parser():
     annotate.add_argument("--vault-task", required=True, type=Path)
     status = sub.add_parser("status", help="read visible ledger evidence")
     status.add_argument("issue", nargs="?", type=issue)
+    reconcile = sub.add_parser("reconcile-run", help="read native run evidence without replaying input")
+    reconcile.add_argument("run_id")
     for name in ("tick", "loop"):
         worker = sub.add_parser(name, help="perform one tick" if name == "tick" else "run the single controller")
         worker.add_argument("--repo", action="append", default=[], help="explicit repository to poll")
@@ -189,7 +191,7 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
-    needs_hapi = args.command in ("attach-manual", "tick", "loop")
+    needs_hapi = args.command in ("attach-manual", "reconcile-run", "tick", "loop")
     token = os.getenv("COCODB_HAPI_TOKEN") if needs_hapi else None
     if needs_hapi and not args.hub:
         cli.error("--hub (or COCODB_HAPI_URL) is required")
@@ -225,6 +227,12 @@ def main(argv=None):
                 case "labels-backfill":
                     value = controller.backfill_labels(apply=args.apply)
                 case "child-create" | "child-attach":
+                    op = args.op
+                    if args.command == "child-create":
+                        old = store.child_op(op)
+                        prefix = args.parent.rsplit("#", 1)[1] + "-"
+                        if old and old["request"]["parent"] != args.parent and not op.startswith(prefix):
+                            op = prefix + op
                     dispatch = None
                     if any(value is not None for value in (args.run_id, args.spawn_json, args.prompt,
                                                            args.prompt_file, args.resources_json)):
@@ -233,7 +241,7 @@ def main(argv=None):
                                         args.prompt is not None or args.prompt_file is not None) else None,
                                     "resources": args.resources_json}
                     value = controller.reserve_child(
-                        args.parent, args.op, args.kind, title=getattr(args, "title", None),
+                        args.parent, op, args.kind, title=getattr(args, "title", None),
                         body=read_text(args, "body") if args.command == "child-create" else None,
                         child=getattr(args, "child", None), project_item=args.project_item,
                         workspace=getattr(args, "workspace", None),
@@ -278,6 +286,8 @@ def main(argv=None):
                             write_json(manifest, {**package, "vault_task": value})
                 case "status":
                     value = controller.status(args.issue)
+                case "reconcile-run":
+                    value = controller.reconcile_run(args.run_id)
                 case "tick":
                     controller.tick(args.repo)
                     value = controller.status()

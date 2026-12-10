@@ -3,10 +3,12 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -35,7 +37,8 @@ RECONCILE_DEADLINE_MS = 15 * 60 * 1000
 # operation finishes, so a permanently impossible attach cannot poll forever.
 LABEL_ATTEMPTS = 3
 OWNER_RETRIES = 5
-OWNER_BACKUP_MODEL = '["deepseek-official","deepseek-flash"]'
+OWNER_BACKUP_MODEL = ""
+CLOSE_LIFECYCLE_SCRIPT = Path("/home/cclt/ObsNotes/cc_notes/AGENTS/scripts/close_task_lifecycle.py")
 TECHNICAL_OWNER_ERRORS = frozenset({"connection_error", "connection_timeout", "timeout", "rate_limit_exceeded",
                                     "server_error", "service_unavailable", "overloaded_error"})
 
@@ -58,8 +61,8 @@ class Controller:
         self.project_roots = parse_project_roots(project_roots) if project_roots not in (None, "") else None
         self.project_roots_strict = project_roots_strict
         self.agents_db, self.owner_project_cwd = Path(agents_db).resolve(), owner_project_cwd
-        if json.loads(owner_backup_model) != json.loads(OWNER_BACKUP_MODEL):
-            raise ValueError("Owner backup must be the configured official flash provider/model")
+        if not isinstance(owner_backup_model, str):
+            raise ValueError("Owner backup model must be a resolved model string or empty")
         self.owner_backup_model = owner_backup_model
         if self.owner_spawn is not None and (not self.task_root or not all(
                 self.owner_spawn.get(field) for field in ("machine", "agent", "model", "effort"))):
@@ -357,6 +360,36 @@ class Controller:
                                  if not task_id or row["request"]["parent"] == task_id or row.get("child") == task_id],
         }
 
+    def reconcile_run(self, run_id):
+        """Read native delivery evidence without replaying input or retrying a provider."""
+        run = self.store.run(run_id)
+        if run is None:
+            raise ValueError("unknown run")
+        if run["state"] in ("settled", "closed"):
+            return run
+        origin = self.store.origin(run["task_id"])
+        plan = plan_for(origin)
+        if (not run["session_id"] or not run["dispatch_local_id"] or run["attempted_at"] is None
+                or not run["before"] or plan and not plan["native"]):
+            raise ValueError("run has no native dispatched input to reconcile")
+        updates = self.reconciler.observe(run, self.clock(), origin=origin, recover_indeterminate=True)
+        if (updates["state"] == "invoked" and updates["stable_since"] is not None
+                and updates["evidence"].get("ambiguity") is None):
+            self.store.set_run(run_id, expected=run["state"], **updates)
+            run = self.store.run(run_id)
+            delay = max(0, updates["stable_since"] + self.reconciler.settle_ms - self.clock())
+            if delay:
+                time.sleep(delay / 1000)
+            updates = self.reconciler.observe(run, self.clock(), origin=origin, recover_indeterminate=True)
+        if updates["state"] == "settled" and plan:
+            answer = native_answer(updates["evidence"])
+            if answer is None:
+                updates.update(state="needs-human", detail="native advisor has no attributable text answer")
+            else:
+                updates["evidence"]["advisor_reply"] = AdvisorReply(session_for(origin), answer).record()
+        self.store.set_run(run_id, expected=run["state"], **updates)
+        return self.store.run(run_id)
+
     def _resolve_spawn(self, run):
         matches = self.hapi.spawn_matches(run["spawn"])
         receipt = self.store.spawn_receipt(run["id"])
@@ -433,7 +466,7 @@ class Controller:
                 error = data.get("error") if isinstance(data.get("error"), dict) else data
                 code = error.get("code") or error.get("type")
                 status = error.get("status") or error.get("status_code")
-                technical_status = status in (408, 429, 500, 502, 503, 504)
+                technical_status = type(status) is int and (status in (408, 429) or 500 <= status <= 599)
                 known = (code in TECHNICAL_OWNER_ERRORS and (status is None or technical_status)) or (
                     code in (None, "error", "system", "result") and technical_status)
                 failures.append("technical" if known else "unknown-or-refused")
@@ -467,7 +500,7 @@ class Controller:
                     or not is_idle(session) or session.get("active") is not True):
                 self.store.set_run(rid, state="needs-human", detail="Owner backup model switch unconfirmed or refused")
                 notice(self.store, self.github, f"sys-owner-stop-{rid}", task["id"], task["id"],
-                       "Owner 官方 flash 切换未获确认，已停止自动重试，请人工查看。")
+                       "Owner 备用模型切换未获确认，已停止自动重试，请人工查看。")
                 return
         self.store.set_run(rid, expected=run["state"], require_open=True, state="pending",
                            dispatch_local_id=retry["next_local_id"], before=None, evidence=None,
@@ -494,10 +527,15 @@ class Controller:
         if failure != "technical" or current != spec["model"] or retries > OWNER_RETRIES:
             updates.update(state="needs-human", detail="Owner failure: unknown/refused/non-replayable or backup failed")
             notice(self.store, self.github, f"sys-owner-stop-{rid}", task["id"], task["id"],
-                   "Owner 失败已停靠：拒绝、未知/可能有副作用的错误或官方备援失败，不自动重试或换模型。")
+                   "Owner 失败已停靠：拒绝、未知/可能有副作用的错误或备用模型失败，不自动重试或换模型。")
             return False
         retries += 1
         backup = retries > OWNER_RETRIES
+        if backup and not self.owner_backup_model:
+            updates.update(state="needs-human", detail="Owner retries exhausted; no backup model configured")
+            notice(self.store, self.github, f"sys-owner-stop-{rid}", task["id"], task["id"],
+                   "Owner 技术失败，5次重试已用尽；未配置备用模型，请人工查看。")
+            return False
         tag = "backup" if backup else f"retry-{retries}"
         retry = {"retries": retries, "failed_local_id": run["dispatch_local_id"],
                  "failures": old.get("failures", []) + [{"local_id": run["dispatch_local_id"],
@@ -506,7 +544,7 @@ class Controller:
                  "next_local_id": f"cocodb-v2-{rid}-{tag}",
                  "model": self.owner_backup_model if backup else spec["model"],
                  "op": f"sys-owner-{rid}-{tag}",
-                 "notice": ("Owner flash_amd 技术失败，5次重试已用尽；熔断并切换官方 flash，保留同一会话与输入。"
+                 "notice": ("Owner flash_amd 技术失败，5次重试已用尽；切换已配置备用模型，继续同一会话。"
                             if backup else f"Owner flash_amd 技术失败，准备确定性重试 {retries}/5；未切换模型。")}
         self.store.set_kv("owner-retry:" + rid, retry)
         self._apply_owner_retry(run, task, retry)
@@ -804,24 +842,60 @@ class Controller:
                         return False
         return self.github.close_advisor(origin["session_id"], targets)
 
+    def _vault_close_lifecycle(self, task):
+        """Schedule the optional canonical hook once; its outcome cannot hold closure."""
+        vault_task = task["metadata"].get("vault_task")
+        if (task["parent_id"] or not vault_task or not Path(vault_task).is_absolute()
+                or os.getenv("COCODB_CLOSE_LIFECYCLE", "1").lower() in ("0", "false", "no")
+                or not CLOSE_LIFECYCLE_SCRIPT.is_file()):
+            return
+        identity = dumps([task["id"], task["origin_id"], vault_task])
+        key = "vault-close:" + hashlib.sha256(identity.encode()).hexdigest()
+        if self.store.get_kv(key):
+            return
+        self.store.set_kv(key, {"attempted_at": self.clock()})
+
+        def invoke():
+            try:
+                receipt = subprocess.run([sys.executable, str(CLOSE_LIFECYCLE_SCRIPT), vault_task],
+                                         capture_output=True, timeout=60, check=False)
+                if receipt.returncode:
+                    LOG.warning("Vault close lifecycle failed for %s: exit %s", task["id"], receipt.returncode)
+            except (OSError, subprocess.SubprocessError) as exc:
+                LOG.warning("Vault close lifecycle failed for %s: %s", task["id"], type(exc).__name__)
+
+        try:
+            threading.Thread(target=invoke, name="cocodb-vault-close", daemon=True).start()
+        except RuntimeError as exc:
+            LOG.warning("Vault close lifecycle start failed for %s: %s", task["id"], type(exc).__name__)
+
+    def _finish_close(self, task_id, *, stopped):
+        self.store.finish_close(task_id, stopped=stopped, at=self.clock())
+        self._vault_close_lifecycle(self._task(task_id))
+
     def _advance_close(self, task):
         config = self.kinds.get(task["kind"])
+        origin = self.store.origin(task["id"])
+        # No native session or spawn attempt exists: there is no work to gate,
+        # archive or recover, including a reservation rejected before starting.
+        if origin and not origin["session_id"] and origin["attempted_at"] is None:
+            self._finish_close(task["id"], stopped=False)
+            return
         facts = task["metadata"].get("close_facts", {})
         missing = self.kinds.missing(task["kind"], facts)
         if missing:
             self.store.set_task(task["id"], detail="waiting for Owner close facts: " + ", ".join(missing))
             return
-        origin = self.store.origin(task["id"])
         if not config.get("archive_on_close") or origin is None:
             if (origin and config.get("explicit_reclaim_only")
                     and not task["metadata"].get("reclaim_requested")):
                 self.store.set_run(origin["id"], reclaim_result=result(
                     "retained", "manual session/workspace kept by default"))
-            self.store.finish_close(task["id"], stopped=False, at=self.clock())
+            self._finish_close(task["id"], stopped=False)
             return
         if not origin["session_id"]:
             if (origin["state"] == "pending" or plan_for(origin)) and origin["attempted_at"] is None:
-                self.store.finish_close(task["id"], stopped=False, at=self.clock())
+                self._finish_close(task["id"], stopped=False)
             else:
                 self.store.set_task(task["id"], detail="spawn identity unresolved; cannot confirm close")
             return
@@ -840,7 +914,7 @@ class Controller:
             if not self._close_advisor(task, origin, facts):
                 self.store.set_task(task["id"], detail="advisor closed-comment readback pending")
                 return
-        self.store.finish_close(task["id"], stopped=True, at=self.clock())
+        self._finish_close(task["id"], stopped=True)
 
     def _advance_reclaim(self, task):
         origin = self.store.origin(task["id"])
@@ -1128,8 +1202,10 @@ class Controller:
                     self._advance_close(task)
                 elif task["state"] == "parked":
                     self._advance_park(task)
-                elif task["state"] == "closed" and task["metadata"].get("reclaim_requested"):
-                    self._advance_reclaim(task)
+                elif task["state"] == "closed":
+                    self._vault_close_lifecycle(task)
+                    if task["metadata"].get("reclaim_requested"):
+                        self._advance_reclaim(task)
             except (HubError, GhError, ValueError, KeyError, AdvisorUnavailableError) as exc:
                 self.store.set_task(task["id"], detail=f"readback pending: {exc}")
         reconcile_callbacks(self)

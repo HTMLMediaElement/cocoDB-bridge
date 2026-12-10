@@ -78,9 +78,10 @@ For root DSH Owners on `flash_amd`, native, attributable technical errors
 with recognized provider codes/statuses and no preceding text/tool activity
 allow five retries after the initial attempt. Each retry has a durable distinct
 local ID and one `sys-owner-*` notice. After those five retries fail, the circuit
-switches the same idle session to `COCODB_OWNER_BACKUP_MODEL` (default
-`["deepseek-official","deepseek-flash"]`). The official flash tuple must match
-that configured provider/model; changing this policy is a separate decision.
+switches the same idle session to `COCODB_OWNER_BACKUP_MODEL` when configured
+(for example `["deepseek-official","deepseek-flash"]`). The default is empty:
+after five retries the run stops for human review. The Issue receives a brief
+warning before the configured model switch.
 No new session is spawned. Refusals, unknown failures, ambiguous delivery,
 turns with possible effects and backup failure stop for human review. Native
 DSH errors containing only prose remain unknown; this does not classify prose
@@ -156,6 +157,10 @@ normalization is accepted when comparing the recorded creation body. It never re
 `status` exposes the child operation and confirmed Issue binding. A child is
 registered for dispatch only after the native parent relation is read back.
 Use the same op to reconcile, not a new op to retry an uncertain result.
+If `child-create --op KEY` is already occupied by another root, the CLI uses
+`<root-number>-KEY`; its JSON output reports that effective `op`. Repeating the
+same command reads back the same reservation. An explicitly prefixed collision
+still reports the existing conflict.
 `child-attach` does not edit existing content or launch a session;
 `attach-manual` binds the existing human HAPI session afterwards. Optional
 Project item IDs are Owner-supplied pointers, not a second projection.
@@ -181,6 +186,26 @@ a local runtime package root, not a deployed service. The static Owner prompt
 is tested against a 1100-byte budget; the 2500-character limit applies to the
 explicit remit, not to these shared rules. Ordinary close never removes a
 workspace. `close --reclaim` additionally requests reclamation.
+Reservations without a session or any startup attempt can close without kind
+completion facts; an attempted spawn with unresolved identity remains visible.
+Bot comments and Issue creation remain ignored, while bot closure events for
+registered tasks synchronize local closure and the Context Package.
+
+`reconcile-run RUN_ID` queries native queue/session/message evidence and updates
+the ledger without sending input, resuming a session or retrying a model. It can
+recover an indeterminate receipt only when the bounded transcript proves the
+single matching `localId` and invocation, without contradictory queue evidence.
+For a completed turn it waits for the existing separated stable snapshot
+(normally one second); changing evidence remains pending. It requires the same
+explicit HAPI URL/token configuration as `tick`.
+
+After an annotated root closes, the optional
+`/home/cclt/ObsNotes/cc_notes/AGENTS/scripts/close_task_lifecycle.py` hook runs
+asynchronously once per root generation/Vault binding. Its minimal invocation
+contract is `python3 SCRIPT /absolute/vault/task/path`; canonical note updates
+and moves belong to that script through the Vault guard. A missing script is
+skipped, hook failures are logged, and closure stays complete. Set
+`COCODB_CLOSE_LIFECYCLE=0` to disable it (including fixture environments).
 
 Directory admission reads `--agents-db` / `COCODB_AGENTS_DB` (default
 `/home/cclt/ObsNotes/cc_notes/AGENTS`). It discovers roots from
@@ -314,6 +339,20 @@ controller authored the handoff. A close with unconfirmed stop never writes
 the provider stops.
 
 ## Offline verification
+
+From the repository root, `bash scripts/slice_verify.sh [base_ref]` runs the host
+core/advisor suites, Docker smoke, labelled-resource residue check and diff
+checks. Set `COCODB_REVIEW_PATCH` to an absolute file path inside the caller's
+owner task to freeze the review patch; an available canonical bloat helper adds
+a compact JSON hint.
+
+`bash deploy/release-v2.sh [--dry-run] [--skip-tests] REF` checks a clean source
+tree and valid commit, creates the detached immutable checkout under
+`/home/cclt/soft/cocodb-prod/<sha>`, runs core tests and installs the service
+WorkingDirectory drop-in before restart/readback. `--dry-run` changes nothing;
+`--skip-tests` skips the test step. Runtime workspace mappings are excluded from
+the clean-source check. `COCODB_V2_PROD_ROOT` and `COCODB_V2_SYSTEMD_DIR` override
+the release and drop-in directories for fixtures.
 
 ```sh
 python3 -m compileall -q v2

@@ -104,10 +104,11 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(sum(call[1].endswith("/comments") for call in gh.calls), 1)
                 self.assertEqual(gh.reactions, [("repos/example/repo/issues/90/reactions", "eyes")])
 
-    def test_owner_backup_configuration_rejects_nonofficial_target(self):
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
-            with patch.dict(os.environ, {"COCODB_OWNER_BACKUP_MODEL": '["other","model"]'}):
-                self.assertEqual(main(["--db", str(Path(tmp) / "ledger"), "status"]), 1)
+    def test_owner_backup_configuration_is_optional_and_accepts_resolved_target(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            for backup in ("", '["other","model"]'):
+                with self.subTest(backup=backup), patch.dict(os.environ, {"COCODB_OWNER_BACKUP_MODEL": backup}):
+                    self.assertEqual(main(["--db", str(Path(tmp) / "ledger"), "status"]), 0)
 
     def test_native_advisor_and_retired_backend_config_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
