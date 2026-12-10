@@ -39,7 +39,7 @@ class ReclaimTests(unittest.TestCase):
     def attach_manual(self):
         store = Store(Path(self.tmp.name) / "ledger.sqlite")
         self.addCleanup(store.close)
-        core = Controller(store, HapiClient(self.fake), clock=self.fake.clock, reclaimer=self.reclaimer)
+        core = Controller(store, HapiClient(self.fake), clock=self.fake.clock, reclaimer=self.reclaimer, project_roots_strict=False)
         root = core.add_task("example/repo", 1)
         child = core.add_task("example/repo", 2, parent=root["id"], kind="manual_attached", title="Manual")
         core.attach_manual(child["id"], "manual1", "s1", resources=self.origin["resources"])

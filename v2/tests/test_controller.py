@@ -23,7 +23,7 @@ class ControllerTests(unittest.TestCase):
         self.gh = FakeGh()
         self.github = GithubSync(self.store, self.gh)
         self.core = Controller(self.store, HapiClient(self.hub), self.github,
-                               clock=self.clock, max_child_thinking=1)
+                               clock=self.clock, max_child_thinking=1, project_roots_strict=False)
         self.root = self.core.add_task("example/repo", 1, title="Root")
         self.spawn = {"directory": "/runs/root", "machine": "m1", "agent": "codex",
                       "model": "resolved-model", "modelReasoningEffort": "max"}
@@ -112,7 +112,7 @@ class ControllerTests(unittest.TestCase):
         self.core.tick()
         self.clock.advance(1000)
         with Store(self.path) as reopened:
-            controller = Controller(reopened, HapiClient(self.hub), GithubSync(reopened, self.gh), clock=self.clock)
+            controller = Controller(reopened, HapiClient(self.hub), GithubSync(reopened, self.gh), clock=self.clock, project_roots_strict=False)
             controller.tick()
             self.assertEqual(reopened.run("one")["state"], "settled")
         self.assertEqual(sum(c[0] == "POST" and c[1].endswith("/messages") for c in self.hub.calls), 1)
@@ -432,8 +432,9 @@ class ControllerTests(unittest.TestCase):
         # A persisted spawn whose native session identity collides with the
         # external advisor's session id must still be routed by backend.
         self.hub.add_session("web-7781", path=spec["directory"])
-        self.store.set_run("adv", state="spawning", attempted_at=self.clock(),
-                           evidence={"spawn_session_id": "web-7781"})
+        self.store.begin_spawn("adv", at=self.clock())
+        self.store.set_spawn_receipt("adv", spawn_before_session_ids=[], spawn_session_id="web-7781",
+                                     spawn_response_finished=True)
         self.core.tick()
         self.settle("adv")
         self.assertEqual(self.store.bound_task("web-7781")["id"], child["id"])
@@ -496,7 +497,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_owner_task_directory_skeleton_shared_by_children(self):
         root_path = Path(self.tmp.name) / "tasks"
-        core = Controller(self.store, HapiClient(self.hub), self.github, task_root=root_path)
+        core = Controller(self.store, HapiClient(self.hub), self.github, task_root=root_path, project_roots_strict=False)
         root = core.add_task("example/repo", 10, title="Root")
         child = core.add_task("example/repo", 11, title="Work", kind="host_ops", parent=root["id"])
         self.assertEqual(root["metadata"]["task_directory"], child["metadata"]["task_directory"])
@@ -570,7 +571,7 @@ class ChildConcurrencyTests(unittest.TestCase):
         self.hub = FakeHub(self.clock)
         self.gh = FakeGh()
         self.core = Controller(self.store, HapiClient(self.hub), GithubSync(self.store, self.gh),
-                               clock=self.clock)
+                               clock=self.clock, project_roots_strict=False)
         self.root = self.core.add_task("example/repo", 1, title="Root")
         self.gh.add_issue(1, "Root")
 

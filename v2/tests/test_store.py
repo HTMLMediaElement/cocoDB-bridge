@@ -37,11 +37,10 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(first, second)
         with self.assertRaises(ValueError):
             self.store.reserve_dispatch(self.child["id"], "one", "different", spawn=args)
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaisesRegex(ValueError, "active worktree_coder"):
             self.store.reserve_dispatch(self.child["id"], "two", "overlap")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.store.reserve_dispatch(self.root["id"], "three", "other", spawn=args)
-        self.assertEqual(len(self.store.runs()), 1)
+        self.store.reserve_dispatch(self.root["id"], "three", "other", spawn=args)
+        self.assertEqual(len(self.store.runs()), 2)
         self.assertTrue(first["dispatch_local_id"])
 
     def test_event_key_dedup_survives_reopen(self):

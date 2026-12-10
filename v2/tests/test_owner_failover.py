@@ -32,7 +32,7 @@ class OwnerFailoverTests(unittest.TestCase):
 
     def controller(self):
         return Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
-                          owner_backup_model=BACKUP)
+                          owner_backup_model=BACKUP, project_roots_strict=False)
 
     def fail(self, code="connection_error", status=None, *, tool=False):
         run = self.store.run("owner")

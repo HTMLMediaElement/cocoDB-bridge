@@ -385,7 +385,8 @@ class HapiClient:
 
     def spawn(self, spec):
         machine = spec["machine"]
-        body = {key: value for key, value in spec.items() if key != "machine"}
+        body = {key: value for key, value in spec.items()
+                if key not in ("machine", "runtime_only", "runtime_only_actor", "runtime_only_source")}
         body.pop("waitForReply", None)
         # Owner supplies the resolved backend and an exact, already prepared directory.
         body["sessionType"] = "simple"

@@ -28,7 +28,7 @@ class S2Fixture(unittest.TestCase):
         self.gh, self.hub = FakeGh(), FakeHub(self.clock)
         self.github = GithubSync(self.store, self.gh)
         self.core = Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
-                               task_root=self.path / "tasks" if self.use_context else None)
+                               task_root=self.path / "tasks" if self.use_context else None, project_roots_strict=False)
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
         self.parent = self.gh.add_issue(1, "Root")
 
@@ -211,8 +211,8 @@ class AtomicChildTests(S2Fixture):
 
     def test_dispatch_integrity_error_preserves_child_identity_and_needs_human(self):
         self.reserve()
-        self.core.dispatch(self.root, "owner", "Owner remit", spawn=child_dispatch("run-atomic")["spawn"])
-        self.assert_dispatch_failure("UNIQUE constraint failed")
+        with patch.object(self.store, "reserve_dispatch", side_effect=sqlite3.IntegrityError("fixture conflict")):
+            self.assert_dispatch_failure("fixture conflict")
 
 
 class GhStatusTests(unittest.TestCase):
@@ -561,10 +561,12 @@ class CallbackTests(S2Fixture):
         spec["spawn"]["directory"] = "/runs/owner"
         self.reserve(dispatch=spec, workspace="/home/fixture/soft/cocodb-worktrees/s2",
                      branch="amd-temp-vas-staging")
+        writer = self.core.add_task("example/repo", 9, parent=self.root, kind="worktree_coder")
+        self.core.dispatch(writer["id"], "existing-writer", "Other code", spawn=spec["spawn"])
         self.core.tick()
         record = self.store.child_op("atomic")
         self.assertEqual(record["state"], "needs-human")
-        self.assertIn("UNIQUE constraint failed: runs.directory", record["detail"])
+        self.assertIn("active worktree_coder run existing-writer owns directory", record["detail"])
         self.assertEqual((record["child"], record["github_issue_id"]),
                          ("example/repo#2", self.gh.issues[2]["id"]))
         expected = ["proj:soft", "branch:vas", "type:sa-dev"]

@@ -28,7 +28,7 @@ class HandoffTests(unittest.TestCase):
         self.github = GithubSync(self.store, self.gh, self.usage_reader)
         self.spawn = {"machine": "m1", "agent": "codex", "model": "fixture", "effort": "high"}
         self.core = Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
-                               task_root=self.path / "tasks", owner_spawn=self.spawn)
+                               task_root=self.path / "tasks", owner_spawn=self.spawn, project_roots_strict=False)
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
         self.gh.add_issue(1, "Root")
 
@@ -195,7 +195,7 @@ class HandoffTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.github = GithubSync(self.store, self.gh, self.usage_reader)
         self.core = Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
-                               task_root=self.path / "tasks", owner_spawn=self.spawn)
+                               task_root=self.path / "tasks", owner_spawn=self.spawn, project_roots_strict=False)
         self.assertTrue(self.store.events()[0]["payload"].get("acknowledged"))
         for _ in range(3):
             self.core.tick()

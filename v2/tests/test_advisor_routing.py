@@ -48,7 +48,7 @@ class AdvisorRoutingTests(unittest.TestCase):
 
     def controller(self):
         return Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
-                          advisors=self.selector)
+                          advisors=self.selector, project_roots_strict=False)
 
     def start(self):
         run = self.core.advisor_start(self.child, "neon-first", TOPIC, priority=("hapi_agy",))
@@ -289,7 +289,7 @@ class AdvisorCliTests(unittest.TestCase):
             with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
                     patch("v2.cli.HttpTransport", return_value=FakeHub(Clock())), \
                     patch("v2.cli.Gh", return_value=FakeGh()), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["--db", db, "--hub", "http://fake.invalid", "advisor-escalate",
+                self.assertEqual(main(["--no-project-roots-strict", "--db", db, "--hub", "http://fake.invalid", "advisor-escalate",
                                        "example/repo#2", "--run-id", "upgrade", "--subject", "Decision",
                                        "--context", "Handoff", "--question", "Choose?", "--spawn-json",
                                        json.dumps({"agent": "cursor", "machine": "m1", "directory": "/runs/opus"})]), 0)

@@ -15,7 +15,9 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   ID. Each run represents one input, or an attachment; the session's origin
   run owns the directory and resource manifest. Follow-ups reuse that origin.
 - Partial unique indexes serialize unsettled inputs per task and per session,
-  and enforce unique dispatch IDs, spawn directories, and GitHub event keys.
+  and enforce unique dispatch IDs and GitHub event keys. Only unsettled
+  `worktree_coder` runs hold a writer reservation on the same machine/directory;
+  settled history does not reserve it. Owners and readers may share a root.
   Repeating an identical run/operation ID is a readback, not another send.
   A GitHub dispatch event stays waiting until its reserved run is terminal.
 - The controller admits new open Issues and comments from `oodavy41`
@@ -66,6 +68,12 @@ For automatic initial Owner dispatch, configure `COCODB_V2_TASK_ROOT` and
 resolved `dsh`, `["provider/model","model-label"]` (JSON string), and
 `medium` (the tier below this model's registry default; `low` if turns still
 overrun). Without the default specification, initial dispatch stays manual.
+Enable `--owner-project-cwd` / `COCODB_OWNER_PROJECT_CWD=1` to resolve the initial
+Owner directory from the Issue's `proj:` label or recorded workspace/project.
+Strict directory admission is enabled by default; automatic Owners otherwise
+still select their historical runtime directory and receive a visible
+`sys-admission-*` rejection. Correct the project registration or Issue metadata
+and comment on the Issue to retry admission.
 For root DSH Owners on `flash_amd`, native, attributable technical errors
 with recognized provider codes/statuses and no preceding text/tool activity
 allow five retries after the initial attempt. Each retry has a durable distinct
@@ -79,8 +87,11 @@ DSH errors containing only prose remain unknown; this does not classify prose
 or prove provider-side availability. Switching configuration is read back before
 reserving the next send. The existing D2 contract still governs delivery.
 
-The first run uses the task's `runs/owner-1` directory and waits for the
-Context Package. Its remit contains the Issue and triggering comment, if any.
+With project cwd enabled, the first run uses the resolved registered project
+root; its Context Package remains under the configured task root. Without that
+option it selects the task's `runs/owner-1` directory, which strict admission
+rejects. Initial dispatch waits for the Context Package. Its remit contains the
+Issue and triggering comment, if any.
 Owner-directed GitHub turns include two explicit, credential-free `v2.cli post`
 commands, with stable operation IDs and reply-file paths: an `ack-<key>` plan
 (to be written within a minute for work that will outlast it) and the final
@@ -156,11 +167,11 @@ when missing, so a repeated tick writes nothing. A failed attach leaves the
 child operation `waiting` for a retry instead of withholding the Issue, and the
 receipt records it. Labels never feed admission or routing: `label` events stay
 ignored.
-A spawn uses the **already prepared, unique, canonical absolute
+A spawn uses the **already prepared, canonical absolute
 directory** and resolved native argument object (including any model and
 effort fields). Root Issues must already be admitted. Use the same Issue
-with a new run ID for a serialized follow-up; use a new spawn directory
-only for an explicitly closed generation. Root origin reservations prepend
+with a new run ID for a serialized follow-up; a new session generation requires
+the previous generation to be explicitly closed. Root origin reservations prepend
 the static [v4f Owner rules](prompts/v4f_owner.md) and root/Context Package
 pointer to the explicit remit; ordinary follow-ups and child dispatches do
 not repeat the rules. If a task root is configured, initial root dispatch
@@ -170,6 +181,23 @@ a local runtime package root, not a deployed service. The static Owner prompt
 is tested against a 1100-byte budget; the 2500-character limit applies to the
 explicit remit, not to these shared rules. Ordinary close never removes a
 workspace. `close --reclaim` additionally requests reclamation.
+
+Directory admission reads `--agents-db` / `COCODB_AGENTS_DB` (default
+`/home/cclt/ObsNotes/cc_notes/AGENTS`). It discovers roots from
+`projects/*/state/cursor/agents-env.md`; `--project-roots` /
+`COCODB_PROJECT_ROOTS` optionally restricts them with a JSON mapping or
+`project=/absolute/root` pairs. Every root must have the canonical registration
+manifest, mounted status, matching normalized workspace, `PROJECT.md` and
+`AGENTS.md`, plus migrated `AGENTS.md`, `.cursor/project`, `tasks`, relative
+`.codex`/`.claude -> .cursor` links and the canonical `CLAUDE.md` import.
+An explicit allowlist cannot replace registration. Owners require the exact
+registered root. Coders may use descendants or managed worktrees; ops and
+readers may also use explicit runtime `run`/`runs`/`runtime` directories with
+`runtime_only:true`, `runtime_only_actor` and `runtime_only_source` supplied.
+Owners and coders have no runtime exception. Errors identify missing invariants,
+legal roots and the corresponding Owner root; repair and retry the same `--op`,
+including with corrected spawn arguments. `--no-project-roots-strict` is an
+explicit compatibility switch for isolated tests.
 
 ## Native reconciliation
 
@@ -181,8 +209,13 @@ persist a replay cursor, since native REST is authoritative. GitHub polling
 remains periodic rather than running for every SSE wake. `queued-state` supplies exact local ID
 consumption; `activity` supplies turns and waits. The message cursor and epoch
 are captured **before** the send, and attempts are persisted before native
-writes. A lost spawn response is reconciled by exact machine/directory, never
-by retrying spawn; a lost send response is reconciled by the local ID.
+writes. A short transactional claim serializes only spawn/identity resolution
+for each machine/directory. Its durable `spawn:<run-id>` receipt records the
+pre-spawn session IDs. A returned session ID identifies the result; after a lost
+response, exactly one new session in that directory may be claimed. An ambiguous
+or unconfirmed spawn is never replayed, and an unresolved claim holds subsequent
+spawns for operator reconciliation. Bound Owners remain concurrent. A lost send
+response is reconciled by the local ID.
 
 A `settled` run means the native turn has stopped with attributable reply/error
 evidence, not business success. This requires invocation, idle level,

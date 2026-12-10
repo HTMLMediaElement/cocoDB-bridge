@@ -728,7 +728,7 @@ class NativeHttpTests(unittest.TestCase):
             (503, {"error": "Not connected"}),
             (200, 'data: {"type":"heartbeat"}\n\n'),
         ])
-        controller = Controller(None, self.client)
+        controller = Controller(None, self.client, project_roots_strict=False)
         reads = []
         deadline = time.monotonic() + 3
 

@@ -55,8 +55,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_input_per_session
     ON runs(session_id) WHERE session_id IS NOT NULL AND {UNSETTLED_INPUT};
 CREATE UNIQUE INDEX IF NOT EXISTS dispatch_identity
     ON runs(dispatch_local_id) WHERE dispatch_local_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS spawn_directory
-    ON runs(directory) WHERE spawn IS NOT NULL;
+DROP INDEX IF EXISTS spawn_directory;
 CREATE TABLE IF NOT EXISTS github_events (
     repo TEXT NOT NULL,
     event_key TEXT,
@@ -165,17 +164,18 @@ class Store:
     def child_op(self, op):
         return self.get_kv("github:child:" + op)
 
-    def reserve_child(self, op, request, *, at=None):
+    def reserve_child(self, op, request, *, at=None, rejection=None):
         with self.transaction():
             old = self.child_op(op)
-            if old:
+            if old and old["state"] != "rejected":
                 if old["request"] != request:
                     raise ValueError("child operation id already used for a different request")
                 return old
-            row = {"op": op, "request": request, "state": "pending", "detail": "",
+            row = {"op": op, "request": request, "state": "rejected" if rejection else "pending",
+                   "detail": rejection or "",
                    "create_attempted": False, "link_attempted": False,
                    "created_at": now_ms() if at is None else at}
-            self.conn.execute("INSERT INTO kv(key,value) VALUES (?,?)",
+            self.conn.execute("INSERT OR REPLACE INTO kv(key,value) VALUES (?,?)",
                               ("github:child:" + op, dumps(row)))
             return row
 
@@ -275,7 +275,6 @@ class Store:
             if not task:
                 raise ValueError("unknown Issue")
             if spawn is not None:
-                self._new_origin(task)
                 origin_id, session_id = None, None
                 directory, machine = spawn["directory"], spawn["machine"]
             else:
@@ -294,6 +293,20 @@ class Store:
                     ).fetchone()[0]
                     if turns >= max_conversation_turns:
                         raise ValueError(f"已达 {max_conversation_turns} 轮对话上限，需换代或结单")
+            if task["kind"] == "worktree_coder":
+                origin = self.run(origin_id) if origin_id else None
+                writer_directory = origin["directory"] if origin else directory
+                writer_machine = origin["machine_id"] if origin else machine
+                conflict = self._one(
+                    """SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task_id
+                       JOIN runs o ON o.id=COALESCE(r.origin_id,r.id)
+                       WHERE t.kind='worktree_coder' AND o.directory=? AND o.machine_id=?
+                         AND r.state NOT IN ('settled','closed') LIMIT 1""",
+                    (writer_directory, writer_machine))
+                if conflict:
+                    raise ValueError(f"active worktree_coder run {conflict['id']} owns directory {writer_directory}")
+            if spawn is not None:
+                self._new_origin(task)
             self.conn.execute(
                 """INSERT INTO runs(id,task_id,origin_id,session_id,directory,machine_id,spawn,resources,
                                     dispatch_local_id,prompt,created_at)
@@ -305,6 +318,45 @@ class Store:
             if spawn is not None:
                 self.conn.execute("UPDATE tasks SET origin_id=? WHERE id=?", (run_id, task_id))
             return self.run(run_id)
+
+    def begin_spawn(self, run_id, *, at=None):
+        """Own only the spawn/claim phase; bound Owners may share a directory.
+
+        HAPI has no spawn correlation field. Serialize this short phase so a
+        lost response's session-set difference cannot belong to another run.
+        The claim survives restart, including an ambiguous or absent response.
+        """
+        with self.transaction():
+            run = self.run(run_id)
+            if not run or run["state"] != "pending" or run["session_id"]:
+                return False
+            if self.task(run["task_id"])["state"] != "open":
+                return False
+            conflict = self._one(
+                """SELECT id FROM runs WHERE id!=? AND machine_id=? AND directory=?
+                   AND spawn IS NOT NULL AND session_id IS NULL AND attempted_at IS NOT NULL
+                   AND state NOT IN ('settled','closed') LIMIT 1""",
+                (run_id, run["machine_id"], run["directory"]))
+            if conflict:
+                self.conn.execute("UPDATE runs SET detail=? WHERE id=?",
+                                  (f"waiting for spawn claim {conflict['id']}", run_id))
+                return False
+            self.conn.execute(
+                "UPDATE runs SET state='spawning',attempted_at=?,evidence=?,detail='' WHERE id=?",
+                (now_ms() if at is None else at,
+                 dumps({"spawn_claim": run["dispatch_local_id"]}), run_id))
+            self.conn.execute("INSERT INTO kv(key,value) VALUES (?,?)",
+                              ("spawn:" + run_id, dumps({"spawn_claim": run["dispatch_local_id"]})))
+            return True
+
+    def spawn_receipt(self, run_id):
+        return self.get_kv("spawn:" + run_id, {})
+
+    def set_spawn_receipt(self, run_id, **fields):
+        with self.transaction():
+            receipt = {**self.spawn_receipt(run_id), **fields}
+            self.conn.execute("UPDATE kv SET value=? WHERE key=?", (dumps(receipt), "spawn:" + run_id))
+            return receipt
 
     def attach(self, task_id, run_id, session_id, *, directory, machine_id, resources=None):
         """Bind a human-created session; never spawn or deliver a prompt."""
@@ -335,6 +387,8 @@ class Store:
     def bind_session(self, run_id, session_id):
         with self.transaction():
             run = self.run(run_id)
+            if run and run["session_id"] == session_id:
+                return run
             if not run or run["state"] != "spawning":
                 raise ValueError("only a preregistered spawn may be bound")
             bound = self.bound_task(session_id)

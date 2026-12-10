@@ -28,7 +28,7 @@ class TaskContextTests(unittest.TestCase):
         self.hub, self.gh = FakeHub(self.clock), FakeGh()
         self.github = GithubSync(self.store, self.gh)
         self.core = Controller(self.store, HapiClient(self.hub), self.github, clock=self.clock,
-                               task_root=self.path / "tasks")
+                               task_root=self.path / "tasks", project_roots_strict=False)
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
         self.gh.add_issue(1, "Root", body="Original root request")
         self.directory = Path(self.store.task(self.root)["metadata"]["task_directory"])
@@ -50,7 +50,7 @@ class TaskContextTests(unittest.TestCase):
                           task_root=self.path / "tasks", owner_spawn={
                               "machine": "m1", "agent": "dsh", "effort": "high",
                               "model": '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]',
-                          })
+                          }, project_roots_strict=False)
 
     def test_auto_admission_recovers_interrupted_reservation_and_waits_for_package(self):
         core = self.automatic_controller()

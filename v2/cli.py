@@ -17,6 +17,7 @@ from .hapi_client import HapiClient, HttpTransport, HubError
 from .reclaim import Kinds, Reclaimer
 from .store import Store, issue_key
 from .task_context import read_json, write_json
+from .workspace import DEFAULT_AGENTS_DB
 
 
 def issue(value):
@@ -64,6 +65,16 @@ def parser():
     args.add_argument("--temporary-root", type=Path, help="exclusive root for run-labelled temporary directories")
     args.add_argument("--local-machine", default=os.getenv("COCODB_LOCAL_MACHINE"),
                       help="HAPI machine id of the local resource host")
+    args.add_argument("--agents-db", type=Path, default=os.getenv("COCODB_AGENTS_DB") or DEFAULT_AGENTS_DB,
+                      help="canonical AGENTSDB used to validate workspace registration and migration")
+    args.add_argument("--project-roots", default=os.getenv("COCODB_PROJECT_ROOTS"),
+                      help="optional project=/absolute/root allowlist; every root still requires registration")
+    args.add_argument("--project-roots-strict", action=argparse.BooleanOptionalAction,
+                      default=os.getenv("COCODB_PROJECT_ROOTS_STRICT", "1").lower() not in ("0", "false", "no"),
+                      help="validate project directories (default: enabled; disable only for compatibility tests)")
+    args.add_argument("--owner-project-cwd", action=argparse.BooleanOptionalAction,
+                      default=os.getenv("COCODB_OWNER_PROJECT_CWD", "0").lower() in ("1", "true", "yes"),
+                      help="resolve automatic Owner cwd from registered Issue project/workspace")
     sub = args.add_subparsers(dest="command", required=True)
     dispatch = sub.add_parser("dispatch", help="reserve a resolved spawn or a turn on the existing session")
     dispatch.add_argument("issue", type=issue)
@@ -196,6 +207,9 @@ def main(argv=None):
             controller = Controller(store, hapi, github, kinds=kinds, max_child_thinking=args.max_child_thinking,
                                     task_root=args.task_root, advisors=advisor_selector(),
                                     owner_backup_model=os.getenv("COCODB_OWNER_BACKUP_MODEL") or OWNER_BACKUP_MODEL,
+                                    agents_db=args.agents_db, project_roots=args.project_roots,
+                                    project_roots_strict=args.project_roots_strict,
+                                    owner_project_cwd=args.owner_project_cwd,
                                     owner_spawn=default_owner_spawn(args.local_machine) if args.command in ("tick", "loop") else None,
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
                                                         local_machine_id=args.local_machine))

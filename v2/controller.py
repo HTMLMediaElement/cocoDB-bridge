@@ -24,6 +24,8 @@ from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
 from .store import dumps, issue_key, now_ms
 from .task_context import inside, root_owner_prompt, sync_packages, task_directory
+from .workspace import (DEFAULT_AGENTS_DB, ProjectDirectoryError, directory_error, parse_project_roots,
+                        resolve_project_root, validate_directory)
 
 LOG = logging.getLogger(__name__)
 HAPI_BACKENDS = frozenset({"agy", "claude", "codex", "dsh", "cursor"})
@@ -41,7 +43,9 @@ TECHNICAL_OWNER_ERRORS = frozenset({"connection_error", "connection_timeout", "t
 class Controller:
     def __init__(self, store, hapi, github=None, *, kinds=None, reclaimer=None,
                  clock=now_ms, max_child_thinking=3, settle_ms=1000, task_root=None, advisors=None,
-                 owner_spawn=None, owner_backup_model=OWNER_BACKUP_MODEL):
+                 owner_spawn=None, owner_backup_model=OWNER_BACKUP_MODEL,
+                 project_roots=None, project_roots_strict=True, agents_db=DEFAULT_AGENTS_DB,
+                 owner_project_cwd=False):
         if max_child_thinking < 1:
             raise ValueError("max_child_thinking must be positive")
         self.store, self.hapi, self.github = store, hapi, github
@@ -51,6 +55,9 @@ class Controller:
         self.clock, self.max_child_thinking = clock, max_child_thinking
         self.task_root = Path(task_root).resolve() if task_root else None
         self.owner_spawn = dict(owner_spawn) if owner_spawn is not None else None
+        self.project_roots = parse_project_roots(project_roots) if project_roots not in (None, "") else None
+        self.project_roots_strict = project_roots_strict
+        self.agents_db, self.owner_project_cwd = Path(agents_db).resolve(), owner_project_cwd
         if json.loads(owner_backup_model) != json.loads(OWNER_BACKUP_MODEL):
             raise ValueError("Owner backup must be the configured official flash provider/model")
         self.owner_backup_model = owner_backup_model
@@ -74,7 +81,7 @@ class Controller:
     def _check_spawn(self, kind, spawn):
         if self.kinds.get(kind).get("attach_only"):
             raise ValueError("this kind only attaches a human-created session")
-        error = "spawn requires a resolved agent, machine and unique absolute directory"
+        error = "spawn requires a resolved agent, machine and canonical absolute directory"
         if not isinstance(spawn, dict) or not isinstance(spawn.get("directory"), str):
             raise ValueError(error)
         directory = PurePosixPath(spawn["directory"])
@@ -83,6 +90,8 @@ class Controller:
                 or str(directory) != spawn.get("directory")
                 or any(key in spawn for key in ("message", "prompt", "text", "_advisor"))):
             raise ValueError(error)
+        if self.project_roots_strict:
+            validate_directory(kind, spawn, project_roots=self.project_roots, agents_db=self.agents_db)
 
     def _requires_child_dispatch(self, kind):
         config = self.kinds.get(kind)
@@ -95,6 +104,7 @@ class Controller:
             raise ValueError("child operation requires an open root Issue and a registered kind")
         prefix = self.kinds.get(kind)["prefix"]
         dispatch_spec = None
+        refusal = None
         if self._requires_child_dispatch(kind):
             if not isinstance(dispatch, dict) or not set(dispatch) <= {"run_id", "spawn", "prompt", "resources"}:
                 raise ValueError("this kind requires atomic child dispatch")
@@ -103,27 +113,42 @@ class Controller:
             if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", run_id)
                     or not isinstance(prompt, str) or not prompt.strip()):
                 raise ValueError("child dispatch requires a stable run id and nonempty prompt")
-            self._check_spawn(kind, spawn)
+            try:
+                self._check_spawn(kind, spawn)
+            except ProjectDirectoryError as exc:
+                refusal = exc
             if resources is not None and not isinstance(resources, dict):
                 raise ValueError("child dispatch resources must be an object")
-            if self.store.child_op(op) is None and self.store.run(run_id) is not None:
+            old = self.store.child_op(op)
+            if (old is None or old["state"] == "rejected") and self.store.run(run_id) is not None:
                 raise ValueError("run id already used")
             dispatch_spec = {"run_id": run_id, "spawn": spawn, "prompt": prompt}
             if resources:
                 dispatch_spec["resources"] = resources
         elif dispatch is not None:
             raise ValueError("this kind does not accept atomic child dispatch")
-        return self.github.reserve_child(op, parent, kind, prefix,
+        record = self.github.reserve_child(op, parent, kind, prefix,
                                          title=self.kinds.title(kind, title) if title else None,
                                          body=body, child=child, project_item=project_item,
                                          workspace=workspace, branch=branch,
-                                         dispatch=dispatch_spec, at=self.clock())
+                                         dispatch=dispatch_spec, at=self.clock(),
+                                         rejection=str(refusal) if refusal else None)
+        if refusal:
+            raise refusal
+        return record
 
     def _advance_child(self, record):
         op, req = record["op"], record["request"]
         if self._task(req["parent"])["state"] != "open":
             self.store.set_child(op, state="waiting", detail="root is not open")
             return
+        if spec := req.get("dispatch"):
+            try:
+                self._check_spawn(req["kind"], spec["spawn"])
+            except ProjectDirectoryError as exc:
+                self.store.set_child(op, state="needs-human" if record.get("create_attempted") else "rejected",
+                                     detail=str(exc))
+                return
         confirmed = self.github.sync_child(op, now=self.clock())
         if confirmed is None:
             return
@@ -335,19 +360,35 @@ class Controller:
 
     def _resolve_spawn(self, run):
         matches = self.hapi.spawn_matches(run["spawn"])
-        expected = (run["evidence"] or {}).get("spawn_session_id")
-        if len(matches) > 1 or (len(matches) == 1 and expected and matches[0]["id"] != expected):
-            self.store.set_run(run["id"], state="needs-human", detail="spawn directory is ambiguous",
-                               evidence={"matches": [row["id"] for row in matches], "spawn_session_id": expected})
+        evidence = self.store.spawn_receipt(run["id"])
+        expected = evidence.get("spawn_session_id")
+        before = evidence.get("spawn_before_session_ids")
+        attempted_at = run["attempted_at"] if run["attempted_at"] is not None else run["created_at"]
+        expired = self.clock() - attempted_at >= RECONCILE_DEADLINE_MS
+        if not isinstance(before, list) or evidence.get("spawn_claim") != run["dispatch_local_id"]:
+            self.store.set_run(run["id"], expected="spawning",
+                               state="needs-human" if expired or not evidence else "spawning",
+                               detail="missing durable pre-spawn session snapshot; no retry")
             return False
-        if not matches:
-            self.store.set_run(run["id"], state="spawning" if expected else "needs-human",
+        candidates = [row for row in matches if row["id"] not in before]
+        if expected:
+            candidates = [row for row in candidates if row["id"] == expected]
+        finished = evidence.get("spawn_response_finished") is True
+        if len(candidates) > 1 or (expected in before):
+            if not finished and not expired:
+                return False
+            self.store.set_run(run["id"], expected="spawning", state="needs-human", detail="spawn directory is ambiguous",
+                               evidence={**evidence, "matches": [row["id"] for row in matches]})
+            return False
+        if not candidates:
+            self.store.set_run(run["id"], expected="spawning",
+                               state="needs-human" if expired or (not expected and finished) else "spawning",
                                detail="spawn unconfirmed by directory readback (no retry)")
             return False
         try:
-            self.store.bind_session(run["id"], matches[0]["id"])
+            self.store.bind_session(run["id"], candidates[0]["id"])
         except (ValueError, sqlite3.IntegrityError) as exc:
-            self.store.set_run(run["id"], state="needs-human", detail=str(exc))
+            self.store.set_run(run["id"], expected="spawning", state="needs-human", detail=str(exc))
             return False
         return True
 
@@ -495,18 +536,17 @@ class Controller:
             if task["state"] != "open":
                 return
             if run["state"] == "pending" and run["spawn"] is not None and not run["session_id"]:
-                if self.hapi.spawn_matches(run["spawn"]):
-                    self.store.set_run(rid, state="needs-human", detail="directory already has a session before spawn")
+                if not self.store.begin_spawn(rid, at=self.clock()):
                     return
-                if not self.store.set_run(rid, expected="pending", require_open=True,
-                                          state="spawning", attempted_at=self.clock()):
-                    return
+                self.store.set_spawn_receipt(rid, spawn_before_session_ids=sorted(
+                    row["id"] for row in self.hapi.spawn_matches(run["spawn"])))
                 try:
                     response = self.hapi.spawn(native_spec(run["spawn"]))
-                    self.store.set_run(rid, evidence={"spawn_session_id": response.get("sessionId"),
-                                                       "spawn_response": response})
+                    self.store.set_spawn_receipt(rid, spawn_session_id=response.get("sessionId"),
+                                                 spawn_response=response, spawn_response_finished=True)
                 except HubError:
-                    LOG.warning("spawn response unconfirmed for %s; reconcile by directory", rid)
+                    self.store.set_spawn_receipt(rid, spawn_response_finished=True)
+                    LOG.warning("spawn response unconfirmed for %s; reconcile by session difference", rid)
                 run = self.store.run(rid)
             if run["state"] == "spawning":
                 if not self._resolve_spawn(run):
@@ -907,7 +947,17 @@ class Controller:
         if event["kind"] == "comment":
             prompt += f"\n\n触发评论 {event['key']} from {event['actor']}:\n{event.get('body') or ''}"
         prompt += self._owner_post_instruction(task_id, key, ack=True)
-        return self.dispatch(task_id, key, prompt, spawn={**self.owner_spawn, "directory": str(run_dir)})
+        spawn = {**self.owner_spawn, "directory": str(run_dir)}
+        if self.owner_project_cwd:
+            project = resolve_project_root(snapshot.get("workspace"), project=snapshot.get("project"),
+                                           issue_labels=snapshot.get("labels", ()), metadata=task["metadata"],
+                                           project_roots=self.project_roots, agents_db=self.agents_db)
+            if project is None:
+                raise directory_error(None, spawn["directory"], [
+                    "Issue proj: labels or workspace/project metadata did not resolve a registered project root"],
+                    project_roots=self.project_roots, agents_db=self.agents_db)
+            spawn = {**spawn, "directory": project}
+        return self.dispatch(task_id, key, prompt, spawn=spawn)
 
     def _route(self, event):
         task_id = issue_key(event["repo"], event["number"])
@@ -951,7 +1001,13 @@ class Controller:
                 and task["parent_id"] is None and task["state"] == "open"
                 and not task["origin_id"] and event.get("issue_state") == "open"):
             self._acknowledge(event)
-            self._reserve_owner(task, event, key)
+            try:
+                self._reserve_owner(task, event, key)
+            except ProjectDirectoryError as exc:
+                self.store.set_task(task_id, detail=str(exc))
+                notice(self.store, self.github, f"sys-admission-{key}", task_id, task_id,
+                       f"Owner 尚未启动：{exc} 修正登记/迁移和 Issue 的 proj: 标签后，在本 Issue 评论即可重试。")
+                return finish("needs-human", str(exc))
             return finish("waiting", "admitted; v4f Owner dispatch reserved")
         if action == "ignore":
             return finish(detail=route.detail or "ignored")

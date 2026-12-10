@@ -224,7 +224,7 @@ class ChildIssueContractTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.gh = FakeGh()
         self.hub = FakeHub(Clock())
-        self.core = Controller(self.store, HapiClient(self.hub), GithubSync(self.store, self.gh))
+        self.core = Controller(self.store, HapiClient(self.hub), GithubSync(self.store, self.gh), project_roots_strict=False)
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
         self.parent = self.gh.add_issue(1, "Root")
 

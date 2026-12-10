@@ -71,7 +71,7 @@ class WiringTests(unittest.TestCase):
         gh.add_issue(1, 'Root')
         with Store(db) as store:
             from v2.controller import Controller
-            core = Controller(store, None, GithubSync(store, gh), task_root=task_root)
+            core = Controller(store, None, GithubSync(store, gh), task_root=task_root, project_roots_strict=False)
             core.add_task('example/repo', 1, title='Root')
             sync_packages(store, core.github, task_root)
         args = ['--db', str(db), 'annotate', 'example/repo#1', '--vault-task']

@@ -60,7 +60,7 @@ class CliTests(unittest.TestCase):
             env = {"COCODB_HAPI_TOKEN": "fixture-only", "COCODB_OWNER_AGENT": "dsh",
                    "COCODB_OWNER_MODEL": '["amdai-deepseek-v4.1-flash","DeepSeek-V4.1-Flash"]',
                    "COCODB_OWNER_EFFORT": "high", "COCODB_OWNER_MACHINE": "", "COCODB_LOCAL_MACHINE": "m1"}
-            args = ["--db", str(db), "--hub", "http://fake.invalid", "--task-root", str(task_root), "tick"]
+            args = ["--no-project-roots-strict", "--db", str(db), "--hub", "http://fake.invalid", "--task-root", str(task_root), "tick"]
             with patch.dict(os.environ, env), patch("v2.cli.HttpTransport", return_value=hub), \
                     patch("v2.cli.Gh", return_value=gh), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(args), 0)
@@ -116,7 +116,7 @@ class CliTests(unittest.TestCase):
                 root = store.add_task("example/repo", 1, title="Root")
                 for number in (2, 3, 4):
                     store.add_task("example/repo", number, title="[adv] Advice", parent=root["id"], kind="advisor")
-            common = ["--db", str(db), "advisor-start"]
+            common = ["--no-project-roots-strict", "--db", str(db), "advisor-start"]
             spawn = json.dumps({"machine": "m1", "directory": "/runs/neon", "agent": "agy"})
             def reserve(number, run, extra):
                 return main(common + [f"example/repo#{number}", "--parent", "example/repo#1",
@@ -141,7 +141,7 @@ class CliTests(unittest.TestCase):
                 store.add_task("example/repo", 1, title="Root")
             hub, gh = FakeHub(Clock()), FakeGh()
             parent = gh.add_issue(1, "Root")
-            common = ["--db", str(db), "--hub", "http://fake.invalid", "--gh-config-dir", "/fixture/bot"]
+            common = ["--no-project-roots-strict", "--db", str(db), "--hub", "http://fake.invalid", "--gh-config-dir", "/fixture/bot"]
             spec = child_dispatch("first-child")
             with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
                     patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh) as client, \
@@ -180,7 +180,7 @@ class CliTests(unittest.TestCase):
             gh.add_issue(1, "Root")
             gh.add_issue(2, "[rev] Review", body="Keep original")
             gh.add_issue(3, "[man] Human")
-            common = ["--db", str(db), "--hub", "http://fake.invalid"]
+            common = ["--no-project-roots-strict", "--db", str(db), "--hub", "http://fake.invalid"]
             attach = common + ["child-attach", "example/repo#1", "example/repo#2",
                                "--kind", "cross_reviewer", "--op", "review"]
             create = common + ["child-create", "example/repo#1", "--kind", "host_ops",
@@ -228,7 +228,7 @@ class CliTests(unittest.TestCase):
             with Store(db) as store:
                 store.add_task("example/repo", 1, title="Explicitly admitted root")
             hub, gh = FakeHub(Clock()), FakeGh()
-            common = ["--db", str(db), "--hub", "http://fake.invalid"]
+            common = ["--no-project-roots-strict", "--db", str(db), "--hub", "http://fake.invalid"]
             spawn = json.dumps({"machine": "m1", "directory": "/runs/root", "agent": "codex"})
             with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
                     patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh):

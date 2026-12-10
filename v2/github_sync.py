@@ -254,7 +254,7 @@ class GithubSync:
         return row
 
     def reserve_child(self, op, parent, kind, prefix, *, title=None, body=None, child=None, project_item=None,
-                      workspace=None, branch=None, dispatch=None, at=None):
+                      workspace=None, branch=None, dispatch=None, at=None, rejection=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", op):
             raise ValueError("child operation requires a stable id")
         if child:
@@ -270,7 +270,8 @@ class GithubSync:
             body = body.rstrip() + f"\n\nParent: {parent}\n\n<!-- cocodb:v2 child={op} -->"
         return self.store.reserve_child(op, dict(parent=parent, kind=kind, prefix=prefix,
                                                 title=title, body=body, child=child, project_item=project_item,
-                                                workspace=workspace, branch=branch, dispatch=dispatch), at=at)
+                                                workspace=workspace, branch=branch, dispatch=dispatch), at=at,
+                                        rejection=rejection)
 
     def sync_child(self, op, *, now=None):
         """Confirm the native relation without replay; return child and root labels."""
