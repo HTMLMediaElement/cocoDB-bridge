@@ -397,12 +397,12 @@ class HapiClient:
         elif agent == "claude":
             body["permissionMode"] = "bypassPermissions"
         elif agent == "cursor":
-            # /machines/:id/spawn forwards yolo to `hapi cursor --yolo`;
+            # The deployed /spawn accepts Cursor permissionMode=yolo (agent --yolo);
             # Cursor has no independent spawn-time effort argument.
-            body.pop("permissionMode", None)
+            body["permissionMode"] = "yolo"
             body.pop("effort", None)
             body.pop("modelReasoningEffort", None)
-            body["yolo"] = True
+            body.pop("yolo", None)
         elif agent == "dsh":
             # HAPI >=0.35.1 maps boolean yolo on /spawn to `hapi dsh --yolo`
             # (DSH_PERMISSION_MODE=danger-full-access + AcpPermissionHandler),
