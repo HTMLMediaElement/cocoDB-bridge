@@ -111,6 +111,35 @@ class AutomationRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown run"):
             self.core.reconcile_run("missing")
 
+    def reconcile_racing_close(self, *, after_update):
+        run = self.dispatch_root()
+        self.hub.invoke(run["session_id"], run["dispatch_local_id"])
+        self.hub.end(run["session_id"])
+        self.store.set_run("one", state="needs-human")
+        original = self.store.set_run
+        raced = False
+
+        def update(*args, **kwargs):
+            nonlocal raced
+            if not raced:
+                raced = True
+                if after_update:
+                    result = original(*args, **kwargs)
+                    self.store.finish_close(self.root, stopped=True)
+                    return result
+                self.store.finish_close(self.root, stopped=True)
+            return original(*args, **kwargs)
+
+        with patch.object(self.store, "set_run", side_effect=update):
+            self.assertEqual(self.core.reconcile_run("one")["state"], "closed")
+        self.assertEqual(self.store.run("one")["state"], "closed")
+
+    def test_reconcile_preserves_close_that_wins_first_update(self):
+        self.reconcile_racing_close(after_update=False)
+
+    def test_reconcile_preserves_close_after_first_update(self):
+        self.reconcile_racing_close(after_update=True)
+
     def test_explicit_reconcile_recovers_sticky_indeterminate_from_native_transcript(self):
         run = self.dispatch_root()
         sid, local_id = run["session_id"], run["dispatch_local_id"]

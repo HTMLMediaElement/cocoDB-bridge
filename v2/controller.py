@@ -375,8 +375,9 @@ class Controller:
         updates = self.reconciler.observe(run, self.clock(), origin=origin, recover_indeterminate=True)
         if (updates["state"] == "invoked" and updates["stable_since"] is not None
                 and updates["evidence"].get("ambiguity") is None):
-            self.store.set_run(run_id, expected=run["state"], **updates)
-            run = self.store.run(run_id)
+            if not self.store.set_run(run_id, expected=run["state"], **updates):
+                return self.store.run(run_id)
+            run = {**run, **updates}
             delay = max(0, updates["stable_since"] + self.reconciler.settle_ms - self.clock())
             if delay:
                 time.sleep(delay / 1000)
