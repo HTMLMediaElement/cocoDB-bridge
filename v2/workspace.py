@@ -254,7 +254,7 @@ def validate_directory(kind, spawn, *, project_roots=None, agents_db=DEFAULT_AGE
         for field in ("runtime_only_actor", "runtime_only_source")))
     malformed = "runtime_only" in spawn and not isinstance(spawn["runtime_only"], bool)
     if not malformed and kind is None:
-        if directory in roots.values() and not runtime:
+        if directory in roots.values():
             return
     elif not malformed and kind == "worktree_coder":
         if root and not runtime and not spawn.get("runtime_only"):

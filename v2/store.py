@@ -275,6 +275,7 @@ class Store:
             if not task:
                 raise ValueError("unknown Issue")
             if spawn is not None:
+                self._new_origin(task)
                 origin_id, session_id = None, None
                 directory, machine = spawn["directory"], spawn["machine"]
             else:
@@ -305,8 +306,6 @@ class Store:
                     (writer_directory, writer_machine))
                 if conflict:
                     raise ValueError(f"active worktree_coder run {conflict['id']} owns directory {writer_directory}")
-            if spawn is not None:
-                self._new_origin(task)
             self.conn.execute(
                 """INSERT INTO runs(id,task_id,origin_id,session_id,directory,machine_id,spawn,resources,
                                     dispatch_local_id,prompt,created_at)
@@ -345,29 +344,29 @@ class Store:
                 "UPDATE runs SET state='spawning',attempted_at=?,detail='' WHERE id=?",
                 (now_ms() if at is None else at, run_id))
             self.conn.execute("INSERT INTO kv(key,value) VALUES (?,?)",
-                              ("spawn:" + run_id, dumps({"spawn_claim": run["dispatch_local_id"]})))
+                              ("spawn:" + run_id, dumps({})))
             return True
 
-    def release_spawn(self, run_id, claim, *, detail):
+    def release_spawn(self, run_id, *, detail):
         """Release a failed pre-spawn snapshot read; the native spawn was not sent."""
         with self.transaction():
             run, receipt = self.run(run_id), self.spawn_receipt(run_id)
             if (not run or run["state"] != "spawning" or run["session_id"] is not None
-                    or run["dispatch_local_id"] != claim or receipt.get("spawn_claim") != claim
+                    or receipt is None
                     or "spawn_before_session_ids" in receipt):
                 return False
             self.conn.execute(
-                "UPDATE runs SET state='pending',attempted_at=NULL,evidence=NULL,detail=? WHERE id=?",
+                "UPDATE runs SET state='pending',attempted_at=NULL,detail=? WHERE id=?",
                 (detail, run_id))
             self.conn.execute("DELETE FROM kv WHERE key=?", ("spawn:" + run_id,))
             return True
 
     def spawn_receipt(self, run_id):
-        return self.get_kv("spawn:" + run_id, {})
+        return self.get_kv("spawn:" + run_id)
 
     def set_spawn_receipt(self, run_id, **fields):
         with self.transaction():
-            receipt = {**self.spawn_receipt(run_id), **fields}
+            receipt = {**(self.spawn_receipt(run_id) or {}), **fields}
             self.conn.execute("UPDATE kv SET value=? WHERE key=?", (dumps(receipt), "spawn:" + run_id))
             return receipt
 

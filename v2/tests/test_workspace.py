@@ -307,6 +307,81 @@ class DirectoryAdmissionTests(WorkspaceFixture):
         self.assertNotEqual(self.store.run("child")["state"], "needs-human")
         self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 1)
 
+    def test_controller_dispatch_replay_survives_registration_drift_and_checks_request_equality(self):
+        root = self.root_task()
+        original = self.core.dispatch(root, "owner", "Own", spawn=self.spawn())
+        (self.root / "tasks").unlink()
+        self.assertEqual(self.core.dispatch(root, "owner", "Own", spawn=self.spawn()), original)
+        with self.assertRaisesRegex(ValueError, "run id already used for a different request"):
+            self.core.dispatch(root, "owner", "Changed", spawn=self.spawn())
+        with self.assertRaisesRegex(ValueError, "run id already used for a different request"):
+            self.core.dispatch(root, "owner", "Own", spawn=self.spawn(self.base / "changed"))
+        with self.assertRaises(ProjectDirectoryError):
+            self.core.dispatch(self.root_task(2), "owner", "Own", spawn=self.spawn())
+
+    def test_controller_child_op_replay_survives_registration_drift_and_checks_request_equality(self):
+        root = self.root_task()
+        request = dict(title="Fix", body="Scope", dispatch={"run_id": "child", "spawn": self.spawn(), "prompt": "Work"})
+        self.core.reserve_child(root, "op", "worktree_coder", **request)
+        self.core.tick()
+        accepted = self.store.child_op("op")
+        self.assertEqual(accepted["state"], "done")
+        (self.root / "tasks").unlink()
+        self.assertEqual(self.core.reserve_child(root, "op", "worktree_coder", **request), accepted)
+        with self.assertRaisesRegex(ValueError, "child operation id already used for a different request"):
+            self.core.reserve_child(root, "op", "worktree_coder", **{**request, "body": "Changed"})
+
+    def test_cli_dispatch_and_child_op_exact_replays_survive_registration_drift(self):
+        root = self.root_task()
+        flags = ["--db", str(self.base / "ledger.sqlite"), "--agents-db", str(self.agents_db)]
+        dispatch = flags + ["dispatch", root, "--run-id", "owner", "--spawn-json", json.dumps(self.spawn()),
+                            "--prompt", "Own"]
+        child = flags + ["child-create", root, "--op", "op", "--kind", "worktree_coder", "--title", "Fix",
+                         "--run-id", "child", "--spawn-json", json.dumps(self.spawn()), "--prompt", "Work",
+                         "--body", "Scope"]
+        with patch("v2.cli.Gh", return_value=self.gh), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(main(dispatch), 0)
+            self.assertEqual(main(child), 0)
+            self.core.tick()
+            accepted_run, accepted_op = self.store.run("owner"), self.store.child_op("op")
+            (self.root / "tasks").unlink()
+            self.assertEqual(main(dispatch), 0)
+            self.assertEqual(main(child), 0)
+            self.assertEqual(self.store.run("owner"), accepted_run)
+            self.assertEqual(self.store.child_op("op"), accepted_op)
+            self.assertEqual(main(dispatch[:-1] + ["Changed"]), 1)
+            self.assertEqual(main(child[:-1] + ["Changed"]), 1)
+        self.assertIn("run id already used for a different request", errors.getvalue())
+        self.assertIn("child operation id already used for a different request", errors.getvalue())
+
+    def test_lost_child_create_reconciles_created_identity_before_reporting_registration_drift(self):
+        root = self.root_task()
+        self.core.reserve_child(root, "op", "worktree_coder", title="Fix", body="Scope",
+                                dispatch={"run_id": "child", "spawn": self.spawn(), "prompt": "Work"})
+        self.gh.create_mode, self.gh.issues_mode = "lost", "lag"
+        native = self.gh.request
+        def hide_child_membership(method, path, body=None):
+            result = native(method, path, body)
+            return [] if method == "GET" and path.split("?", 1)[0].endswith("/sub_issues") else result
+        with patch.object(self.gh, "request", side_effect=hide_child_membership):
+            self.core.tick()
+        attempted = self.store.child_op("op")
+        self.assertEqual(attempted["state"], "waiting")
+        self.assertTrue(attempted["create_attempted"])
+        self.assertIsNone(attempted.get("child"))
+        (self.root / "tasks").unlink()
+        self.core.tick()
+        reconciled = self.store.child_op("op")
+        self.assertEqual(reconciled["state"], "needs-human")
+        self.assertEqual(reconciled["child"], "example/repo#2")
+        self.assertEqual(reconciled["github_issue_id"], self.gh.issues[2]["id"])
+        self.assertEqual(self.store.task(reconciled["child"])["parent_id"], root)
+        self.assertIn("tasks must resolve", reconciled["detail"])
+        self.assertIsNone(self.store.run("child"))
+        self.assertEqual(sum(method == "POST" and path.endswith("/issues") for method, path, _ in self.gh.calls), 1)
+        self.assertFalse(any(path.endswith("/spawn") for _, path, _ in self.hub.calls))
+
     def test_cli_uses_injected_db_and_reports_rejection_before_external_writes(self):
         root = self.root_task()
         flags = ["--db", str(self.base / "ledger.sqlite"), "--agents-db", str(self.agents_db)]
@@ -373,20 +448,22 @@ class SameDirectoryTests(WorkspaceFixture):
         self.assertNotEqual(self.store.run("failed")["session_id"], self.store.run("next-owner")["session_id"])
         self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 2)
 
-    def test_release_requires_unbound_current_claim_and_absent_snapshot(self):
+    def test_release_requires_unbound_spawning_run_existing_receipt_and_absent_snapshot(self):
         self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
-        claim = self.store.run("owner")["dispatch_local_id"]
-        self.assertFalse(self.store.release_spawn("owner", claim, detail="not started"))
+        self.assertFalse(self.store.release_spawn("owner", detail="not started"))
+        self.store.set_run("owner", state="spawning", attempted_at=self.clock())
+        self.assertIsNone(self.store.spawn_receipt("owner"))
+        self.assertFalse(self.store.release_spawn("owner", detail="missing receipt"))
+        self.store.set_run("owner", state="pending", attempted_at=None)
         self.store.begin_spawn("owner", at=self.clock())
         self.assertIsNone(self.store.run("owner")["evidence"])
-        self.assertFalse(self.store.release_spawn("owner", "wrong-claim", detail="stale"))
         self.assertEqual(self.store.run("owner")["state"], "spawning")
-        self.assertEqual(self.store.spawn_receipt("owner"), {"spawn_claim": claim})
+        self.assertEqual(self.store.spawn_receipt("owner"), {})
         self.store.set_spawn_receipt("owner", spawn_before_session_ids=[])
-        self.assertFalse(self.store.release_spawn("owner", claim, detail="snapshot already saved"))
+        self.assertFalse(self.store.release_spawn("owner", detail="snapshot already saved"))
         self.assertEqual(self.store.run("owner")["state"], "spawning")
         self.store.bind_session("owner", "bound")
-        self.assertFalse(self.store.release_spawn("owner", claim, detail="already bound"))
+        self.assertFalse(self.store.release_spawn("owner", detail="already bound"))
         self.assertEqual(self.store.run("owner")["session_id"], "bound")
 
     def test_uncertain_native_spawn_is_never_released(self):
@@ -398,7 +475,7 @@ class SameDirectoryTests(WorkspaceFixture):
         self.assertEqual(run["state"], "needs-human")
         self.assertIn("spawn_before_session_ids", receipt)
         self.assertTrue(receipt["spawn_response_finished"])
-        self.assertFalse(self.store.release_spawn("owner", run["dispatch_local_id"], detail="uncertain"))
+        self.assertFalse(self.store.release_spawn("owner", detail="uncertain"))
         self.assertEqual(self.store.run("owner"), run)
         self.assertEqual(self.store.spawn_receipt("owner"), receipt)
         self.core.dispatch(self.root_task(2), "next-owner", "Own", spawn=self.spawn())
@@ -456,7 +533,6 @@ class SameDirectoryTests(WorkspaceFixture):
         self.core.tick()
         self.assertEqual(self.store.run("second")["session_id"], "s2")
         self.assertEqual(self.store.spawn_receipt("second")["spawn_before_session_ids"], ["s1"])
-        self.assertEqual(self.store.spawn_receipt("second")["spawn_claim"], "cocodb-v2-second")
         self.assertEqual(len([call for call in self.hub.calls if call[1].endswith("/spawn")]), 2)
 
     def test_two_controllers_serialize_only_spawn_claim_and_never_adopt_each_other(self):
@@ -538,10 +614,12 @@ class SameDirectoryTests(WorkspaceFixture):
     def test_restart_without_pre_spawn_snapshot_never_adopts_existing_session(self):
         self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
         self.store.begin_spawn("owner", at=self.clock())
+        self.assertEqual(self.store.spawn_receipt("owner"), {})
         self.hub.add_session("unrelated", path=str(self.root))
         with Store(self.base / "ledger.sqlite") as reopened:
             core = self.controller(reopened)
             core.tick()
+            self.assertEqual(reopened.run("owner")["state"], "spawning")
             self.assertIsNone(reopened.run("owner")["session_id"])
             self.assertIn("missing durable pre-spawn", reopened.run("owner")["detail"])
             self.core.dispatch(self.root_task(2), "next-owner", "Own", spawn=self.spawn())
@@ -551,4 +629,13 @@ class SameDirectoryTests(WorkspaceFixture):
             self.assertIn("missing durable pre-spawn", reopened.run("owner")["detail"])
             self.assertEqual(reopened.run("next-owner")["state"], "pending")
             self.assertIsNone(reopened.run("next-owner")["session_id"])
+        self.assertFalse(any(call[1].endswith("/spawn") for call in self.hub.calls))
+
+    def test_legacy_spawn_without_receipt_needs_human_immediately(self):
+        self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
+        self.store.set_run("owner", state="spawning", attempted_at=self.clock())
+        self.assertIsNone(self.store.spawn_receipt("owner"))
+        self.core.tick()
+        self.assertEqual(self.store.run("owner")["state"], "needs-human")
+        self.assertIn("missing durable pre-spawn", self.store.run("owner")["detail"])
         self.assertFalse(any(call[1].endswith("/spawn") for call in self.hub.calls))

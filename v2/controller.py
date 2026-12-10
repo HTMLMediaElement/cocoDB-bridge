@@ -133,7 +133,7 @@ class Controller:
                                          workspace=workspace, branch=branch,
                                          dispatch=dispatch_spec, at=self.clock(),
                                          rejection=str(refusal) if refusal else None)
-        if refusal:
+        if refusal and record["state"] == "rejected":
             raise refusal
         return record
 
@@ -142,12 +142,11 @@ class Controller:
         if self._task(req["parent"])["state"] != "open":
             self.store.set_child(op, state="waiting", detail="root is not open")
             return
-        if not record.get("child") and (spec := req.get("dispatch")):
+        if not record.get("child") and not record.get("create_attempted") and (spec := req.get("dispatch")):
             try:
                 self._check_spawn(req["kind"], spec["spawn"])
             except ProjectDirectoryError as exc:
-                self.store.set_child(op, state="needs-human" if record.get("create_attempted") else "rejected",
-                                     detail=str(exc))
+                self.store.set_child(op, state="rejected", detail=str(exc))
                 return
         confirmed = self.github.sync_child(op, now=self.clock())
         if confirmed is None:
@@ -164,11 +163,9 @@ class Controller:
         self.store.set_child(op, child=key, github_issue_id=row["id"])
         dispatch_error = None
         if spec := req.get("dispatch"):
-            existing = self.store.run(spec["run_id"])
             try:
-                if not existing or existing["task_id"] != key:
-                    self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
-                                  resources=spec.get("resources"))
+                self.dispatch(key, spec["run_id"], spec["prompt"], spawn=spec["spawn"],
+                              resources=spec.get("resources"))
             except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
                 dispatch_error = exc
         # The confirmed child and its dispatch stand even when label projection fails.
@@ -227,7 +224,8 @@ class Controller:
 
     def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None):
         task = self._task(task_id)
-        if spawn is not None:
+        previous = self.store.run(run_id)
+        if spawn is not None and (not previous or previous["task_id"] != task_id):
             self._check_spawn(task["kind"], spawn)
         if spawn is not None and task["parent_id"] is None:
             if not prompt.strip():
@@ -239,7 +237,6 @@ class Controller:
                     raise ValueError("stored task directory differs from configured root")
                 if not current:
                     task = self.store.set_task(task_id, metadata={**task["metadata"], "task_directory": str(directory)})
-            previous = self.store.run(run_id)
             prompt = root_owner_prompt(task, prompt, previous["prompt"] if previous else None)
         if _advisor_plan:
             spawn = {**spawn, "_advisor": _advisor_plan}
@@ -362,25 +359,24 @@ class Controller:
 
     def _resolve_spawn(self, run):
         matches = self.hapi.spawn_matches(run["spawn"])
-        evidence = self.store.spawn_receipt(run["id"])
-        expected = evidence.get("spawn_session_id")
-        before = evidence.get("spawn_before_session_ids")
+        receipt = self.store.spawn_receipt(run["id"])
         attempted_at = run["attempted_at"] if run["attempted_at"] is not None else run["created_at"]
         expired = self.clock() - attempted_at >= RECONCILE_DEADLINE_MS
-        if not isinstance(before, list) or evidence.get("spawn_claim") != run["dispatch_local_id"]:
+        if receipt is None or not isinstance(receipt.get("spawn_before_session_ids"), list):
             self.store.set_run(run["id"], expected="spawning",
-                               state="needs-human" if expired or not evidence else "spawning",
+                               state="needs-human" if expired or receipt is None else "spawning",
                                detail="missing durable pre-spawn session snapshot; no retry")
             return False
+        expected, before = receipt.get("spawn_session_id"), receipt["spawn_before_session_ids"]
         candidates = [row for row in matches if row["id"] not in before]
         if expected:
             candidates = [row for row in candidates if row["id"] == expected]
-        finished = evidence.get("spawn_response_finished") is True
+        finished = receipt.get("spawn_response_finished") is True
         if len(candidates) > 1 or (expected in before):
             if not finished and not expired:
                 return False
             self.store.set_run(run["id"], expected="spawning", state="needs-human", detail="spawn directory is ambiguous",
-                               evidence={**evidence, "matches": [row["id"] for row in matches]})
+                               evidence={**receipt, "matches": [row["id"] for row in matches]})
             return False
         if not candidates:
             self.store.set_run(run["id"], expected="spawning",
@@ -543,8 +539,8 @@ class Controller:
                 try:
                     before = sorted(row["id"] for row in self.hapi.spawn_matches(run["spawn"]))
                 except HubError as exc:
-                    self.store.release_spawn(rid, run["dispatch_local_id"],
-                                             detail=f"pre-spawn session snapshot failed; spawn not sent: {exc}")
+                    self.store.release_spawn(
+                        rid, detail=f"pre-spawn session snapshot failed; spawn not sent: {exc}")
                     return
                 self.store.set_spawn_receipt(rid, spawn_before_session_ids=before)
                 try:
