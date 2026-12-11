@@ -555,7 +555,7 @@ class CallbackTests(S2Fixture):
         self.assertIsNone(self.store.run(self.cb_id(cb_id)))
         self.assertEqual(self.store.posts(), [])
 
-    def test_dispatch_failure_callback_retains_created_child_identity_and_labels(self):
+    def test_writer_wait_retains_created_child_identity_and_labels_without_failure_callback(self):
         self.start_owner()
         spec = child_dispatch("run-atomic")
         spec["spawn"]["directory"] = "/runs/owner"
@@ -565,7 +565,7 @@ class CallbackTests(S2Fixture):
         self.core.dispatch(writer["id"], "existing-writer", "Other code", spawn=spec["spawn"])
         self.core.tick()
         record = self.store.child_op("atomic")
-        self.assertEqual(record["state"], "needs-human")
+        self.assertEqual(record["state"], "waiting")
         self.assertIn("active worktree_coder run existing-writer owns directory", record["detail"])
         self.assertEqual((record["child"], record["github_issue_id"]),
                          ("example/repo#2", self.gh.issues[2]["id"]))
@@ -574,12 +574,16 @@ class CallbackTests(S2Fixture):
         self.assertEqual(record["labels"], {"attached": expected, "skipped": [],
                                             "error": "", "tries": 0})
         self.assertIsNone(self.store.run("run-atomic"))
-        callback = self.store.run(self.cb_id("child-op:atomic"))
-        self.assertEqual((callback["task_id"], callback["session_id"], callback["state"]),
-                         (self.root, "s1", "queued"))
-        self.assertIn("child: example/repo#2", callback["prompt"])
-        self.assertIn(record["detail"], callback["prompt"])
-        self.assertNotIn("未创建", callback["prompt"])
+        self.assertIsNone(self.store.run(self.cb_id("child-op:atomic")))
+        self.settle("existing-writer")
+        self.core.tick()
+        resumed = self.store.child_op("atomic")
+        self.assertEqual(resumed["state"], "done")
+        self.assertEqual(resumed["child"], record["child"])
+        self.assertEqual(resumed["labels"], record["labels"])
+        self.assertEqual(self.store.run("run-atomic")["state"], "queued")
+        self.assertIsNone(self.store.run(self.cb_id("child-op:atomic")))
+        self.assertEqual(len(self.writes("/issues")), 1)
 
     def test_failed_attach_callback_reports_requested_child_even_without_dispatch(self):
         self.start_owner()
