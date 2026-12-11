@@ -146,6 +146,30 @@ Failures return nonzero, retain the previous snapshot and keep the cooldown.
 An explicit low-frequency collection still invokes the upstream active probes;
 it cannot guarantee OAuth safety within HAPI itself.
 
+Optionally set `COCODB_HAPI_LINK_BASE` to the HAPI **page** base, for example
+`http://hapi.example:3006`, in the controller's `EnvironmentFile`. This adds a
+**Worker sessions** block after the usage text, with
+`<base>/sessions/<session_id>` links on one line per Issue: root first (Owner),
+then children in ledger admission order (each Issue's kind). Distinct sessions
+across generations of the same Issue share that line in run order, separated
+by ` · `; a session reused by another Issue appears under each associated Issue.
+Links come directly from the root and child runs, including
+`settled`/`closed` runs and closed Issues, independently of usage coverage,
+idle state or agent flavor. Missing usage samples do not hide recorded links.
+No sessions means no empty block; link lookup failures omit the block without
+blocking publication. The links freeze with the first send along with usage.
+The base must have an `http` or `https` scheme and a nonempty network location,
+with no query, fragment, `<!--` or newline. Surrounding whitespace and trailing
+slashes are trimmed. Invalid bases log a warning and omit the block.
+An unset or empty base disables links; it is never inferred from
+`--hub` / `COCODB_HAPI_URL`, which configure the API address.
+`COCODB_HAPI_LINKS` is stripped of surrounding whitespace; only `0` disables
+the block even with a base. All other values (including unset, `false` and `no`)
+leave it enabled when the base is valid.
+**Public Issues expose the configured LAN address and session IDs**; configure
+the page base only when that disclosure is intended. Opening a link still
+requires network access to HAPI and its normal login.
+
 `child-create`, `child-attach`, `dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
 the ledger. One `loop` performs I/O; `tick` is its one-shot equivalent.
 Do not run a second controller concurrently. `attach-manual` reads the

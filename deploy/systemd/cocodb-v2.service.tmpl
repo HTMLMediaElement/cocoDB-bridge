@@ -15,6 +15,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=COCODB_ADVISOR_PRIORITY=hapi_agy
 # Runtime JSON packages; Owner-authored vault documents use the guard.
 Environment=COCODB_V2_TASK_ROOT=%h/.local/state/cocodb-v2/tasks
+# Optional Worker sessions links: set the page base in EnvironmentFile,
+# independently of COCODB_HAPI_URL / --hub (the API address). No base means no links.
+# Environment=COCODB_HAPI_LINK_BASE=http://hapi.example:3006
+# Environment=COCODB_HAPI_LINKS=0
 EnvironmentFile=%h/.config/cocodb-v2/controller.env
 ExecStart=/usr/bin/python3 -m v2.cli loop --repo ${COCODB_V2_REPO}
 Restart=on-failure

@@ -2,14 +2,19 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import logging
 import math
+import os
 import re
 import sqlite3
 import time
+from urllib.parse import quote, urlsplit
 
 from .hapi_client import (HapiClient, UsageFailure, envelope, is_idle, message_position, session_path,
                           usage_failure, usage_history)
 from .quota import NO_QUOTA_BACKENDS, QUOTA_BACKENDS, QUOTA_FRESH_MS, snapshot_key
+
+LOG = logging.getLogger(__name__)
 
 USAGE_MARKER = "<!-- cocodb:v2 usage -->"
 BOUNDARY = "\n\n" + USAGE_MARKER + "\n"
@@ -576,6 +581,43 @@ def _task_usage(store, task_id, now):
     return text, origin.get("machine_id") or own.get("machine_id"), runs, _scopes(tasks, all_runs, runs, now)
 
 
+def _worker_sessions(store, task_id):
+    """Ledger links survive terminal runs and unavailable usage observations."""
+    raw_base = os.getenv("COCODB_HAPI_LINK_BASE", "")
+    base = raw_base.strip()
+    if not base or os.getenv("COCODB_HAPI_LINKS", "").strip() == "0":
+        return ""
+    try:
+        parsed = urlsplit(base)
+    except ValueError:
+        parsed = None
+    if (parsed is None or parsed.scheme not in ("http", "https") or not parsed.netloc
+            or "@" in parsed.netloc or any(char.isspace() for char in parsed.netloc)
+            or "\t" in raw_base
+            or "?" in base or "#" in base  # Also reject empty query/fragment delimiters.
+            or "<!--" in raw_base or "\n" in raw_base or "\r" in raw_base):
+        LOG.warning("invalid COCODB_HAPI_LINK_BASE; worker session links omitted")
+        return ""
+    base = base.rstrip("/")
+    task = store.task(task_id)
+    root_id = task["parent_id"] or task_id
+    tasks = store.tasks()  # admission order, independent of Issue number
+    root = next(t for t in tasks if t["id"] == root_id)
+    ordered = [root, *(t for t in tasks if t["parent_id"] == root_id)]
+    by_task = {}
+    for run in store.runs():
+        if run["session_id"]:
+            by_task.setdefault(run["task_id"], {}).setdefault(run["session_id"], None)
+    lines = []
+    for task in ordered:
+        sessions = by_task.get(task["id"], {})
+        if sessions:
+            role = "Owner" if task["id"] == root_id else task["kind"]
+            links = " · ".join(f"<{base}/sessions/{quote(sid, safe='')}>" for sid in sessions)
+            lines.append(f"- {task['id']} ({role}): {links}")
+    return "\n\n**Worker sessions**\n\n" + "\n".join(lines) if lines else ""
+
+
 def _quota_entry(store, machine):
     """Local snapshot only: this function has no network reader or probe path."""
     if not isinstance(machine, str) or not machine:
@@ -726,8 +768,13 @@ def footer(store, task_id, read=None, *, now, op=None):
         quotas, quota_at = _quota({}, now)
         status = "unavailable"
     quota_at += f"；{status}" if status else ""
+    try:
+        links = _worker_sessions(store, task_id)
+    except Exception as exc:
+        LOG.warning("worker session links omitted: %s", exc)
+        links = ""  # Optional links must never discard usage or prevent a post.
     return (f"**任务用量**：{task}\n\n"
             f"**回复用量**：{replies}\n\n"
             f"**当前用量**：HAPI 7日 tokens {_count(totals.get('totalTokens'))} · "
             f"请求 {_count(totals.get('requests'))}（HAPI 统计请求数，观察 {summary_at}）；"
-            f"本机额度 {quotas}（观察 {quota_at}）")
+            f"本机额度 {quotas}（观察 {quota_at}）" + links)
