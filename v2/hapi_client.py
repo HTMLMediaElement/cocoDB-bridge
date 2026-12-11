@@ -545,7 +545,12 @@ class Reconciler:
         facts.update(turn=turn, waits=activity["waits"])
         if not is_idle(session) or any(t["end"] is None for t in turns):
             return self._observation("invoked", "native turn or background work still active", facts)
-        if any(wait["end"] is None for wait in activity["waits"]):
+        # An inactive, idle-ended turn implicitly closes earlier waits. The
+        # active-turn/background-work guard above still applies.
+        if any(wait["end"] is None and not (
+                turn and turn["endReason"] == "idle" and session.get("active") is False
+                and wait["start"] < turn["end"])
+               for wait in activity["waits"]):
             return self._observation("invoked", "native input/permission wait is still open", facts)
         recovery = turn["endReason"] if turn and turn["endReason"] in ("hub_restart", "expired") else None
         if recovery and now - turn["end"] < RESTART_WINDOW_MS:

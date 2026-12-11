@@ -178,6 +178,55 @@ class HapiContractTests(unittest.TestCase):
         self.assertEqual(self.step(), "invoked")
         self.assertIn("wait", self.run["detail"])
 
+    def test_idle_ended_inactive_turn_implicitly_closes_stale_wait(self):
+        self.fake.invoke("s1", "input")
+        wait = {"start": self.clock(), "end": None, "kind": "input", "tool": "request_user_input"}
+        self.fake.waits["s1"] = [wait]
+        self.fake.end("s1", active=False)
+        self.assertLess(wait["start"], self.fake.turns["s1"][-1]["end"])
+        self.assertEqual(self.step(), "invoked")
+        self.assertEqual(self.run["detail"], "first stopped-turn snapshot")
+        self.clock.advance(1000)
+        self.assertEqual(self.step(), "settled")
+        self.assertEqual(len(self.run["evidence"]["outputs"]), 1)
+        self.assertEqual(self.run["evidence"]["waits"], [wait])
+        self.assertIsNone(wait["end"])
+
+    def test_unfinished_turn_with_open_wait_remains_invoked(self):
+        self.fake.invoke("s1", "input")
+        self.fake.waits["s1"] = [{"start": self.clock(), "end": None,
+                                   "kind": "input", "tool": "request_user_input"}]
+        # Even inactive/non-thinking session facts cannot close an unfinished turn.
+        self.fake.sessions["s1"].update(active=False, thinking=False)
+        self.assertEqual(self.step(), "invoked")
+        self.clock.advance(1000)
+        self.assertEqual(self.step(), "invoked")
+        self.assertIn("still active", self.run["detail"])
+        self.assertIsNone(self.run["stable_since"])
+
+    def test_stale_wait_escape_requires_all_idle_end_conditions(self):
+        self.fake.invoke("s1", "input")
+        wait = {"start": self.clock(), "end": None, "kind": "input", "tool": "request_user_input"}
+        self.fake.waits["s1"] = [wait]
+        self.fake.end("s1", active=False)
+        session = self.fake.sessions["s1"]
+        turn = self.fake.turns["s1"][-1]
+        for change in (
+                {"reason": "hub_restart"}, {"reason": "expired"},
+                {"reason": "session_end"}, {"reason": None},
+                {"active": True}, {"active": None},
+                {"thinking": True}, {"thinking": None}, {"background": 1},
+                {"wait_start": turn["end"]}, {"wait_start": turn["end"] + 1}):
+            with self.subTest(**change):
+                turn["endReason"] = change.get("reason", "idle")
+                session.update(active=change.get("active", False), thinking=change.get("thinking", False),
+                               backgroundTaskCount=change.get("background", 0))
+                wait["start"] = change.get("wait_start", turn["start"])
+                self.assertEqual(self.step(), "invoked")
+                self.clock.advance(1000)
+                self.assertEqual(self.step(), "invoked")
+                self.assertIsNone(self.run["stable_since"])
+
     def test_history_epoch_reset_is_ambiguous(self):
         self.fake.invoke("s1", "input")
         self.fake.end("s1")
