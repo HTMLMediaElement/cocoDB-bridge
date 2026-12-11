@@ -93,6 +93,17 @@ class Controller:
                 or str(directory) != spawn.get("directory")
                 or any(key in spawn for key in ("message", "prompt", "text", "_advisor"))):
             raise ValueError(error)
+        if "model" in spawn and (not isinstance(spawn["model"], str) or not spawn["model"].strip()):
+            raise ValueError("spawn model must be a nonempty string when supplied")
+        if spawn["agent"] == "dsh":
+            try:
+                model = json.loads(spawn.get("model", ""))
+            except ValueError as exc:
+                raise ValueError("DSH model requires a compact JSON [provider, model] tuple") from exc
+            if (not isinstance(model, list) or len(model) != 2
+                    or not all(isinstance(value, str) and value.strip() for value in model)
+                    or spawn["model"] != json.dumps(model, separators=(",", ":"), ensure_ascii=False)):
+                raise ValueError("DSH model requires a compact JSON [provider, model] tuple")
         if self.project_roots_strict:
             validate_directory(kind, spawn, project_roots=self.project_roots, agents_db=self.agents_db)
 
@@ -1032,7 +1043,8 @@ class Controller:
         cli = f"cd {root} && {shlex.quote(sys.executable)} -B -m v2.cli --db {shlex.quote(str(db))}"
         text = ("\n\n子 Issue 原子建派（免凭据，正文与 prompt 先写文件再引用）：\n"
                 f"{cli} child-create {task_id} --op child-<key> --kind <worktree_coder|host_ops|cross_reviewer> "
-                "--title <标题> --body-file <路径> --run-id <key> --spawn-json '<resolve 结果>' --prompt-file <路径>")
+                "--title <标题> --body-file <路径> --run-id <key> --delegate-result-file <resolve结果文件> "
+                "--machine <machine> --directory <绝对目录> --prompt-file <路径>")
         if ack:
             plan, brief = command(f"ack-{key}")
             text += (f"\n\n若需派子单或预计超过 1 分钟：先在 1 分钟内把计划（子 Issue 可稍后补链接）写入 {plan}，"

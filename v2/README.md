@@ -133,14 +133,18 @@ Example command shapes (illustrative, not deployment instructions):
 python3 -m v2.cli --help
 python3 -m v2.cli --db /path/to/test-ledger.sqlite status
 python3 -m v2.cli --db /path/to/test-ledger.sqlite child-create example/repo#1 \
-  --op child-123 --kind worktree_coder --title 'Fix the build' --body-file /path/to/remit.md
+  --op child-123 --kind worktree_coder --title 'Fix the build' --body-file /path/to/remit.md \
+  --run-id child-123 --prompt-file /path/to/remit.md \
+  --delegate-result-file /path/to/delegate-result.json \
+  --machine resolved-machine --directory /unique/prepared/worktree
 python3 -m v2.cli --db /path/to/test-ledger.sqlite child-attach example/repo#1 example/repo#3 \
   --op attach-123 --kind manual_attached
-# Wait for the existing controller to read back the native sub-Issue relation.
+# For an already registered Issue without an active session generation:
 python3 -m v2.cli --db /path/to/test-ledger.sqlite dispatch example/repo#2 \
   --parent example/repo#1 --kind worktree_coder --title 'Fix the build' \
   --project-item PROJECT_ITEM_ID --run-id run-123 --prompt-file /path/to/remit.md \
-  --spawn-json '{"machine":"resolved-machine","agent":"codex","model":"resolved-model","directory":"/unique/prepared/worktree"}'
+  --delegate-result-file /path/to/delegate-result.json \
+  --machine resolved-machine --directory /unique/prepared/other-worktree
 python3 -m v2.cli --db /path/to/test-ledger.sqlite post example/repo#2 \
   --op op-123 --body 'Progress recorded.'
 python3 -m v2.cli --db /path/to/test-ledger.sqlite close example/repo#2 \
@@ -172,9 +176,26 @@ when missing, so a repeated tick writes nothing. A failed attach leaves the
 child operation `waiting` for a retry instead of withholding the Issue, and the
 receipt records it. Labels never feed admission or routing: `label` events stay
 ignored.
-A spawn uses the **already prepared, canonical absolute
-directory** and resolved native argument object (including any model and
-effort fields). Root Issues must already be admitted. Use the same Issue
+Owner dispatch first calls `delegate.resolve(role=kind.role)` and saves its
+JSON result unchanged. Pass that file with `--delegate-result-file FILE`, or
+pipe the unchanged JSON to `--delegate-result-file -`; both require explicit
+`--machine` and an **already prepared, canonical absolute `--directory`**.
+The same flags work for `child-create`, `child-attach`, `dispatch`,
+`advisor-start`, and `advisor-escalate`. The CLI consumes the raw resolver
+object or its MCP envelope containing one JSON text block. Code reads
+`resolution.runtime`, `execution_target`, `provider`, and `effort` directly;
+do not extract or hand-copy agent/model/effort into another object. DSH gets a
+compact JSON `[provider, execution_target]` model string. For agy, an absent
+or null execution target omits `model`, allowing the runtime to choose it.
+Other native runtimes use the exact nonempty execution target. Existing HAPI
+handling maps Codex effort, drops Cursor spawn effort, and applies DSH effort
+after spawn. Invalid/error/unresolved input fails before reservation.
+Legacy `--spawn-json` remains compatible with existing callers; it is mutually
+exclusive with this wrapper and is not the recommended Owner dispatch path.
+`--machine` and `--directory` are valid only with `--delegate-result-file`;
+there is no CLI model override. Provided raw model values must be nonempty
+strings; DSH requires exactly two nonempty strings in compact tuple JSON.
+Root Issues must already be admitted. Use the same Issue
 with a new run ID for a serialized follow-up; a new session generation requires
 the previous generation to be explicitly closed. Root origin reservations prepend
 the static [v4f Owner rules](prompts/v4f_owner.md) and root/Context Package
@@ -320,7 +341,8 @@ inputs. No additional ledger tables or native HAPI lifecycle are introduced.
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-start example/repo#2 \
   --parent example/repo#1 --title 'Choose approach' --run-id advice-1 \
   --subject 'Build decision' --context-file /path/to/context.md --question 'Which option?' \
-  --spawn-json '{"machine":"resolved-machine","agent":"agy","model":"resolved-model","directory":"/unique/prepared/advisor"}'
+  --delegate-result-file /path/to/neon-delegate-result.json \
+  --machine resolved-machine --directory /unique/prepared/advisor
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-reply example/repo#2 \
   --run-id advice-2 --question 'Why?'
 python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-close example/repo#2 \
@@ -329,9 +351,10 @@ python3 -m v2.cli --db /path/to/test-ledger.sqlite advisor-close example/repo#2 
 
 The configured controller processes these reservations via its existing
 `tick` / `loop` (not a concurrent second controller). Neon uses `hapi_agy` with
-explicitly resolved `--spawn-json`. For explicit Owner escalation use
-`advisor-escalate` with the Context Package/handoff and resolved Claude spawn
-arguments. Retired WebUI backend preferences are rejected; existing bindings
+the unchanged delegate result, including its valid omitted-model semantics.
+For explicit Owner escalation use `advisor-escalate` with the Context
+Package/handoff and the selected native advisor's delegate result.
+Retired WebUI backend preferences are rejected; existing bindings
 are never rebound to another backend. See [advisor/README.md](advisor/README.md).
 
 Canonical advisor Quote routing uses trusted bot comments and exact

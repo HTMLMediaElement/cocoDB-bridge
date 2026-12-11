@@ -32,7 +32,8 @@ class TaskContextTests(unittest.TestCase):
         self.root = self.core.add_task("example/repo", 1, title="Root")["id"]
         self.gh.add_issue(1, "Root", body="Original root request")
         self.directory = Path(self.store.task(self.root)["metadata"]["task_directory"])
-        self.spawn = {"directory": "/fixture/owner", "machine": "m1", "agent": "dsh"}
+        self.spawn = {"directory": "/fixture/owner", "machine": "m1", "agent": "dsh",
+                      "model": '["fixture-provider","fixture-model"]'}
 
     def package(self, directory=None):
         return json.loads(((directory or self.directory) / "context.json").read_text())

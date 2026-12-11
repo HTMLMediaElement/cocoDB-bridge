@@ -812,7 +812,9 @@ class OwnerInstructionTests(S2Fixture):
                 self.assertTrue(atomic[0].endswith(
                     " child-create example/repo#1 --op child-<key> "
                     "--kind <worktree_coder|host_ops|cross_reviewer> --title <标题> --body-file <路径> "
-                    "--run-id <key> --spawn-json '<resolve 结果>' --prompt-file <路径>"))
+                    "--run-id <key> --delegate-result-file <resolve结果文件> "
+                    "--machine <machine> --directory <绝对目录> --prompt-file <路径>"))
+                self.assertNotIn("--spawn-json", instruction)
                 self.assertNotIn(" dispatch ", instruction)
                 if ack:
                     self.assertIn("若需派子单或预计超过 1 分钟：先在 1 分钟内把计划", instruction)

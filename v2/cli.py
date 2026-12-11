@@ -53,6 +53,67 @@ def binding_flags(parser):
     parser.add_argument("--resources-json", type=obj, help="explicit origin resource ownership")
 
 
+def spawn_flags(parser):
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--delegate-result-file", metavar="FILE|-",
+                        help="consume the unchanged delegate.resolve JSON result (or stdin)")
+    source.add_argument("--spawn-json", type=obj, help="legacy resolved native spawn object")
+    parser.add_argument("--machine", help="explicit HAPI machine for --delegate-result-file")
+    parser.add_argument("--directory", help="prepared canonical absolute directory for --delegate-result-file")
+
+
+def read_spawn(args):
+    """Consume resolver fields in code, without another registry or model override."""
+    if not hasattr(args, "delegate_result_file"):
+        return None
+    if args.delegate_result_file is None:
+        if args.machine is not None or args.directory is not None:
+            raise ValueError("--machine and --directory require --delegate-result-file")
+        return args.spawn_json
+    if not args.machine or not args.machine.strip() or not args.directory or not args.directory.strip():
+        raise ValueError("--delegate-result-file requires explicit --machine and --directory")
+    source = args.delegate_result_file
+    result = json.loads(sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8"))
+
+    def check_result(value):
+        if (not isinstance(value, dict) or value.get("isError") or value.get("error")
+                or value.get("ok") is False):
+            raise ValueError("delegate.resolve returned an error or invalid result")
+
+    check_result(result)
+    if "content" in result and "resolution" not in result:
+        content = result["content"]
+        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str)):
+            raise ValueError("expected one JSON text block in delegate.resolve MCP result")
+        result = json.loads(content[0]["text"])
+        check_result(result)
+    resolution = result.get("resolution")
+    check_result(resolution)
+    if resolution.get("resolve") in ("error", "failed", "unresolved"):
+        raise ValueError("delegate.resolve model is unresolved")
+    agent, target = resolution.get("runtime"), resolution.get("execution_target")
+    if not isinstance(agent, str) or agent not in ("codex", "claude", "cursor", "dsh", "agy"):
+        raise ValueError("delegate.resolve requires a native runtime")
+    spec = {"machine": args.machine, "directory": args.directory, "agent": agent}
+    if agent == "agy" and target is None:
+        pass  # The runtime chooses its model when the resolver omits a target.
+    else:
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("delegate.resolve requires a nonempty execution_target")
+        if agent == "dsh":
+            provider = resolution.get("provider")
+            if not isinstance(provider, str) or not provider.strip():
+                raise ValueError("delegate.resolve DSH requires a nonempty provider")
+            target = json.dumps([provider, target], separators=(",", ":"), ensure_ascii=False)
+        spec["model"] = target
+    if (effort := resolution.get("effort")) is not None:
+        if not isinstance(effort, str) or not effort.strip():
+            raise ValueError("delegate.resolve effort must be a nonempty string when supplied")
+        spec["effort"] = effort
+    return spec
+
+
 def parser():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--db", default=os.getenv("COCODB_V2_DB"), help="explicit SQLite ledger path")
@@ -80,8 +141,7 @@ def parser():
     dispatch.add_argument("issue", type=issue)
     binding_flags(dispatch)
     text_flags(dispatch, "prompt")
-    dispatch.add_argument("--spawn-json", type=obj,
-                          help='resolved native spawn object with "machine", "directory", and "agent"')
+    spawn_flags(dispatch)
     attach = sub.add_parser("attach-manual", help="record an existing human-created HAPI session")
     attach.add_argument("issue", type=issue)
     binding_flags(attach)
@@ -93,7 +153,7 @@ def parser():
         child.add_argument("--kind", required=True)
         child.add_argument("--project-item", help="existing GitHub Project item ID")
         child.add_argument("--run-id", help="stable idempotency key for atomic dispatch")
-        child.add_argument("--spawn-json", type=obj, help="resolved native spawn object")
+        spawn_flags(child)
         text_flags(child, "prompt", required=False)
         child.add_argument("--resources-json", type=obj, help="explicit origin resource ownership")
         if name == "child-create":
@@ -128,7 +188,7 @@ def parser():
         advisor.add_argument("--subject", required=True)
         text_flags(advisor, "context")
         text_flags(advisor, "question")
-        advisor.add_argument("--spawn-json", type=obj, help="resolved native HAPI args if selected")
+        spawn_flags(advisor)
         if name == "advisor-start":
             advisor.add_argument("--priority", action="append", choices=NEON_BACKENDS,
                                  help="current Neon backend preference (repeat in order)")
@@ -203,6 +263,7 @@ def main(argv=None):
         cli.error("--interval must be positive")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
+        spawn = read_spawn(args)  # Parse before binding Issues or reserving any intent.
         with Store(args.db) as store:
             kinds = Kinds(args.kinds)
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
@@ -221,7 +282,7 @@ def main(argv=None):
                 case "dispatch":
                     bind_issue(args, controller)
                     value = controller.dispatch(args.issue, args.run_id, read_text(args, "prompt"),
-                                                spawn=args.spawn_json, resources=args.resources_json)
+                                                spawn=spawn, resources=args.resources_json)
                 case "attach-manual":
                     bind_issue(args, controller)
                     value = controller.attach_manual(args.issue, args.run_id, args.session,
@@ -236,9 +297,9 @@ def main(argv=None):
                         if old and old["request"]["parent"] != args.parent and not op.startswith(prefix):
                             op = prefix + op
                     dispatch = None
-                    if any(value is not None for value in (args.run_id, args.spawn_json, args.prompt,
+                    if any(value is not None for value in (args.run_id, spawn, args.prompt,
                                                            args.prompt_file, args.resources_json)):
-                        dispatch = {"run_id": args.run_id, "spawn": args.spawn_json,
+                        dispatch = {"run_id": args.run_id, "spawn": spawn,
                                     "prompt": read_text(args, "prompt") if (
                                         args.prompt is not None or args.prompt_file is not None) else None,
                                     "resources": args.resources_json}
@@ -263,7 +324,7 @@ def main(argv=None):
                         raise ValueError("invalid Neon advisor priority")
                     value = controller.advisor_start(args.issue, args.run_id, topic, priority=priority,
                                                      unavailable=getattr(args, "unavailable", ()),
-                                                     spawn=args.spawn_json, backup=backup)
+                                                     spawn=spawn, backup=backup)
                 case "advisor-reply":
                     value = controller.advisor_reply(args.issue, args.run_id, read_text(args, "question"))
                 case "advisor-close":
