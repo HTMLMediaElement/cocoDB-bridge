@@ -258,6 +258,7 @@ class Store:
         if meta.get("reclaim_requested"):
             raise ValueError("previous generation has an explicit reclaim pending")
         meta.pop("close_facts", None)
+        meta.pop("github_close", None)
         meta.pop("reclaim_requested", None)
         self.conn.execute("UPDATE tasks SET state='open', detail='', metadata=? WHERE id=?",
                           (dumps(meta), task["id"]))

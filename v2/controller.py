@@ -326,9 +326,17 @@ class Controller:
         return task
 
     def close(self, task_id, *, facts=None, reclaim=False):
-        """Request closure. Only the explicit reclaim flag requests resource cleanup."""
+        """Request Owner closure with kind gates and optional explicit reclamation."""
+        return self._request_close(task_id, facts=facts, reclaim=reclaim)
+
+    def _request_close(self, task_id, *, facts=None, reclaim=False, github_close=None):
         task = self._task(task_id)
         meta = task["metadata"]
+        if github_close is None:
+            if task["state"] != "closed":
+                meta.pop("github_close", None)
+        else:
+            meta["github_close"] = github_close
         meta["close_facts"] = {**meta.get("close_facts", {}), **(facts or {})}
         if reclaim:
             meta["reclaim_requested"] = True
@@ -342,7 +350,22 @@ class Controller:
         snapshot, detail = self.github.closed_issue(task_id)
         if snapshot is None:
             raise ValueError(detail)
-        return self.close(task_id)
+        return self._close_from_github(task_id, snapshot)
+
+    def _close_from_github(self, task_id, snapshot, *, event_key=None):
+        task = self._task(task_id)
+        if (task["metadata"].get("github_issue_id") is not None
+                and task["metadata"]["github_issue_id"] != snapshot["id"]):
+            raise ValueError("registered GitHub Issue identity changed")
+        provenance = {"source": "github-current-issue", "issue": task_id,
+                      "issue_id": snapshot["id"], "closed_at": snapshot["closed_at"],
+                      "actor": snapshot["closed_by"]["login"], "origin_id": task["origin_id"]}
+        previous = task["metadata"].get("github_close") or {}
+        if all(previous.get(key) == value for key, value in provenance.items()):
+            provenance = previous
+        else:
+            provenance.update(verified_at=self.clock(), event_key=event_key)
+        return self._request_close(task_id, github_close=provenance)
 
     def reclaim(self, task_id):
         task = self._task(task_id)
@@ -888,13 +911,24 @@ class Controller:
     def _advance_close(self, task):
         config = self.kinds.get(task["kind"])
         origin = self.store.origin(task["id"])
+        external = task["metadata"].get("github_close")
+        if external:
+            snapshot, detail = self.github.closed_issue(task["id"])
+            if (snapshot is None or external.get("source") != "github-current-issue"
+                    or external.get("issue") != task["id"] or external.get("origin_id") != task["origin_id"]
+                    or any(external.get(key) != value for key, value in {
+                        "issue_id": snapshot["id"], "closed_at": snapshot["closed_at"],
+                        "actor": snapshot["closed_by"]["login"]}.items())):
+                self.store.set_task(task["id"], detail=(detail or "GitHub closure changed")
+                                    + "; explicit Owner close or reconcile-issue-close required")
+                return
         # No native session or spawn attempt exists: there is no work to gate,
         # archive or recover, including a reservation rejected before starting.
         if origin and not origin["session_id"] and origin["attempted_at"] is None:
             self._finish_close(task["id"], stopped=False)
             return
         facts = task["metadata"].get("close_facts", {})
-        missing = self.kinds.missing(task["kind"], facts)
+        missing = [] if external else self.kinds.missing(task["kind"], facts)
         if missing:
             self.store.set_task(task["id"], detail="waiting for Owner close facts: " + ", ".join(missing))
             return
@@ -912,9 +946,9 @@ class Controller:
                 self.store.set_task(task["id"], detail="spawn identity unresolved; cannot confirm close")
             return
         hook = config.get("close_hook")
-        # Advisor metadata may become closed only after the backend confirms
-        # stop (or native archive). Review posting retains its earlier order.
-        if hook and hook != "close_advisor" and not self.close_hooks[hook](task, origin, facts):
+        # External shutdown carries no business review conclusion to publish.
+        # Advisor metadata still requires confirmed backend stop/native archive.
+        if hook and hook != "close_advisor" and not external and not self.close_hooks[hook](task, origin, facts):
             self.store.set_task(task["id"], detail="close hook not confirmed")
             return
         if not self._stop(task, origin):
@@ -1120,9 +1154,9 @@ class Controller:
                         return finish("waiting", "waiting for in-flight reply reconciliation")
                     detail = "closed after reconcile deadline; unsettled: " + ",".join(
                         f"{run['id']}:{run['state']}" for run in pending)
-                    self.close(task_id)
+                    self._close_from_github(task_id, snapshot, event_key=event["key"])
                     return finish("needs-human", detail)
-            self.close(task_id)
+            self._close_from_github(task_id, snapshot, event_key=event["key"])
             return finish(detail="close requested")
 
         target = self._task(task["parent_id"] or task_id)

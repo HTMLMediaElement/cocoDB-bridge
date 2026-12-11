@@ -197,6 +197,14 @@ repairs previously ignored events without replaying their payloads or creating
 an Owner. It needs GitHub access but no HAPI token; the controller loop performs
 native stop and refreshes the Context Package. Reopened Issues are rejected;
 stale events from an earlier closure cannot close a later reopen/close cycle.
+The verified closure source, Issue identity, closer, close time and native run
+generation are retained in task metadata and the Context Package. That external
+shutdown may bypass Owner business completion facts and review publication;
+it does not manufacture `published`, a review conclusion or business success.
+Owner `close` keeps the kind gates. Before native stop, the loop verifies that
+the same GitHub closure is still current. Session ownership, actual archive,
+unresolved spawn and explicit resource reclamation keep their existing rules.
+Closing a root never supplies closure evidence for its children.
 
 `reconcile-run RUN_ID` queries native queue/session/message evidence and updates
 the ledger without sending input, resuming a session or retrying a model. It can

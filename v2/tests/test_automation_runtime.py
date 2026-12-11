@@ -248,6 +248,11 @@ class AutomationRuntimeTests(unittest.TestCase):
         self.store.record_event(event)
         self.core.tick()
         self.assertEqual(self.store.task(self.root)["state"], "closed")
+        provenance = self.store.task(self.root)["metadata"]["github_close"]
+        self.assertEqual(provenance["event_key"], "closed:1")
+        self.core._route(event)
+        self.core.close(self.root)
+        self.assertEqual(self.store.task(self.root)["metadata"]["github_close"], provenance)
         directory = Path(self.store.task(self.root)["metadata"]["task_directory"])
         package = json.loads((directory / "context.json").read_text())
         self.assertEqual(package["tasks"][0]["state"], "closed")
@@ -316,6 +321,134 @@ class AutomationRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown Issue"):
             self.core.reconcile_issue_close("example/repo#99")
         self.assertEqual(len(self.gh.calls), count)
+
+    def settled_child(self, number, kind="worktree_coder"):
+        child = self.child(number, kind)
+        rid = f"child-{number}"
+        self.core.dispatch(child, rid, "Work", spawn={**self.spawn, "directory": f"/runs/{rid}"})
+        self.core.tick()
+        run = self.store.run(rid)
+        self.hub.invoke(run["session_id"], run["dispatch_local_id"])
+        self.hub.end(run["session_id"])
+        self.assertEqual(self.core.reconcile_run(rid)["state"], "settled")
+        return child, rid
+
+    def test_verified_child_closures_bypass_business_facts_without_inference_or_review_post(self):
+        children = [self.settled_child(2), self.settled_child(3, "cross_reviewer")]
+        unconfirmed, _ = self.settled_child(4)
+        self.core.close(self.root)
+        self.core.tick()
+        self.assertEqual(self.store.task(self.root)["state"], "closed")
+        for child, _ in children:
+            self.core.close(child)
+        self.core.tick()
+        for child, _ in children:
+            self.assertIn("waiting for Owner close facts", self.store.task(child)["detail"])
+            number = self.store.task(child)["number"]
+            snapshot = self.gh.close_issue(number)
+            event = {"key": f"closed:{number}", "repo": "example/repo", "number": number,
+                     "kind": "closed", "actor": "oodavy41", "issue_state": "closed",
+                     "issue_snapshot": snapshot}
+            self.store.record_event(event)
+            self.store.set_event(event, state="done", detail="close requested", task_id=child)
+            self.core.reconcile_issue_close(child)
+            before = self.store.task(child)["metadata"]["github_close"]
+            self.core.reconcile_issue_close(child)
+            self.assertEqual(self.store.task(child)["metadata"]["github_close"], before)
+        self.core.tick()
+        for child, rid in children:
+            task, run = self.store.task(child), self.store.run(rid)
+            self.assertEqual(task["state"], "closed")
+            self.assertIsNotNone(run["stopped_at"])
+            self.assertEqual(task["metadata"]["close_facts"], {})
+            self.assertEqual(task["metadata"]["github_close"]["origin_id"], rid)
+            self.assertEqual(task["metadata"]["github_close"]["issue_id"], self.gh.issues[task["number"]]["id"])
+            self.assertIsNone(run["reclaim_result"])
+        self.assertEqual(self.store.task(unconfirmed)["state"], "open")
+        self.assertEqual(self.store.posts(), [])
+        package = json.loads((Path(self.store.task(self.root)["metadata"]["task_directory"]) / "context.json").read_text())
+        projected = {task["id"]: task for task in package["tasks"]}
+        self.assertEqual(projected[children[0][0]]["github_close"]["source"], "github-current-issue")
+        self.assertEqual(projected[unconfirmed]["state"], "open")
+        child, _ = children[0]
+        self.core.dispatch(child, "new-generation", "Explicit new work", spawn={**self.spawn, "directory": "/runs/new"})
+        self.assertNotIn("github_close", self.store.task(child)["metadata"])
+
+    def test_external_close_retains_ownership_and_actual_stop_checks(self):
+        child, rid = self.settled_child(2)
+        self.gh.close_issue(2)
+        self.core.reconcile_issue_close(child)
+        sid = self.store.run(rid)["session_id"]
+        self.hub.sessions[sid]["metadata"]["path"] = "/runs/another-owner"
+        count = len(self.hub.calls)
+        self.core.tick()
+        self.assertEqual(self.store.task(child)["state"], "closing")
+        self.assertIsNone(self.store.run(rid)["stopped_at"])
+        self.assertFalse(any(path.endswith("/archive") for _, path, *_ in self.hub.calls[count:]))
+        self.hub.sessions[sid]["metadata"]["path"] = "/runs/child-2"
+        self.hub.archive_mode = "inactive"
+        self.core.tick()
+        self.assertIn("actual stop unconfirmed", self.store.task(child)["detail"])
+        self.assertIsNone(self.store.run(rid)["stopped_at"])
+        self.hub.archive_mode = "ok"
+        self.core.tick()
+        self.assertEqual(self.store.task(child)["state"], "closed")
+        self.assertIsNotNone(self.store.run(rid)["stopped_at"])
+
+    def test_external_close_keeps_attempted_spawn_without_identity_unresolved(self):
+        child = self.child(2)
+        self.core.dispatch(child, "unknown", "Work", spawn=self.spawn)
+        self.store.set_run("unknown", state="needs-human", attempted_at=self.clock())
+        self.gh.close_issue(2)
+        self.core.reconcile_issue_close(child)
+        self.core.tick()
+        self.assertEqual(self.store.task(child)["state"], "closing")
+        self.assertIn("spawn identity unresolved", self.store.task(child)["detail"])
+        self.assertEqual(self.store.run("unknown")["state"], "needs-human")
+        self.assertIsNone(self.store.run("unknown")["stopped_at"])
+        self.assertEqual(self.hub.calls, [])
+
+    def test_external_close_rechecks_reopen_before_actual_stop_and_owner_close_keeps_gates(self):
+        child, rid = self.settled_child(2)
+        self.gh.close_issue(2)
+        self.core.reconcile_issue_close(child)
+        count = len(self.hub.calls)
+        self.gh.issues[2].update(state="open", closed_at=None, closed_by=None)
+        self.core.tick()
+        self.assertEqual(self.store.task(child)["state"], "closing")
+        self.assertIn("no longer closed", self.store.task(child)["detail"])
+        self.assertIsNone(self.store.run(rid)["stopped_at"])
+        self.assertFalse(any(path.endswith("/archive") for _, path, *_ in self.hub.calls[count:]))
+        self.gh.close_issue(2, at="2026-12-11T01:00:00Z")
+        self.core.tick()
+        self.assertIn("GitHub closure changed", self.store.task(child)["detail"])
+        self.assertIsNone(self.store.run(rid)["stopped_at"])
+        self.core.reconcile_issue_close(child)
+        self.core.close(child, facts={"github_close": {"source": "github-current-issue"}})
+        self.core.tick()
+        self.assertNotIn("github_close", self.store.task(child)["metadata"])
+        self.assertIn("waiting for Owner close facts: published", self.store.task(child)["detail"])
+        self.core.reconcile_issue_close(child)
+        self.core.tick()
+        self.assertEqual(self.store.task(child)["state"], "closed")
+
+    def test_closure_repair_requires_current_verified_issue_identity_time_and_actor(self):
+        original = self.gh.close_issue(1)
+        for field, value in (("closed_at", None), ("closed_by", None),
+                             ("repository_url", "https://api.github.com/repos/other/repo")):
+            with self.subTest(field=field):
+                self.gh.issues[1] = {**original, field: value}
+                with self.assertRaises(ValueError):
+                    self.core.reconcile_issue_close(self.root)
+                self.assertEqual(self.store.task(self.root)["state"], "open")
+                self.assertNotIn("github_close", self.store.task(self.root)["metadata"])
+        self.gh.issues[1] = original
+        task = self.store.task(self.root)
+        self.store.set_task(self.root, metadata={**task["metadata"], "github_issue_id": original["id"] + 1})
+        with self.assertRaisesRegex(ValueError, "registered GitHub Issue identity changed"):
+            self.core.reconcile_issue_close(self.root)
+        self.assertEqual(self.store.task(self.root)["state"], "open")
+        self.assertEqual(self.hub.calls, [])
 
     def test_child_create_collision_prefix_is_effective_and_idempotent(self):
         second_root = self.core.add_task("example/repo", 10, title="Other root")["id"]

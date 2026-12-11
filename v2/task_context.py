@@ -106,6 +106,7 @@ def sync_packages(store, github, task_root):
                 origin = store.origin(task["id"])
                 entry = {key: task[key] for key in ("id", "parent_id", "kind", "title", "state", "detail", "origin_id")}
                 entry["project_item_id"] = meta.get("project_item_id")
+                entry["github_close"] = meta.get("github_close")
                 event_key = last_event.get(task["id"])
                 path, entry["snapshot"], refresh = _snapshot_pointer(github, directory, task["id"], event_key)
                 if refresh:

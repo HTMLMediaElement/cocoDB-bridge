@@ -5,9 +5,10 @@ from pathlib import Path
 
 from v2.controller import Controller
 from v2.hapi_client import HapiClient
+from v2.github_sync import GithubSync
 from v2.reclaim import Kinds, Reclaimer
 from v2.store import Store
-from v2.tests.fakes import Clock, FakeHub
+from v2.tests.fakes import Clock, FakeGh, FakeHub
 
 
 class ReclaimTests(unittest.TestCase):
@@ -71,6 +72,36 @@ class ReclaimTests(unittest.TestCase):
         self.assertTrue(self.worktree.exists())
         self.assertIn("run-branch", self.git("branch", "--list").stdout)
         self.assertFalse(any("/archive" in call[1] for call in self.fake.calls))
+
+    def test_authoritative_close_preserves_worktree_and_explicit_reclaim_retains_dirty_files(self):
+        store = Store(Path(self.tmp.name) / "ledger.sqlite")
+        self.addCleanup(store.close)
+        gh = FakeGh()
+        gh.add_issue(1, "Root")
+        gh.add_issue(2, "Child")
+        core = Controller(store, HapiClient(self.fake), GithubSync(store, gh), clock=self.fake.clock,
+                          reclaimer=self.reclaimer, project_roots_strict=False)
+        root = core.add_task("example/repo", 1)["id"]
+        child = core.add_task("example/repo", 2, parent=root, kind="worktree_coder")["id"]
+        core.dispatch(child, "writer", "Work", spawn={"agent": "codex", "machine": "m1",
+                      "directory": str(self.worktree)}, resources=self.origin["resources"])
+        core.tick()
+        dirty = self.worktree / "dirty.txt"
+        dirty.write_text("preserve local work")
+        gh.close_issue(2)
+        core.reconcile_issue_close(child)
+        core.tick()
+        self.assertEqual(store.task(child)["state"], "closed")
+        self.assertIsNotNone(store.origin(child)["stopped_at"])
+        self.assertIsNone(store.origin(child)["reclaim_result"])
+        self.assertEqual(dirty.read_text(), "preserve local work")
+        core.reclaim(child)
+        core.tick()
+        receipt = store.origin(child)["reclaim_result"]
+        self.assertEqual(receipt["state"], "retained")
+        self.assertIn("dirty", receipt["detail"])
+        self.assertEqual(dirty.read_text(), "preserve local work")
+        self.assertIn("run-branch", self.git("branch", "--list").stdout)
 
     def test_manual_default_preserves_workspace(self):
         self.assertEqual(self.reclaimer.reclaim("manual_attached", self.origin, self.session)["state"], "retained")
