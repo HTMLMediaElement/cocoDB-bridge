@@ -198,6 +198,30 @@ class AutomationRuntimeTests(unittest.TestCase):
                 if change == "other-input":
                     self.hub.messages[sid].pop()
 
+    def test_parked_recovery_does_not_claim_abort_stop_or_allow_new_generation(self):
+        run = self.dispatch_root()
+        sid, local_id = run["session_id"], run["dispatch_local_id"]
+        self.hub.invoke(sid, local_id)
+        self.hub.end(sid, active=False)
+        self.hub.states[sid].update(indeterminateLocalIds=[local_id], invokedLocalMessages=[])
+        self.store.set_run("one", state="needs-human", detail="native delivery is indeterminate")
+        self.core.park(self.root)
+        self.core.tick()
+        detail = self.store.task(self.root)["detail"]
+        self.assertIn("abort/turn stop unconfirmed", detail)
+        count = len(self.hub.calls)
+        self.assertEqual(self.core.reconcile_run("one")["state"], "settled")
+        self.assertEqual(self.core.reconcile_run("one")["state"], "settled")
+        self.assertEqual(self.store.task(self.root)["state"], "parked")
+        self.assertEqual(self.store.task(self.root)["detail"], detail)
+        self.assertIsNone(self.store.run("one")["stopped_at"])
+        with self.assertRaisesRegex(ValueError, "not open for a new generation"):
+            self.core.dispatch(self.root, "replacement", "Work", spawn=self.spawn)
+        self.assertTrue(all(method == "GET" or path.endswith("/queued-state")
+                            for method, path, *_ in self.hub.calls[count:]))
+        self.assertEqual(sum(path.endswith("/spawn") for _, path, *_ in self.hub.calls), 1)
+        self.assertEqual(sum(path.endswith("/messages") for _, path, *_ in self.hub.calls), 1)
+
     def test_cli_reconcile_uses_hapi_readback_without_send(self):
         self.dispatch_root()
         common = ["--db", str(self.db), "--hub", "http://fake.invalid", "reconcile-run", "one"]
