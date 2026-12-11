@@ -14,6 +14,7 @@ from v2.controller import Controller
 from v2.github_sync import GithubSync
 from v2.hapi_client import HapiClient, HttpTransport, HubError, Reconciler, is_archived
 from v2.store import Store
+from v2.quota import refresh_quotas, snapshot_key
 from v2.tests.fakes import Clock, FakeGh, FakeHub
 from v2.usage import footer
 
@@ -408,47 +409,40 @@ class NativeHttpTests(unittest.TestCase):
         self.assertIn("部分", text)
         self.assertIn("本轮 tokens N/A", text)
 
-    def test_slow_quota_observation_cannot_hold_publication_past_budget(self):
+    def test_footer_never_starts_slow_quota_probe(self):
         store, root = self.usage_store()
         store.attach(root, "owner", "s1", directory="/runs/one", machine_id="m1")
         path = "/api/machines/m1/agent-quotas"
-        self.overrides["/api/usage/summary?range=7d"] = (200, {
-            "totals": {"totalTokens": 501, "requests": "private detail"}, "updatedAt": self.hub.clock()})
-        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        started = threading.Event()
 
         def slow():
             started.set()
-            release.wait(3)
-            finished.set()
             return 500, {"error": "private diagnostic"}
 
         self.overrides[path] = slow
+        self.overrides["/api/usage/summary?range=7d"] = (200, {
+            "totals": {"totalTokens": 501, "requests": "private detail"}, "updatedAt": self.hub.clock()})
         sync = GithubSync(store, FakeGh(), self.client.usage_request)
-        try:
-            with patch("v2.usage.USAGE_FOOTER_BUDGET", .5), patch("v2.github_sync.now_ms", side_effect=self.hub.clock):
-                post = sync.post("reply-owner", root, "Answer")
-            self.assertTrue(started.is_set())
-            self.assertFalse(finished.is_set())
-            self.assertEqual(post["state"], "posted")
-            self.assertIn("HAPI 7日 tokens 501 · 请求 N/A", post["body"])
-            self.assertIn("timeout", post["body"])
-            self.assertNotIn("private", post["body"])
-            before = len(self.wire)
-            self.assertEqual(sync.sync_post("reply-owner"), post)
-            self.assertEqual(len(self.wire), before)
-        finally:
-            release.set()
-            finished.wait(1)
+        with patch("v2.usage.USAGE_FOOTER_BUDGET", .5), patch("v2.github_sync.now_ms", side_effect=self.hub.clock):
+            post = sync.post("reply-owner", root, "Answer")
+        self.assertFalse(started.is_set())
+        self.assertEqual(post["state"], "posted")
+        self.assertIn("HAPI 7日 tokens 501 · 请求 N/A", post["body"])
+        self.assertIn("未采集（运行 usage-refresh 采集）", post["body"])
+        self.assertNotIn("private", post["body"])
+        before = len(self.wire)
+        self.assertEqual(sync.sync_post("reply-owner"), post)
+        self.assertEqual(len(self.wire), before)
+        self.assertFalse(any("quotas" in path for _, path, _ in self.wire))
 
-    def test_owner_machine_quota_is_local_and_uses_same_bucket_reset(self):
+    def test_owner_machine_snapshot_is_local_and_uses_same_bucket_reset(self):
         store, root = self.usage_store()
         child = store.add_task("example/repo", 2, parent=root, kind="manual_attached")["id"]
         store.attach(root, "owner", "s1", directory="/runs/one", machine_id="m1")
         store.attach(child, "child", "s2", directory="/runs/two", machine_id="m2")
         self.hub.add_session("s2", machine="m2")
         now = self.hub.clock()
-        local = "/api/machines/m1/agent-quotas"
-        self.overrides[local] = (200, {"fetchedAt": now, "accounts": [
+        entry = {"fetchedAt": now, "accounts": [
             {"agent": "claude", "status": "ok", "accountLabel": "private account",
              "planLabel": "private plan", "buckets": [
                  {"window": "5h", "usedPercent": 0, "remainingPercent": 100},
@@ -459,59 +453,40 @@ class NativeHttpTests(unittest.TestCase):
                 {"window": "5h", "usedPercent": 75, "resetsAt": now + 60_000}]},
             {"agent": "codex", "status": "unauthenticated", "note": "private provider error",
              "buckets": [{"window": "5h", "usedPercent": 99}]},
-        ]})
-        self.overrides["/api/usage/quotas"] = (500, {"error": "other machines slow"})
+        ]}
+        local = "/api/machines/m1/agent-quotas"
+        self.overrides[local] = (200, entry)
+        refresh_quotas(store, self.client.transport, "m1", clock=self.hub.clock, notice=lambda _: None)
+        self.assertEqual(self.wire, [("GET", local, None)])
+        self.wire.clear()
         text = self.usage_footer(store, child)
         self.assertIn("Claude 5h 0% / 7d 100%", text)
         self.assertIn("agy 5h 75% (max) / 7d N/A", text)
         self.assertIn("等待更新", text)
         self.assertIn("unauthenticated", text)
-        self.assertIn("dsh N/A", text)
-        self.assertIn("2027-01-15 07:59 UTC", text)  # reset of Claude's selected 7d bucket
-        self.assertIn("2027-01-15 08:01 UTC", text)  # reset of agy's max bucket
+        self.assertIn("dsh / kimi / cursor：HAPI 无额度支持", text)
+        self.assertIn("2027-01-15 07:59 UTC", text)
+        self.assertIn("2027-01-15 08:01 UTC", text)
         self.assertNotIn("2027-01-15 07:58 UTC", text)
         self.assertNotIn("private", text)
         self.assertNotIn("99%", text)
-        self.assertIn(("GET", local, None), self.wire)
-        self.assertFalse(any("/api/usage/quotas" == w[1] or "/m2/agent-quotas" in w[1] for w in self.wire))
+        self.assertFalse(any("quotas" in path for _, path, _ in self.wire))
 
-    def test_quota_fallback_for_missing_owner_machine_and_unsupported_runner(self):
+    def test_missing_owner_machine_uses_child_snapshot_without_fallback(self):
         store, root = self.usage_store()
         child = store.add_task("example/repo", 2, parent=root, kind="manual_attached")["id"]
         store.attach(root, "owner", "s1", directory="/runs/one", machine_id=None)
         store.attach(child, "child", "s2", directory="/runs/two", machine_id="m2")
         self.hub.add_session("s2", machine="m2")
-        local = "/api/machines/m2/agent-quotas"
-        global_path = "/api/usage/quotas"
-        now = self.hub.clock()
-        account = {"agent": "codex", "status": "ok", "buckets": [{"window": "weekly", "usedPercent": 23}]}
-        for status, rows, expected in (
-            (404, [{"machineId": "other", "supported": True, "accounts": [account], "fetchedAt": now}], "unavailable"),
-            (409, [{"machineId": "m2", "supported": False, "accounts": [], "fetchedAt": None}], "unsupported"),
-            (500, [{"machineId": "m2", "supported": True, "accounts": [account], "fetchedAt": now - 120000}], "23%"),
-        ):
-            with self.subTest(expected=expected), patch("v2.hapi_client.USAGE_SUCCESS_TTL", 0), \
-                    patch("v2.hapi_client.USAGE_FAILURE_TTL", 0):
-                self.overrides[local] = (status, {"error": "private diagnostic",
-                                                  **({"code": "runner_upgrade_required"} if status == 409 else {})})
-                self.overrides[global_path] = (200, {"machines": rows})
-                text = self.usage_footer(store, child)
-                self.assertIn(expected, text)
-                if expected != "23%":
-                    self.assertNotIn("23%", text)
-                else:
-                    self.assertIn("快照待更新", text)
-                    self.assertIn("2027-01-15 07:58 UTC", text)
-                self.assertNotIn("private diagnostic", text)
-        self.assertIn(("GET", local, None), self.wire)
-        self.assertIn(("GET", global_path, None), self.wire)
-        self.wire.clear()
-        self.overrides[local] = (403, {"error": "private diagnostic"})
-        with patch("v2.hapi_client.USAGE_FAILURE_TTL", 0):
-            text = self.usage_footer(store, child)
-        self.assertIn("auth", text)
-        self.assertNotIn("23%", text)
-        self.assertFalse(any(w[1] == global_path for w in self.wire))
+        text = self.usage_footer(store, child)
+        self.assertIn("未采集", text)
+        entry = {"fetchedAt": self.hub.clock() - 720_000, "accounts": [
+            {"agent": "codex", "status": "ok", "buckets": [{"window": "weekly", "usedPercent": 23}]}]}
+        store.set_kv(snapshot_key("m2"), {"entry": entry})
+        text = self.usage_footer(store, child)
+        self.assertIn("Codex 5h N/A / 7d 23%", text)
+        self.assertIn("过期（12 分钟前）", text)
+        self.assertFalse(any("quotas" in path for _, path, _ in self.wire))
 
     def test_optional_usage_refreshes_jwt_once_and_does_not_retry_403(self):
         self.client = HapiClient(HttpTransport(f"http://127.0.0.1:{self.server.server_port}",
@@ -527,31 +502,23 @@ class NativeHttpTests(unittest.TestCase):
                                      ("POST", "/api/auth", {"accessToken": "fixture-access"}),
                                      ("GET", path, None)])
 
-        quota = "/api/machines/m1/agent-quotas"
-        self.expected_bearer = "Bearer fixture-fresh"
-        self.overrides["/api/auth"] = (200, {"token": "fixture-fresh"})
-        self.overrides[quota] = (403, {"error": "private provider detail"})
+        self.overrides[path] = (403, {"error": "private provider detail"})
         self.wire.clear()
-        self.assertEqual(self.client.usage_request(quota), "auth")
-        self.assertEqual(self.client.usage_request(quota), "auth")
-        self.assertEqual(self.wire, [("GET", quota, None),
-                                     ("POST", "/api/auth", {"accessToken": "fixture-access"}),
-                                     ("GET", quota, None)])
-        self.wire.clear()
-        self.overrides["/api/usage/quotas"] = (403, {})
-        self.assertEqual(self.client.usage_request("/api/usage/quotas"), "auth")
-        self.assertEqual(self.wire, [("GET", "/api/usage/quotas", None)])
+        with patch("v2.hapi_client.USAGE_SUCCESS_TTL", 0):
+            self.assertEqual(self.client.usage_request(path), "auth")
+            self.assertEqual(self.client.usage_request(path), "auth")
+        self.assertEqual(self.wire, [("GET", path, None)])
 
     def test_cold_slow_usage_and_failed_cache_recovery(self):
-        path = "/api/machines/m1/agent-quotas"
-        sample = {"accounts": [], "fetchedAt": self.hub.clock()}
+        path = "/api/usage/summary?range=7d"
+        sample = {"totals": {"totalTokens": 10, "requests": 1}}
         self.overrides[path] = (200, sample)
         self.delays[path] = 2.05
         self.assertEqual(self.client.usage_request(path), sample)
         self.assertEqual(self.client.usage_request(path), sample)
         self.assertEqual(self.wire, [("GET", path, None)])
 
-        path = "/api/usage/summary?range=7d"
+        path = "/api/usage/summary?range=1d"
         sample = {"totals": {"totalTokens": 25, "requests": 1}}
         self.overrides[path] = (200, sample)
         self.delays[path] = .2
@@ -565,7 +532,7 @@ class NativeHttpTests(unittest.TestCase):
         self.assertEqual(sum(w[1] == path for w in self.wire), 2)
 
     def test_optional_usage_retains_only_whitelisted_failure_categories(self):
-        path = "/api/machines/m1/agent-quotas"
+        path = "/api/usage/summary?range=7d"
         for status, body, category in (
             (409, {"code": "runner_upgrade_required", "error": "private"}, "unsupported"),
             (500, {"error": "private"}, "http"),

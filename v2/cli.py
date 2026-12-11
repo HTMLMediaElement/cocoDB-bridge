@@ -15,6 +15,7 @@ from .controller import Controller, OWNER_BACKUP_MODEL
 from .github_sync import Gh, GhError, GithubSync
 from .hapi_client import HapiClient, HttpTransport, HubError
 from .reclaim import Kinds, Reclaimer
+from .quota import MIN_INTERVAL, refresh_quotas
 from .store import Store, issue_key
 from .task_context import read_json, write_json
 from .workspace import DEFAULT_AGENTS_DB
@@ -137,6 +138,10 @@ def parser():
                       default=os.getenv("COCODB_OWNER_PROJECT_CWD", "0").lower() in ("1", "true", "yes"),
                       help="resolve automatic Owner cwd from registered Issue project/workspace")
     sub = args.add_subparsers(dest="command", required=True)
+    usage = sub.add_parser("usage-refresh", help="explicitly probe HAPI quotas and persist a local snapshot")
+    usage.add_argument("machine", help="exact HAPI machine id")
+    usage.add_argument("--min-interval", type=float, default=MIN_INTERVAL,
+                       help="minimum seconds between attempts, including failures (default: 600)")
     dispatch = sub.add_parser("dispatch", help="reserve a resolved spawn or a turn on the existing session")
     dispatch.add_argument("issue", type=issue)
     binding_flags(dispatch)
@@ -253,7 +258,7 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
-    needs_hapi = args.command in ("attach-manual", "reconcile-run", "tick", "loop")
+    needs_hapi = args.command in ("attach-manual", "reconcile-run", "tick", "loop", "usage-refresh")
     token = os.getenv("COCODB_HAPI_TOKEN") if needs_hapi else None
     if needs_hapi and not args.hub:
         cli.error("--hub (or COCODB_HAPI_URL) is required")
@@ -265,6 +270,12 @@ def main(argv=None):
     try:
         spawn = read_spawn(args)  # Parse before binding Issues or reserving any intent.
         with Store(args.db) as store:
+            if args.command == "usage-refresh":
+                value = refresh_quotas(store, HttpTransport(args.hub, token), args.machine,
+                                       min_interval=args.min_interval,
+                                       notice=lambda text: print(text, file=sys.stderr, flush=True))
+                print(json.dumps(value, indent=2, ensure_ascii=False))
+                return 0
             kinds = Kinds(args.kinds)
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
             github = GithubSync(store, Gh(config_dir=args.gh_config_dir),

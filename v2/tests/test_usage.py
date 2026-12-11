@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch, call
 from v2.github_sync import GithubSync
 from v2.hapi_client import HapiClient, HubError, USAGE_TIMEOUT, UsageFailure
 from v2.store import Store
+from v2.quota import snapshot_key
 from v2.tests.fakes import Clock, FakeGh
 from v2.usage import USAGE_MARKER, footer, source_body
 
@@ -35,6 +36,11 @@ class UsageTests(unittest.TestCase):
                                     ]}, {"machineId": "other", "supported": True,
                                           "accounts": [{"agent": "claude", "status": "ok", "buckets": [
                                               {"window": "5h", "usedPercent": 99}]}]}]}
+        self.save_snapshot()
+
+    def save_snapshot(self, entry=None):
+        self.store.set_kv(snapshot_key("m1"), {"entry": entry or self.quotas["machines"][0],
+                                               "collected_at": self.now})
 
     def read(self, path):
         return self.summary if "summary" in path else self.quotas
@@ -70,7 +76,7 @@ class UsageTests(unittest.TestCase):
         self.assertIn("Claude 5h 12.5% / 7d 20%", text)
         self.assertIn("Codex 5h 0% / 7d 30%", text)
         self.assertIn("agy 5h 40% (max) / 7d N/A", text)
-        self.assertIn("dsh N/A", text)
+        self.assertIn("dsh / kimi / cursor：HAPI 无额度支持", text)
         self.assertNotIn("private-account", text)
         self.assertNotIn("99%", text)
 
@@ -80,15 +86,17 @@ class UsageTests(unittest.TestCase):
         buckets = accounts[1]["buckets"] = [
             {"window": "24h", "usedPercent": 42}, {"window": "weekly", "usedPercent": 10},
         ]
+        self.save_snapshot()
         text = footer(self.store, self.root, self.read, now=self.now)
         self.assertIn("Codex 5h N/A / 7d 10%（reset 5h N/A / 7d N/A；窗口 24h 未展示）", text)
 
         buckets.extend([{"window": "24h", "usedPercent": 50}, {"window": None, "usedPercent": 20},
                         {"window": "private-window", "usedPercent": 30}])
         accounts.append({"agent": "codex", "status": "error", "buckets": []})
+        self.save_snapshot()
         text = footer(self.store, self.root, self.read, now=self.now)
         self.assertIn("Codex 5h N/A / 7d 10%（reset 5h N/A / 7d N/A"
-                      "；窗口 24h 未展示；窗口未知未展示；窗口缺省未展示）", text)
+                      "；窗口 24h 未展示；窗口未知未展示；窗口缺省未展示；error）", text)
         self.assertNotIn("private-window", text)
 
     def test_claude_error_quota_keeps_buckets_and_status(self):
@@ -96,6 +104,7 @@ class UsageTests(unittest.TestCase):
         accounts = self.quotas["machines"][0]["accounts"]
         for account in accounts:
             account["status"] = "error"
+        self.save_snapshot()
         text = footer(self.store, self.root, self.read, now=self.now)
         self.assertIn("Claude 5h 12.5% / 7d 20%（reset 5h N/A / 7d N/A；error）", text)
         for label in ("Codex", "agy"):
@@ -140,6 +149,9 @@ class UsageTests(unittest.TestCase):
 
     def test_unavailable_summary_and_malformed_quota_do_not_block_reply(self):
         self.run_fixture(self.root, "owner", "s1", 2)
+        self.save_snapshot({"accounts": [
+            {"agent": "codex", "status": "ok", "buckets": [{"window": "5h", "usedPercent": 10},
+                                                              {"window": "weekly", "usedPercent": "bad"}]}]})
 
         def unavailable(path):
             if "summary" in path:
@@ -181,19 +193,17 @@ class UsageTests(unittest.TestCase):
 
     def test_native_optional_read_uses_rpc_budget_and_separate_failure_cache(self):
         transport = Mock()
-        transport.request.side_effect = [HubError("forbidden", status=403), self.quotas]
+        transport.request.side_effect = [HubError("forbidden", status=403), self.summary]
         client = HapiClient(transport)
         summary = "/api/usage/summary?range=7d"
-        quotas = "/api/usage/quotas"
         self.assertEqual(client.usage_request(summary), UsageFailure.AUTH)
         self.assertEqual(client.usage_request(summary), UsageFailure.AUTH)
-        self.assertEqual(client.usage_request(quotas), self.quotas)
+        self.assertEqual(client.usage_request("/api/usage/quotas"), UsageFailure.UNSUPPORTED)
         self.assertEqual(transport.request.call_args_list, [
             call("GET", summary, timeout=USAGE_TIMEOUT, auth_retry=True),
-            call("GET", quotas, timeout=USAGE_TIMEOUT, auth_retry=True),
         ])
         transport.request.side_effect = [self.summary]
         with patch("v2.hapi_client.USAGE_FAILURE_TTL", 0):
             self.assertEqual(client.usage_request(summary), self.summary)
-        self.assertEqual(client.usage_request(quotas), self.quotas)
-        self.assertEqual(transport.request.call_count, 3)
+        self.assertEqual(client.usage_request(summary), self.summary)
+        self.assertEqual(transport.request.call_count, 2)

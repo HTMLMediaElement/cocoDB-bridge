@@ -14,8 +14,8 @@ ARCHIVE_CLEANUP_ERRORS = frozenset({"archive-cleanup-unconfirmed", "archive-clea
 _NATIVE_ERROR_CODES = ARCHIVE_CLEANUP_ERRORS | {"session_inactive", "session_not_found", "access_denied",
                                                "resume_unavailable", "resume_failed", "no_machine_online",
                                                "runner_upgrade_required"}
-# The Hub allows 20s for the machine quota RPC. Leave room for the HTTP
-# exchange; a failed observation must not poison the one-minute success cache.
+# Explicit quota collection allows room for the Hub's 20s machine RPC.
+# The usage cache below covers passive dashboard summaries only.
 USAGE_TIMEOUT = 25
 USAGE_SUCCESS_TTL = 60
 USAGE_FAILURE_TTL = 5
@@ -306,7 +306,10 @@ class HapiClient:
         Return native JSON on success or a whitelisted UsageFailure. Only one
         bounded JWT refresh is allowed; neither 403 nor provider failures retry.
         """
-        dashboard = path.startswith("/api/usage/") or path.endswith("/agent-quotas")
+        endpoint = parse.urlsplit(path).path.rstrip("/")
+        if endpoint.endswith("/agent-quotas") or endpoint == "/api/usage/quotas":
+            return UsageFailure.UNSUPPORTED  # active probes belong exclusively to usage-refresh
+        dashboard = path.startswith("/api/usage/")
         now = time.monotonic()
         if dashboard:
             with self._usage_lock:
@@ -323,9 +326,7 @@ class HapiClient:
             value = self.transport.request("GET", path, timeout=budget, auth_retry=True)
             if not isinstance(value, dict):
                 value = UsageFailure.HTTP
-            elif ((path.startswith("/api/usage/summary") and not isinstance(value.get("totals"), dict))
-                  or (path.startswith("/api/usage/quotas") and not isinstance(value.get("machines"), list))
-                  or (path.endswith("/agent-quotas") and not isinstance(value.get("accounts"), list))):
+            elif path.startswith("/api/usage/summary") and not isinstance(value.get("totals"), dict):
                 value = UsageFailure.UNSUPPORTED
         except (HubError, OSError, HTTPException, ValueError, TypeError, KeyError) as exc:
             value = usage_failure(exc)

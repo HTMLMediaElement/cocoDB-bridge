@@ -6,15 +6,14 @@ import math
 import re
 import sqlite3
 import time
-from urllib.parse import quote
 
 from .hapi_client import (HapiClient, UsageFailure, envelope, is_idle, message_position, session_path,
                           usage_failure, usage_history)
+from .quota import NO_QUOTA_BACKENDS, QUOTA_BACKENDS, QUOTA_FRESH_MS, snapshot_key
 
 USAGE_MARKER = "<!-- cocodb:v2 usage -->"
 BOUNDARY = "\n\n" + USAGE_MARKER + "\n"
 USAGE_FOOTER_BUDGET = 26
-QUOTA_FRESH_MS = 60_000  # HAPI runner's quota cache TTL
 AGENTS = frozenset({"claude", "codex", "agy", "dsh", "cursor"})
 ROLES = frozenset({"worktree_coder", "host_ops", "cross_reviewer", "advisor", "manual_attached"})
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
@@ -577,36 +576,26 @@ def _task_usage(store, task_id, now):
     return text, origin.get("machine_id") or own.get("machine_id"), runs, _scopes(tasks, all_runs, runs, now)
 
 
-def _quota_entry(read, machine):
+def _quota_entry(store, machine):
+    """Local snapshot only: this function has no network reader or probe path."""
     if not isinstance(machine, str) or not machine:
-        return {}, "unavailable"
-    direct = read(f"/api/machines/{quote(machine, safe='')}/agent-quotas")
-    if isinstance(direct, dict) and isinstance(direct.get("accounts"), list):
-        return direct, None
-    if direct == UsageFailure.AUTH:
-        return {}, UsageFailure.AUTH.value  # 403 is not retried via another endpoint
-    # Older runners/Hubs may only expose the global route. Use only an exact
-    # machine match; never borrow another machine's quotas.
-    response = read("/api/usage/quotas")
-    rows = response.get("machines") if isinstance(response, dict) else None
-    if not isinstance(rows, list):
-        failure = direct if isinstance(direct, UsageFailure) else response
-        return {}, failure.value if isinstance(failure, UsageFailure) else "unavailable"
-    entry = next((row for row in rows if isinstance(row, dict) and row.get("machineId") == machine), None)
-    if entry is None:
-        return {}, "unavailable"
-    if entry.get("supported") is not True:
-        return {}, "unsupported"
+        return {}, None
+    snapshot = _record(store.get_kv(snapshot_key(machine)))
+    entry = _record(snapshot.get("entry"))
     if not isinstance(entry.get("accounts"), list):
-        return {}, "http"
-    return entry, "http" if not entry["accounts"] and entry.get("error") else None
+        return {}, snapshot.get("failure")
+    # Collection time is a fallback only when the runner supplies no timestamp.
+    return {**entry, "fetchedAt": entry.get("fetchedAt") or snapshot.get("collected_at")}, snapshot.get("failure")
 
 
 def _quota(entry, now):
     accounts = entry.get("accounts", [])
     accounts = accounts if isinstance(accounts, list) else []
     fields = []
-    for agent, label in (("claude", "Claude"), ("codex", "Codex"), ("agy", "agy")):
+    for agent, label in QUOTA_BACKENDS:
+        if not entry:
+            fields.append(f"{label} 未采集（运行 usage-refresh 采集）")
+            continue
         windows = {"5h": [], "7d": []}
         unshown = set()
         states = set()
@@ -651,14 +640,15 @@ def _quota(entry, now):
         five, five_reset = display(windows["5h"])
         week, week_reset = display(windows["7d"])
         notes = "".join(f"；窗口{window}未展示" for window in sorted(unshown))
-        if not has_ok:
+        if states or not has_ok:
             notes += f"；{'/'.join(sorted(states or {'unavailable'}))}"
         fields.append(f"{label} 5h {five} / 7d {week}（reset 5h {five_reset} / 7d {week_reset}{notes}）")
     fetched = entry.get("fetchedAt")
     observed = _observed(fetched)
     if observed != "N/A" and now - fetched > QUOTA_FRESH_MS:
-        observed += "；快照待更新"
-    return " · ".join(fields) + " · dsh N/A (unsupported)", observed
+        observed += f"；过期（{int((now - fetched) // 60_000)} 分钟前）"
+    unsupported = " / ".join(NO_QUOTA_BACKENDS) + "：HAPI 无额度支持"
+    return " · ".join([*fields, unsupported]), observed
 
 
 def _sample(read, jobs):
@@ -704,8 +694,7 @@ def footer(store, task_id, read=None, *, now, op=None):
     except (KeyError, TypeError, ValueError, OSError, AttributeError, sqlite3.Error):
         task, machine, runs, scopes = "N/A", None, [], {}
 
-    jobs = {"summary": lambda get: get("/api/usage/summary?range=7d"),
-            "quota": lambda get: _quota_entry(get, machine)}
+    jobs = {"summary": lambda get: get("/api/usage/summary?range=7d")}
     jobs.update({("session", sid): lambda get, sid=sid, scope=scope: _session_sample(get, sid, scope)
                  for sid, scope in scopes.items() if scope.windows})
     samples = _sample(read, jobs)
@@ -731,11 +720,9 @@ def footer(store, task_id, read=None, *, now, op=None):
     if isinstance(summary, UsageFailure):
         summary_at += f"；{summary.value}"
     try:
-        sample = samples.get("quota")
-        entry, status = sample if isinstance(sample, tuple) else ({}, sample.value if isinstance(sample, UsageFailure)
-                                                                 else "unavailable")
+        entry, status = _quota_entry(store, machine)
         quotas, quota_at = _quota(entry, now)
-    except (TypeError, ValueError, KeyError, OverflowError):
+    except (TypeError, ValueError, KeyError, OverflowError, sqlite3.Error):
         quotas, quota_at = _quota({}, now)
         status = "unavailable"
     quota_at += f"；{status}" if status else ""

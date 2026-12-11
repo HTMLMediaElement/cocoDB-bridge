@@ -110,16 +110,41 @@ bound sessions, dispatches, observed turn spans and normalized HAPI message
 usage within binding intervals (partial coverage is marked); completed replies
 use native turn usage or an explicitly approximate stable-interval delta,
 and the mean includes only attributable replies.
-The current line uses native `/api/usage/summary?range=7d` and the Owner
-machine's `/api/machines/:id/agent-quotas` (global quotas only as fallback,
-5h/7d used percentages, max bucket and its reset, machine fetched time);
-controller-only bounded sampling caches dashboard successes for one minute
-and failures briefly, uses `N/A` for unavailable fields and never posts account
-labels or provider error text. These observations, including HAPI's statistical
+The current line reads native `/api/usage/summary?range=7d`; passive summary
+successes are cached for one minute and failures briefly. Quotas come only from
+the Owner machine's persisted ledger snapshot, independently of network sampling.
+The footer never requests quota endpoints, including on cold start or retries.
+It shows Claude, Codex and agy separately (5h/7d used percentages, max bucket and
+its reset, machine fetched time). dsh, kimi and cursor show `HAPI 无额度支持`;
+no snapshot shows `未采集（运行 usage-refresh 采集）`, and snapshots older than
+10 minutes show `过期（N 分钟前）` while retaining their observed values.
+The footer never posts account labels or provider error text.
+These observations, including HAPI's statistical
 request counts, are not a billing ledger, scheduling budget or quota gate.
 The full footer is frozen in the existing post body when the pending send is
 claimed; retries compare the original source and read back the exact published
 body with the op marker last. Previously sent/unconfirmed bodies are unchanged.
+
+Quota collection is explicit and machine-wide:
+
+```sh
+python3 -m v2.cli --db /path/to/ledger.sqlite --hub https://hapi.example usage-refresh MACHINE_ID
+# Explicitly override the default 600-second minimum (positive finite seconds):
+python3 -m v2.cli --db /path/to/ledger.sqlite --hub https://hapi.example usage-refresh MACHINE_ID --min-interval 1200
+```
+
+Supply the runtime's `COCODB_HAPI_TOKEN` as for `tick`; the CLI never discovers
+credentials. Use the same `--db` as the controller. Before probing, the command
+prints a warning: HAPI probes **claude+codex+agy together**, and its Claude probe
+can affect OAuth login state. It makes one machine quota request at
+`/api/machines/:id/agent-quotas`, with no global fallback or background scheduler.
+Snapshots and attempted collection times persist in SQLite `kv` under
+`usage:quota:MACHINE_ID`. The default minimum is **600 seconds between attempts**,
+including failures, across restarts. Concurrent calls reserve before network I/O;
+an in-flight reservation also applies when the interval is explicitly shortened.
+Failures return nonzero, retain the previous snapshot and keep the cooldown.
+An explicit low-frequency collection still invokes the upstream active probes;
+it cannot guarantee OAuth safety within HAPI itself.
 
 `child-create`, `child-attach`, `dispatch`, `post`, `close`, `park`, and `reclaim` reserve intents in
 the ledger. One `loop` performs I/O; `tick` is its one-shot equivalent.

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from v2.cli import default_owner_spawn, main, parser
 from v2.store import Store
+from v2.quota import snapshot_key
 from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
 from v2.usage import source_body, USAGE_MARKER
 
@@ -54,6 +55,8 @@ class CliTests(unittest.TestCase):
                                                   {"window": "5h", "usedPercent": 20}]}]}]}
             issue = gh.add_issue(90, "New issue", body="Please check the facts")
             with Store(db) as store:
+                store.set_kv(snapshot_key("m1"), {"entry": hub.usage_quotas["machines"][0],
+                                                   "collected_at": hub.clock()})
                 store.record_event({"repo": "example/repo", "number": 90, "key": "issue:10090",
                                     "kind": "issue", "actor": "oodavy41", "issue_state": "open",
                                     "title": issue["title"], "body": issue["body"], "issue_snapshot": issue})
