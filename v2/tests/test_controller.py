@@ -288,6 +288,8 @@ class ControllerTests(unittest.TestCase):
         self.settle("one")
         event = {"repo": "example/repo", "number": 1, "actor": "oodavy41"}
         self.store.record_event(dict(event, key="comment:13", kind="comment", body="Please explain."))
+        self.gh.add_issue(1, "Root")
+        self.gh.close_issue(1)
         self.store.record_event(dict(event, key="closed:14", kind="closed", issue_state="closed"))
         self.core.tick()
         run_id = self.store.runs(self.root["id"])[-1]["id"]
@@ -308,6 +310,8 @@ class ControllerTests(unittest.TestCase):
         self.settle("one")
         event = {"repo": "example/repo", "number": 1, "actor": "oodavy41"}
         self.store.record_event(dict(event, key="comment:13", kind="comment", body="Please explain."))
+        self.gh.add_issue(1, "Root")
+        self.gh.close_issue(1)
         self.store.record_event(dict(event, key="closed:14", kind="closed", issue_state="closed"))
         self.core.tick()
         run_id = self.store.runs(self.root["id"])[-1]["id"]

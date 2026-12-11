@@ -215,6 +215,12 @@ class FakeGh:
         self.issues[number] = row
         return row
 
+    def close_issue(self, number, *, actor="oodavy41", at="2026-12-11T00:00:00Z"):
+        row = self.issues[number]
+        row.update(state="closed", closed_at=at,
+                   closed_by={"login": actor, "type": "Bot" if actor == "cocoDB-bot" else "User"})
+        return deepcopy(row)
+
     def require_bot(self):
         from v2.github_sync import BOT, GhError
         if self.request("GET", "user").get("login") != BOT:

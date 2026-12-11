@@ -241,7 +241,7 @@ class AutomationRuntimeTests(unittest.TestCase):
                 for exists in (False, True):
                     self.assertEqual(route_event(event, exists=exists).action, "ignore")
         issue = self.gh.issues[1]
-        issue["state"] = "closed"
+        self.gh.close_issue(1, actor="cocoDB-bot")
         event = {"key": "closed:1", "repo": "example/repo", "number": 1, "kind": "closed",
                  "actor": "cocoDB-bot", "actor_type": "Bot", "issue_state": "closed"}
         self.assertEqual(route_event(event, exists=False).action, "ignore")
@@ -255,6 +255,67 @@ class AutomationRuntimeTests(unittest.TestCase):
         self.assertEqual(raw["issue"]["state"], "closed")
         self.assertEqual(self.store.runs(), [])
         self.assertEqual(self.hub.calls, [])
+
+    def test_reconcile_issue_close_repairs_done_ignored_event_without_hapi(self):
+        snapshot = self.gh.close_issue(1, actor="cocoDB-bot")
+        event = {"key": "closed:old", "repo": "example/repo", "number": 1, "kind": "closed",
+                 "actor": "cocoDB-bot", "issue_state": "closed", "issue_snapshot": snapshot}
+        self.store.record_event(event)
+        self.store.set_event(event, state="done", detail="bot output is not input", task_id=self.root)
+        args = ["--db", str(self.db), "--task-root", str(self.path / "tasks"),
+                "reconcile-issue-close", self.root]
+        with patch("v2.cli.Gh", return_value=self.gh), patch("v2.cli.HttpTransport") as transport:
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(main(args), 0)
+                self.assertEqual(json.loads(output.getvalue())["state"], "closing")
+            transport.assert_not_called()
+        self.core.tick()
+        self.assertEqual(self.store.task(self.root)["state"], "closed")
+        package = json.loads((Path(self.store.task(self.root)["metadata"]["task_directory"]) / "context.json").read_text())
+        self.assertEqual(package["tasks"][0]["state"], "closed")
+        self.assertEqual(self.store.events()[0]["detail"], "bot output is not input")
+        self.assertEqual(self.store.runs(), [])
+        self.assertEqual(self.hub.calls, [])
+
+    def test_stale_closed_event_and_explicit_repair_do_not_close_reopened_issue(self):
+        snapshot = self.gh.close_issue(1, actor="cocoDB-bot")
+        event = {"key": "closed:old", "repo": "example/repo", "number": 1, "kind": "closed",
+                 "actor": "cocoDB-bot", "issue_state": "closed", "issue_snapshot": snapshot}
+        self.store.record_event(event)
+        self.gh.issues[1].update(state="open", closed_at=None, closed_by=None)
+        self.core.tick()
+        self.assertEqual(self.store.task(self.root)["state"], "open")
+        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertIn("no longer closed", self.store.events()[0]["detail"])
+        with self.assertRaisesRegex(ValueError, "no longer closed"):
+            self.core.reconcile_issue_close(self.root)
+        self.gh.close_issue(1, at="2026-12-11T01:00:00Z")
+        self.core._route(event)
+        self.assertEqual(self.store.task(self.root)["state"], "open")
+        self.assertIn("closure changed", self.store.events()[0]["detail"])
+        self.core.reconcile_issue_close(self.root)
+        self.assertEqual(self.store.task(self.root)["state"], "closing")
+
+    def test_waiting_close_event_rechecks_current_state_after_reopen(self):
+        self.dispatch_root()
+        snapshot = self.gh.close_issue(1)
+        event = {"key": "closed:waiting", "repo": "example/repo", "number": 1, "kind": "closed",
+                 "actor": "oodavy41", "issue_state": "closed", "issue_snapshot": snapshot}
+        self.store.record_event(event)
+        self.core.tick()
+        self.assertEqual(self.store.events()[0]["state"], "waiting")
+        self.gh.issues[1].update(state="open", closed_at=None, closed_by=None)
+        self.core.tick()
+        self.assertEqual(self.store.events()[0]["state"], "done")
+        self.assertEqual(self.store.task(self.root)["state"], "open")
+        self.assertFalse(any(path.endswith("/archive") for _, path, *_ in self.hub.calls))
+        self.assertEqual(len(self.store.runs()), 1)
+        self.assertEqual(sum(path.endswith("/messages") for _, path, *_ in self.hub.calls), 1)
+        count = len(self.gh.calls)
+        with self.assertRaisesRegex(ValueError, "unknown Issue"):
+            self.core.reconcile_issue_close("example/repo#99")
+        self.assertEqual(len(self.gh.calls), count)
 
     def test_child_create_collision_prefix_is_effective_and_idempotent(self):
         second_root = self.core.add_task("example/repo", 10, title="Other root")["id"]

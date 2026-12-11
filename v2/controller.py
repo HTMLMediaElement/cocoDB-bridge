@@ -336,6 +336,14 @@ class Controller:
                                    state="closed" if task["state"] == "closed" else "closing",
                                    detail="close requested" if task["state"] != "closed" else task["detail"])
 
+    def reconcile_issue_close(self, task_id):
+        """Reserve closure for one registered Issue after a fresh GitHub readback."""
+        self._task(task_id)
+        snapshot, detail = self.github.closed_issue(task_id)
+        if snapshot is None:
+            raise ValueError(detail)
+        return self.close(task_id)
+
     def reclaim(self, task_id):
         task = self._task(task_id)
         if task["state"] != "closed":
@@ -1094,6 +1102,9 @@ class Controller:
         if action == "needs-human":
             return finish("needs-human", route.detail)
         if action == "close":
+            snapshot, detail = self.github.closed_issue(task_id, observed=event)
+            if snapshot is None:
+                return finish(detail=detail)
             if task["state"] in ("open", "parked"):
                 # An observed Issue closure must not cut off an already reserved
                 # reply. Explicit CLI close keeps its stop semantics.

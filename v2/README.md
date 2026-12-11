@@ -191,6 +191,13 @@ completion facts; an attempted spawn with unresolved identity remains visible.
 Bot comments and Issue creation remain ignored, while bot closure events for
 registered tasks synchronize local closure and the Context Package.
 
+`reconcile-issue-close OWNER/REPO#N` verifies the current GitHub Issue identity,
+closure time and closer, then reserves close for that registered task only. It
+repairs previously ignored events without replaying their payloads or creating
+an Owner. It needs GitHub access but no HAPI token; the controller loop performs
+native stop and refreshes the Context Package. Reopened Issues are rejected;
+stale events from an earlier closure cannot close a later reopen/close cycle.
+
 `reconcile-run RUN_ID` queries native queue/session/message evidence and updates
 the ledger without sending input, resuming a session or retrying a model. It can
 recover an indeterminate receipt only when the bounded transcript proves the

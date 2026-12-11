@@ -257,6 +257,24 @@ class GithubSync:
             raise ValueError("GitHub Issue identity changed")
         return row
 
+    def closed_issue(self, task_id, *, observed=None):
+        """Read the current closure; a historical event cannot close a later cycle."""
+        row = self.issue(task_id)
+        self.snapshot_dirty.add(task_id)
+        if row.get("state") != "closed":
+            return None, "Issue snapshot is no longer closed"
+        if "pull_request" in row:
+            raise ValueError("pull requests are not Issue closures")
+        if not _epoch(row.get("closed_at")) or not (row.get("closed_by") or {}).get("login"):
+            raise ValueError("current Issue closure time/actor unconfirmed")
+        if observed:
+            snapshot = observed.get("issue_snapshot") or {}
+            closed_at = snapshot.get("closed_at") or (observed.get("raw") or {}).get("created_at")
+            if ((snapshot.get("id") is not None and snapshot["id"] != row["id"])
+                    or closed_at and _epoch(closed_at) != _epoch(row["closed_at"])):
+                return None, "Issue closure changed since the observed event"
+        return row, ""
+
     def reserve_child(self, op, parent, kind, prefix, *, title=None, body=None, child=None, project_item=None,
                       workspace=None, branch=None, dispatch=None, at=None, rejection=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", op):

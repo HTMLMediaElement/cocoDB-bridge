@@ -148,6 +148,8 @@ def parser():
     status.add_argument("issue", nargs="?", type=issue)
     reconcile = sub.add_parser("reconcile-run", help="read native run evidence without replaying input")
     reconcile.add_argument("run_id")
+    repair_close = sub.add_parser("reconcile-issue-close", help="verify current GitHub closure for one registered Issue")
+    repair_close.add_argument("issue", type=issue)
     for name in ("tick", "loop"):
         worker = sub.add_parser(name, help="perform one tick" if name == "tick" else "run the single controller")
         worker.add_argument("--repo", action="append", default=[], help="explicit repository to poll")
@@ -288,6 +290,8 @@ def main(argv=None):
                     value = controller.status(args.issue)
                 case "reconcile-run":
                     value = controller.reconcile_run(args.run_id)
+                case "reconcile-issue-close":
+                    value = controller.reconcile_issue_close(args.issue)
                 case "tick":
                     controller.tick(args.repo)
                     value = controller.status()
