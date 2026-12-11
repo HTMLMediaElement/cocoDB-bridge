@@ -64,6 +64,29 @@ class AutomationRuntimeTests(unittest.TestCase):
             reopened.finish_close(second, stopped=False)
             reopened.reserve_dispatch(self.child(4), "three", "Work", spawn=self.spawn)
 
+    def test_child_writer_collision_recovers_same_child_after_unstarted_close(self):
+        busy = self.child(2)
+        self.core.dispatch(busy, "busy", "Work", spawn=self.spawn)
+        self.store.set_run("busy", state="needs-human", detail="not started")
+        request = dict(title="Fix", body="Scope", dispatch={
+            "run_id": "child", "spawn": self.spawn, "prompt": "Code"})
+        self.core.reserve_child(self.root, "writer-op", "worktree_coder", **request)
+        self.core.tick()
+        record = self.store.child_op("writer-op")
+        self.assertEqual(record["state"], "waiting")
+        child = record["child"]
+        self.assertIsNone(self.store.run("child"))
+        self.assertEqual(self.core.reserve_child(self.root, "writer-op", "worktree_coder", **request), record)
+        self.core.close(busy)
+        self.core.tick()
+        self.core.tick()
+        self.assertEqual(self.store.child_op("writer-op")["state"], "done")
+        self.assertEqual(self.store.child_op("writer-op")["child"], child)
+        self.assertEqual(self.store.run("child")["task_id"], child)
+        self.assertEqual(sum(method == "POST" and path == "repos/example/repo/issues"
+                             for method, path, *_ in self.gh.calls), 1)
+        self.assertEqual(sum(path.endswith("/spawn") for _, path, *_ in self.hub.calls), 1)
+
     def test_unstarted_needs_human_reservation_closes_without_gate_or_native_io(self):
         child = self.child(2)
         self.core.dispatch(child, "one", "Work", spawn=self.spawn)

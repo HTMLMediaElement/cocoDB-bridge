@@ -108,6 +108,10 @@ def issue_key(repo, number):
     return f"{repo.lower()}#{int(number)}"
 
 
+class ActiveWriterError(ValueError):
+    """A still-live coder temporarily owns the requested directory."""
+
+
 class Store:
     def __init__(self, path):
         self.conn = sqlite3.connect(path, timeout=5, isolation_level=None)
@@ -305,7 +309,7 @@ class Store:
                          AND r.state NOT IN ('settled','closed') LIMIT 1""",
                     (writer_directory, writer_machine))
                 if conflict:
-                    raise ValueError(f"active worktree_coder run {conflict['id']} owns directory {writer_directory}")
+                    raise ActiveWriterError(f"active worktree_coder run {conflict['id']} owns directory {writer_directory}")
             self.conn.execute(
                 """INSERT INTO runs(id,task_id,origin_id,session_id,directory,machine_id,spawn,resources,
                                     dispatch_local_id,prompt,created_at)

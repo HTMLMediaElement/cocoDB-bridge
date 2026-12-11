@@ -24,7 +24,7 @@ from .handoff import notice, reconcile_callbacks, reconcile_delivery
 from .hapi_client import HubError, Reconciler, envelope, is_archived, is_idle, metadata, runner_owned
 from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
-from .store import dumps, issue_key, now_ms
+from .store import ActiveWriterError, dumps, issue_key, now_ms
 from .task_context import inside, root_owner_prompt, sync_packages, task_directory
 from .workspace import (DEFAULT_AGENTS_DB, ProjectDirectoryError, directory_error, parse_project_roots,
                         resolve_project_root, validate_directory)
@@ -192,6 +192,9 @@ class Controller:
                 receipt["error"] = f"{type(exc).__name__}: {exc}"
                 LOG.warning("child %s label attach (%d/%d): %s", op, receipt["tries"],
                             LABEL_ATTEMPTS, exc)
+        if isinstance(dispatch_error, ActiveWriterError):
+            self.store.set_child(op, state="waiting", detail=str(dispatch_error), labels=receipt)
+            return
         if dispatch_error is not None:
             self.store.set_child(op, labels=receipt)
             raise dispatch_error
