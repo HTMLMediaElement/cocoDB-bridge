@@ -233,7 +233,7 @@ def directory_error(kind, directory, reasons, *, project_roots=None, agents_db=D
         f"{kind or 'Owner'} directory {directory} rejected: {'; '.join(reasons)}. "
         f"Current legal project roots: {legal}. Fix the listed registration/migration invariants "
         f"with init-workspace/migrate-workspace against {Path(agents_db).resolve()}, "
-        "choose the legal directory in --spawn-json, then retry the same --op (or --run-id).")
+        "choose a legal spawn directory, then retry the same --op (or --run-id).")
 
 
 def validate_directory(kind, spawn, *, project_roots=None, agents_db=DEFAULT_AGENTS_DB):

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from v2.cli import default_owner_spawn, main, parser
 from v2.store import Store
 from v2.quota import snapshot_key
-from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch
+from v2.tests.fakes import Clock, FakeGh, FakeHub, child_dispatch, child_flags
 from v2.usage import source_body, USAGE_MARKER
 
 
@@ -147,13 +147,14 @@ class CliTests(unittest.TestCase):
             parent = gh.add_issue(1, "Root")
             common = ["--no-project-roots-strict", "--db", str(db), "--hub", "http://fake.invalid", "--gh-config-dir", "/fixture/bot"]
             spec = child_dispatch("first-child")
+            spec["spawn"]["model"] = "fixture"
             with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
                     patch("v2.cli.HttpTransport", return_value=hub), patch("v2.cli.Gh", return_value=gh) as client, \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(main(common + ["child-create", "example/repo#1", "--op", "new-code",
                                                 "--kind", "worktree_coder", "--title", "Fix",
                                                 "--body", "Fixture body", "--run-id", spec["run_id"],
-                                                "--spawn-json", json.dumps(spec["spawn"]),
+                                                *child_flags(db.parent, "code", spec["spawn"]),
                                                 "--prompt", spec["prompt"]]), 0)
                 self.assertEqual(gh.calls, [])
                 with Store(db) as store:
@@ -190,8 +191,9 @@ class CliTests(unittest.TestCase):
             create = common + ["child-create", "example/repo#1", "--kind", "host_ops",
                                "--op", "ops", "--title", "Ops", "--body", "Scope"]
             spec = child_dispatch("review-run")
+            spec["spawn"]["model"] = "fixture"
             resources = {"temporary": {"path": "/runs/review-run"}}
-            flags = ["--run-id", spec["run_id"], "--spawn-json", json.dumps(spec["spawn"]),
+            flags = ["--run-id", spec["run_id"], *child_flags(db.parent, "crossreview_large", spec["spawn"]),
                      "--prompt-file", str(prompt), "--resources-json", json.dumps(resources)]
             manual = common + ["child-attach", "example/repo#1", "example/repo#3",
                                "--kind", "manual_attached", "--op", "manual"]

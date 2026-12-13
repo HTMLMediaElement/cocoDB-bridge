@@ -58,16 +58,19 @@ def spawn_flags(parser):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--delegate-result-file", metavar="FILE|-",
                         help="consume the unchanged delegate.resolve JSON result (or stdin)")
-    source.add_argument("--spawn-json", type=obj, help="legacy resolved native spawn object")
+    source.add_argument("--spawn-json", type=obj, help="legacy native spawn (dispatch and advisor only)")
     parser.add_argument("--machine", help="explicit HAPI machine for --delegate-result-file")
     parser.add_argument("--directory", help="prepared canonical absolute directory for --delegate-result-file")
 
 
-def read_spawn(args):
+def read_spawn(args, kinds):
     """Consume resolver fields in code, without another registry or model override."""
     if not hasattr(args, "delegate_result_file"):
         return None
+    child = args.command in ("child-create", "child-attach")
     if args.delegate_result_file is None:
+        if child and args.spawn_json is not None:
+            raise ValueError(f"{args.command} requires --delegate-result-file instead of --spawn-json")
         if args.machine is not None or args.directory is not None:
             raise ValueError("--machine and --directory require --delegate-result-file")
         return args.spawn_json
@@ -89,6 +92,10 @@ def read_spawn(args):
             raise ValueError("expected one JSON text block in delegate.resolve MCP result")
         result = json.loads(content[0]["text"])
         check_result(result)
+    if child:
+        role = kinds.get(args.kind)["role"]
+        if not role or result.get("role") != role:
+            raise ValueError(f"{args.kind} requires delegate.resolve role {role!r}, got {result.get('role')!r}")
     resolution = result.get("resolution")
     check_result(resolution)
     if resolution.get("resolve") in ("error", "failed", "unresolved"):
@@ -268,7 +275,8 @@ def main(argv=None):
         cli.error("--interval must be positive")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        spawn = read_spawn(args)  # Parse before binding Issues or reserving any intent.
+        kinds = Kinds(args.kinds)
+        spawn = read_spawn(args, kinds)  # Parse before binding Issues or reserving any intent.
         with Store(args.db) as store:
             if args.command == "usage-refresh":
                 value = refresh_quotas(store, HttpTransport(args.hub, token), args.machine,
@@ -276,7 +284,6 @@ def main(argv=None):
                                        notice=lambda text: print(text, file=sys.stderr, flush=True))
                 print(json.dumps(value, indent=2, ensure_ascii=False))
                 return 0
-            kinds = Kinds(args.kinds)
             hapi = HapiClient(HttpTransport(args.hub, token)) if needs_hapi else None
             github = GithubSync(store, Gh(config_dir=args.gh_config_dir),
                                 usage_reader=hapi.usage_request if hapi else None)

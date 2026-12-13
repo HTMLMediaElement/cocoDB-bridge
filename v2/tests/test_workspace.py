@@ -15,7 +15,7 @@ from v2.controller import Controller, RECONCILE_DEADLINE_MS
 from v2.github_sync import GithubSync
 from v2.hapi_client import HapiClient, HubError
 from v2.store import Store
-from v2.tests.fakes import Clock, FakeGh, FakeHub
+from v2.tests.fakes import Clock, FakeGh, FakeHub, child_flags
 from v2.workspace import (ProjectDirectoryError, parse_project_roots, resolve_project_root,
                           validate_workspace, workspace_registry)
 
@@ -337,7 +337,8 @@ class DirectoryAdmissionTests(WorkspaceFixture):
         dispatch = flags + ["dispatch", root, "--run-id", "owner", "--spawn-json", json.dumps(self.spawn()),
                             "--prompt", "Own"]
         child = flags + ["child-create", root, "--op", "op", "--kind", "worktree_coder", "--title", "Fix",
-                         "--run-id", "child", "--spawn-json", json.dumps(self.spawn()), "--prompt", "Work",
+                         "--run-id", "child", "--prompt", "Work",
+                         *child_flags(self.base, "code", self.spawn(model="fixture")),
                          "--body", "Scope"]
         with patch("v2.cli.Gh", return_value=self.gh), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -386,8 +387,8 @@ class DirectoryAdmissionTests(WorkspaceFixture):
         root = self.root_task()
         flags = ["--db", str(self.base / "ledger.sqlite"), "--agents-db", str(self.agents_db)]
         args = flags + ["child-create", root, "--op", "cli", "--kind", "worktree_coder", "--title", "Fix",
-                        "--body", "Scope", "--run-id", "child", "--prompt", "Work", "--spawn-json",
-                        json.dumps(self.spawn(self.base / "wrong"))]
+                        "--body", "Scope", "--run-id", "child", "--prompt", "Work",
+                        *child_flags(self.base, "code", self.spawn(self.base / "wrong", model="fixture"))]
         with patch("v2.cli.Gh", return_value=self.gh), contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(main(args), 1)
         self.assertIn("Current legal project roots", errors.getvalue())

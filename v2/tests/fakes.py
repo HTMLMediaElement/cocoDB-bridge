@@ -1,7 +1,15 @@
 """Native-shaped fixtures; no credentials, network, shared paths or real hub."""
+import json
 from copy import deepcopy
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
+
+
+def child_flags(base, role, spawn):
+    source = base / "delegate.json"
+    source.write_text(json.dumps({"role": role, "resolution": {
+        "runtime": spawn["agent"], "execution_target": spawn["model"]}}))
+    return ["--delegate-result-file", str(source), "--machine", spawn["machine"], "--directory", spawn["directory"]]
 
 
 def child_dispatch(run_id):

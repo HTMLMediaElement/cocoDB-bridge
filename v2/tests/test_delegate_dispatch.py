@@ -15,7 +15,7 @@ from v2.tests.fakes import FakeGh
 
 
 def delegate_result(agent, target=None, **fields):
-    return {"resolution": {"runtime": agent, "execution_target": target, **fields},
+    return {"role": "code", "resolution": {"runtime": agent, "execution_target": target, **fields},
             # These fields must never override the authoritative resolution.
             "spawn_peer": {"agent": "wrong", "model": "wrong", "effort": "wrong"},
             "peer_supported": agent != "agy"}
@@ -34,17 +34,46 @@ class DelegateCliTests(unittest.TestCase):
             store.add_task("example/repo", 2, parent="example/repo#1", kind=kind)
         return db
 
-    def command(self, db, operation, *, run="run"):
+    def command(self, db, operation, *, run="run", kind="worktree_coder"):
         args = ["--no-project-roots-strict", "--db", str(db), operation]
         if operation == "dispatch":
             return args + ["example/repo#2", "--run-id", run, "--prompt", "Work"]
         args += ["example/repo#1"]
         if operation == "child-attach":
             args += ["example/repo#3"]
-        args += ["--kind", "worktree_coder", "--op", run, "--run-id", run, "--prompt", "Work"]
+        args += ["--kind", kind, "--op", run, "--run-id", run, "--prompt", "Work"]
         if operation == "child-create":
             args += ["--title", "Work", "--body", "Scope"]
         return args
+
+    def test_host_ops_requires_matching_resolver_role_before_reservation(self):
+        flags = ["--delegate-result-file", "-", "--machine", "m1", "--directory", "/runs/ops"]
+        raw = {"machine": "m1", "directory": "/runs/ops", "agent": "cursor", "model": "opus_cursor"}
+        for operation in ("child-create", "child-attach"):
+            db = self.ledger(operation)
+            command = self.command(db, operation, kind="host_ops")
+            wrong = delegate_result("cursor", "opus_cursor")
+            del wrong["role"]
+            for role in (None, "decide", "crossreview_large"):
+                result = {**wrong, "role": role} if role else wrong
+                wrapped = {"role": "host_ops", "content": [{"type": "text", "text": json.dumps(result)}]}
+                with self.subTest(operation=operation, role=role), patch("sys.stdin", io.StringIO(json.dumps(wrapped))), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(main(command + flags), 1)
+                    self.assertIn("requires delegate.resolve role", errors.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(main(command + ["--spawn-json", json.dumps(raw)]), 1)
+                self.assertIn("--delegate-result-file", errors.getvalue())
+            with Store(db) as store:
+                self.assertIsNone(store.child_op("run"))
+            valid = delegate_result("codex", "gpt-6.3-astra", effort="medium")
+            valid["role"] = "host_ops"
+            with patch("sys.stdin", io.StringIO(json.dumps(valid))), patch("v2.cli.Gh", return_value=FakeGh()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(command + flags), 0)
+            with Store(db) as store:
+                spawn = store.child_op("run")["request"]["dispatch"]["spawn"]
+                self.assertEqual((spawn["model"], spawn["effort"]), ("gpt-6.3-astra", "medium"))
 
     def test_file_and_stdin_results_derive_persisted_dispatch_and_atomic_children(self):
         cases = (

@@ -239,8 +239,8 @@ or null execution target omits `model`, allowing the runtime to choose it.
 Other native runtimes use the exact nonempty execution target. Existing HAPI
 handling maps Codex effort, drops Cursor spawn effort, and applies DSH effort
 after spawn. Invalid/error/unresolved input fails before reservation.
-Legacy `--spawn-json` remains compatible with existing callers; it is mutually
-exclusive with this wrapper and is not the recommended Owner dispatch path.
+`child-create` and `child-attach` reject `--spawn-json`. For child dispatch,
+the resolver result's top-level `role` must match the configured kind's `role`.
 `--machine` and `--directory` are valid only with `--delegate-result-file`;
 there is no CLI model override. Provided raw model values must be nonempty
 strings; DSH requires exactly two nonempty strings in compact tuple JSON.
