@@ -587,7 +587,7 @@ class Reconciler:
             if now - run["stable_since"] >= self.settle_ms:
                 return {
                     "state": "needs-human" if problem else "settled",
-                    "detail": problem or "native turn stopped; business acceptance belongs to Owner",
+                    "detail": problem or "worker turn stopped; Owner routes and summarizes only",
                     "evidence": facts, "stable_since": run["stable_since"],
                 }
             return {"state": "invoked", "detail": "waiting for second separated snapshot",

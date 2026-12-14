@@ -115,7 +115,7 @@ def reconcile_callbacks(controller):
                       f"detail: {run['detail'] or '无'}\noutbound_posts:\n{posts or '无'}\n"
                       f"task_directory: {metadata.get('task_directory') or '无'}\n"
                       f"delivery_path: {delivery or '无'}\n"
-                      "请验收并决定下一步。")
+                      "只做机械核对、原样转发结论并汇总进展，不自行研判或操作。")
             _deliver_callback(controller, root, cb_id, prompt)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             LOG.warning("callback reconciliation skipped: %s", exc)
@@ -147,7 +147,7 @@ def reconcile_callbacks(controller):
                       f"run_id: {dispatch.get('run_id') or '无'}\n"
                       f"state: needs-human\ndetail: {record.get('detail') or '无'}\n"
                       f"task_directory: {metadata.get('task_directory') or '无'}\n"
-                      "请验收并决定下一步。")
+                      "只做机械核对、原样转发结论并汇总进展，不自行研判或操作。")
             _deliver_callback(controller, root, cb_id, prompt)
         except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             LOG.warning("callback reconciliation skipped: %s", exc)

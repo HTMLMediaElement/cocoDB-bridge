@@ -1,4 +1,4 @@
-"""One mechanical control loop; the Owner decides work and business acceptance."""
+"""One mechanical control loop; the Owner routes and summarizes only."""
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -801,7 +801,7 @@ class Controller:
                 if run["session_id"] != reply.session.metadata.session:
                     raise ValueError("advisor session identity differs")
                 self.store.set_run(rid, expected=run["state"], state="settled",
-                                   detail="advisor reply correlated; business acceptance belongs to Owner")
+                                   detail="advisor reply correlated; Owner forwards and summarizes only")
             except (ValueError, KeyError, sqlite3.IntegrityError):
                 self.store.set_run(rid, state="needs-human", detail="advisor result binding unconfirmed; no replay")
         elif run["state"] in ("spawning", "sending") or run["attempted_at"] is not None:

@@ -619,6 +619,7 @@ class NativeHttpTests(unittest.TestCase):
         now.advance(1000)
         run.update(reconciler.observe(run, now()))
         self.assertEqual(run["state"], "settled")
+        self.assertEqual(run["detail"], "worker turn stopped; Owner routes and summarizes only")
         self.assertTrue(self.client.archive("s1"))
         self.assertTrue(is_archived(self.client.session("s1")))
         self.assertIn(("POST", "/api/sessions/s1/resume", {}), self.wire)

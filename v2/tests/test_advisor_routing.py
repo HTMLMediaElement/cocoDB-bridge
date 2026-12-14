@@ -56,6 +56,8 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.web.start.assert_not_called()
         self.core.tick()
         self.assertEqual(self.store.run("neon-first")["state"], "settled")
+        self.assertEqual(self.store.run("neon-first")["detail"],
+                         "advisor reply correlated; Owner forwards and summarizes only")
         self.assertEqual(self.store.origin(self.child)["session_id"], CHAT)
         return self.github.comments(self.root)[0]
 

@@ -1,4 +1,4 @@
-"""Mechanical root-task package; the Owner owns README/LOG and business decisions."""
+"""Mechanical root-task package; the Owner records progress, routes and summarizes only."""
 import json
 import logging
 import os

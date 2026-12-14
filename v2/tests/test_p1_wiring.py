@@ -112,3 +112,7 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(comparable('proj:qemuxen'), comparable('proj:qemu-xen'))
         from v2.task_context import OWNER_PROMPT
         self.assertLessEqual(len(OWNER_PROMPT.read_bytes()), 1100)
+        rules = OWNER_PROMPT.read_text(encoding="utf-8")
+        for route in ("resolve(role=kind.role)", "--delegate-result-file", "[ops]/[code]",
+                      "[adv](advisor/decide", "项目 worker，结论原样转发人类"):
+            self.assertIn(route, rules)

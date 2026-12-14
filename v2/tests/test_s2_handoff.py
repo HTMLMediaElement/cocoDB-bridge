@@ -484,7 +484,7 @@ class CallbackTests(S2Fixture):
                          child["metadata"]["task_directory"]):
             self.assertIn(expected, prompt)
         self.assertNotIn("root-only", prompt)
-        self.assertTrue(prompt.endswith("请验收并决定下一步。"))
+        self.assertTrue(prompt.endswith("只做机械核对、原样转发结论并汇总进展，不自行研判或操作。"))
         self.assertEqual(self.store.events(), [])
 
         # A later ledger update cannot change the already-reserved callback.
@@ -512,7 +512,7 @@ class CallbackTests(S2Fixture):
         for expected in (run["task_id"], "run_id: run-atomic", "state: needs-human",
                          run["detail"], "outbound_posts:\n无"):
             self.assertIn(expected, callback["prompt"])
-        self.assertTrue(callback["prompt"].endswith("请验收并决定下一步。"))
+        self.assertTrue(callback["prompt"].endswith("只做机械核对、原样转发结论并汇总进展，不自行研判或操作。"))
 
     def test_child_create_rejection_returns_child_op_on_the_same_tick(self):
         self.start_owner()
@@ -530,7 +530,7 @@ class CallbackTests(S2Fixture):
                          "child create rejected by GitHub (HTTP 422)",
                          self.store.task(self.root)["metadata"]["task_directory"]):
             self.assertIn(expected, callback["prompt"])
-        self.assertTrue(callback["prompt"].endswith("请验收并决定下一步。"))
+        self.assertTrue(callback["prompt"].endswith("只做机械核对、原样转发结论并汇总进展，不自行研判或操作。"))
         self.settle(callback["id"])
         self.core.tick()
         self.assertEqual(len(self.callbacks()), 1)
@@ -792,12 +792,15 @@ class CallbackTests(S2Fixture):
 class OwnerInstructionTests(S2Fixture):
     use_context = True
 
-    def test_owner_prompt_budget_and_foreground_only_heuristic(self):
+    def test_owner_prompt_budget_and_router_only(self):
         rules = OWNER_PROMPT.read_text(encoding="utf-8")
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
-        for required in ("v4f", "2500", "仅限本前台 Owner", "原子 child-create 建派",
+        for required in ("v4f", "2500", "前台 v4f Owner 只转发信息", "原子 child-create 建派",
                          "派完即结束本轮等回流汇总",
-                         "约 5 分钟为外包经验参考，非硬杀，不限子单时长与复杂度",
+                         "禁技术分析、技术决策、根因归因、方案取舍、业务裁决",
+                         "禁 SSH、板卡/宿主机操作及环境变更、跑分析排查脚本、读写业务代码",
+                         "修改已派子单文件、前台短 delegate 试探干活",
+                         "验收只机械核对产物文件存在、状态标签自洽、无空回",
                          "需派子单或超 1 分钟先 ack 再 reply，短答直接 reply"):
             self.assertIn(required, rules)
 

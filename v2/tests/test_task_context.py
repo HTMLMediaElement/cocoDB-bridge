@@ -181,6 +181,8 @@ class TaskContextTests(unittest.TestCase):
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
         self.assertIn("v4f", rules)
         self.assertIn("2500", rules)
+        self.assertIn("v2.cli annotate <root> --vault-task", rules)
+        self.assertIn("进展经 guard 落盘，原始日志留 runtime", rules)
         child = self.child(2)
         other = self.core.add_task("example/repo", 3, title="Other root")
         self.gh.add_issue(3, "Other root", body="UNRELATED_CONTEXT")
