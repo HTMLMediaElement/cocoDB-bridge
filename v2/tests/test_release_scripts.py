@@ -101,6 +101,7 @@ elif 'show' in args:
         self.addCleanup(stop_fixture)
         result = self.run_release("--skip-tests", "HEAD")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((target.parent / "current").readlink(), target)
         self.assertIn(f"cwd={target}", result.stdout)
         self.assertIn("NRestarts=0", result.stdout)
         self.assertIn("--user daemon-reload", self.calls.read_text())

@@ -1,7 +1,6 @@
 """Offline delivery contracts at the event, native-run and GitHub boundaries."""
 import hashlib
 from pathlib import Path
-import shlex
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -275,9 +274,9 @@ class HandoffTests(unittest.TestCase):
     def test_reply_only_owner_post_instruction(self):
         key = "fixture"
         prompt = self.core._owner_post_instruction(self.root, key, reply_only=True)
-        self.assertTrue(prompt.startswith("将面向用户的实质答复写入"))
-        self.assertIn("无需读取凭据", prompt)
-        self.assertEqual(prompt.count("cd "), 1)
+        self.assertTrue(prompt.startswith("实质答复由 controller"))
+        self.assertNotIn("v2.cli", prompt)
+        self.assertEqual(prompt.count("mcp__cocodb_owner__owner_post("), 1)
         for forbidden in ("原子建派", "ack-", "child-create", "dispatch"):
             self.assertNotIn(forbidden, prompt)
 
@@ -294,12 +293,11 @@ class HandoffTests(unittest.TestCase):
             self.assertNotIn(forbidden, nudge["prompt"])
         command = nudge["prompt"].splitlines()[-1]
         self.assertEqual(command, self.store.run(key)["prompt"].splitlines()[-1])
-        args = ["--db", str(self.path / "ledger.sqlite"), "post", self.root, "--op", f"reply-{key}",
-                "--body-file", str(self.reply_path(self.root, key))]
+        self.assertIn(f"mcp__cocodb_owner__owner_post(issue='{self.root}', op='reply-{key}'", command)
         if number != 1:
-            args += ["--target", f"example/repo#{number}"]
-        argv = shlex.split(command)
-        self.assertEqual(argv[argv.index("v2.cli") + 1:], args)
+            self.assertIn(f"target='example/repo#{number}'", command)
+        else:
+            self.assertNotIn("target=", command)
         for _ in range(3):
             self.core.tick()
             self.assertEqual(self.store.events()[0]["state"], "waiting")

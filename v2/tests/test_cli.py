@@ -2,7 +2,6 @@ import contextlib
 import io
 import json
 import os
-import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,10 +76,8 @@ class CliTests(unittest.TestCase):
                 op = "reply-" + run["id"]
                 reply = task_root / "example/repo/90/runs" / (op + ".md")
                 reply.write_text("A substantive answer", encoding="utf-8")
-                command = shlex.split(run["prompt"].splitlines()[-1])
-                post_args = command[command.index("v2.cli") + 1:]
-                self.assertEqual(post_args, ["--db", str(db), "post", "example/repo#90",
-                                             "--op", op, "--body-file", str(reply)])
+                self.assertIn(f"owner_post(issue='example/repo#90', op='{op}'", run["prompt"])
+                post_args = ["--db", str(db), "post", "example/repo#90", "--op", op, "--body-file", str(reply)]
                 # Emulate the Owner's CLI reservation; only the loop has credentials/I/O.
                 native_calls = len(hub.calls)
                 github_calls = len(gh.calls)

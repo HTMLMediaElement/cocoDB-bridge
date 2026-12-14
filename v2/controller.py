@@ -6,7 +6,6 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shlex
 import sqlite3
 import subprocess
 import sys
@@ -1022,34 +1021,21 @@ class Controller:
     def _owner_post_instruction(self, task_id, key, *, target=None, ack=False, reply_only=False):
         if not self.task_root:
             return ""
-        # The runner need not inherit controller.env (or any runtime credentials).
-        db = self.store.conn.execute("PRAGMA database_list").fetchone()["file"]
-        directory = task_directory(self.task_root, task_id)
-        root = shlex.quote(str(Path(__file__).resolve().parent.parent))
+        def post(op):
+            dest = f", target={target!r}" if target and target != task_id else ""
+            return f"mcp__cocodb_owner__owner_post(issue={task_id!r}, op='{op}-{key}', body=<正文>{dest})"
 
-        def command(op):
-            path = directory / "runs" / f"{op}.md"
-            argv = [sys.executable, "-B", "-m", "v2.cli", "--db", db, "post", task_id,
-                    "--op", op, "--body-file", str(path)]
-            if target and target != task_id:
-                argv.extend(("--target", target))
-            return path, f"cd {root} && {shlex.join(argv)}"
-
-        answer, reply = command(f"reply-{key}")
-        reply_instruction = (f"将面向用户的实质答复写入 {answer}，执行以下命令预留回帖；"
-                             "无需读取凭据、手动 tick 或直接 gh 写操作，controller 会对账发布：\n" + reply)
+        reply = "实质答复由 controller 对账发布，调用 " + post("reply")
         if reply_only:
-            return reply_instruction
-        cli = f"cd {root} && {shlex.quote(sys.executable)} -B -m v2.cli --db {shlex.quote(str(db))}"
-        text = ("\n\n子 Issue 原子建派（免凭据，正文与 prompt 先写文件再引用）：\n"
-                f"{cli} child-create {task_id} --op child-<key> --kind <worktree_coder|host_ops|cross_reviewer> "
-                "--title <标题> --body-file <路径> --run-id <key> --delegate-result-file <resolve结果文件> "
-                "--machine <machine> --directory <绝对目录> --prompt-file <路径>")
+            return reply
+        text = (f"\n\n仅用 MCP：owner_annotate(root={task_id!r}, vault_task=<绝对路径>)。"
+                f"子 Issue 原子建派 mcp__cocodb_owner__owner_child_create(parent={task_id!r}, "
+                "op=<唯一键>, kind=<worktree_coder|host_ops|cross_reviewer>, title, body, run_id, "
+                "delegate_result=<mcp__delegate__resolve 原样结果>, machine, directory, prompt)。"
+                "advisor 先建单再用 owner_advisor；owner_status 查状态。")
         if ack:
-            plan, brief = command(f"ack-{key}")
-            text += (f"\n\n若需派子单或预计超过 1 分钟：先在 1 分钟内把计划（子 Issue 可稍后补链接）写入 {plan}，"
-                     "执行以下命令预留 ack（随后再用 reply 收尾，两条都会按序发布）：\n" + brief)
-        return text + "\n\n完成后" + reply_instruction
+            text += "\n若需派子单或预计超过 1 分钟，先在 1 分钟内发计划 " + post("ack")
+        return text + "\n" + reply
 
     def _acknowledge(self, event):
         """Mechanical admission receipt: zero-model latency, best effort only."""

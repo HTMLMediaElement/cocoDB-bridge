@@ -809,24 +809,20 @@ class OwnerInstructionTests(S2Fixture):
             with self.subTest(ack=ack):
                 instruction = self.core._owner_post_instruction(self.root, "fixture", ack=ack,
                                                                 target="example/repo#2")
-                self.assertIn("子 Issue 原子建派（免凭据，正文与 prompt 先写文件再引用）", instruction)
-                atomic = [line for line in instruction.splitlines() if " child-create " in line]
-                self.assertEqual(len(atomic), 1)
-                self.assertTrue(atomic[0].endswith(
-                    " child-create example/repo#1 --op child-<key> "
-                    "--kind <worktree_coder|host_ops|cross_reviewer> --title <标题> --body-file <路径> "
-                    "--run-id <key> --delegate-result-file <resolve结果文件> "
-                    "--machine <machine> --directory <绝对目录> --prompt-file <路径>"))
-                self.assertNotIn("--spawn-json", instruction)
-                self.assertNotIn(" dispatch ", instruction)
+                self.assertEqual(instruction.count("mcp__cocodb_owner__owner_child_create("), 1)
+                for field in ("parent='example/repo#1'", "delegate_result", "owner_annotate", "owner_advisor",
+                              "owner_status", "target='example/repo#2'"):
+                    self.assertIn(field, instruction)
+                for obsolete in ("v2.cli", "--body-file", "--delegate-result-file", " dispatch "):
+                    self.assertNotIn(obsolete, instruction)
                 if ack:
-                    self.assertIn("若需派子单或预计超过 1 分钟：先在 1 分钟内把计划", instruction)
-                    self.assertLess(instruction.index("--op ack-"), instruction.index("--op reply-"))
+                    self.assertIn("若需派子单或预计超过 1 分钟，先在 1 分钟内发计划", instruction)
+                    self.assertLess(instruction.index("op='ack-"), instruction.index("op='reply-"))
                 else:
-                    self.assertNotIn("--op ack-", instruction)
+                    self.assertNotIn("op='ack-", instruction)
                 reply = self.core._owner_post_instruction(self.root, "fixture", target="example/repo#2",
                                                            reply_only=True)
                 self.assertEqual(instruction.splitlines()[-1], reply.splitlines()[-1])
-                self.assertIn("--op reply-fixture", instruction.splitlines()[-1])
+                self.assertIn("op='reply-fixture", instruction.splitlines()[-1])
                 for forbidden in ("原子建派", "ack-", "child-create", "dispatch"):
                     self.assertNotIn(forbidden, reply)

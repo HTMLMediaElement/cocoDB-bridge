@@ -127,8 +127,8 @@ class TaskContextTests(unittest.TestCase):
         self.assertEqual(sum(call[1].endswith("/spawn") for call in self.hub.calls), 2)
         # Both ack and reply are offered, ack first; the receipt is a bot reaction
         # on the triggering comment, never on a different Issue.
-        self.assertIn("--op ack-", run["prompt"])
-        self.assertLess(run["prompt"].index("--op ack-"), run["prompt"].index("--op reply-"))
+        self.assertIn("op='ack-", run["prompt"])
+        self.assertLess(run["prompt"].index("op='ack-"), run["prompt"].index("op='reply-"))
         self.assertNotIn("COCODB_HAPI_TOKEN", run["prompt"])
         self.assertEqual({path for path, _ in self.gh.reactions},
                          {"repos/example/repo/issues/comments/555/reactions"})
@@ -166,13 +166,13 @@ class TaskContextTests(unittest.TestCase):
         self.store.record_event(event)
         core.tick()
         prompt = next(run["prompt"] for run in self.store.runs(self.root)
-                      if run["prompt"] and "--op ack-" in run["prompt"])
+                      if run["prompt"] and "op='ack-" in run["prompt"])
         # The root Owner stays the executor; the reservation targets the child so
         # the answer lands where the human asked.
-        self.assertIn("post 'example/repo#1'", prompt)
-        self.assertIn("--target 'example/repo#5'", prompt)
-        self.assertIn("--op ack-", prompt)
-        self.assertLess(prompt.index("--op ack-"), prompt.index("--op reply-"))
+        self.assertIn("owner_post(issue='example/repo#1'", prompt)
+        self.assertIn("target='example/repo#5'", prompt)
+        self.assertIn("op='ack-", prompt)
+        self.assertLess(prompt.index("op='ack-"), prompt.index("op='reply-"))
         self.assertEqual({path for path, _ in self.gh.reactions},
                          {"repos/example/repo/issues/comments/901/reactions"})
 
@@ -181,7 +181,7 @@ class TaskContextTests(unittest.TestCase):
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
         self.assertIn("v4f", rules)
         self.assertIn("2500", rules)
-        self.assertIn("v2.cli annotate <root> --vault-task", rules)
+        self.assertIn("owner_annotate", rules)
         self.assertIn("进展经 guard 落盘，原始日志留 runtime", rules)
         child = self.child(2)
         other = self.core.add_task("example/repo", 3, title="Other root")

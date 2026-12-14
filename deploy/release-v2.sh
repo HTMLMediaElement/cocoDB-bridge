@@ -74,6 +74,10 @@ for attempt in {1..10}; do
         if [[ "$(systemctl --user show cocodb-v2.service -p ActiveState --value)" == active &&
               "$(systemctl --user show cocodb-v2.service -p MainPID --value)" == "$pid" &&
               "$(systemctl --user show cocodb-v2.service -p NRestarts --value)" == 0 ]]; then
+            link="$prod_root/.current.$$"
+            ln -s "$target" "$link"
+            trap 'rm -f "$link"' EXIT
+            mv -Tf "$link" "$prod_root/current"
             printf 'commit=%s\nActiveState=%s\nMainPID=%s\ncwd=%s\nNRestarts=%s\n' "$sha" "$state" "$pid" "$cwd" "$restarts"
             exit 0
         fi

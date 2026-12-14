@@ -79,6 +79,13 @@ def read_spawn(args, kinds):
     source = args.delegate_result_file
     result = json.loads(sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8"))
 
+    return resolved_spawn(result, args.machine, args.directory, kinds, args.kind if child else None)
+
+
+def resolved_spawn(result, machine, directory, kinds, kind=None):
+    if not machine or not directory:
+        raise ValueError("resolver requires machine and directory")
+
     def check_result(value):
         if (not isinstance(value, dict) or value.get("isError") or value.get("error")
                 or value.get("ok") is False):
@@ -92,10 +99,10 @@ def read_spawn(args, kinds):
             raise ValueError("expected one JSON text block in delegate.resolve MCP result")
         result = json.loads(content[0]["text"])
         check_result(result)
-    if child:
-        role = kinds.get(args.kind)["role"]
+    if kind is not None:
+        role = kinds.get(kind)["role"]
         if not role or result.get("role") != role:
-            raise ValueError(f"{args.kind} requires delegate.resolve role {role!r}, got {result.get('role')!r}")
+            raise ValueError(f"{kind} requires delegate.resolve role {role!r}, got {result.get('role')!r}")
     resolution = result.get("resolution")
     check_result(resolution)
     if resolution.get("resolve") in ("error", "failed", "unresolved"):
@@ -103,7 +110,7 @@ def read_spawn(args, kinds):
     agent, target = resolution.get("runtime"), resolution.get("execution_target")
     if not isinstance(agent, str) or agent not in ("codex", "claude", "cursor", "dsh", "agy"):
         raise ValueError("delegate.resolve requires a native runtime")
-    spec = {"machine": args.machine, "directory": args.directory, "agent": agent}
+    spec = {"machine": machine, "directory": directory, "agent": agent}
     if agent == "agy" and target is None:
         pass  # The runtime chooses its model when the resolver omits a target.
     else:
@@ -260,6 +267,21 @@ def default_owner_spawn(local_machine):
     return spec
 
 
+def annotate(store, root, vault_task):
+    task = store.task(root)
+    if task is None or task["parent_id"] or not vault_task.is_absolute():
+        raise ValueError("annotate requires an existing root and an absolute Vault path")
+    value = str(vault_task)
+    store.set_task(root, metadata={**task["metadata"], "vault_task": value})
+    if directory := task["metadata"].get("task_directory"):
+        manifest = Path(directory) / "context.json"
+        if package := read_json(manifest):
+            package.pop("readme", None)
+            package.pop("log", None)
+            write_json(manifest, {**package, "vault_task": value})
+    return value
+
+
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
@@ -354,17 +376,7 @@ def main(argv=None):
                 case "park":
                     value = controller.park(args.issue)
                 case "annotate":
-                    task = store.task(args.root)
-                    if task is None or task["parent_id"] or not args.vault_task.is_absolute():
-                        raise ValueError("annotate requires an existing root and an absolute Vault path")
-                    value = str(args.vault_task)
-                    store.set_task(args.root, metadata={**task["metadata"], "vault_task": value})
-                    if directory := task["metadata"].get("task_directory"):
-                        manifest = Path(directory) / "context.json"
-                        if package := read_json(manifest):
-                            package.pop("readme", None)
-                            package.pop("log", None)
-                            write_json(manifest, {**package, "vault_task": value})
+                    value = annotate(store, args.root, args.vault_task)
                 case "status":
                     value = controller.status(args.issue)
                 case "reconcile-run":
