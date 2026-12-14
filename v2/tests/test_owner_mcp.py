@@ -72,5 +72,18 @@ class OwnerMcpTests(unittest.TestCase):
         args = dict(issue="org/repo#2", action="start", run_id="adv", subject="Topic", question="Q",
                     context="C", delegate_result=delegate_result("agy"), machine="m", directory="/workspace")
         self.assertEqual(call("owner_advisor", args)["state"], "pending")
+        with Store(self.db) as store:
+            store.set_run("adv", state="spawning")
+            store.bind_session("adv", "native")
+            store.set_run("adv", state="settled")
+        reply = dict(issue=args["issue"], action="reply", run_id="r2", question="Why?")
+        self.assertEqual(call("owner_advisor", reply)["state"], "pending")
         self.assertEqual(call("owner_advisor", dict(issue=args["issue"], action="close",
                                                    handoff_path="/vault/a"))["state"], "closing")
+
+    @patch("v2.controller.validate_directory")
+    def test_escalate(self, validate):
+        args = dict(issue="org/repo#2", action="escalate", run_id="adv", subject="Topic", question="Q",
+                    context="C", delegate_result=delegate_result("cursor", "profile"), machine="m",
+                    directory="/workspace")
+        self.assertEqual(call("owner_advisor", args)["spawn"]["agent"], "cursor")

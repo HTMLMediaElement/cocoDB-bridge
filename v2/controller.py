@@ -1028,7 +1028,7 @@ class Controller:
         reply = "实质答复由 controller 对账发布，调用 " + post("reply")
         if reply_only:
             return reply
-        text = (f"\n\n仅用 MCP：owner_annotate(root={task_id!r}, vault_task=<绝对路径>)。"
+        text = (f"\n\n仅用 MCP：先经 obsidian-mcp-guard 建 Vault task，再 owner_annotate(root={task_id!r}, vault_task=<绝对路径>)。"
                 f"子 Issue 原子建派 mcp__cocodb_owner__owner_child_create(parent={task_id!r}, "
                 "op=<唯一键>, kind=<worktree_coder|host_ops|cross_reviewer>, title, body, run_id, "
                 "delegate_result=<mcp__delegate__resolve 原样结果>, machine, directory, prompt)。"

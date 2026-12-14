@@ -12,6 +12,7 @@ from .controller import Controller
 from .github_sync import GithubSync
 from .store import Store
 from .task_context import inside, task_directory
+from .workspace import DEFAULT_AGENTS_DB
 
 STATE = Path("/home/cclt/.local/state/cocodb-v2")
 
@@ -85,7 +86,9 @@ def call(name, args):
     if name == "owner_status":
         return status(db, key)
     with Store(db) as store:
-        core = Controller(store, None, GithubSync(store, None), advisors=advisor_selector(), task_root=root)
+        core = Controller(store, None, GithubSync(store, None), advisors=advisor_selector(), task_root=root,
+                          agents_db=os.getenv("COCODB_AGENTS_DB") or DEFAULT_AGENTS_DB,
+                          project_roots=os.getenv("COCODB_PROJECT_ROOTS"))
         if name == "owner_annotate":
             return annotate(store, key, Path(args["vault_task"]))
         spawn = None
