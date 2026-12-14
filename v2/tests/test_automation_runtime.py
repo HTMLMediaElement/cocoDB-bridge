@@ -13,7 +13,7 @@ from unittest.mock import patch
 from v2.cli import main
 from v2.controller import Controller
 from v2.github_sync import GithubSync, route_event
-from v2.hapi_client import HapiClient
+from v2.hapi_client import HapiClient, HubError
 from v2.store import Store
 from v2.tests.fakes import Clock, FakeGh, FakeHub
 
@@ -86,6 +86,113 @@ class AutomationRuntimeTests(unittest.TestCase):
         self.assertEqual(sum(method == "POST" and path == "repos/example/repo/issues"
                              for method, path, *_ in self.gh.calls), 1)
         self.assertEqual(sum(path.endswith("/spawn") for _, path, *_ in self.hub.calls), 1)
+
+    def inactive_writer(self):
+        child = self.child(2)
+        self.core.dispatch(child, "busy", "Work", spawn=self.spawn)
+        self.core.tick()
+        self.store.set_run("busy", state="needs-human", detail="uncertain delivery",
+                           evidence={"ambiguity": "indeterminate"})
+        self.hub.sessions["s1"].update(active=False, thinking=False)
+        return child
+
+    def test_cli_release_abandons_writer_and_tick_reuses_waiting_child(self):
+        busy = self.inactive_writer()
+        self.core.reserve_child(self.root, "op", "worktree_coder", title="Fix", body="Scope",
+                                dispatch={"run_id": "child", "spawn": self.spawn, "prompt": "Code"})
+        self.core.tick()
+        waiting = self.store.child_op("op")
+        self.assertEqual(waiting["state"], "waiting")
+        self.assertIsNone(self.store.run("child"))
+        args = ["--db", str(self.db), "--hub", "http://fake.invalid",
+                "release-run", "busy", "--reason", "work superseded"]
+        with patch.dict(os.environ, {"COCODB_HAPI_TOKEN": "fixture-only"}), \
+                patch("v2.cli.HttpTransport", return_value=self.hub), patch("v2.cli.Gh", return_value=self.gh), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(args), 0)
+        run = json.loads(output.getvalue())
+        self.assertEqual(run["state"], "closed")
+        self.assertEqual(run["evidence"]["ambiguity"], "indeterminate")
+        receipt = run["evidence"]["writer_release"]
+        self.assertEqual(receipt["prior_state"], "needs-human")
+        self.assertEqual(receipt["prior_detail"], "uncertain delivery")
+        self.assertEqual(receipt["reason"], "work superseded")
+        self.assertEqual(receipt["session_id"], "s1")
+        self.assertIs(receipt["active"], False)
+        self.assertLessEqual(receipt["observed_at"], run["stopped_at"])
+        self.assertEqual(self.store.task(busy)["state"], "open")
+        self.assertIsNone(run["reclaim_result"])
+        self.assertEqual(sum(path.endswith("/archive") for _, path, *_ in self.hub.calls), 1)
+        calls = len(self.hub.calls)
+        self.assertEqual(self.core.release_run("busy", "different reason"), run)
+        self.assertEqual(len(self.hub.calls), calls)
+        with self.assertRaisesRegex(ValueError, "new generation"):
+            self.core.dispatch(busy, "revive", "More")
+        self.core.tick()
+        self.assertEqual(self.store.child_op("op")["state"], "done")
+        self.assertEqual(self.store.run("child")["task_id"], waiting["child"])
+        self.assertEqual(self.store.run("child")["session_id"], "s2")
+        self.assertEqual(sum(method == "POST" and path == "repos/example/repo/issues"
+                             for method, path, *_ in self.gh.calls), 1)
+
+    def test_release_requires_positive_native_identity_inactivity_and_stop_receipt(self):
+        self.inactive_writer()
+        before = self.store.run("busy")
+        session = self.hub.sessions["s1"]
+        for change in ({"active": True}, {"active": None}, {"thinking": True}, {"thinking": None},
+                       {"backgroundTaskCount": 1}, {"backgroundTaskCount": None},
+                       {"id": "other"}, {"metadata": {**session["metadata"], "path": "/other"}},
+                       {"metadata": {**session["metadata"], "machineId": "other"}}):
+            with self.subTest(change=change), patch.dict(session, change), self.assertRaises(ValueError):
+                self.core.release_run("busy", "abandon")
+        with patch.dict(self.hub.sessions, {}, clear=True), self.assertRaises(HubError):
+            self.core.release_run("busy", "abandon")
+        self.assertFalse(any(path.endswith("/archive") for _, path, *_ in self.hub.calls))
+        self.hub.archive_mode = "already"
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "stop unconfirmed"):
+                self.core.release_run("busy", "abandon")
+            self.assertEqual(self.store.run("busy"), before)
+
+    def test_release_rejects_unbound_non_writer_followup_and_other_states(self):
+        child = self.child(2)
+        self.core.dispatch(child, "busy", "Work", spawn=self.spawn)
+        self.store.set_run("busy", state="needs-human")
+        self.core.dispatch(self.root, "root", "Work", spawn=self.spawn)
+        self.store.set_run("root", state="needs-human")
+        for rid in ("missing", "busy", "root"):
+            with self.subTest(rid=rid), self.assertRaises(ValueError):
+                self.core.release_run(rid, "abandon")
+        self.assertEqual(self.hub.calls, [])
+        self.store.set_run("busy", state="pending")
+        self.core.tick()
+        self.hub.sessions["s1"].update(active=False, thinking=False)
+        for state in ("queued", "closed", "settled"):
+            self.store.set_run("busy", state=state)
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                self.core.release_run("busy", "abandon")
+        self.core.dispatch(child, "follow", "More")
+        self.store.set_run("follow", state="needs-human")
+        with self.assertRaisesRegex(ValueError, "origin"):
+            self.core.release_run("follow", "abandon")
+        with self.assertRaisesRegex(ValueError, "reason"):
+            self.core.release_run("follow", "  ")
+
+    def test_release_does_not_overwrite_concurrent_close(self):
+        child = self.inactive_writer()
+        stop = self.core._stop
+
+        def racing_stop(*args, **kwargs):
+            confirmed = stop(*args, **kwargs)
+            self.store.finish_close(child, stopped=True, at=123)
+            return confirmed
+
+        with patch.object(self.core, "_stop", side_effect=racing_stop), self.assertRaisesRegex(ValueError, "changed"):
+            self.core.release_run("busy", "abandon")
+        run = self.store.run("busy")
+        self.assertEqual(run["state"], "closed")
+        self.assertEqual(run["stopped_at"], 123)
+        self.assertEqual(run["evidence"], {"ambiguity": "indeterminate"})
 
     def test_unstarted_needs_human_reservation_closes_without_gate_or_native_io(self):
         child = self.child(2)

@@ -404,6 +404,42 @@ class Controller:
                                  if not task_id or row["request"]["parent"] == task_id or row.get("child") == task_id],
         }
 
+    def release_run(self, run_id, reason):
+        """Abandon one inactive writer without settling its delivery or closing its Issue."""
+        if not reason.strip():
+            raise ValueError("release requires a nonempty reason")
+        run = self.store.run(run_id)
+        if not run:
+            raise ValueError("unknown run")
+        task = self._task(run["task_id"])
+        if task["kind"] != "worktree_coder":
+            raise ValueError("release requires a worktree_coder")
+        if run["state"] == "closed" and (run["evidence"] or {}).get("writer_release"):
+            return run
+        if run["state"] != "needs-human":
+            raise ValueError("release requires a needs-human run")
+        sid = run["session_id"]
+        if (not sid or run["origin_id"] or task["origin_id"] != run_id
+                or not run["machine_id"] or not run["directory"] or plan_for(run)):
+            raise ValueError("release requires a bound native writer origin")
+        session = self.hapi.session(sid)
+        if not owned(run, session) or session.get("active") is not False or not is_idle(session):
+            raise ValueError("release requires an owned inactive idle session")
+        receipt = {
+            "reason": reason.strip(), "prior_state": run["state"], "prior_detail": run["detail"],
+            "observed_at": self.clock(), "origin_id": run_id, "session_id": sid,
+            "machine_id": run["machine_id"], "directory": run["directory"],
+            "active": session["active"], "thinking": session["thinking"],
+            "backgroundTaskCount": session["backgroundTaskCount"],
+            "lifecycleState": metadata(session).get("lifecycleState"),
+        }
+        if self.store.origin(task["id"]) != run:
+            raise ValueError("writer run or origin changed during release")
+        if not self._stop(task, run, session=session):
+            raise ValueError("inactive writer archive/actual stop unconfirmed")
+        receipt["archive_confirmed_at"] = self.clock()
+        return self.store.finish_writer_release(run, receipt)
+
     def reconcile_run(self, run_id):
         """Read native delivery evidence without replaying input or retrying a provider."""
         run = self.store.run(run_id)
@@ -824,7 +860,7 @@ class Controller:
                                 metadata=replace(reply.session.metadata, status="closed")))
             self.github.reserve_post(op, task["id"], reply.to_comment(), target=task["parent_id"] or task["id"])
 
-    def _stop(self, task, origin):
+    def _stop(self, task, origin, *, session=None):
         sid = origin["session_id"]
         if not sid:
             return False
@@ -846,7 +882,8 @@ class Controller:
         other = self.store.bound_task(sid)
         if other and other["id"] != task["id"]:
             return False
-        session = self.hapi.session(sid)
+        if session is None:
+            session = self.hapi.session(sid)
         if not owned(origin, session):
             return False
         require_receipt = origin.get("spawn") is not None or runner_owned(session)

@@ -284,6 +284,17 @@ For a completed turn it waits for the existing separated stable snapshot
 (normally one second); changing evidence remains pending. It requires the same
 explicit HAPI URL/token configuration as `tick`.
 
+Use `release-run RUN_ID --reason 'why this writer is being abandoned'` with
+the same HAPI configuration to abandon a `needs-human` worktree_coder origin.
+Follow-ups and unbound runs are ineligible. The owned session must be inactive,
+not thinking and have zero background tasks. After native archive and stop
+confirmation, the run becomes `closed` with its original delivery evidence and
+an audit receipt in `evidence.writer_release`. Repeating returns that receipt.
+The next tick can dispatch the waiting child on its existing Issue. This does
+not establish delivery or success, close the Issue, satisfy its gates or reclaim
+the worktree. Close the old Issue generation normally before starting a new
+generation on it. The abandoned session cannot receive further dispatches.
+
 After an annotated root closes, the optional
 `/home/cclt/ObsNotes/cc_notes/AGENTS/scripts/close_task_lifecycle.py` hook runs
 asynchronously once per root generation/Vault binding. Its minimal invocation

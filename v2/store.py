@@ -281,13 +281,16 @@ class Store:
                 raise ValueError("unknown Issue")
             if spawn is not None:
                 self._new_origin(task)
-                origin_id, session_id = None, None
+                origin, origin_id, session_id = None, None, None
                 directory, machine = spawn["directory"], spawn["machine"]
             else:
                 if task["state"] != "open" or not task["origin_id"]:
                     raise ValueError("an open Issue with an existing session is required")
                 origin_id = task["origin_id"]
-                session_id = self.run(origin_id)["session_id"]
+                origin = self.run(origin_id)
+                if task["kind"] == "worktree_coder" and (origin["evidence"] or {}).get("writer_release"):
+                    raise ValueError("released writer requires a new generation")
+                session_id = origin["session_id"]
                 directory, machine = None, None
                 if resources:
                     raise ValueError("resources belong to the session's origin run")
@@ -300,7 +303,6 @@ class Store:
                     if turns >= max_conversation_turns:
                         raise ValueError(f"已达 {max_conversation_turns} 轮对话上限，需换代或结单")
             if task["kind"] == "worktree_coder":
-                origin = self.run(origin_id) if origin_id else None
                 writer_directory = origin["directory"] if origin else directory
                 writer_machine = origin["machine_id"] if origin else machine
                 conflict = self._one(
@@ -423,6 +425,21 @@ class Store:
             expected=expected,
             require_open=require_open,
         )
+
+    def finish_writer_release(self, run, receipt):
+        """Commit the archive receipt only if the inspected writer still holds this binding."""
+        with self.transaction():
+            current = self.run(run["id"])
+            if current["state"] == "closed" and (current["evidence"] or {}).get("writer_release"):
+                return current
+            if (current != run or current["state"] != "needs-human"
+                    or self.task(run["task_id"])["origin_id"] != run["id"]):
+                raise ValueError("writer run or origin changed during release")
+            evidence = {**(run["evidence"] or {}), "writer_release": receipt}
+            self.conn.execute(
+                "UPDATE runs SET state='closed',detail=?,evidence=?,stopped_at=? WHERE id=?",
+                ("writer abandoned by operator", dumps(evidence), receipt["archive_confirmed_at"], run["id"]))
+            return self.run(run["id"])
 
     def finish_close(self, task_id, *, stopped, at=None):
         with self.transaction():

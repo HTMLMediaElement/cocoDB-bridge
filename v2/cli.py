@@ -227,6 +227,9 @@ def parser():
     status.add_argument("issue", nargs="?", type=issue)
     reconcile = sub.add_parser("reconcile-run", help="read native run evidence without replaying input")
     reconcile.add_argument("run_id")
+    release = sub.add_parser("release-run", help="abandon an inactive needs-human worktree writer")
+    release.add_argument("run_id")
+    release.add_argument("--reason", required=True)
     repair_close = sub.add_parser("reconcile-issue-close", help="verify current GitHub closure for one registered Issue")
     repair_close.add_argument("issue", type=issue)
     for name in ("tick", "loop"):
@@ -287,7 +290,7 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
-    needs_hapi = args.command in ("attach-manual", "reconcile-run", "tick", "loop", "usage-refresh")
+    needs_hapi = args.command in ("attach-manual", "reconcile-run", "release-run", "tick", "loop", "usage-refresh")
     token = os.getenv("COCODB_HAPI_TOKEN") if needs_hapi else None
     if needs_hapi and not args.hub:
         cli.error("--hub (or COCODB_HAPI_URL) is required")
@@ -381,6 +384,8 @@ def main(argv=None):
                     value = controller.status(args.issue)
                 case "reconcile-run":
                     value = controller.reconcile_run(args.run_id)
+                case "release-run":
+                    value = controller.release_run(args.run_id, args.reason)
                 case "reconcile-issue-close":
                     value = controller.reconcile_issue_close(args.issue)
                 case "tick":
