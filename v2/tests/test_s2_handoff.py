@@ -795,13 +795,16 @@ class OwnerInstructionTests(S2Fixture):
     def test_owner_prompt_budget_and_router_only(self):
         rules = OWNER_PROMPT.read_text(encoding="utf-8")
         self.assertLessEqual(len(rules.encode("utf-8")), 1100)
-        for required in ("v4f", "2500", "前台 v4f Owner 只转发信息", "原子 child-create 建派",
-                         "派完即结束本轮等回流汇总",
-                         "禁技术分析、技术决策、根因归因、方案取舍、业务裁决",
-                         "禁 SSH、板卡/宿主机操作及环境变更、跑分析排查脚本、读写业务代码",
-                         "修改已派子单文件、前台短 delegate 试探干活",
-                         "验收只机械核对产物文件存在、状态标签自洽、无空回",
-                         "需派子单或超 1 分钟先 ack 再 reply，短答直接 reply"):
+        for required in (
+            "前台v4f Owner只转发/统筹/汇报", "原子child-create建派", "派完即停等回流",
+            "禁技术分析/决策/归因/取舍/业务裁决",
+            "禁SSH/板卡/宿主机操作/变更环境/跑脚本/读写业务代码",
+            "改已派子单文件/前台短delegate试探/读凭据/gh直写/擅自关单",
+            "只核产物文件存在/状态自洽/非空", "派单或超1分钟先ack再reply,短答直接reply",
+            "指令≤800字,仅目标与验收结果/已知事实/路径/安全红线", "长背景引路径",
+            "禁逐行shell命令、自造数值或像素门禁、遇错即停", "同类排查/复现不拆微单",
+            "Worker红线内自主调查排障,一单闭环", "仅触红线/缺人工授权或环境确无解才报BLOCKED",
+        ):
             self.assertIn(required, rules)
 
     def test_owner_post_instruction_uses_one_atomic_command_and_reply_last(self):

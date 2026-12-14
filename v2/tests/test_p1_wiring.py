@@ -114,5 +114,5 @@ class WiringTests(unittest.TestCase):
         self.assertLessEqual(len(OWNER_PROMPT.read_bytes()), 1100)
         rules = OWNER_PROMPT.read_text(encoding="utf-8")
         for route in ("resolve(role=kind.role)", "delegate_result", "mcp__cocodb_owner__*", "obsidian-mcp-guard", "[ops]/[code]",
-                      "[adv](advisor/decide", "项目 worker，结论原样转发人类"):
+                      "[adv](advisor/decide", "项目worker,结论原样转给人类"):
             self.assertIn(route, rules)
