@@ -54,6 +54,57 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(spawn_call[2]["directory"], "/runs/root")
         self.assertEqual(spawn_call[2]["modelReasoningEffort"], "max")
 
+    def test_lost_spawn_never_adopts_concurrent_interactive_peer(self):
+        self.dispatch(spawn=self.spawn)
+        native = self.hub.request
+
+        def peer_only(method, path, body=None):
+            if path.endswith("/spawn"):
+                peer = self.hub.add_session("peer", path=body["directory"])
+                peer.update(createdAt=self.clock(), model=body["model"])
+                peer["metadata"].update(flavor=body["agent"], startedBy="runner", groupLeaderId="parent")
+                raise HubError("SA spawn response lost")
+            return native(method, path, body)
+
+        with patch.object(self.hub, "request", side_effect=peer_only):
+            self.core.tick()
+            self.core.tick()
+        run = self.store.run("one")
+        self.assertEqual(run["state"], "needs-human")
+        self.assertIsNone(run["session_id"])
+        self.assertFalse(self.hub.messages["peer"])
+
+    def test_lost_response_binds_only_runner_alongside_peer(self):
+        self.dispatch(spawn=self.spawn)
+        self.store.begin_spawn("one", at=self.clock())
+        self.store.set_spawn_receipt("one", spawn_before_session_ids=[], spawn_response_finished=True)
+        for sid in ("peer", "managed"):
+            session = self.hub.add_session(sid, path=self.spawn["directory"])
+            session.update(createdAt=self.clock(), model=self.spawn["model"])
+            session["metadata"].update(flavor=self.spawn["agent"], startedBy="runner")
+        self.hub.sessions["peer"]["metadata"]["groupLeaderId"] = "parent"
+        self.core.tick()
+        self.assertEqual(self.store.run("one")["session_id"], "managed")
+        self.assertEqual(self.store.run("one")["state"], "queued")
+        self.assertFalse(self.hub.messages["peer"])
+
+    def test_spawn_identity_requires_runner_details_and_fresh_matching_model(self):
+        session = self.hub.add_session("candidate", path=self.spawn["directory"])
+        session.update(createdAt=self.clock(), model=self.spawn["model"])
+        meta = session["metadata"]
+        meta.update(flavor="codex", startedBy="runner")
+        summary = {"id": "candidate", "metadata": {"path": self.spawn["directory"], "machineId": "m1"}}
+        matches = self.core.hapi.matches_spawn_identity
+        self.assertTrue(matches(summary, self.spawn, self.clock()))
+        for fields, key, value in (
+            (meta, "startedBy", "terminal"), (meta, "startedBy", None),
+            (meta, "flavor", "cursor"), (meta, "groupLeaderId", "parent"),
+            (session, "model", "different"), (session, "createdAt", self.clock() - 1),
+            (session, "createdAt", None), (session, "createdAt", str(self.clock())),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(fields, {key: value}):
+                self.assertFalse(matches(summary, self.spawn, self.clock()))
+
     def test_child_conversation_cap_and_generation_reset(self):
         for number, kind in enumerate(("advisor", "cross_reviewer", "worktree_coder"), 2):
             with self.subTest(kind=kind):
@@ -435,7 +486,9 @@ class ControllerTests(unittest.TestCase):
         self.dispatch(child, run="adv", spawn=spec)
         # A persisted spawn whose native session identity collides with the
         # external advisor's session id must still be routed by backend.
-        self.hub.add_session("web-7781", path=spec["directory"])
+        session = self.hub.add_session("web-7781", path=spec["directory"])
+        session["metadata"].update(startedBy="runner", flavor=spec["agent"])
+        session.update(createdAt=self.clock(), model=spec["model"])
         self.store.begin_spawn("adv", at=self.clock())
         self.store.set_spawn_receipt("adv", spawn_before_session_ids=[], spawn_session_id="web-7781",
                                      spawn_response_finished=True)

@@ -432,6 +432,23 @@ class HapiClient:
                 metadata(session).get("path") == spec["directory"]
                 and metadata(session).get("machineId") == spec["machine"]]
 
+    def matches_spawn_identity(self, row, spec, attempted_at):
+        # /sessions summaries omit startedBy. Check the full record before
+        # binding, including the identity used to select the summary.
+        if attempted_at is None or metadata(row).get("groupLeaderId") is not None:
+            return False
+        session = self.session(row["id"])
+        meta = metadata(session)
+        created = session.get("createdAt")
+        return (session.get("id") == row["id"]
+                and meta.get("path") == spec["directory"]
+                and meta.get("machineId") == spec["machine"]
+                and meta.get("flavor") == spec["agent"]
+                and session.get("model") == spec.get("model")
+                and meta.get("startedBy") == "runner"
+                and meta.get("groupLeaderId") is None
+                and type(created) is int and created >= attempted_at)
+
     def archive(self, session_id, *, require_receipt=False):
         failure = None
         try:

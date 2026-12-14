@@ -323,10 +323,14 @@ consumption; `activity` supplies turns and waits. The message cursor and epoch
 are captured **before** the send, and attempts are persisted before native
 writes. A short transactional claim serializes only spawn/identity resolution
 for each machine/directory. Its durable `spawn:<run-id>` receipt records the
-pre-spawn session IDs. A returned session ID identifies the result; after a lost
-response, exactly one new session in that directory may be claimed. An ambiguous
-or unconfirmed spawn is never replayed, and an unresolved claim holds subsequent
-spawns for operator reconciliation. Bound Owners remain concurrent. A lost send
+pre-spawn session IDs. Only a new session matching the machine, directory,
+flavor and model may bind. Its full HAPI record must show a runner start, no
+group leader and a creation time at or after the attempt. A returned ID must
+also match. Lost responses require exactly one eligible candidate. Bound
+sessions retain their ID, machine and directory checks across model changes.
+Owners must never use HAPI `spawn_peer`. Only the controller dispatches managed work.
+An ambiguous or unconfirmed spawn is never replayed. An unresolved claim holds
+subsequent spawns for operator reconciliation. Bound Owners remain concurrent. A lost send
 response is reconciled by the local ID.
 If the pre-spawn session-list read fails before any spawn request, the claim is
 released and the run stays pending for a safe retry; its detail retains the read

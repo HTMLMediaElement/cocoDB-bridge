@@ -112,6 +112,7 @@ class FakeHub:
                 raise HubError("response lost before registration")
             sid = f"s{len(self.sessions) + 1}"
             created = self.add_session(sid, body["directory"], parts[3])
+            created["createdAt"] = self.clock()
             created["metadata"]["startedBy"] = "runner"
             if body.get("agent"):
                 created["metadata"]["flavor"] = body["agent"]
@@ -120,7 +121,8 @@ class FakeHub:
             if self.spawn_mode == "lost":
                 raise HubError("response lost")
             if self.spawn_mode == "twins":
-                self.add_session("twin", body["directory"], parts[3])
+                twin = self.add_session("twin", body["directory"], parts[3])
+                twin.update(deepcopy(created), id="twin")
                 raise HubError("response lost")
             return {"type": "success", "sessionId": sid}
         if parts[2] != "sessions" or parts[3] not in self.sessions:

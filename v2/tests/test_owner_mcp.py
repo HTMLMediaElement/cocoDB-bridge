@@ -37,6 +37,7 @@ class OwnerMcpTests(unittest.TestCase):
         self.assertEqual(bad["error"]["code"], -32700)
         self.assertIn("tools", init["result"]["capabilities"])
         self.assertEqual({t["name"] for t in listing["result"]["tools"]}, set(TOOLS))
+        self.assertNotIn("spawn_peer", TOOLS)
         self.assertFalse(status["result"]["isError"])
         self.assertEqual(ping["result"], {})
         self.assertEqual(unknown["error"]["code"], -32601)

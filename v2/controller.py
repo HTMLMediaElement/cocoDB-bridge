@@ -446,9 +446,9 @@ class Controller:
                                detail="missing durable pre-spawn session snapshot; no retry")
             return False
         expected, before = receipt.get("spawn_session_id"), receipt["spawn_before_session_ids"]
-        candidates = [row for row in matches if row["id"] not in before]
-        if expected:
-            candidates = [row for row in candidates if row["id"] == expected]
+        candidates = [row for row in matches
+                      if row["id"] not in before and (not expected or row["id"] == expected)
+                      and self.hapi.matches_spawn_identity(row, run["spawn"], run["attempted_at"])]
         finished = receipt.get("spawn_response_finished") is True
         if len(candidates) > 1 or (expected in before):
             if not finished and not expired:
@@ -459,7 +459,7 @@ class Controller:
         if not candidates:
             self.store.set_run(run["id"], expected="spawning",
                                state="needs-human" if expired or (not expected and finished) else "spawning",
-                               detail="spawn unconfirmed by directory readback (no retry)")
+                               detail="spawn unconfirmed by identity readback (no retry)")
             return False
         try:
             self.store.bind_session(run["id"], candidates[0]["id"])

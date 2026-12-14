@@ -568,7 +568,9 @@ class SameDirectoryTests(WorkspaceFixture):
         self.hub.add_session("old", path=str(self.root))
         self.assertTrue(self.store.begin_spawn("owner", at=self.clock()))
         self.store.set_spawn_receipt("owner", spawn_before_session_ids=["old"])
-        self.hub.add_session("created", path=str(self.root))
+        created = self.hub.add_session("created", path=str(self.root))
+        created["metadata"].update(startedBy="runner", flavor="codex")
+        created["createdAt"] = self.clock()
         with Store(self.base / "ledger.sqlite") as reopened:
             self.controller(reopened).tick()
             self.assertEqual(reopened.run("owner")["session_id"], "created")
@@ -603,7 +605,9 @@ class SameDirectoryTests(WorkspaceFixture):
         self.core.dispatch(self.root_task(), "owner", "Own", spawn=self.spawn())
         self.store.begin_spawn("owner", at=self.clock())
         self.store.set_spawn_receipt("owner", spawn_before_session_ids=[], spawn_response_finished=True)
-        self.hub.add_session("created", path=str(self.root))
+        created = self.hub.add_session("created", path=str(self.root))
+        created["metadata"].update(startedBy="runner", flavor="codex")
+        created["createdAt"] = self.clock()
         stale = self.store.run("owner")
         with Store(self.base / "ledger.sqlite") as reopened:
             other = self.controller(reopened)
