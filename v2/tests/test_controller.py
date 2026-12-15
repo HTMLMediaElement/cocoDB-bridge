@@ -436,7 +436,7 @@ class ControllerTests(unittest.TestCase):
         spec = dict(self.spawn, directory="/runs/review", agent="claude")
         self.dispatch(child, run="review", spawn=spec)
         self.core.tick()
-        self.assertEqual(next(c[2] for c in self.hub.calls if "spawn" in c[1])["permissionMode"], "bypassPermissions")
+        self.assertEqual(next(c[2] for c in self.hub.calls if "spawn" in c[1])["permissionMode"], "plan")
         self.core.close(child["id"])
         self.core.tick()
         self.assertEqual(self.store.task(child["id"])["state"], "closing")

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     state TEXT NOT NULL DEFAULT 'open'
         CHECK (state IN ('open','parked','closing','closed')),
     metadata TEXT NOT NULL DEFAULT '{{}}',
+    close_request TEXT,
     detail TEXT NOT NULL DEFAULT '',
     UNIQUE(repo, number)
 );
@@ -55,6 +56,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_input_per_session
     ON runs(session_id) WHERE session_id IS NOT NULL AND {UNSETTLED_INPUT};
 CREATE UNIQUE INDEX IF NOT EXISTS dispatch_identity
     ON runs(dispatch_local_id) WHERE dispatch_local_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS run_recovery_callbacks ON runs(id)
+    WHERE json_extract(evidence,'$.recovered_from_block')=1
+       OR json_extract(evidence,'$.writer_release.notify_owner')=1;
+CREATE INDEX IF NOT EXISTS task_runs ON runs(task_id);
+CREATE INDEX IF NOT EXISTS advancing_runs ON runs(state)
+    WHERE state NOT IN ('settled','closed','needs-human');
 DROP INDEX IF EXISTS spawn_directory;
 CREATE TABLE IF NOT EXISTS github_events (
     repo TEXT NOT NULL,
@@ -76,10 +83,14 @@ CREATE TABLE IF NOT EXISTS outbound_posts (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS supplement_after ON kv(json_extract(value,'$.after_run'))
+    WHERE key GLOB 'supplement:*';
+CREATE INDEX IF NOT EXISTS child_source ON kv(json_extract(value,'$.source_run_id'))
+    WHERE key GLOB 'github:child:*';
 """
 JSON_FIELDS = {
     "metadata", "spawn", "resources", "before", "evidence",
-    "reclaim_result", "payload",
+    "reclaim_result", "payload", "close_request", "reclaim_request", "block",
 }
 
 
@@ -112,6 +123,29 @@ class ActiveWriterError(ValueError):
     """A still-live coder temporarily owns the requested directory."""
 
 
+def recovery_actions(conn, task_id=None):
+    """Possible operator paths. Every side effect still requires fresh native checks."""
+    result = {}
+    sql = """SELECT r.id,r.origin_id,r.session_id,r.writer_held,r.before IS NOT NULL sent,
+                    r.attempted_at, json_extract(o.spawn,'$._advisor.native') native,
+                    EXISTS(SELECT 1 FROM kv WHERE key='writer-release:'||r.id) releasing,
+                    EXISTS(SELECT 1 FROM kv WHERE key='spawn:'||r.id
+                        AND json_type(value,'$.spawn_before_session_ids')='array') snapshot
+             FROM runs r JOIN runs o ON o.id=coalesce(r.origin_id,r.id)
+             WHERE r.state='needs-human' AND (? IS NULL OR r.task_id=?)"""
+    for row in conn.execute(sql, (task_id, task_id)):
+        actions = []
+        if row["native"] != 0 and not row["releasing"] and row["attempted_at"] is not None:
+            if row["session_id"] and row["sent"]:
+                actions.append("reconcile-run")
+            elif not row["session_id"] and row["snapshot"] and not row["origin_id"]:
+                actions.append("reconcile-spawn")
+        if row["writer_held"] and row["session_id"] and (not row["origin_id"] or row["sent"]):
+            actions.append("release-run")
+        result[row["id"]] = actions or ["inspect"]
+    return result
+
+
 class Store:
     def __init__(self, path):
         self.conn = sqlite3.connect(path, timeout=5, isolation_level=None)
@@ -127,6 +161,51 @@ class Store:
             )
             if self.get_kv("schema_version") != SCHEMA_VERSION:
                 raise ValueError("unsupported ledger schema version")
+            # Additive for live CLI/MCP clients. Absence of a GitHub marker in
+            # old metadata is not proof that an Owner authorized an archive.
+            if not any(col["name"] == "close_request" for col in self.conn.execute("PRAGMA table_info(tasks)")):
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN close_request TEXT")
+                self.conn.execute("""
+                    UPDATE tasks SET close_request=json_object('source','github','origin_id',origin_id)
+                    WHERE state='closing' AND json_extract(metadata,'$.github_close.source')='github-current-issue'
+                """)
+            if not any(col["name"] == "reclaim_request" for col in self.conn.execute("PRAGMA table_info(tasks)")):
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN reclaim_request TEXT")
+                self.conn.execute("""UPDATE tasks SET reclaim_request=json_object('origin_id',origin_id),
+                    metadata=json_remove(metadata,'$.reclaim_requested')
+                    WHERE json_extract(metadata,'$.reclaim_requested')=1""")
+            # Keep older, already-running MCP writers inside the same lease protocol.
+            columns = {col["name"] for col in self.conn.execute("PRAGMA table_info(runs)")}
+            if "writer_held" not in columns:
+                self.conn.execute("ALTER TABLE runs ADD COLUMN writer_held INTEGER NOT NULL DEFAULT 0")
+                self.conn.execute(f"""UPDATE runs SET writer_held=1 WHERE {UNSETTLED}
+                    AND task_id IN (SELECT id FROM tasks WHERE kind='worktree_coder')""")
+                self.conn.execute("""CREATE TRIGGER acquire_writer AFTER INSERT ON runs
+                    WHEN (SELECT kind FROM tasks WHERE id=NEW.task_id)='worktree_coder'
+                    BEGIN UPDATE runs SET writer_held=1 WHERE id=NEW.id; END""")
+                self.conn.execute("CREATE INDEX held_writer ON runs(id) WHERE writer_held=1")
+            if "block" not in columns:
+                self.conn.execute("ALTER TABLE runs ADD COLUMN block TEXT")
+                # Do not invent historical onset times or parse old free-form diagnostics.
+                self.conn.execute("""UPDATE runs SET block=json_object('reason','legacy','first_at',NULL)
+                    WHERE state='needs-human'""")
+                self.conn.execute("""CREATE TRIGGER record_block AFTER UPDATE OF state ON runs
+                    WHEN NEW.state='needs-human'
+                    BEGIN UPDATE runs SET block=json_object(
+                      'reason',coalesce(json_extract(NEW.evidence,'$.block_reason'), CASE
+                         WHEN NEW.session_id IS NULL AND NEW.spawn IS NOT NULL THEN 'spawn_unconfirmed'
+                         WHEN NEW.before IS NULL THEN 'pre_delivery'
+                         ELSE 'delivery_unconfirmed' END),
+                      'first_at',CASE WHEN OLD.block IS NOT NULL THEN json_extract(OLD.block,'$.first_at')
+                                      ELSE CAST(strftime('%s','now') AS INTEGER)*1000 END)
+                    WHERE id=NEW.id; END""")
+                self.conn.execute("""CREATE TRIGGER resolve_block AFTER UPDATE OF state ON runs
+                    WHEN NEW.block IS NOT NULL AND NEW.state IN ('settled','closed') AND OLD.state!=NEW.state
+                    BEGIN UPDATE runs SET block=json_set(NEW.block,
+                      '$.resolved_at',CAST(strftime('%s','now') AS INTEGER)*1000,
+                      '$.resolution',CASE WHEN NEW.state='settled' THEN 'reconciled'
+                         WHEN json_extract(NEW.evidence,'$.writer_release') IS NOT NULL THEN 'released'
+                         ELSE 'closed' END) WHERE id=NEW.id; END""")
 
     def __enter__(self):
         return self
@@ -175,7 +254,13 @@ class Store:
                 if old["request"] != request:
                     raise ValueError("child operation id already used for a different request")
                 return old
+            owner = self.task(request["parent"])
+            source = self.conn.execute(
+                f"SELECT id FROM runs WHERE task_id=? AND {UNSETTLED_INPUT}", (request["parent"],)
+            ).fetchone()
             row = {"op": op, "request": request, "state": "rejected" if rejection else "pending",
+                   "source_run_id": source[0] if source else None,
+                   "callback_owner_origin_id": owner["origin_id"] if owner else None,
                    "detail": rejection or "",
                    "create_attempted": False, "link_attempted": False,
                    "created_at": now_ms() if at is None else at}
@@ -184,9 +269,9 @@ class Store:
             return row
 
     def child_ops(self, *, pending=False):
-        rows = [json.loads(row[0]) for row in self.conn.execute(
-            "SELECT value FROM kv WHERE key LIKE 'github:child:%' ORDER BY rowid")]
-        return [row for row in rows if not pending or row["state"] in ("pending", "waiting")]
+        where = " AND json_extract(value,'$.state') IN ('pending','waiting')" if pending else ""
+        return [json.loads(row[0]) for row in self.conn.execute(
+            "SELECT value FROM kv WHERE key GLOB 'github:child:*'" + where + " ORDER BY rowid")]
 
     def set_child(self, op, **fields):
         with self.transaction():
@@ -222,6 +307,69 @@ class Store:
         self._update("tasks", "id", task_id, fields, {"state", "detail", "metadata", "title"})
         return self.task(task_id)
 
+    def patch_metadata(self, task_id, updates, *, expected=None, detail=None):
+        """Merge only the caller's fields under the write lock."""
+        with self.transaction():
+            task = self.task(task_id)
+            if expected is not None and (task["origin_id"], task["state"]) != (
+                    expected["origin_id"], expected["state"]):
+                raise ValueError("Issue generation or state changed")
+            self.conn.execute("UPDATE tasks SET metadata=?, detail=coalesce(?,detail) WHERE id=?",
+                              (dumps({**task["metadata"], **updates}), detail, task_id))
+            return self.task(task_id)
+
+    def request_close(self, observed, *, facts=None, reclaim=False, github_close=None):
+        with self.transaction():
+            task = self.task(observed["id"])
+            if task["origin_id"] != observed["origin_id"]:
+                raise ValueError("Issue generation changed during close request")
+            if task["close_request"] != observed["close_request"] or task["state"] != observed["state"]:
+                raise ValueError("close request changed during readback")
+            meta = task["metadata"]
+            closed = task["state"] == "closed"
+            if github_close is not None:
+                if meta.get("github_issue_id") is not None and meta["github_issue_id"] != github_close["issue_id"]:
+                    raise ValueError("registered GitHub Issue identity changed")
+                meta["github_close"] = github_close
+            elif not closed:
+                meta.pop("github_close", None)
+            meta["close_facts"] = {**meta.get("close_facts", {}), **(facts or {})}
+            cleanup = {"origin_id": task["origin_id"]} if reclaim else task["reclaim_request"]
+            request = {"source": "github" if github_close else "owner", "origin_id": task["origin_id"]}
+            self.conn.execute("UPDATE tasks SET metadata=?,state=?,detail=?,close_request=?,reclaim_request=? WHERE id=?",
+                              (dumps(meta), "closed" if closed else "closing",
+                               task["detail"] if closed else "close requested",
+                               None if closed else dumps(request), dumps(cleanup) if cleanup else None, task["id"]))
+            return self.task(task["id"])
+
+    def set_reclaim(self, task, requested, detail):
+        with self.transaction():
+            current = self.task(task["id"])
+            if (current["state"] != "closed" or current["origin_id"] != task["origin_id"]
+                    or current["reclaim_request"] != task["reclaim_request"]):
+                raise ValueError("reclaim generation or request changed")
+            request = dumps({"origin_id": task["origin_id"]}) if requested else None
+            self.conn.execute("UPDATE tasks SET reclaim_request=?,detail=? WHERE id=?", (request, detail, task["id"]))
+            return self.task(task["id"])
+
+    def close_is_current(self, task):
+        current = self.task(task["id"])
+        return (current["state"] == "closing" and current["origin_id"] == task["origin_id"]
+                and current["close_request"] == task["close_request"]
+                and current["reclaim_request"] == task["reclaim_request"]
+                and all(current["metadata"].get(field) == task["metadata"].get(field)
+                        for field in ("github_close", "close_facts")))
+
+    def defer_close(self, task, reason, detail, now):
+        with self.transaction():
+            if not self.close_is_current(task):
+                return
+            request = task["close_request"]
+            delay = min(3_600_000, request.get("delay_ms", 0) * 2 or 300_000)
+            self.conn.execute("UPDATE tasks SET close_request=?,detail=? WHERE id=?",
+                              (dumps({**request, "reason": reason, "delay_ms": delay,
+                                      "next_check_at": now + delay}), detail, task["id"]))
+
     def run(self, run_id):
         return self._one("SELECT * FROM runs WHERE id=?", (run_id,))
 
@@ -255,16 +403,15 @@ class Store:
             if task["state"] != "closed" or not (old["stopped_at"] or never_started or allow_retained):
                 raise ValueError("previous generation must be explicitly closed and stopped")
         meta = task["metadata"]
-        if meta.get("reclaim_requested"):
+        if task["reclaim_request"]:
             raise ValueError("previous generation has an explicit reclaim pending")
         meta.pop("close_facts", None)
         meta.pop("github_close", None)
-        meta.pop("reclaim_requested", None)
-        self.conn.execute("UPDATE tasks SET state='open', detail='', metadata=? WHERE id=?",
+        self.conn.execute("UPDATE tasks SET state='open', detail='', close_request=NULL, metadata=? WHERE id=?",
                           (dumps(meta), task["id"]))
 
     def reserve_dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, at=None,
-                         max_conversation_turns=None):
+                         max_conversation_turns=None, expected_origin_id=None, supplement=False):
         """Commit a unique input before a side effect. Same key is a readback."""
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,90}", run_id) or not prompt.strip():
             raise ValueError("a dispatch requires a stable run id and nonempty prompt")
@@ -279,6 +426,10 @@ class Store:
             task = self.task(task_id)
             if not task:
                 raise ValueError("unknown Issue")
+            if expected_origin_id is not None and task["origin_id"] != expected_origin_id:
+                raise ValueError("session generation changed")
+            from .supplements import claim_input
+            claim_input(self, task, run_id, prompt, supplement)
             if spawn is not None:
                 self._new_origin(task)
                 origin, origin_id, session_id = None, None, None
@@ -288,7 +439,8 @@ class Store:
                     raise ValueError("an open Issue with an existing session is required")
                 origin_id = task["origin_id"]
                 origin = self.run(origin_id)
-                if task["kind"] == "worktree_coder" and (origin["evidence"] or {}).get("writer_release"):
+                if task["kind"] == "worktree_coder" and (origin["stopped_at"] is not None
+                        or (origin["evidence"] or {}).get("writer_release")):
                     raise ValueError("released writer requires a new generation")
                 session_id = origin["session_id"]
                 directory, machine = None, None
@@ -306,10 +458,9 @@ class Store:
                 writer_directory = origin["directory"] if origin else directory
                 writer_machine = origin["machine_id"] if origin else machine
                 conflict = self._one(
-                    """SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task_id
+                    """SELECT r.id FROM runs r
                        JOIN runs o ON o.id=COALESCE(r.origin_id,r.id)
-                       WHERE t.kind='worktree_coder' AND o.directory=? AND o.machine_id=?
-                         AND r.state NOT IN ('settled','closed') LIMIT 1""",
+                       WHERE r.writer_held=1 AND o.directory=? AND o.machine_id=? LIMIT 1""",
                     (writer_directory, writer_machine))
                 if conflict:
                     raise ActiveWriterError(f"active worktree_coder run {conflict['id']} owns directory {writer_directory}")
@@ -403,10 +554,14 @@ class Store:
             self.conn.execute("UPDATE tasks SET origin_id=? WHERE id=?", (run_id, task_id))
             return self.run(run_id)
 
-    def bind_session(self, run_id, session_id):
+    def bind_session(self, run_id, session_id, *, recovery=None):
         with self.transaction():
             run = self.run(run_id)
-            if not run or run["state"] != "spawning":
+            if recovery is not None:
+                if (run != recovery or run["state"] != "needs-human" or run["session_id"]
+                        or run["before"] is not None or self.task(run["task_id"])["origin_id"] != run_id):
+                    raise ValueError("spawn identity or generation changed during recovery")
+            elif not run or run["state"] != "spawning":
                 raise ValueError("only a preregistered spawn may be bound")
             bound = self.bound_task(session_id)
             if bound and bound["id"] != run["task_id"]:
@@ -426,35 +581,66 @@ class Store:
             require_open=require_open,
         )
 
-    def finish_writer_release(self, run, receipt):
+    def begin_writer_release(self, run, origin, receipt):
+        # Stop and reconcile are distinct CLI processes. Never allow a concurrent
+        # reconciliation to reopen this session for work while archive is in flight.
+        with self.transaction():
+            if self.run(run["id"]) != run or self.origin(run["task_id"]) != origin:
+                raise ValueError("writer run or origin changed during release")
+            parent = self.task(self.task(run["task_id"])["parent_id"])
+            receipt = dict(receipt, owner_origin_id=parent["origin_id"])
+            self.conn.execute("INSERT OR IGNORE INTO kv(key,value) VALUES (?,?)",
+                              ("writer-release:" + run["id"], dumps(receipt)))
+            return self.get_kv("writer-release:" + run["id"])
+
+    def finish_writer_release(self, run, origin, receipt):
         """Commit the archive receipt only if the inspected writer still holds this binding."""
         with self.transaction():
             current = self.run(run["id"])
             if current["state"] == "closed" and (current["evidence"] or {}).get("writer_release"):
                 return current
             if (current != run or current["state"] != "needs-human"
-                    or self.task(run["task_id"])["origin_id"] != run["id"]):
+                    or self.origin(run["task_id"]) != origin):
                 raise ValueError("writer run or origin changed during release")
-            evidence = {**(run["evidence"] or {}), "writer_release": receipt}
+            evidence = {**(run["evidence"] or {}), "writer_release": receipt,
+                        "callback_owner_origin_id": receipt["owner_origin_id"]}
+            if run["origin_id"]:
+                self.conn.execute("UPDATE runs SET stopped_at=? WHERE id=?",
+                                  (receipt["archive_confirmed_at"], origin["id"]))
             self.conn.execute(
-                "UPDATE runs SET state='closed',detail=?,evidence=?,stopped_at=? WHERE id=?",
+                "UPDATE runs SET state='closed',writer_held=0,detail=?,evidence=?,stopped_at=? WHERE id=?",
                 ("writer abandoned by operator", dumps(evidence), receipt["archive_confirmed_at"], run["id"]))
+            self.conn.execute("DELETE FROM kv WHERE key=?", ("writer-release:" + run["id"],))
             return self.run(run["id"])
 
-    def finish_close(self, task_id, *, stopped, at=None):
+    def finish_close(self, task_id, *, stopped, at=None, expected=None):
         with self.transaction():
             task = self.task(task_id)
             if not task:
                 raise ValueError("unknown Issue")
+            if expected is not None and not self.close_is_current(expected):
+                return False
+            if expected is not None and not task["origin_id"] and task["parent_id"]:
+                if any(row.get("child") == task_id or row["request"].get("child") == task_id
+                       or row["op"] == task["metadata"].get("child_op")
+                       for row in self.child_ops(pending=True)):
+                    self.conn.execute("UPDATE tasks SET detail='waiting for child operation' WHERE id=?", (task_id,))
+                    return False
             if stopped and task["origin_id"]:
                 self.conn.execute(
                     "UPDATE runs SET stopped_at=? WHERE id=?",
                     (now_ms() if at is None else at, task["origin_id"]),
                 )
             self.conn.execute(
-                f"UPDATE runs SET state='closed' WHERE task_id=? AND {UNSETTLED}", (task_id,),
-            )
-            self.conn.execute("UPDATE tasks SET state='closed', detail='' WHERE id=?", (task_id,))
+                f"""UPDATE runs SET state='closed',
+                      writer_held=CASE WHEN ? OR (attempted_at IS NULL AND session_id IS NULL)
+                                      THEN 0 ELSE writer_held END
+                    WHERE task_id=? AND {UNSETTLED}""", (stopped, task_id))
+            self.conn.execute("""DELETE FROM kv WHERE key IN (
+                SELECT 'writer-release:'||id FROM runs WHERE task_id=? AND state='closed' AND writer_held=0
+            )""", (task_id,))
+            self.conn.execute("UPDATE tasks SET state='closed', detail='', close_request=NULL WHERE id=?", (task_id,))
+            return True
 
     def record_event(self, event):
         if not event.get("key"):
@@ -528,14 +714,24 @@ class Store:
         if not fields or not fields.keys() <= allowed:
             raise ValueError("unsupported ledger update")
         columns = ",".join(f"{field}=?" for field in fields)
+        # A successful native settlement confirms quiescence. A generic state
+        # change to closed or needs-human alone cannot release an ambiguous writer.
+        if table == "runs" and fields.get("state") == "settled":
+            columns += ",writer_held=0"
         args = [dumps(value) if field in JSON_FIELDS and value is not None else value
                 for field, value in fields.items()] + [identity]
         where = f"{key}=?"
         if expected is not None:
             where += " AND state=?"
             args.append(expected)
+            if table == "runs" and expected == "needs-human":
+                where += " AND NOT EXISTS(SELECT 1 FROM kv WHERE key='writer-release:' || runs.id)"
         if require_open:
             where += " AND EXISTS (SELECT 1 FROM tasks WHERE tasks.id=runs.task_id AND tasks.state='open')"
         with self.transaction():
+            if require_open and fields.get("state") in ("sending", "resuming"):
+                from .supplements import still_authorized
+                if not still_authorized(self, identity):
+                    return False
             cursor = self.conn.execute(f"UPDATE {table} SET {columns} WHERE {where}", args)
             return cursor.rowcount == 1

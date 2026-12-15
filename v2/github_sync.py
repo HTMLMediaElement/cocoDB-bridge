@@ -235,6 +235,7 @@ class GithubSync:
         self.store = store
         self.gh = gh
         self.usage_reader = usage_reader
+        self._close_snapshots = {}
         self.snapshot_dirty = {row["id"] for row in store.tasks()}
 
     def _pages(self, endpoint, *, max_pages=None, **query):
@@ -260,7 +261,11 @@ class GithubSync:
     def closed_issue(self, task_id, *, observed=None):
         """Read the current closure; a historical event cannot close a later cycle."""
         row = self.issue(task_id)
-        self.snapshot_dirty.add(task_id)
+        signature = (row["id"], row.get("state"), row.get("closed_at"), row.get("updated_at"),
+                     (row.get("closed_by") or {}).get("login"))
+        if self._close_snapshots.get(task_id) != signature:
+            self.snapshot_dirty.add(task_id)
+            self._close_snapshots[task_id] = signature
         if row.get("state") != "closed":
             return None, "Issue snapshot is no longer closed"
         if "pull_request" in row:

@@ -411,8 +411,11 @@ class DirectoryAdmissionTests(WorkspaceFixture):
         self.assertIsNone(self.store.origin("example/repo#1"))
         self.assertEqual(self.store.events()[0]["state"], "needs-human")
         post = next(post for post in self.store.posts() if post["op"].startswith("sys-admission-"))
-        for expected in ("Issue proj: labels did not resolve", str(self.root), "same --op", "评论即可重试"):
-            self.assertIn(expected, post["body"])
+        self.assertIn("proj:", post["body"])
+        self.assertIn("评论即可重试", post["body"])
+        for diagnostic in ("Issue proj: labels did not resolve", str(self.root), "same --op"):
+            self.assertIn(diagnostic, self.store.task("example/repo#1")["detail"])
+            self.assertNotIn(diagnostic, post["body"])
         snapshot["labels"] = ["proj:Example"]
         event = {**event, "kind": "comment", "key": "comment:2", "body": "Retry", "issue_snapshot": snapshot}
         self.store.record_event(event)

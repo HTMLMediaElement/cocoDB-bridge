@@ -761,7 +761,7 @@ class NativeHttpTests(unittest.TestCase):
         })
         self.assertEqual(spawn_bodies[4], {
             "directory": "/runs/cursor", "agent": "cursor", "model": "opus",
-            "permissionMode": "yolo", "sessionType": "simple",
+            "permissionMode": "default", "sessionType": "simple",
         })
         self.assertEqual(self.client.set_model_reasoning_effort("s1", "high"), {"ok": True})
         self.assertEqual(self.wire[-1], ("POST", "/api/sessions/s1/model-reasoning-effort", {"modelReasoningEffort": "high"}))

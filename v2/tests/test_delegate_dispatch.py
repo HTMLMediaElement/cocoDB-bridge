@@ -7,18 +7,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from v2.cli import advisor_selector, main
+from v2.cli import advisor_selector, main, resolved_spawn
 from v2.controller import Controller
 from v2.github_sync import GithubSync
 from v2.store import Store
-from v2.tests.fakes import FakeGh
+from v2.hapi_client import HapiClient
+from v2.reclaim import Kinds
+from v2.tests.fakes import Clock, FakeGh, FakeHub
 
 
 def delegate_result(agent, target=None, **fields):
     return {"role": "code", "resolution": {"runtime": agent, "execution_target": target, **fields},
             # These fields must never override the authoritative resolution.
             "spawn_peer": {"agent": "wrong", "model": "wrong", "effort": "wrong"},
-            "peer_supported": agent != "agy"}
+            "peer_supported": True}
 
 
 class DelegateCliTests(unittest.TestCase):
@@ -81,7 +83,7 @@ class DelegateCliTests(unittest.TestCase):
              {"agent": "codex", "model": "exact-codex", "effort": "xhigh"}),
             (delegate_result("dsh", "模型", provider="fixture/provider", effort="high"),
              {"agent": "dsh", "model": '["fixture/provider","模型"]', "effort": "high"}),
-            (delegate_result("agy", effort="high"), {"agent": "agy", "effort": "high"}),
+            (delegate_result("agy", "exact-agy", effort="high"), {"agent": "agy", "model": "exact-agy", "effort": "high"}),
             (delegate_result("cursor", "exact-profile", effort="xhigh"),
              {"agent": "cursor", "model": "exact-profile", "effort": "xhigh"}),
             (delegate_result("claude", "exact-claude", effort="high"),
@@ -91,10 +93,6 @@ class DelegateCliTests(unittest.TestCase):
             for index, (result, expected) in enumerate(cases):
                 with self.subTest(operation=operation, agent=expected["agent"]):
                     db = self.ledger(operation + str(index))
-                    # Both absent and null agy targets preserve runtime model choice.
-                    if operation == "child-attach" and expected["agent"] == "agy":
-                        result = json.loads(json.dumps(result))
-                        del result["resolution"]["execution_target"]
                     raw = json.dumps(result)
                     if index % 2:
                         raw = json.dumps({"content": [{"type": "text", "text": raw}], "isError": False})
@@ -118,7 +116,7 @@ class DelegateCliTests(unittest.TestCase):
                         self.assertEqual(len(store.child_ops()), int(operation != "dispatch"))
 
     def test_native_advisor_start_and_escalate_use_shared_wrapper(self):
-        for operation, agent, target in (("advisor-start", "agy", None),
+        for operation, agent, target in (("advisor-start", "agy", "exact-agy"),
                                          ("advisor-escalate", "cursor", "exact-profile")):
             with self.subTest(operation=operation):
                 db = self.ledger(operation, kind="advisor")
@@ -136,8 +134,7 @@ class DelegateCliTests(unittest.TestCase):
                     self.assertEqual(spawn["agent"], agent)
                     self.assertEqual(spawn["_advisor"]["native"], True)
                     self.assertEqual(spawn.get("model"), target)
-                    if agent == "agy":
-                        self.assertNotIn("model", spawn)
+                    self.assertIn("model", spawn)
 
     def test_bad_input_and_conflicting_flags_fail_before_opening_ledger(self):
         valid = delegate_result("codex", "exact")
@@ -146,6 +143,8 @@ class DelegateCliTests(unittest.TestCase):
                    json.dumps({"content": [{"type": "text", "text": "bad JSON"}]}),
                    json.dumps({"content": []}), json.dumps(delegate_result("codex")),
                    json.dumps(delegate_result("codex", " ")),
+                   json.dumps(delegate_result("agy")),
+                   json.dumps({**delegate_result("agy", "x"), "peer_supported": False}),
                    json.dumps(delegate_result("unknown", "exact")),
                    json.dumps(delegate_result("dsh", "exact")),
                    json.dumps(delegate_result("dsh", "exact", provider=" ")),
@@ -178,6 +177,31 @@ class DelegateCliTests(unittest.TestCase):
 
 
 class SpawnModelTests(unittest.TestCase):
+    def test_managed_read_modes_reach_the_native_request(self):
+        for agent, mode in (("cursor", "plan"), ("agy", "plan"), ("claude", "plan"),
+                            ("codex", "read-only"), ("dsh", "read-only")):
+            kind = "external_comms" if agent == "agy" else "cross_reviewer"
+            with self.subTest(agent=agent), Store(":memory:") as store:
+                clock = Clock()
+                hub = FakeHub(clock)
+                core = Controller(store, HapiClient(hub), clock=clock, project_roots_strict=False)
+                root = core.add_task("example/repo", 1)["id"]
+                child = core.add_task("example/repo", 2, parent=root, kind=kind)["id"]
+                data = delegate_result(agent, "pinned", provider="provider")
+                data.update(role=Kinds().get(kind)["role"], access="read_only")
+                spec = resolved_spawn(data, "m1", "/runs/one", Kinds(), kind)
+                core.dispatch(child, "run", "draft or review only", spawn=spec)
+                core.tick()
+                request, = [body for _, path, body in hub.calls if path.endswith("/spawn")]
+                self.assertEqual(request["permissionMode"], mode)
+                self.assertNotIn("yolo", request)
+                self.assertEqual(core.store.run("run")["state"], "queued")
+                if kind == "external_comms":
+                    message, = [body for method, path, body in hub.calls if method == "POST" and path.endswith("/messages")]
+                    self.assertIn("禁止外发", message["text"])
+                with self.assertRaisesRegex(ValueError, "read-only"):
+                    resolved_spawn({**data, "access": "write"}, "m1", "/runs/one", Kinds(), kind)
+
     def test_l1_models_on_dispatch_and_atomic_child_reservation(self):
         invalid = [None, "", " \t", 0, False, [], {}]
         cases = [(agent, {"model": model}, False) for agent in ("codex", "agy") for model in invalid]

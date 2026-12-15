@@ -1,4 +1,5 @@
 """Mechanical root-task package; the Owner records progress, routes and summarizes only."""
+from collections import defaultdict
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from .advisor.routing import plan_for
 from .github_sync import GhError, issue_identity
 from .store import issue_key
+from .supplements import summaries
 
 LOG = logging.getLogger(__name__)
 OWNER_PROMPT = Path(__file__).with_name("prompts") / "v4f_owner.md"
@@ -41,6 +43,8 @@ def root_owner_prompt(task, remit, previous=None):
     directory = task["metadata"].get("task_directory")
     context = str(Path(directory) / "context.json") if directory else "Owner-supplied Context Package"
     return (OWNER_PROMPT.read_text(encoding="utf-8").rstrip()
+            + "\n受管子会话只通过 owner_supplement 补充或纠正指令，禁用 ping_peer。"
+              "等待已派工作回流后汇总，技术结论由受派执行者或审阅者给出。"
             + f"\n\nRoot Issue: {task['id']}\nContext Package: {context}" + OWNER_REMIT + remit)
 
 
@@ -88,22 +92,31 @@ def _snapshot_pointer(github, directory, key, event_key):
 def sync_packages(store, github, task_root):
     tasks = store.tasks()
     ready = set()
-    last_event = {issue_key(row["payload"]["repo"], row["payload"]["number"]): row["event_key"]
-                  for row in store.events()}
-    for root in tasks:
-        if root["parent_id"]:
-            continue
+    children, operations, runs, supplements = (defaultdict(list) for _ in range(4))
+    for task in tasks:
+        children[task["parent_id"]].append(task)
+    for row in store.child_ops():
+        request = row.get("request")
+        if isinstance(request, dict) and isinstance(request.get("parent"), str) and row.get("op"):
+            operations[request["parent"]].append({k: row.get(k) for k in ("op", "state", "child", "detail")})
+    for row in summaries(store.conn):
+        supplements[row["task_id"]].append(row)
+    for row in store._all("""SELECT task_id,id,state,session_id,origin_id,detail,block,writer_held
+                             FROM runs ORDER BY rowid"""):
+        runs[row.pop("task_id")].append(row)
+    last_event = {issue_key(repo, number): event for repo, number, event in store.conn.execute(
+        "SELECT repo,json_extract(payload,'$.number'),event_key FROM github_events ORDER BY rowid")}
+    for root in children[None]:
         try:
             directory = task_directory(task_root, root["id"])
             entries, refreshes = [], []
-            for task in [root, *(child for child in tasks if child["parent_id"] == root["id"])]:
+            for task in (root, *children[root["id"]]):
                 meta = task["metadata"]
                 current = meta.get("task_directory")
                 if current and Path(current).resolve() != directory:
                     raise ValueError("stored task directory differs from configured root")
                 if not current:
-                    store.set_task(task["id"], metadata={**meta, "task_directory": str(directory)})
-                origin = store.origin(task["id"])
+                    store.patch_metadata(task["id"], {"task_directory": str(directory)})
                 entry = {key: task[key] for key in ("id", "parent_id", "kind", "title", "state", "detail", "origin_id")}
                 entry["project_item_id"] = meta.get("project_item_id")
                 entry["github_close"] = meta.get("github_close")
@@ -111,8 +124,10 @@ def sync_packages(store, github, task_root):
                 path, entry["snapshot"], refresh = _snapshot_pointer(github, directory, task["id"], event_key)
                 if refresh:
                     refreshes.append((task["id"], path, entry, event_key))
-                entry["runs"] = [{key: run[key] for key in ("id", "state", "session_id", "origin_id", "detail")}
-                                 for run in store.runs(task["id"])]
+                entry["runs"] = runs[task["id"]]
+                if supplements[task["id"]]:
+                    entry["supplements"] = supplements[task["id"]]
+                origin = store.origin(task["id"]) if task["kind"] == "advisor" else None
                 plan = plan_for(origin)
                 if plan:
                     entry["advisor"] = {"advisor": plan["advisor"], "backend": plan["backend"],
@@ -123,9 +138,7 @@ def sync_packages(store, github, task_root):
             package = {"root": root["id"], "owner_prompt": str(OWNER_PROMPT.resolve()),
                        "vault_task": root["metadata"].get("vault_task"), "runs": "runs/",
                        "tasks": entries,
-                       "child_operations": [{"op": row["op"], "state": row["state"], "child": row.get("child"),
-                                             "detail": row["detail"]} for row in store.child_ops()
-                                            if row["request"]["parent"] == root["id"]]}
+                       "child_operations": operations[root["id"]]}
             # Publish the stale/pending boundary before replacing any raws.
             # A crash before the final manifest cannot advertise new ready data.
             if refreshes:

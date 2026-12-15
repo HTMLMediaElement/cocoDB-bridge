@@ -43,6 +43,13 @@
     "role": "crossreview_large",
     "access": "read_only"
   },
+  "external_comms": {
+    "prefix": "[draft]",
+    "gate": {"required": ["draft"]},
+    "archive_on_close": true,
+    "role": "external_comms",
+    "access": "read_only"
+  },
   "advisor": {
     "prefix": "[adv]",
     "delegate": false,

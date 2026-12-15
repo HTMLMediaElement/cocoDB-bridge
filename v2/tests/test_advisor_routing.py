@@ -258,7 +258,7 @@ class AdvisorRoutingTests(unittest.TestCase):
         self.settle_native("cursor-opus")
         spawn = next(call[2] for call in self.hub.calls if call[1].endswith("/spawn"))
         self.assertEqual(spawn["agent"], "cursor")
-        self.assertEqual(spawn["permissionMode"], "yolo")
+        self.assertEqual(spawn["permissionMode"], "plan")
         self.assertNotIn("yolo", spawn)
         self.assertNotIn("effort", spawn)
         self.assertNotIn("modelReasoningEffort", spawn)

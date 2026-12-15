@@ -13,11 +13,11 @@ from .advisor.opus_claude import OpusClaudeBackend, OpusCursorBackend
 from .advisor.selector import AdvisorSelector, NEON_BACKENDS, NEON_PRIORITY
 from .controller import Controller, OWNER_BACKUP_MODEL
 from .github_sync import Gh, GhError, GithubSync
-from .hapi_client import HapiClient, HttpTransport, HubError
+from .hapi_client import HapiClient, HttpTransport, HubError, read_mode
 from .reclaim import Kinds, Reclaimer
 from .quota import MIN_INTERVAL, refresh_quotas
 from .store import Store, issue_key
-from .task_context import read_json, write_json
+from .supplements import reserve as reserve_supplement
 from .workspace import DEFAULT_AGENTS_DB
 
 
@@ -111,17 +111,20 @@ def resolved_spawn(result, machine, directory, kinds, kind=None):
     if not isinstance(agent, str) or agent not in ("codex", "claude", "cursor", "dsh", "agy"):
         raise ValueError("delegate.resolve requires a native runtime")
     spec = {"machine": machine, "directory": directory, "agent": agent}
-    if agent == "agy" and target is None:
-        pass  # The runtime chooses its model when the resolver omits a target.
-    else:
-        if not isinstance(target, str) or not target.strip():
-            raise ValueError("delegate.resolve requires a nonempty execution_target")
-        if agent == "dsh":
-            provider = resolution.get("provider")
-            if not isinstance(provider, str) or not provider.strip():
-                raise ValueError("delegate.resolve DSH requires a nonempty provider")
-            target = json.dumps([provider, target], separators=(",", ":"), ensure_ascii=False)
-        spec["model"] = target
+    if result.get("peer_supported") is False:
+        raise ValueError("delegate.resolve target unsupported; refresh native machine catalog")
+    if result.get("access") == "read_only":
+        spec["permissionMode"] = read_mode(agent)
+    if kind and kinds.get(kind).get("access") == "read_only" and result.get("access") not in (None, "read_only"):
+        raise ValueError("managed read-only kind requires a read-only resolution")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("delegate.resolve requires a nonempty execution_target")
+    if agent == "dsh":
+        provider = resolution.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("delegate.resolve DSH requires a nonempty provider")
+        target = json.dumps([provider, target], separators=(",", ":"), ensure_ascii=False)
+    spec["model"] = target
     if (effort := resolution.get("effort")) is not None:
         if not isinstance(effort, str) or not effort.strip():
             raise ValueError("delegate.resolve effort must be a nonempty string when supplied")
@@ -161,6 +164,12 @@ def parser():
     binding_flags(dispatch)
     text_flags(dispatch, "prompt")
     spawn_flags(dispatch)
+    supplement = sub.add_parser("supplement", help="queue the next managed worker input at a turn boundary")
+    supplement.add_argument("issue", type=issue)
+    supplement.add_argument("--after-run", required=True, help="latest worker run in this generation")
+    supplement.add_argument("--run-id", required=True, help="stable new input id")
+    supplement.add_argument("--supersedes", help="replace only this waiting supplement, before reservation")
+    text_flags(supplement, "prompt")
     attach = sub.add_parser("attach-manual", help="record an existing human-created HAPI session")
     attach.add_argument("issue", type=issue)
     binding_flags(attach)
@@ -227,6 +236,9 @@ def parser():
     status.add_argument("issue", nargs="?", type=issue)
     reconcile = sub.add_parser("reconcile-run", help="read native run evidence without replaying input")
     reconcile.add_argument("run_id")
+    recover = sub.add_parser("reconcile-spawn", help="bind one verified late spawn and allow its original dispatch")
+    recover.add_argument("run_id")
+    recover.add_argument("--session-id", required=True)
     release = sub.add_parser("release-run", help="abandon an inactive needs-human worktree writer")
     release.add_argument("run_id")
     release.add_argument("--reason", required=True)
@@ -251,8 +263,7 @@ def bind_issue(args, controller):
         if args.parent and args.parent != existing["parent_id"] or args.kind and args.kind != existing["kind"]:
             raise ValueError("given root or kind does not match the existing Issue")
         if args.project_item:
-            controller.store.set_task(args.issue, metadata={**existing["metadata"],
-                                                           "project_item_id": args.project_item})
+            controller.store.patch_metadata(args.issue, {"project_item_id": args.project_item})
         return
     raise ValueError("Issue is not registered; admit the root or reserve child-create/child-attach and tick first")
 
@@ -275,13 +286,8 @@ def annotate(store, root, vault_task):
     if task is None or task["parent_id"] or not vault_task.is_absolute():
         raise ValueError("annotate requires an existing root and an absolute Vault path")
     value = str(vault_task)
-    store.set_task(root, metadata={**task["metadata"], "vault_task": value})
-    if directory := task["metadata"].get("task_directory"):
-        manifest = Path(directory) / "context.json"
-        if package := read_json(manifest):
-            package.pop("readme", None)
-            package.pop("log", None)
-            write_json(manifest, {**package, "vault_task": value})
+    # Only the controller projects context.json from the current ledger.
+    store.patch_metadata(root, {"vault_task": value})
     return value
 
 
@@ -290,7 +296,8 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if not args.db:
         cli.error("--db (or COCODB_V2_DB) is required")
-    needs_hapi = args.command in ("attach-manual", "reconcile-run", "release-run", "tick", "loop", "usage-refresh")
+    needs_hapi = args.command in ("attach-manual", "reconcile-run", "reconcile-spawn", "release-run",
+                                  "tick", "loop", "usage-refresh")
     token = os.getenv("COCODB_HAPI_TOKEN") if needs_hapi else None
     if needs_hapi and not args.hub:
         cli.error("--hub (or COCODB_HAPI_URL) is required")
@@ -322,6 +329,9 @@ def main(argv=None):
                                     reclaimer=Reclaimer(kinds, temporary_root=args.temporary_root,
                                                         local_machine_id=args.local_machine))
             match args.command:
+                case "supplement":
+                    value = reserve_supplement(store, args.issue, args.after_run, args.run_id,
+                                               read_text(args, "prompt"), supersedes=args.supersedes)
                 case "dispatch":
                     bind_issue(args, controller)
                     value = controller.dispatch(args.issue, args.run_id, read_text(args, "prompt"),
@@ -384,6 +394,8 @@ def main(argv=None):
                     value = controller.status(args.issue)
                 case "reconcile-run":
                     value = controller.reconcile_run(args.run_id)
+                case "reconcile-spawn":
+                    value = controller.reconcile_spawn(args.run_id, args.session_id)
                 case "release-run":
                     value = controller.release_run(args.run_id, args.reason)
                 case "reconcile-issue-close":

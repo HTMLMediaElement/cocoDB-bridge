@@ -71,7 +71,7 @@ class OwnerMcpTests(unittest.TestCase):
     @patch("v2.controller.validate_directory")
     def test_advisor(self, validate):
         args = dict(issue="org/repo#2", action="start", run_id="adv", subject="Topic", question="Q",
-                    context="C", delegate_result=delegate_result("agy"), machine="m", directory="/workspace")
+                    context="C", delegate_result=delegate_result("agy", "exact-agy"), machine="m", directory="/workspace")
         self.assertEqual(call("owner_advisor", args)["state"], "pending")
         with Store(self.db) as store:
             store.set_run("adv", state="spawning")

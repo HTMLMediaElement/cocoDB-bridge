@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
 
 from v2.cli import main
 from v2.handoff import harvest_result, reconcile_callbacks
@@ -39,7 +38,13 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(self.harvest('See review.md ' + 'extra ' * 200), str(path))
         self.assertFalse((self.folder / 'result.md').exists())
 
-    def test_normalized_sample_detects_long_duplicate(self):
+    def test_unrelated_long_file_never_hides_short_correction(self):
+        (self.folder / 'review.md').write_text('Outdated. ' * 120)
+        result = self.folder / 'result.md'
+        self.assertEqual(self.harvest('Correction: failed. See new-review.md'), str(result))
+        self.assertIn('failed', result.read_text())
+
+    def test_normalized_text_detects_long_duplicate(self):
         text = 'A distinct evidence statement. ' * 200
         path = self.folder / 'report.md'
         path.write_text(text.replace(' ', '\n'))
@@ -88,24 +93,21 @@ class WiringTests(unittest.TestCase):
 
     def test_callback_contains_delivery_path_and_reconciliation_is_idempotent(self):
         self.harvest('Native delivery')
-        self.run.update(state='settled', task_id='child', detail=None)
-        root = {'id': 'root', 'state': 'open'}
-        child = {'id': 'child', 'parent_id': 'root', 'state': 'open',
-                 'kind': 'worktree_coder', 'title': 'Work', 'metadata': self.meta}
-        store = Mock()
-        store.runs.return_value = [self.run]
-        store.task.side_effect = lambda key: child if key == 'child' else root
-        store.posts.return_value = []
-        store.child_ops.return_value = []
-        store.run.return_value = None
-        store.origin.return_value = {'session_id': 'owner-session'}
-        core = Mock(store=store)
-        reconcile_callbacks(core)
-        self.assertIn('delivery_path: ' + str(self.folder / 'result.md'),
-                      core.dispatch.call_args.args[2])
-        store.run.return_value = {'id': 'callback'}
-        reconcile_callbacks(core)
-        core.dispatch.assert_called_once()
+        from v2.controller import Controller
+        from v2.tests.fakes import child_dispatch
+        with Store(':memory:') as store:
+            core = Controller(store, None, project_roots_strict=False)
+            root = core.add_task("org/repo", 1)["id"]
+            child = core.add_task("org/repo", 2, parent=root, kind="worktree_coder", metadata=self.meta)["id"]
+            store.attach(root, "owner", "owner-session", directory="/owner", machine_id="m")
+            core.dispatch(child, "r1", "Work", spawn=child_dispatch("r1")["spawn"])
+            store.set_run("r1", state="settled", evidence=self.run["evidence"])
+            reconcile_callbacks(core)
+            callback = store.runs(root)[-1]
+            self.assertIn('delivery_path: ' + str(self.folder / 'result.md'), callback["prompt"])
+            store.set_run(callback["id"], state="settled")
+            reconcile_callbacks(core)
+            self.assertEqual(len(store.runs(root)), 2)
 
     def test_label_aliases_and_prompt_budget(self):
         self.assertEqual(comparable('proj:vmdev'), comparable('proj:VM_dev'))

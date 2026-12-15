@@ -10,7 +10,8 @@ from tempfile import NamedTemporaryFile
 from .cli import AdvisorTopic, advisor_selector, annotate, issue, resolved_spawn
 from .controller import Controller
 from .github_sync import GithubSync
-from .store import Store
+from .store import Store, recovery_actions
+from .supplements import reserve as reserve_supplement, summaries
 from .task_context import inside, task_directory
 from .workspace import DEFAULT_AGENTS_DB
 
@@ -28,6 +29,9 @@ def tool(description, required, optional=""):
 
 
 TOOLS = {
+    "owner_supplement": tool("Queue one managed worker correction after its last run. To replace an "
+                             "unsent supplement, supply its id in supersedes and send the full revised text.",
+                             "parent issue after_run run_id prompt", "supersedes"),
     "owner_post": tool("Reserve a comment. Use OWNER/REPO#N and a stable op.", "issue op body", "target"),
     "owner_child_create": tool("Create and dispatch. Except advisor, supply run_id, delegate_result for "
                                "kind.role, machine, absolute directory and prompt.",
@@ -50,9 +54,11 @@ def status(db, key):
         tasks = "SELECT id,parent_id,kind,state FROM tasks"
         if not key:
             return {"tasks": rows(tasks)}
-        return dict(tasks=rows(tasks + " WHERE id=?", key),
+        return dict(tasks=rows(tasks + " WHERE id=?", key), supplements=summaries(conn, key),
+                    recovery_actions=recovery_actions(conn, key),
                     children=rows(tasks + " WHERE parent_id=?", key),
-                    runs=rows("SELECT id,state FROM runs WHERE task_id=?", key),
+                    runs=[{**dict(r), "block": json.loads(r["block"]) if r["block"] else None}
+                          for r in conn.execute("SELECT id,state,block,writer_held FROM runs WHERE task_id=?", (key,))],
                     outbound_posts=rows("SELECT op,target,state FROM outbound_posts WHERE task_id=?", key),
                     child_operations=rows("SELECT json_extract(value,'$.op') op,json_extract(value,'$.state') state,"
                                           "json_extract(value,'$.child') child FROM kv WHERE key LIKE 'github:child:%' "
@@ -86,6 +92,10 @@ def call(name, args):
     if name == "owner_status":
         return status(db, key)
     with Store(db) as store:
+        if name == "owner_supplement":
+            row = reserve_supplement(store, key, args["after_run"], args["run_id"], args["prompt"],
+                                     parent=issue(args["parent"]), supersedes=args.get("supersedes"))
+            return {k: row[k] for k in ("run_id", "state", "after_run")}
         core = Controller(store, None, GithubSync(store, None), advisors=advisor_selector(), task_root=root,
                           agents_db=os.getenv("COCODB_AGENTS_DB") or DEFAULT_AGENTS_DB,
                           project_roots=os.getenv("COCODB_PROJECT_ROOTS"))

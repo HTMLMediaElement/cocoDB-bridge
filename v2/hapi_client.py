@@ -2,6 +2,7 @@
 from urllib import error, parse, request
 from enum import Enum
 from http.client import HTTPException
+import hashlib
 import json
 import threading
 import time
@@ -216,36 +217,53 @@ def message_position(row):
     return (row["invokedAt"] if row.get("invokedAt") is not None else row["createdAt"], row["seq"])
 
 
-def _messages_after(read, session_id, before, max_pages=10, *, until=None):
+def _messages_after(read, session_id, before, max_pages=10, *, until=None, continuation=None):
     """Shared forward pagination for reconciliation and optional usage.
 
     A pinned head and epoch bound the scan, including non-visible usage rows.
     """
     cursor = (before["at"], before["seq"])
     messages = []
+
+    def fail(reason, detail):
+        if continuation is not None:
+            continuation["block_reason"] = reason
+        return messages, detail
+
     for _ in range(max_pages):
         query = {"limit": 200, "afterAt": cursor[0], "afterSeq": cursor[1], "epoch": before["epoch"]}
         if until is not None:
             query.update(untilAt=until[0], untilSeq=until[1])
         response = read(session_path(session_id, "/messages?" + parse.urlencode(query)))
         if isinstance(response, UsageFailure):
-            return messages, "message interval unavailable"
+            return fail("history_unavailable", "message interval unavailable")
         page = response["page"]
         if page["reset"] or page["epoch"] != before["epoch"]:
-            return messages, "message history epoch changed"
+            return fail("history_reset", "message history epoch changed")
         head = (page["snapshotHeadAt"], page["snapshotHeadSeq"])
         if until is None:
             until = head
         elif head != until:
-            return messages, "message interval changed during readback"
-        messages.extend(response["messages"])
-        if not page["hasMore"]:
-            return messages, None
+            return fail("history_changed", "message interval changed during readback")
         next_cursor = (page["nextAfterAt"], page["nextAfterSeq"])
-        if None in next_cursor or next_cursor <= cursor:
-            return messages, "message cursor did not advance"
+        position = cursor
+        for row in response["messages"]:
+            point = message_position(row)
+            if None in next_cursor or not position < point <= next_cursor <= until:
+                return fail("history_invalid", "message outside native page bounds")
+            position = point
+            messages.append(row)
+        if not page["hasMore"]:
+            if None not in until and cursor < until and next_cursor != until:
+                return fail("history_invalid", "message interval ended before snapshot head")
+            return messages, None
+        if None in next_cursor or not cursor < next_cursor < until:
+            return fail("history_invalid", "message cursor did not advance")
         cursor = next_cursor
-    return messages, "bounded message interval exceeds 2,000 rows"
+    if continuation is not None:
+        continuation["cursor"] = list(cursor)
+        return messages, None
+    return messages, "bounded message interval exceeds page budget"
 
 
 def usage_history(read, session_id):
@@ -366,15 +384,17 @@ class HapiClient:
             "at": head["snapshotHeadAt"] if head["snapshotHeadAt"] is not None else 0,
             "seq": head["snapshotHeadSeq"] if head["snapshotHeadSeq"] is not None else 1,
             "epoch": head["epoch"],
+            "revision": head.get("readThroughRevision"),
             "pending": [
                 row["localId"] for row in page["messages"]
                 if envelope(row).get("role") == "user" and row.get("localId") and row.get("invokedAt") is None
             ],
         }
 
-    def messages_after(self, session_id, before, max_pages=10):
-        """Only the interval following the dispatch cursor, capped at 2,000 rows."""
-        return _messages_after(lambda path: self.transport.request("GET", path), session_id, before, max_pages)
+    def messages_after(self, session_id, before, max_pages=10, *, until=None, continuation=None):
+        """Read one budget. Callers without a continuation cannot accept a partial interval."""
+        return _messages_after(lambda path: self.transport.request("GET", path), session_id, before,
+                               max_pages, until=until, continuation=continuation)
 
     def send(self, session_id, local_id, prompt):
         return self.transport.request("POST", session_path(session_id, "/messages"), {
@@ -392,28 +412,28 @@ class HapiClient:
         # Owner supplies the resolved backend and an exact, already prepared directory.
         body["sessionType"] = "simple"
         agent = body.get("agent")
+        restricted = body.get("permissionMode") in ("read-only", "plan")
+        if restricted:
+            body["permissionMode"] = read_mode(agent)
+            body.pop("yolo", None)
         if agent == "codex":
-            body["permissionMode"] = "yolo"
+            body.setdefault("permissionMode", "yolo")
             if body.get("effort") and not body.get("modelReasoningEffort"):
                 body["modelReasoningEffort"] = body.pop("effort")
         elif agent == "claude":
-            body["permissionMode"] = "bypassPermissions"
+            body.setdefault("permissionMode", "bypassPermissions")
         elif agent == "cursor":
-            # The deployed /spawn accepts Cursor permissionMode=yolo (agent --yolo);
-            # Cursor has no independent spawn-time effort argument.
-            body["permissionMode"] = "yolo"
+            body.setdefault("permissionMode", "yolo")
             body.pop("effort", None)
             body.pop("modelReasoningEffort", None)
             body.pop("yolo", None)
         elif agent == "dsh":
-            # HAPI >=0.35.1 maps boolean yolo on /spawn to `hapi dsh --yolo`
-            # (DSH_PERMISSION_MODE=danger-full-access + AcpPermissionHandler),
-            # while rejecting permissionMode (empty flavor catalog) and spawn-time
-            # effort flags (effort is applied post-spawn via /model-reasoning-effort).
-            body.pop("permissionMode", None)
+            # DSH launch presets are separate from the UI permission catalog.
             body.pop("effort", None)
             body.pop("modelReasoningEffort", None)
-            if body.get("yolo") is not False:
+            if body.get("permissionMode") == "yolo":
+                body.pop("permissionMode")
+            if "permissionMode" not in body and body.get("yolo") is not False:
                 body["yolo"] = True
         return self.transport.request("POST", f"/api/machines/{parse.quote(machine, safe='')}/spawn", body)
 
@@ -487,6 +507,57 @@ class HapiClient:
                 data = False
 
 
+def read_mode(agent):
+    # Launch modes. Plan restricts tools but is not an OS sandbox.
+    if agent in ("cursor", "claude", "agy"):
+        return "plan"
+    if agent in ("codex", "dsh"):
+        return "read-only"
+    raise ValueError("no read-only launch mode for this agent")
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _summarize_batch(scan, rows, local_id):
+    """Retain enough of a long interval to prove uniqueness and recover its answer."""
+    refs = [[row["id"], row.get("contentRevision"), row.get("invokedAt")] for row in rows]
+    scan["message_count"] = scan.get("message_count", 0) + len(rows)
+    # Usage only charges intervals it can reread in full. Never offer prefix IDs
+    # for a multi-budget reply. The chained digest covers *all* batches.
+    scan["message_ids"] = refs if "cursor" not in scan and "digest" not in scan else []
+    inputs = list(scan.get("inputs", []))
+    outputs = list(scan.get("outputs", []))
+    for row in rows:
+        if envelope(row).get("role") == "user":
+            scan["input_count"] = scan.get("input_count", 0) + 1
+            # A second input already disproves unique attribution.
+            if len(inputs) < 2:
+                inputs.append(row)
+        elif (inputs and inputs[0].get("localId") == local_id and has_output(row)
+              and (row["createdAt"], row["seq"]) > message_position(inputs[0])):
+            outputs.append(row)
+    scan["digest"] = _digest([scan.get("digest"), refs, inputs, outputs])
+    scan["inputs"] = inputs
+    if not scan["message_ids"] and outputs:
+        # An earlier error vetoes native_answer even when later output is text.
+        # A trailing generated image must not displace the last textual answer.
+        keep = {len(outputs) - 1}
+        for index, row in enumerate(outputs):
+            data = envelope(row)["content"].get("data") or {}
+            if (data.get("is_error") or data.get("error") or data.get("type") == "error"
+                    or data.get("subtype") == "api_error"):
+                keep.add(index)
+                break
+        for index in reversed(range(len(outputs))):
+            if (envelope(outputs[index])["content"].get("data") or {}).get("type") != "generated-image":
+                keep.add(index)
+                break
+        outputs = [outputs[index] for index in sorted(keep)]
+    scan["outputs"] = outputs
+
+
 class Reconciler:
     def __init__(self, hapi, *, settle_ms=1000):
         self.hapi = hapi
@@ -495,6 +566,9 @@ class Reconciler:
     @staticmethod
     def _observation(state, detail, evidence=None):
         return {"state": state, "detail": detail, "evidence": evidence, "stable_since": None}
+
+    def _blocked(self, code, detail, facts):
+        return self._observation("needs-human", detail, {**facts, "block_reason": code})
 
     @staticmethod
     def _pending_request_ids(session, turn):
@@ -506,6 +580,24 @@ class Reconciler:
             and row.get("tool") == "request_user_input"
             and isinstance(row.get("arguments"), dict) and row["arguments"].get("isBlocking") is False
             and isinstance(row.get("createdAt"), (int, float)) and row["createdAt"] < turn["end"]))
+
+    def _interval(self, run):
+        """One read budget of one stopped-turn snapshot. Resume from the ledger after restart."""
+        sid, before = run["session_id"], run["before"]
+        head = self.hapi.message_head(sid)
+        scan = dict((run.get("evidence") or {}).get("scan", {}))
+        if head["epoch"] != before["epoch"]:
+            return {}, ("history_reset", "message history epoch changed")
+        if scan.get("head") != head:
+            scan = {"head": head}
+        at, seq = scan.pop("cursor", (before["at"], before["seq"]))
+        rows, problem = self.hapi.messages_after(
+            sid, {"at": at, "seq": seq, "epoch": before["epoch"]},
+            until=(head["at"], head["seq"]), continuation=scan)
+        if problem:
+            return {}, (scan["block_reason"], problem)
+        _summarize_batch(scan, rows, run["dispatch_local_id"])
+        return scan, None
 
     def observe(self, run, now, *, origin=None, recover_indeterminate=False):
         sid, local_id = run["session_id"], run["dispatch_local_id"]
@@ -521,18 +613,37 @@ class Reconciler:
         if (session.get("id") != sid or origin and (
                 metadata(session).get("path") != origin["directory"]
                 or metadata(session).get("machineId") != origin["machine_id"])):
-            return self._observation("needs-human", "native session identity changed", facts)
+            return self._blocked("session_changed", "native session identity changed", facts)
         invoked = [row["invokedAt"] for row in queue["invokedLocalMessages"]
                    if row["localId"] == local_id]
+        previous = run.get("evidence") or {}
+        scan = previous.get("scan") or {}
+        comparison = scan.get("comparison")
+        if run["stable_since"] is not None:
+            comparison = [run["stable_since"], previous.get("snapshot_digest")]
+
+        def scanning(interval):
+            if comparison:
+                interval["comparison"] = comparison
+            facts["scan"] = interval
+            return self._observation("invoked", "reading native message interval", facts)
+
+        interval = None
         recovered = False
-        if (recover_indeterminate and local_id in queue["indeterminateLocalIds"]
+        if ((recover_indeterminate or scan.get("recover") or previous.get("recoveredInvocation"))
+                and local_id in queue["indeterminateLocalIds"]
                 and local_id not in queue["queuedLocalIds"]
                 and local_id not in queue.get("dispatchingLocalIds", [])):
             # Explicit recovery may use the persisted native user message when
             # the transient queue receipt remains indeterminate. Normal polling
             # retains its existing stop; never synthesize or re-send an input.
-            rows, problem = self.hapi.messages_after(sid, run["before"])
-            inputs = [row for row in rows if envelope(row).get("role") == "user"]
+            interval, problem = self._interval(run)
+            if "cursor" in interval:
+                interval["recover"] = True
+                if "invokedAt" in previous:
+                    facts["invokedAt"] = previous["invokedAt"]
+                return scanning(interval)
+            inputs = interval.get("inputs", [])
             ours = [row for row in inputs if row.get("localId") == local_id]
             invocation = ours[0].get("invokedAt") if len(ours) == 1 else None
             if (not problem and len(inputs) == 1 and type(invocation) is int
@@ -540,13 +651,13 @@ class Reconciler:
                 invoked = [invocation]
                 recovered = True
                 facts["recoveredInvocation"] = {"message_id": ours[0]["id"], "invokedAt": invocation}
-        prior_invocation = (run.get("evidence") or {}).get("invokedAt")
+        prior_invocation = previous.get("invokedAt")
         if prior_invocation is not None and invoked != [prior_invocation]:
-            return self._observation("needs-human", "native invocation identity changed",
-                                     {**facts, "priorInvokedAt": prior_invocation})
+            return self._blocked("invocation_changed", "native invocation identity changed",
+                                 {**facts, "priorInvokedAt": prior_invocation})
         if local_id in queue.get("dispatchingLocalIds", []):
             if session.get("active") is False and now - attempted_at >= QUEUE_GRACE_MS:
-                return self._observation("needs-human", "delivery confirmation unavailable in inactive session", facts)
+                return self._blocked("delivery_unconfirmed", "delivery confirmation unavailable in inactive session", facts)
             return self._observation("sending", "native delivery confirmation pending", facts)
         if local_id in queue["indeterminateLocalIds"] and not recovered:
             # Shared Codex dequeues before its userMessage projection can ACK consumption.
@@ -554,16 +665,18 @@ class Reconciler:
             if (meta.get("flavor") == "codex" and (meta.get("capabilities") or {}).get("concurrentClients") is True
                     and session.get("active") is True and now - attempted_at < QUEUE_GRACE_MS):
                 return self._observation("sending", "waiting for native shared Codex dequeue ACK", facts)
-            return self._observation("needs-human", "native delivery is indeterminate", facts)
+            return self._blocked("indeterminate", "native delivery is indeterminate", facts)
         if local_id in queue["queuedLocalIds"]:
             if invoked:
-                return self._observation("needs-human", "contradictory queued/invoked facts", facts)
+                return self._blocked("queue_conflict", "contradictory queued/invoked facts", facts)
             if session.get("active") is False and now - attempted_at >= QUEUE_GRACE_MS:
-                return self._observation("needs-human", "queued input remains undelivered in inactive session", facts)
+                return self._blocked("queued_inactive", "queued input remains undelivered in inactive session", facts)
             return self._observation("queued", "waiting for native consumption", facts)
         if len(invoked) != 1:
-            state = "needs-human" if now - attempted_at >= QUEUE_GRACE_MS or invoked else "sending"
-            return self._observation(state, "cannot uniquely locate dispatched input", facts)
+            detail = "cannot uniquely locate dispatched input"
+            if invoked or now - attempted_at >= QUEUE_GRACE_MS:
+                return self._blocked("conflicting_inputs" if invoked else "invocation_missing", detail, facts)
+            return self._observation("sending", detail, facts)
 
         invocation = invoked[0]
         facts["invokedAt"] = invocation
@@ -590,40 +703,58 @@ class Reconciler:
             # Use the relevant ended REST turn, not a deadline restarted on each poll.
             return self._observation("recovering", f"{recovery} recovery window", facts)
 
-        messages, problem = self.hapi.messages_after(sid, run["before"])
-        inputs = [row for row in messages if envelope(row).get("role") == "user"]
+        if interval is None:
+            interval, problem = self._interval(run)
+            if "cursor" in interval:
+                return scanning(interval)
+        inputs = interval.get("inputs", [])
         ours = [row for row in inputs if row.get("localId") == local_id and row.get("invokedAt") == invocation]
-        # Other inputs (including a batch consumed together) cannot share a result.
-        input_position = (invocation, ours[0].get("seq") or 0) if len(ours) == 1 else (invocation, 0)
-        outputs = [row for row in messages if has_output(row)
-                   and (row["createdAt"], row.get("seq") or 0) > input_position]
-        facts.update(inputs=inputs, outputs=outputs,
-                     message_ids=[[row["id"], row.get("contentRevision"), row.get("invokedAt")] for row in messages])
+        outputs = interval.get("outputs", [])
+        facts.update({k: v for k, v in interval.items() if k not in ("comparison", "recover")})
+        # Shared Codex can identify a turn by localId. Multiple inputs bound to
+        # the same turn cannot own its result, even if a row is missing on REST.
+        mapping = metadata(session).get("conversationHistoryTurns") or {}
+        if turn_id := mapping.get(local_id):
+            facts["native_turn_id"] = turn_id
+            if any(key != local_id and value == turn_id for key, value in mapping.items()):
+                problem = problem or ("conflicting_inputs", "input/result association is ambiguous")
         if not turn:
-            problem = problem or "no relevant ended turn"
+            problem = problem or ("no_ended_turn", "no relevant ended turn")
         elif turn["endReason"] == "session_end" and invocation == turn["end"]:
-            problem = problem or "invocation coincides with session-end queue sweep"
+            problem = problem or ("session_end_sweep", "invocation coincides with session-end queue sweep")
         if len(inputs) != 1 or len(ours) != 1:
-            problem = problem or "input/result association is ambiguous"
+            problem = problem or ("conflicting_inputs" if inputs else "invocation_missing",
+                                  "input/result association is ambiguous")
         if not outputs:
-            problem = problem or "no attributable output or error"
+            problem = problem or ("no_output", "no attributable output or error")
         if recovery and session.get("active") is not True:
-            problem = problem or f"{recovery} recovery window elapsed without a live readback"
+            problem = problem or ("recovery_expired", f"{recovery} recovery window elapsed without a live readback")
+        # A forward page echoes requestedUntil even if the live head advanced.
+        if interval and self.hapi.message_head(sid) != interval["head"]:
+            return self._observation("invoked", "message interval changed during readback",
+                                     {"invokedAt": invocation})
         # Check the native level again so the interval wasn't read across a new turn.
         after = self.hapi.session(sid)
-        if (not is_idle(after) or self._pending_request_ids(after, turn)
+        if (after.get("id") != sid or not is_idle(after) or self._pending_request_ids(after, turn)
+                or any(metadata(after).get(key) != metadata(session).get(key)
+                       for key in ("machineId", "path", "conversationHistoryTurns"))
                 or after.get("active") != session.get("active")
                 or after.get("thinkingAt") != session.get("thinkingAt")):
             return self._observation("invoked", "session changed during message readback", facts)
-        facts["ambiguity"] = problem
-        if run["stable_since"] is not None and facts == run["evidence"]:
-            if now - run["stable_since"] >= self.settle_ms:
+        facts["ambiguity"] = problem[1] if problem else None
+        # Only the native observation participates. Controller recovery markers
+        # may be added to evidence after this read.
+        facts["snapshot_digest"] = _digest(facts)
+        if comparison and facts["snapshot_digest"] == comparison[1]:
+            if now - comparison[0] >= self.settle_ms:
+                if problem:
+                    facts["block_reason"] = problem[0]
                 return {
                     "state": "needs-human" if problem else "settled",
-                    "detail": problem or "worker turn stopped; Owner routes and summarizes only",
-                    "evidence": facts, "stable_since": run["stable_since"],
+                    "detail": facts["ambiguity"] or "worker turn stopped; Owner routes and summarizes only",
+                    "evidence": facts, "stable_since": comparison[0],
                 }
             return {"state": "invoked", "detail": "waiting for second separated snapshot",
-                    "evidence": facts, "stable_since": run["stable_since"]}
+                    "evidence": facts, "stable_since": comparison[0]}
         return {"state": "invoked", "detail": "first stopped-turn snapshot",
                 "evidence": facts, "stable_since": now}

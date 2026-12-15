@@ -237,11 +237,12 @@ class ChildIssueContractTests(unittest.TestCase):
 
     def create(self, op, kind="worktree_coder"):
         dispatch = (child_dispatch("run-" + op)
-                    if kind in ("worktree_coder", "host_ops", "cross_reviewer") else None)
+                    if kind in ("worktree_coder", "host_ops", "cross_reviewer", "external_comms") else None)
         return self.core.reserve_child(self.root, op, kind, title="Fixture work",
                                        body="Explicit scope", project_item="project-item", dispatch=dispatch)
 
-    def test_all_five_kinds_create_link_and_deduplicate(self):
+    def test_all_kinds_create_link_and_deduplicate(self):
+        self.core.max_child_thinking = len(self.core.kinds.entries)
         for kind in self.core.kinds.entries:
             self.assertEqual(self.create(kind, kind)["state"], "pending")
         self.assertEqual(self.gh.calls, [])
@@ -264,7 +265,7 @@ class ChildIssueContractTests(unittest.TestCase):
                                          exists=False).action, "ignore")
         self.assertCountEqual(self.gh.sub_issues[self.parent["id"]], children)
         self.core.tick()
-        self.assertEqual(len(self.creates()), 5)
+        self.assertEqual(len(self.creates()), len(self.core.kinds.entries))
         self.assertTrue(all(call[2]["parent_issue_id"] == self.parent["id"] for call in self.creates()))
         with self.assertRaises(ValueError):
             self.core.reserve_child(self.root, "worktree_coder", "host_ops", title="Other", body="Other",

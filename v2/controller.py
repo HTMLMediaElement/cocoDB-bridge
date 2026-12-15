@@ -20,10 +20,11 @@ from .advisor.selector import NEON_PRIORITY
 from .advisor.base import advisor_prompt
 from .github_sync import BOT, GhError, advisor_metadata, issue_identity, parts, route_event
 from .handoff import notice, reconcile_callbacks, reconcile_delivery
-from .hapi_client import HubError, Reconciler, envelope, is_archived, is_idle, metadata, runner_owned
+from .hapi_client import HubError, Reconciler, envelope, is_archived, is_idle, metadata, read_mode, runner_owned
 from . import labels
 from .reclaim import Kinds, Reclaimer, owned, result
-from .store import ActiveWriterError, dumps, issue_key, now_ms
+from .store import ActiveWriterError, dumps, issue_key, now_ms, recovery_actions
+from .supplements import advance_supplements, summaries
 from .task_context import inside, root_owner_prompt, sync_packages, task_directory
 from .workspace import (DEFAULT_AGENTS_DB, ProjectDirectoryError, directory_error, parse_project_roots,
                         resolve_project_root, validate_directory)
@@ -152,7 +153,11 @@ class Controller:
 
     def _advance_child(self, record):
         op, req = record["op"], record["request"]
-        if self._task(req["parent"])["state"] != "open":
+        parent = self._task(req["parent"])
+        if record.get("callback_owner_origin_id") and record["callback_owner_origin_id"] != parent["origin_id"]:
+            self.store.set_child(op, state="needs-human", detail="Owner generation changed before child dispatch")
+            return
+        if parent["state"] != "open":
             self.store.set_child(op, state="waiting", detail="root is not open")
             return
         if not record.get("child") and not record.get("create_attempted") and (spec := req.get("dispatch")):
@@ -170,9 +175,9 @@ class Controller:
         meta = {"github_issue_id": row["id"], "child_op": op}
         if req["project_item"]:
             meta["project_item_id"] = req["project_item"]
-        task = self.add_task(repo, int(number), title=row["title"], parent=req["parent"],
-                             kind=req["kind"], metadata=meta)
-        self.store.set_task(key, metadata={**task["metadata"], **meta})
+        self.add_task(repo, int(number), title=row["title"], parent=req["parent"],
+                      kind=req["kind"], metadata=meta)
+        self.store.patch_metadata(key, meta)
         self.store.set_child(op, child=key, github_issue_id=row["id"])
         dispatch_error = None
         if spec := req.get("dispatch"):
@@ -238,7 +243,8 @@ class Controller:
             applied.append({**item, **result})
         return {"applied": True, "plan": applied}
 
-    def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None):
+    def dispatch(self, task_id, run_id, prompt, *, spawn=None, resources=None, _advisor_plan=None,
+                 expected_origin_id=None, supplement=False):
         task = self._task(task_id)
         previous = self.store.run(run_id)
         if spawn is not None and (not previous or previous["task_id"] != task_id):
@@ -252,12 +258,13 @@ class Controller:
                 if current and Path(current).resolve() != directory:
                     raise ValueError("stored task directory differs from configured root")
                 if not current:
-                    task = self.store.set_task(task_id, metadata={**task["metadata"], "task_directory": str(directory)})
+                    task = self.store.patch_metadata(task_id, {"task_directory": str(directory)})
             prompt = root_owner_prompt(task, prompt, previous["prompt"] if previous else None)
         if _advisor_plan:
             spawn = {**spawn, "_advisor": _advisor_plan}
         return self.store.reserve_dispatch(task_id, run_id, prompt, spawn=spawn, resources=resources,
-                                           at=self.clock(), max_conversation_turns=(
+                                           at=self.clock(), expected_origin_id=expected_origin_id,
+                                           supplement=supplement, max_conversation_turns=(
                                                3 if task["parent_id"] and task["kind"] in
                                                ("advisor", "cross_reviewer") else None))
 
@@ -337,37 +344,18 @@ class Controller:
 
     def close(self, task_id, *, facts=None, reclaim=False):
         """Request Owner closure with kind gates and optional explicit reclamation."""
-        return self._request_close(task_id, facts=facts, reclaim=reclaim)
-
-    def _request_close(self, task_id, *, facts=None, reclaim=False, github_close=None):
-        task = self._task(task_id)
-        meta = task["metadata"]
-        if github_close is None:
-            if task["state"] != "closed":
-                meta.pop("github_close", None)
-        else:
-            meta["github_close"] = github_close
-        meta["close_facts"] = {**meta.get("close_facts", {}), **(facts or {})}
-        if reclaim:
-            meta["reclaim_requested"] = True
-        return self.store.set_task(task_id, metadata=meta,
-                                   state="closed" if task["state"] == "closed" else "closing",
-                                   detail="close requested" if task["state"] != "closed" else task["detail"])
+        return self.store.request_close(self._task(task_id), facts=facts, reclaim=reclaim)
 
     def reconcile_issue_close(self, task_id):
         """Reserve closure for one registered Issue after a fresh GitHub readback."""
-        self._task(task_id)
+        task = self._task(task_id)
         snapshot, detail = self.github.closed_issue(task_id)
         if snapshot is None:
             raise ValueError(detail)
-        return self._close_from_github(task_id, snapshot)
+        return self._close_from_github(task, snapshot)
 
-    def _close_from_github(self, task_id, snapshot, *, event_key=None):
-        task = self._task(task_id)
-        if (task["metadata"].get("github_issue_id") is not None
-                and task["metadata"]["github_issue_id"] != snapshot["id"]):
-            raise ValueError("registered GitHub Issue identity changed")
-        provenance = {"source": "github-current-issue", "issue": task_id,
+    def _close_from_github(self, task, snapshot, *, event_key=None):
+        provenance = {"source": "github-current-issue", "issue": task["id"],
                       "issue_id": snapshot["id"], "closed_at": snapshot["closed_at"],
                       "actor": snapshot["closed_by"]["login"], "origin_id": task["origin_id"]}
         previous = task["metadata"].get("github_close") or {}
@@ -375,15 +363,13 @@ class Controller:
             provenance = previous
         else:
             provenance.update(verified_at=self.clock(), event_key=event_key)
-        return self._request_close(task_id, github_close=provenance)
+        return self.store.request_close(task, github_close=provenance)
 
     def reclaim(self, task_id):
         task = self._task(task_id)
         if task["state"] != "closed":
             raise ValueError("close the Issue before reclaim (or request close --reclaim)")
-        meta = task["metadata"]
-        meta["reclaim_requested"] = True
-        return self.store.set_task(task_id, metadata=meta, detail="reclaim requested")
+        return self.store.set_reclaim(task, True, "reclaim requested")
 
     def park(self, task_id):
         task = self._task(task_id)
@@ -395,6 +381,8 @@ class Controller:
         tasks = [self._task(task_id)] if task_id else self.store.tasks()
         return {
             "tasks": tasks, "runs": self.store.runs(task_id),
+            "supplements": summaries(self.store.conn, task_id),
+            "recovery_actions": recovery_actions(self.store.conn, task_id),
             "children": [task for task in self.store.tasks() if task_id and task["parent_id"] == task_id],
             "events": [event for event in self.store.events()
                        if not task_id or event["task_id"] == task_id],
@@ -419,26 +407,49 @@ class Controller:
         if run["state"] != "needs-human":
             raise ValueError("release requires a needs-human run")
         sid = run["session_id"]
-        if (not sid or run["origin_id"] or task["origin_id"] != run_id
-                or not run["machine_id"] or not run["directory"] or plan_for(run)):
+        origin = self.store.origin(task["id"])
+        if (not sid or not origin or origin["id"] != (run["origin_id"] or run_id)
+                or origin["session_id"] != sid or not origin["machine_id"] or not origin["directory"]
+                or plan_for(origin) or origin["stopped_at"] is not None
+                or run["origin_id"] and (not run["before"] or run["attempted_at"] is None)):
             raise ValueError("release requires a bound native writer origin")
         session = self.hapi.session(sid)
-        if not owned(run, session) or session.get("active") is not False or not is_idle(session):
+        if not owned(origin, session) or session.get("active") is not False or not is_idle(session):
             raise ValueError("release requires an owned inactive idle session")
         receipt = {
             "reason": reason.strip(), "prior_state": run["state"], "prior_detail": run["detail"],
-            "observed_at": self.clock(), "origin_id": run_id, "session_id": sid,
-            "machine_id": run["machine_id"], "directory": run["directory"],
+            "observed_at": self.clock(), "origin_id": origin["id"], "session_id": sid,
+            "machine_id": origin["machine_id"], "directory": origin["directory"],
+            "notify_owner": True,
             "active": session["active"], "thinking": session["thinking"],
             "backgroundTaskCount": session["backgroundTaskCount"],
             "lifecycleState": metadata(session).get("lifecycleState"),
         }
-        if self.store.origin(task["id"]) != run:
-            raise ValueError("writer run or origin changed during release")
-        if not self._stop(task, run, session=session):
+        receipt = self.store.begin_writer_release(run, origin, receipt)
+        if not self._stop(task, origin, session=session):
             raise ValueError("inactive writer archive/actual stop unconfirmed")
         receipt["archive_confirmed_at"] = self.clock()
-        return self.store.finish_writer_release(run, receipt)
+        return self.store.finish_writer_release(run, origin, receipt)
+
+    def _observe(self, run, origin, *, explicit=False):
+        """Carry the original notification binding across paginated or delayed recovery."""
+        previous = run.get("evidence") or {}
+        recovering = "recovery_owner_origin_id" in previous
+        updates = self.reconciler.observe(run, self.clock(), origin=origin,
+                                          recover_indeterminate=explicit or recovering)
+        if not recovering and not run.get("block") and not (explicit and run["state"] == "needs-human"):
+            return updates
+        task = self._task(run["task_id"])
+        if task["parent_id"] and updates["state"] != "needs-human":
+            owner_id = (previous["recovery_owner_origin_id"] if recovering
+                        else self._task(task["parent_id"])["origin_id"])
+            evidence = updates["evidence"] or {}
+            if updates["state"] == "settled":
+                evidence.update(recovered_from_block=True, callback_owner_origin_id=owner_id)
+            else:
+                evidence["recovery_owner_origin_id"] = owner_id
+            updates["evidence"] = evidence
+        return updates
 
     def reconcile_run(self, run_id):
         """Read native delivery evidence without replaying input or retrying a provider."""
@@ -452,7 +463,9 @@ class Controller:
         if (not run["session_id"] or not run["dispatch_local_id"] or run["attempted_at"] is None
                 or not run["before"] or plan and not plan["native"]):
             raise ValueError("run has no native dispatched input to reconcile")
-        updates = self.reconciler.observe(run, self.clock(), origin=origin, recover_indeterminate=True)
+        if self.store.get_kv("writer-release:" + run_id):
+            raise ValueError("writer archive pending; retry release-run to confirm stop")
+        updates = self._observe(run, origin, explicit=True)
         if (updates["state"] == "invoked" and updates["stable_since"] is not None
                 and updates["evidence"].get("ambiguity") is None):
             if not self.store.set_run(run_id, expected=run["state"], **updates):
@@ -461,7 +474,7 @@ class Controller:
             delay = max(0, updates["stable_since"] + self.reconciler.settle_ms - self.clock())
             if delay:
                 time.sleep(delay / 1000)
-            updates = self.reconciler.observe(run, self.clock(), origin=origin, recover_indeterminate=True)
+            updates = self._observe(run, origin, explicit=True)
         if updates["state"] == "settled" and plan:
             answer = native_answer(updates["evidence"])
             if answer is None:
@@ -470,6 +483,25 @@ class Controller:
                 updates["evidence"]["advisor_reply"] = AdvisorReply(session_for(origin), answer).record()
         self.store.set_run(run_id, expected=run["state"], **updates)
         return self.store.run(run_id)
+
+    def reconcile_spawn(self, run_id, session_id):
+        """Bind a late, unique native registration without ever spawning again."""
+        run = self.store.run(run_id)
+        if not run or not run["spawn"] or run["origin_id"] or run["attempted_at"] is None:
+            raise ValueError("expected a preregistered native spawn")
+        if run["session_id"] == session_id and session_id:
+            return run
+        receipt = self.store.spawn_receipt(run_id) or {}
+        if (run["session_id"] or run["state"] != "needs-human" or run["before"] is not None
+                or not isinstance(receipt.get("spawn_before_session_ids"), list)
+                or (receipt.get("spawn_session_id") and receipt["spawn_session_id"] != session_id)):
+            raise ValueError("no matching unresolved native spawn")
+        matches = self.hapi.spawn_matches(run["spawn"])
+        eligible = [row["id"] for row in matches if row["id"] not in receipt["spawn_before_session_ids"]
+                    and self.hapi.matches_spawn_identity(row, run["spawn"], run["attempted_at"])]
+        if eligible != [session_id]:
+            raise ValueError("late spawn must be the only eligible native session")
+        return self.store.bind_session(run_id, session_id, recovery=run)
 
     def _resolve_spawn(self, run):
         matches = self.hapi.spawn_matches(run["spawn"])
@@ -663,7 +695,10 @@ class Controller:
                     return
                 self.store.set_spawn_receipt(rid, spawn_before_session_ids=before)
                 try:
-                    response = self.hapi.spawn(native_spec(run["spawn"]))
+                    spec = native_spec(run["spawn"])
+                    if self.kinds.get(task["kind"]).get("access") == "read_only":
+                        spec["permissionMode"] = read_mode(spec["agent"])
+                    response = self.hapi.spawn(spec)
                     self.store.set_spawn_receipt(rid, spawn_session_id=response.get("sessionId"),
                                                  spawn_response=response, spawn_response_finished=True)
                 except HubError:
@@ -765,13 +800,16 @@ class Controller:
                 # The native thinking bit can lag this tick's send/claim.
                 slots[sid] = task["id"]
             try:
-                self.hapi.send(sid, run["dispatch_local_id"], run["prompt"])
+                text = run["prompt"]
+                if task["kind"] == "external_comms":
+                    text = "仅起草文字，直接回复草稿。禁止外发、改文件或代执行。\n" + text
+                self.hapi.send(sid, run["dispatch_local_id"], text)
             except HubError:
                 LOG.warning("message response unconfirmed for %s; do not replay", rid)
             run = self.store.run(rid)
 
         if run["state"] in ("sending", "queued", "invoked", "recovering"):
-            updates = self.reconciler.observe(run, self.clock(), origin=self.store.origin(task["id"]))
+            updates = self._observe(run, self.store.origin(task["id"]))
             if updates["state"] == "settled" and self._retry_owner(run, task, updates):
                 return
             if updates["state"] == "settled" and plan:
@@ -845,7 +883,11 @@ class Controller:
     def _publish_advisor_answers(self, task_id=None):
         if not self.github:
             return
-        for run in self.store.runs(task_id):
+        for run in self.store._all(
+                """SELECT r.* FROM runs r JOIN tasks t ON r.task_id=t.id
+                   WHERE t.kind='advisor' AND r.state='settled' AND (? IS NULL OR t.id=?)
+                   AND NOT EXISTS(SELECT 1 FROM outbound_posts WHERE op='advisor-' || r.id)
+                   ORDER BY r.rowid""", (task_id, task_id)):
             record = (run["evidence"] or {}).get("advisor_reply")
             op = "advisor-" + run["id"]
             if run["state"] != "settled" or not record or self.store.post(op):
@@ -889,6 +931,8 @@ class Controller:
         require_receipt = origin.get("spawn") is not None or runner_owned(session)
         if is_archived(session) and (origin["stopped_at"] or not require_receipt):
             return True
+        if task["state"] == "closing" and not self.store.close_is_current(task):
+            return False
         if not self.hapi.archive(sid, require_receipt=require_receipt):
             return False
         session = self.hapi.session(sid)
@@ -951,14 +995,23 @@ class Controller:
         except RuntimeError as exc:
             LOG.warning("Vault close lifecycle start failed for %s: %s", task["id"], type(exc).__name__)
 
-    def _finish_close(self, task_id, *, stopped):
-        self.store.finish_close(task_id, stopped=stopped, at=self.clock())
-        self._vault_close_lifecycle(self._task(task_id))
+    def _finish_close(self, task, *, stopped):
+        if self.store.finish_close(task["id"], stopped=stopped, at=self.clock(), expected=task):
+            self._vault_close_lifecycle(self._task(task["id"]))
 
     def _advance_close(self, task):
-        config = self.kinds.get(task["kind"])
-        origin = self.store.origin(task["id"])
+        request = task["close_request"] or {}
+        if request.get("next_check_at", 0) > self.clock():
+            return
         external = task["metadata"].get("github_close")
+        if (request.get("source") != ("github" if external else "owner")
+                or request.get("origin_id") != task["origin_id"]):
+            detail = "close source unconfirmed; explicit close or reconcile-issue-close required"
+            if task["detail"] != detail and self.store.close_is_current(task):
+                self.store.set_task(task["id"], detail=detail)
+            return
+        config = self.kinds.get(task["kind"])
+        origin = self.store.run(task["origin_id"]) if task["origin_id"] else None
         if external:
             snapshot, detail = self.github.closed_issue(task["id"])
             if (snapshot is None or external.get("source") != "github-current-issue"
@@ -969,28 +1022,27 @@ class Controller:
                 self.store.set_task(task["id"], detail=(detail or "GitHub closure changed")
                                     + "; explicit Owner close or reconcile-issue-close required")
                 return
-        # No native session or spawn attempt exists: there is no work to gate,
-        # archive or recover, including a reservation rejected before starting.
-        if origin and not origin["session_id"] and origin["attempted_at"] is None:
-            self._finish_close(task["id"], stopped=False)
+        if not self.store.close_is_current(task):
+            return
+        # finish_close also checks an unbound child's outstanding operations
+        # in the same transaction as the terminal transition.
+        if origin is None or (not origin["session_id"] and origin["attempted_at"] is None):
+            self._finish_close(task, stopped=False)
+            return
+        if not origin["session_id"]:
+            self.store.defer_close(task, "spawn_unconfirmed", "spawn identity unresolved; cannot confirm close",
+                                   self.clock())
             return
         facts = task["metadata"].get("close_facts", {})
         missing = [] if external else self.kinds.missing(task["kind"], facts)
         if missing:
             self.store.set_task(task["id"], detail="waiting for Owner close facts: " + ", ".join(missing))
             return
-        if not config.get("archive_on_close") or origin is None:
-            if (origin and config.get("explicit_reclaim_only")
-                    and not task["metadata"].get("reclaim_requested")):
+        if not config.get("archive_on_close"):
+            if config.get("explicit_reclaim_only") and not task["reclaim_request"]:
                 self.store.set_run(origin["id"], reclaim_result=result(
                     "retained", "manual session/workspace kept by default"))
-            self._finish_close(task["id"], stopped=False)
-            return
-        if not origin["session_id"]:
-            if (origin["state"] == "pending" or plan_for(origin)) and origin["attempted_at"] is None:
-                self._finish_close(task["id"], stopped=False)
-            else:
-                self.store.set_task(task["id"], detail="spawn identity unresolved; cannot confirm close")
+            self._finish_close(task, stopped=False)
             return
         hook = config.get("close_hook")
         # External shutdown carries no business review conclusion to publish.
@@ -1007,9 +1059,11 @@ class Controller:
             if not self._close_advisor(task, origin, facts):
                 self.store.set_task(task["id"], detail="advisor closed-comment readback pending")
                 return
-        self._finish_close(task["id"], stopped=True)
+        self._finish_close(task, stopped=True)
 
     def _advance_reclaim(self, task):
+        if task["reclaim_request"] != {"origin_id": task["origin_id"]}:
+            return
         origin = self.store.origin(task["id"])
         if origin is None:
             cleanup = result("retained", "no resources registered")
@@ -1037,9 +1091,7 @@ class Controller:
                        self.reclaimer.reclaim(task["kind"], origin, session, explicit=True))
         if origin:
             self.store.set_run(origin["id"], reclaim_result=cleanup)
-        meta = task["metadata"]
-        meta["reclaim_requested"] = False
-        self.store.set_task(task["id"], metadata=meta, detail=cleanup["detail"])
+        self.store.set_reclaim(task, False, cleanup["detail"])
 
     def _advance_park(self, task):
         origin = self.store.origin(task["id"])
@@ -1067,9 +1119,11 @@ class Controller:
             return reply
         text = (f"\n\n仅用 MCP：先经 obsidian-mcp-guard 建 Vault task，再 owner_annotate(root={task_id!r}, vault_task=<绝对路径>)。"
                 f"子 Issue 原子建派 mcp__cocodb_owner__owner_child_create(parent={task_id!r}, "
-                "op=<唯一键>, kind=<worktree_coder|host_ops|cross_reviewer>, title, body, run_id, "
+                "op=<唯一键>, kind=<worktree_coder|host_ops|cross_reviewer|external_comms>, title, body, run_id, "
                 "delegate_result=<mcp__delegate__resolve 原样结果>, machine, directory, prompt)。"
-                "advisor 先建单再用 owner_advisor；owner_status 查状态。")
+                "external_comms 仅起草，不外发。advisor 先建单再用 owner_advisor；owner_status 查状态。"
+                "受管子单补充或纠正只用 owner_supplement(parent,issue,after_run,run_id,prompt)，禁直接 ping_peer。"
+                "待发补充可用 supersedes 指明旧补充 ID 整体替换。派单后只发计划，等关联结果回流再答复。")
         if ack:
             text += "\n若需派子单或预计超过 1 分钟，先在 1 分钟内发计划 " + post("ack")
         return text + "\n" + reply
@@ -1163,7 +1217,7 @@ class Controller:
             except ProjectDirectoryError as exc:
                 self.store.set_task(task_id, detail=str(exc))
                 notice(self.store, self.github, f"sys-admission-{key}", task_id, task_id,
-                       f"Owner 尚未启动：{exc} 修正登记/迁移和 Issue 的 proj: 标签后，在本 Issue 评论即可重试。")
+                       "Owner 尚未启动，请核对项目登记和 Issue 的 proj: 标签。修正后在本 Issue 评论即可重试。")
                 return finish("needs-human", str(exc))
             return finish("waiting", "admitted; v4f Owner dispatch reserved")
         if action == "ignore":
@@ -1189,9 +1243,9 @@ class Controller:
                         return finish("waiting", "waiting for in-flight reply reconciliation")
                     detail = "closed after reconcile deadline; unsettled: " + ",".join(
                         f"{run['id']}:{run['state']}" for run in pending)
-                    self._close_from_github(task_id, snapshot, event_key=event["key"])
+                    self._close_from_github(task, snapshot, event_key=event["key"])
                     return finish("needs-human", detail)
-            self._close_from_github(task_id, snapshot, event_key=event["key"])
+            self._close_from_github(task, snapshot, event_key=event["key"])
             return finish(detail="close requested")
 
         target = self._task(task["parent_id"] or task_id)
@@ -1280,20 +1334,31 @@ class Controller:
                     self.store.set_child(record["op"], state="waiting", detail=f"child readback pending: {exc}")
                 except (ValueError, KeyError, sqlite3.IntegrityError) as exc:
                     self.store.set_child(record["op"], state="needs-human", detail=str(exc))
-        for task in self.store.tasks():
+        for task in self.store._all("""SELECT * FROM tasks WHERE state='parked'
+                OR (state='closing' AND coalesce(json_extract(close_request,'$.next_check_at'),0)<=?)
+                OR (state='closed' AND (reclaim_request IS NOT NULL OR
+                    (parent_id IS NULL AND json_extract(metadata,'$.vault_task') IS NOT NULL)))
+                ORDER BY rowid""", (self.clock(),)):
             try:
                 if task["state"] == "closing":
-                    self._advance_close(task)
+                    try:
+                        self._advance_close(task)
+                    except HubError as exc:
+                        if exc.status != 404:
+                            raise
+                        self.store.defer_close(task, "session_missing", "HAPI 404; actual stop unconfirmed",
+                                               self.clock())
                 elif task["state"] == "parked":
                     self._advance_park(task)
                 elif task["state"] == "closed":
                     self._vault_close_lifecycle(task)
-                    if task["metadata"].get("reclaim_requested"):
+                    if task["reclaim_request"]:
                         self._advance_reclaim(task)
             except (HubError, GhError, ValueError, KeyError, AdvisorUnavailableError) as exc:
                 self.store.set_task(task["id"], detail=f"readback pending: {exc}")
+        advance_supplements(self)
         reconcile_callbacks(self)
-        runs = self.store.runs(unsettled=True)
+        runs = self.store._all("SELECT * FROM runs WHERE state NOT IN ('settled','closed','needs-human') ORDER BY rowid")
         root_starts = {run["task_id"] for run in runs if run["state"] == "pending" and run["spawn"]
                        and self._task(run["task_id"])["parent_id"] is None}
         context_ready = (sync_packages(self.store, self.github, self.task_root)
@@ -1316,8 +1381,12 @@ class Controller:
                     continue
                 self._advance_run(run, child_slots)
                 # A long/silent run is an operator warning, never a state transition.
-                if self.clock() - run["created_at"] > 60 * 60_000 and run["state"] not in ("needs-human", "attached"):
-                    LOG.warning("run %s has been unsettled for over an hour: %s", run["id"], run["state"])
+                if self.clock() - run["created_at"] > 60 * 60_000 and run["state"] != "attached":
+                    key = "warned:" + run["id"]
+                    last = self.store.get_kv(key, {})
+                    if last.get("state") != run["state"] or self.clock() - last["at"] >= 3_600_000:
+                        LOG.warning("run %s has been unsettled for over an hour: %s", run["id"], run["state"])
+                        self.store.set_kv(key, {"state": run["state"], "at": self.clock()})
             except (HubError, ValueError, KeyError, TypeError) as exc:
                 self.store.set_run(run["id"], detail=f"native readback pending: {exc}", stable_since=None)
         if self.github:
@@ -1333,7 +1402,16 @@ class Controller:
                 except GhError as exc:
                     LOG.warning("outbound %s: %s", post["op"], exc)
         if self.task_root and self.github:
-            sync_packages(self.store, self.github, self.task_root)
+            # data_version covers writes by CLI/MCP, total_changes our own. Sample
+            # before projection so a concurrent change always invalidates this pass.
+            conn = self.store.conn
+            stamp = (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0], self.task_root)
+            if (self.github.snapshot_dirty or stamp != getattr(self, "_projected", None)
+                    or self.clock() >= self._project_again):
+                ready = sync_packages(self.store, self.github, self.task_root)
+                roots = conn.execute("SELECT count(*) FROM tasks WHERE parent_id IS NULL").fetchone()[0]
+                self._projected = stamp if len(ready) == roots else None
+                self._project_again = self.clock() + 60_000
 
     def loop(self, repos=(), *, interval=5):
         """SSE wakes periodic reconciliation; disconnect/reconnect also wakes it."""

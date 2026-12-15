@@ -74,7 +74,7 @@ class AtomicChildTests(S2Fixture):
         self.assertEqual(len(self.hub_writes("/messages")), 1)
 
     def test_all_delegated_kinds_require_dispatch(self):
-        for kind in ("worktree_coder", "host_ops", "cross_reviewer"):
+        for kind in ("worktree_coder", "host_ops", "cross_reviewer", "external_comms"):
             with self.subTest(kind=kind):
                 with self.assertRaisesRegex(ValueError, "requires atomic child dispatch"):
                     self.core.reserve_child(self.root, kind, kind, title="Work", body="Scope")

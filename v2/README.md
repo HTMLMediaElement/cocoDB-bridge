@@ -15,9 +15,11 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   ID. Each run represents one input, or an attachment; the session's origin
   run owns the directory and resource manifest. Follow-ups reuse that origin.
 - Partial unique indexes serialize unsettled inputs per task and per session,
-  and enforce unique dispatch IDs and GitHub event keys. Only unsettled
-  `worktree_coder` runs hold a writer reservation on the same machine/directory;
-  settled history does not reserve it. Owners and readers may share a root.
+  and enforce unique dispatch IDs and GitHub event keys. Each coder input
+  acquires a machine/directory reservation in the same transaction. The
+  separate `runs.writer_held` flag survives uncertainty. Confirmed quiescent
+  settlement, verified archive or cancellation before work starts releases it.
+  Owners and readers may share a root.
   Repeating an identical run/operation ID is a readback, not another send.
   A GitHub dispatch event stays waiting until its reserved run is terminal.
 - The controller admits new open Issues and comments from `oodavy41`
@@ -48,8 +50,10 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   The controller refreshes packages before initial Owner dispatch and after
   reconciliation, writes only mechanical JSON/skeletons, and never authors
   or overwrites README/LOG. Owner writes those via the designated vault
-  guard, maintains Project relations and decides acceptance/review/merge.
-  No duplicate Project projection or business state is introduced.
+  guard and relays conclusions from workers, advisers and reviewers. People
+  retain decisions outside the assigned remit. A ready package is refreshed
+  after ledger changes, dirty snapshots and at least once per minute. Root
+  starts always check the package. Projected runs omit prompts and transcripts.
 
 ## Owner interface
 
@@ -93,12 +97,12 @@ root; its Context Package remains under the configured task root. Without that
 option it selects the task's `runs/owner-1` directory, which strict admission
 rejects. Initial dispatch waits for the Context Package. Its remit contains the
 Issue and triggering comment, if any.
-Owner-directed GitHub turns include two explicit, credential-free `v2.cli post`
-commands, with stable operation IDs and reply-file paths: an `ack-<key>` plan
-(to be written within a minute for work that will outlast it) and the final
-`reply-<key>`. The running controller publishes both in reservation order and
-reconciles them; lifecycle operations remain CLI commands or a native
-authorized GitHub Issue close, not chat commands. At admission the controller
+Owner-directed turns use `owner_post` with stable operation IDs. An
+`ack-<key>` plan is due within a minute for delegated or longer work.
+The controller defers the final `reply-<key>` reminder while that turn's
+delegations, supplements or their Owner callbacks are pending. Reply files
+remain readable for existing clients. Lifecycle operations use the CLI or
+a native authorized GitHub Issue close. At admission the controller
 also adds a best-effort `eyes` reaction to the triggering Issue or comment as a
 zero-model receipt; an unconfirmed reaction is logged and never blocks dispatch.
 
@@ -234,11 +238,13 @@ The same flags work for `child-create`, `child-attach`, `dispatch`,
 object or its MCP envelope containing one JSON text block. Code reads
 `resolution.runtime`, `execution_target`, `provider`, and `effort` directly;
 do not extract or hand-copy agent/model/effort into another object. DSH gets a
-compact JSON `[provider, execution_target]` model string. For agy, an absent
-or null execution target omits `model`, allowing the runtime to choose it.
-Other native runtimes use the exact nonempty execution target. Existing HAPI
-handling maps Codex effort, drops Cursor spawn effort, and applies DSH effort
-after spawn. Invalid/error/unresolved input fails before reservation.
+compact JSON `[provider, execution_target]` model string. All resolver paths
+require a concrete target. Resolve agy against the native machine catalog.
+An explicit `peer_supported=false` is refused. The adapter maps Codex effort,
+drops Cursor spawn effort, and sets DSH effort after spawn. A read-only
+resolution or read-only kind requests `plan` for Cursor, Claude and agy and
+`read-only` for Codex and DSH. These are backend launch modes. The controller
+does not attest OS sandboxing or retroactively change running sessions.
 `child-create` and `child-attach` reject `--spawn-json`. For child dispatch,
 the resolver result's top-level `role` must match the configured kind's `role`.
 `--machine` and `--directory` are valid only with `--delegate-result-file`;
@@ -261,6 +267,39 @@ completion facts; an attempted spawn with unresolved identity remains visible.
 Bot comments and Issue creation remain ignored, while bot closure events for
 registered tasks synchronize local closure and the Context Package.
 
+### Managed supplements
+
+The controller is the only sender for managed inputs. Use
+`owner_supplement(parent, issue, after_run, run_id, prompt[, supersedes])`
+or the equivalent local command. Never send `ping_peer` or a peer receipt
+into a managed conversation. HAPI still allows shared access, so conflicting
+inputs observed during a turn prevent settlement.
+
+```bash
+python3 -m v2.cli --db /path/to/test-ledger.sqlite supplement example/repo#2 \
+  --after-run run-123 --run-id correction-1 --prompt 'Also check restart recovery.'
+python3 -m v2.cli --db /path/to/test-ledger.sqlite supplement example/repo#2 \
+  --after-run run-123 --run-id correction-2 --supersedes correction-1 \
+  --prompt 'Check recovery after both worker and controller restarts.'
+```
+
+Anchor each addition to the latest worker run or waiting tail. Only the
+waiting tail can be replaced, using its original predecessor and the full
+revised text. Reuse the same ID and text for readback. Each accepted
+supplement waits for its predecessor to settle, then reserves its own normal
+run atomically. `reserved` points to that run for delivery status. Owner
+or child rotation invalidates pending instructions. Reviewer inputs count
+toward the three-turn cap. An intermediate result with a pending correction
+does not generate a final callback. Blockage remains visible.
+
+### Closure and recovery
+
+Close and reclaim requests live in separate columns bound to their origin.
+The controller compares the current request before archive and completion.
+Missing sessions and unconfirmed spawns back off from five minutes to one
+hour. Expiry authorizes a readback only. Old closures with unverifiable
+source require a new explicit close or fresh GitHub verification.
+
 `reconcile-issue-close OWNER/REPO#N` verifies the current GitHub Issue identity,
 closure time and closer, then reserves close for that registered task only. It
 repairs previously ignored events without replaying their payloads or creating
@@ -276,6 +315,18 @@ the same GitHub closure is still current. Session ownership, actual archive,
 unresolved spawn and explicit resource reclamation keep their existing rules.
 Closing a root never supplies closure evidence for its children.
 
+Inspect `block.reason`, `block.first_at`, `writer_held` and `recovery_actions`
+via `status` or `owner_status`. Old blocks retain an unknown onset. Terminal
+transitions record resolution and time. Explicit recovery and abandonment
+each have a separate, idempotent Owner callback key. Existing deliveries
+are never bulk replayed.
+
+`reconcile-spawn RUN_ID --session-id SID` can bind a late registration
+when the operator-selected session is the sole eligible new runner against
+the saved pre-spawn snapshot. It never repeats spawn. The controller can
+then deliver the original pending input on the open task. Without a unique
+match the reservation stays held.
+
 `reconcile-run RUN_ID` queries native queue/session/message evidence and updates
 the ledger without sending input, resuming a session or retrying a model. It can
 recover an indeterminate receipt only when the bounded transcript proves the
@@ -285,8 +336,9 @@ For a completed turn it waits for the existing separated stable snapshot
 explicit HAPI URL/token configuration as `tick`.
 
 Use `release-run RUN_ID --reason 'why this writer is being abandoned'` with
-the same HAPI configuration to abandon a `needs-human` worktree_coder origin.
-Follow-ups and unbound runs are ineligible. The owned session must be inactive,
+the same HAPI configuration to abandon a `needs-human` worktree_coder origin
+or a dispatched follow-up bound to that same generation. A pending release
+blocks reconciliation until stop is confirmed. The owned session must be inactive,
 not thinking and have zero background tasks. After native archive and stop
 confirmation, the run becomes `closed` with its original delivery evidence and
 an audit receipt in `evidence.writer_release`. Repeating returns that receipt.
@@ -324,7 +376,10 @@ explicit compatibility switch for isolated tests.
 
 ## Native reconciliation
 
-The adapter uses the v0.34.5 native contracts:
+The adapter uses the existing HAPI REST contracts. A peer receipt can add
+a message to the parent and aggregate multiple inputs. It cannot prove
+per-input execution. Shared Codex turn IDs help detect conflicting inputs.
+The other runtimes still need evidence from the bounded transcript.
 `/api/events` is only a wake; periodic REST reconciles even after a missed
 event, disconnect or process restart. Every complete SSE data frame (including
 the connection verdict or gap) wakes REST. Reconnects intentionally do not
@@ -351,8 +406,12 @@ A `settled` run means the native turn has stopped with attributable reply/error
 evidence, not business success. This requires invocation, idle level,
 zero background tasks, a related ended turn, a bounded message interval with
 no competing input, and two consistent snapshots separated by at least one
-second. Native waits remain visible. The 2,000-row interval cap is local to
-the dispatch, not a scan of historical conversation text. Indeterminate,
+second. A read budget covers ten pages of up to 200 rows. A longer interval
+resumes from its SQLite cursor, retaining a digest, input count and answer
+evidence. Both passes must reach the same snapshot head. Changes restart
+the scan and a reset blocks settlement. Long intervals can have incomplete
+usage coverage. Active questions and background work still block completion.
+Indeterminate,
 contradictory/ambiguous consumption, unassignable output or history reset
 go visibly to `needs-human`. The 10-minute recovery window for `hub_restart`
 and `expired` is anchored to the relevant REST turn end; after it elapses,
@@ -372,6 +431,7 @@ from text. In particular:
 | Kind | Close fact(s) | Closure / explicit reclamation |
 | --- | --- | --- |
 | worktree_coder | published; android_integrated if android; review_accepted if review_required | archive; remove only registered clean linked worktree; delete local branch only if verified merged |
+| external_comms | draft | Draft only. Return the text to the Owner and archive without sending it externally. |
 | host_ops | evidence_paths | archive; exact run-labelled temporary resources; verify registered children absent |
 | cross_reviewer | review_conclusion | post actual conclusion to related PR / parent Issue (optional review_target), verify marker, archive |
 | advisor | handoff_path | confirm provider stop or native HAPI archive, then mark canonical reply metadata status=closed |

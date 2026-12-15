@@ -12,7 +12,7 @@ class Kinds:
         self.entries = json.loads(Path(path or Path(__file__).with_name("kinds.json")).read_text())
 
     def get(self, kind):
-        # Root Issue is the logical v4f Owner, not a sixth child kind.
+        # Root Issue is the logical v4f Owner.
         return self.entries[kind] if kind is not None else {"archive_on_close": True, "gate": {}}
 
     def label(self, kind):
