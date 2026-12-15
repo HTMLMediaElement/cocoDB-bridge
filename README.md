@@ -182,3 +182,5 @@ P9 工作树以宿主 Git 2.34.1 的实际行为为准；宿主 `/tmp` 位于根
 部署准入读取 bridge 仓库的 `sa-pin.json`（`repo`、`commit`、`tree`），要求 manifest 的 SA commit/tree 与 pin 一致。bridge commit 必须位于本地 `origin/main` 历史中，并通过 `$COCODB_GH` 查到关联的已合并 PR 和至少一名非作者的 APPROVED 审阅。`--bridge-remote`、`--bridge-branch`、`--min-approvals` 可覆盖默认值，也可设置 `COCODB_BRIDGE_REMOTE`、`COCODB_BRIDGE_BRANCH`、`COCODB_MIN_APPROVALS`。测试夹具可设置 `COCODB_TEST_FIXTURE=1` 后显式传 `--allow-unmerged-for-test`；receipt 会记录旁路标记。
 
 周期调用 drift checker 时配置 `COCODB_CURRENT`、`COCODB_SA_HOLD_FILE`、`COCODB_DRIFT_ALERT_REPO`、`COCODB_DRIFT_ALERT_ISSUE` 与 `COCODB_GH`。当前 SA hold 消费点在 `src/executor/dsh.ts:282`；全局漂移 hold 使用其 fail-closed 格式中的 `held_threads: ["*"]`，并保留原有 hold 条目。
+
+Pull requests run the v2 unit tests before automated review.
