@@ -300,6 +300,42 @@ class TaskContextTests(unittest.TestCase):
         self.assertEqual(pointer["handoff_path"], "runs/handoff.md")
         self.assertIn("status=closed", self.raw()["comments"][0]["body"])
 
+    def test_restart_limits_historical_reads_and_prioritizes_changed_issue(self):
+        for n in range(2, 12):
+            self.child(n)
+        self.core.tick()
+        self.github = self.core.github = GithubSync(self.store, self.gh)
+        self.gh.calls.clear()
+        self.github.snapshot_dirty.add("example/repo#11")
+        self.gh.issues[11]["body"] = "Changed"
+        self.core.tick()
+        self.assertEqual(len(self.gh.calls), 6)
+        self.assertEqual(self.raw(11)["issue"]["body"], "Changed")
+        statuses = [row["snapshot"]["status"] for row in self.package()["tasks"]]
+        self.assertEqual(statuses.count("pending"), 8)
+        self.assertEqual(statuses.count("ready"), 3)
+        for _ in range(4):
+            self.core.tick()
+        self.assertFalse(self.github.snapshot_cold)
+        self.assertEqual(len(self.gh.calls), 22)
+        self.assertTrue(all(t["snapshot"]["status"] == "ready" for t in self.package()["tasks"]))
+
+    def test_restart_preflight_prioritizes_only_the_starting_owner_and_its_children(self):
+        for n in range(2, 12):
+            self.child(n)
+        root = self.core.add_task("example/repo", 12, title="Fresh")["id"]
+        self.gh.add_issue(12, "Fresh")
+        self.core.add_task("example/repo", 13, title="Related", kind="host_ops", parent=root)
+        self.gh.add_issue(13, "Related")
+        self.core.tick()
+        self.github = self.core.github = GithubSync(self.store, self.gh)
+        self.gh.calls.clear()
+        self.core.dispatch(root, "owner", "Work", spawn=self.spawn)
+        self.core.tick()
+        self.assertEqual(self.store.run("owner")["state"], "queued")
+        self.assertEqual(len(self.gh.calls), 8)
+        self.assertEqual(len(self.github.snapshot_cold), 9)
+
     def test_failed_refresh_preserves_previous_raw_and_marks_pending(self):
         self.core.tick()
         old = self.raw()

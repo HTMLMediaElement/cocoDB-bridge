@@ -1,5 +1,6 @@
 """Mechanical root-task package; the Owner records progress, routes and summarizes only."""
 from collections import defaultdict
+from itertools import islice
 import json
 import logging
 import os
@@ -80,16 +81,21 @@ def _snapshot_pointer(github, directory, key, event_key):
                  and issue_identity(previous["issue"]) == key and isinstance(previous.get("comments"), list))
     except (ValueError, KeyError):
         valid = False
-    refresh = not valid or previous.get("event_key") != event_key or key in github.snapshot_dirty
-    if refresh:
+    if (key not in github.snapshot_cold and not valid) or (valid and previous.get("event_key") != event_key):
         github.snapshot_dirty.add(key)
+    refresh = key in github.snapshot_dirty or key in github.snapshot_cold
     pointer = {"path": str(path.relative_to(directory)) if valid else None,
                "status": "pending" if refresh else "ready",
                "event_key": previous.get("event_key") if valid else None}
     return path, pointer, refresh
 
 
-def sync_packages(store, github, task_root):
+def sync_packages(store, github, task_root, *, only_roots=None, cold_limit=None):
+    # Failed historical reads rotate to the back. A dirty observation or initial
+    # Owner preflight always bypasses the historical budget.
+    batch = list(islice(github.snapshot_cold, cold_limit)) if cold_limit is not None else None
+    for key in batch or ():
+        github.snapshot_cold[key] = github.snapshot_cold.pop(key)
     tasks = store.tasks()
     ready = set()
     children, operations, runs, supplements = (defaultdict(list) for _ in range(4))
@@ -107,6 +113,8 @@ def sync_packages(store, github, task_root):
     last_event = {issue_key(repo, number): event for repo, number, event in store.conn.execute(
         "SELECT repo,json_extract(payload,'$.number'),event_key FROM github_events ORDER BY rowid")}
     for root in children[None]:
+        if only_roots is not None and root["id"] not in only_roots:
+            continue
         try:
             directory = task_directory(task_root, root["id"])
             entries, refreshes = [], []
@@ -122,7 +130,7 @@ def sync_packages(store, github, task_root):
                 entry["github_close"] = meta.get("github_close")
                 event_key = last_event.get(task["id"])
                 path, entry["snapshot"], refresh = _snapshot_pointer(github, directory, task["id"], event_key)
-                if refresh:
+                if refresh and (batch is None or task["id"] in batch or task["id"] in github.snapshot_dirty):
                     refreshes.append((task["id"], path, entry, event_key))
                 entry["runs"] = runs[task["id"]]
                 if supplements[task["id"]]:
@@ -157,6 +165,8 @@ def sync_packages(store, github, task_root):
                 completed.add(key)
             write_json(manifest, package)
             github.snapshot_dirty.difference_update(completed)
+            for key in completed:
+                github.snapshot_cold.pop(key, None)
             if all(entry["snapshot"]["status"] == "ready" for entry in entries):
                 ready.add(root["id"])
         except (OSError, ValueError, KeyError) as exc:

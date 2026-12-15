@@ -1361,7 +1361,7 @@ class Controller:
         runs = self.store._all("SELECT * FROM runs WHERE state NOT IN ('settled','closed','needs-human') ORDER BY rowid")
         root_starts = {run["task_id"] for run in runs if run["state"] == "pending" and run["spawn"]
                        and self._task(run["task_id"])["parent_id"] is None}
-        context_ready = (sync_packages(self.store, self.github, self.task_root)
+        context_ready = (sync_packages(self.store, self.github, self.task_root, only_roots=root_starts)
                          if self.task_root and self.github and root_starts else None)
         # One lazy capacity snapshot per tick; spawn/reclaim keep their native readbacks.
         slots, sampled = None, False
@@ -1406,9 +1406,9 @@ class Controller:
             # before projection so a concurrent change always invalidates this pass.
             conn = self.store.conn
             stamp = (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0], self.task_root)
-            if (self.github.snapshot_dirty or stamp != getattr(self, "_projected", None)
+            if (self.github.snapshot_dirty or self.github.snapshot_cold or stamp != getattr(self, "_projected", None)
                     or self.clock() >= self._project_again):
-                ready = sync_packages(self.store, self.github, self.task_root)
+                ready = sync_packages(self.store, self.github, self.task_root, cold_limit=2)
                 roots = conn.execute("SELECT count(*) FROM tasks WHERE parent_id IS NULL").fetchone()[0]
                 self._projected = stamp if len(ready) == roots else None
                 self._project_again = self.clock() + 60_000

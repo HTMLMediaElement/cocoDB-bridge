@@ -53,7 +53,10 @@ and SSE and one `gh api` outlet; tests use local substitutes.
   guard and relays conclusions from workers, advisers and reviewers. People
   retain decisions outside the assigned remit. A ready package is refreshed
   after ledger changes, dirty snapshots and at least once per minute. Root
-  starts always check the package. Projected runs omit prompts and transcripts.
+  starts always check their own complete package. On controller restart each
+  tick refreshes up to two historical Issue snapshots in addition to changed
+  Issues. Unverified snapshots stay pending. Projected runs omit prompts and
+  transcripts.
 
 ## Owner interface
 

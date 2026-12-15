@@ -236,7 +236,9 @@ class GithubSync:
         self.gh = gh
         self.usage_reader = usage_reader
         self._close_snapshots = {}
-        self.snapshot_dirty = {row["id"] for row in store.tasks()}
+        # Historical revalidation must never monopolize a control tick after restart.
+        self.snapshot_cold = dict.fromkeys(row[0] for row in store.conn.execute("SELECT id FROM tasks ORDER BY rowid"))
+        self.snapshot_dirty = set()
 
     def _pages(self, endpoint, *, max_pages=None, **query):
         page = 1
