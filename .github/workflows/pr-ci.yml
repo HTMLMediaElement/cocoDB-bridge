@@ -1,0 +1,20 @@
+name: cocoDB PR CI
+run-name: "PR #${{ github.event.pull_request.number }} to ${{ github.base_ref }} draft=${{ github.event.pull_request.draft }}"
+on:
+  pull_request:
+    types: [opened, ready_for_review, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    name: cocoDB v2 unittest
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s v2/tests -t .
