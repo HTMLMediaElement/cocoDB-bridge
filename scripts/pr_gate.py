@@ -115,7 +115,13 @@ def api(path, *, method="GET", pages=False, review_token=False, **fields):
             status = "unknown"
         if not status.isdecimal():
             status = "unknown"
-        raise RuntimeError(f"GitHub API {method} {path} failed (HTTP {status})") from None
+        detail = f"GitHub API {method} {path} failed (HTTP {status})"
+        # This gate uses GraphQL POST only for queries.
+        if status == "403" and method in {"POST", "PUT", "PATCH", "DELETE"} and path != "graphql":
+            token_name = "CODEX_REVIEW_TOKEN" if review_token else "GH_TOKEN"
+            detail += (f"; write access forbidden: check repository access, {token_name} permissions,"
+                       " and repository/organization policies")
+        raise RuntimeError(detail) from None
 
 
 def request_review(repo, number, sha, comments):

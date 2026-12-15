@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -89,6 +90,86 @@ class GateTests(unittest.TestCase):
         with patch("subprocess.check_output", side_effect=error):
             with self.assertRaisesRegex(RuntimeError, r"^GitHub API GET user failed \(HTTP 403\)$"):
                 gate.api("user")
+
+    def test_api_write_403_diagnostic_omits_response_and_credentials(self):
+        # All values here are synthetic; never use the caller's credentials.
+        env = {"GH_TOKEN": "fixture-normal-secret", "CODEX_REVIEW_TOKEN": "fixture-review-secret"}
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            for review_token in (False, True):
+                with self.subTest(method=method, review_token=review_token):
+                    error = subprocess.CalledProcessError(
+                        1, ["gh", "fixture-command-secret"],
+                        output=json.dumps({"status": 403, "message": "fixture-private-body",
+                                           **env}).encode(), stderr=b"fixture-stderr-secret")
+                    with patch.dict(os.environ, env, clear=True), patch(
+                            "subprocess.check_output", side_effect=error) as run:
+                        with self.assertRaises(RuntimeError) as caught:
+                            gate.api(f"repos/{REPO}/issues/3/comments", method=method,
+                                     review_token=review_token, body="fixture-field-secret")
+                    message = str(caught.exception)
+                    self.assertIn(f"GitHub API {method} repos/{REPO}/issues/3/comments failed (HTTP 403)", message)
+                    token_name = "CODEX_REVIEW_TOKEN" if review_token else "GH_TOKEN"
+                    self.assertIn(f"write access forbidden: check repository access, {token_name} permissions", message)
+                    self.assertIn("repository/organization policies", message)
+                    for secret in (*env.values(), "fixture-private-body", "fixture-command-secret",
+                                   "fixture-stderr-secret", "fixture-field-secret"):
+                        self.assertNotIn(secret, message)
+                    self.assertTrue(caught.exception.__suppress_context__)
+                    self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_api_does_not_label_query_or_other_error_as_write_403(self):
+        for method, path, status in (("POST", "graphql", 403),
+                                     ("POST", "user", 401), ("PUT", "user", "private status")):
+            with self.subTest(method=method, path=path, status=status):
+                error = subprocess.CalledProcessError(1, ["gh"],
+                    output=json.dumps({"status": status, "message": "private response"}).encode())
+                with patch("subprocess.check_output", side_effect=error):
+                    with self.assertRaises(RuntimeError) as caught:
+                        gate.api(path, method=method)
+                expected = str(status) if str(status).isdecimal() else "unknown"
+                self.assertEqual(str(caught.exception),
+                                 f"GitHub API {method} {path} failed (HTTP {expected})")
+
+    def test_request_review_403_fails_gate_without_merge(self):
+        def rows(path, key=None):
+            if path == f"repos/{REPO}/pulls?state=open&per_page=100":
+                return iter([pr()])
+            if "workflows/pr-ci.yml/runs?" in path:
+                return iter([RUN])
+            if path.endswith("/issues/3/comments"):
+                return iter([])
+            if path.endswith("/17/jobs"):
+                return iter([{"name": gate.JOB, "conclusion": "success"}])
+            self.fail(f"Gate continued after failed review request: {path}")
+
+        # Exercise both token identity lookup and comment creation failures through main/inspect_pr.
+        for stage in ("identity", "comment"):
+            with self.subTest(stage=stage):
+                error = subprocess.CalledProcessError(1, ["gh"],
+                    output=b'{"status":403,"message":"fixture-private-response"}',
+                    stderr=b"fixture-private-stderr")
+                responses = [error] if stage == "identity" else [b'{"id":42}', error]
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                        "AUTO_MERGE_AUTHOR_IDS": "1", "CODEX_REQUESTER_ID": "",
+                        "GH_TOKEN": "fixture-normal-secret",
+                        "CODEX_REVIEW_TOKEN": "fixture-review-secret"}, clear=True), patch.object(
+                        gate, "rows", side_effect=rows), patch(
+                        "subprocess.check_output", side_effect=[json.dumps(pr()).encode(), *responses]) as run, patch(
+                        "sys.stdout", stdout), patch("sys.stderr", stderr):
+                    self.assertEqual(gate.main(), 1)
+                calls = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([args[2] for args in calls],
+                                 [f"repos/{REPO}/pulls/3", "user"] +
+                                 ([f"repos/{REPO}/issues/3/comments"] if stage == "comment" else []))
+                message = stderr.getvalue()
+                self.assertIn("::error::Gate failed for PR #3: GitHub API", message)
+                self.assertIn("HTTP 403", message)
+                self.assertEqual("CODEX_REVIEW_TOKEN permissions" in message, stage == "comment")
+                self.assertEqual(stdout.getvalue(), "")
+                for secret in ("fixture-private-response", "fixture-private-stderr",
+                               "fixture-normal-secret", "fixture-review-secret"):
+                    self.assertNotIn(secret, stdout.getvalue() + message)
 
     def test_reaction_and_veto(self):
         positive = [{"user": BOT, "content": "+1"}]
