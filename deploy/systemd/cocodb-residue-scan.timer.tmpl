@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily cocoDB worktree residue scan
+
+[Timer]
+OnCalendar=*-*-* 05:20:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=cocodb-residue-scan.service
+
+[Install]
+WantedBy=timers.target

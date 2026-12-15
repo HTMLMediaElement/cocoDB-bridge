@@ -1,0 +1,11 @@
+# User unit; replace @BRIDGE_ROOT@ with the absolute bridge checkout/release path.
+[Unit]
+Description=cocoDB read-only worktree residue scan
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+SuccessExitStatus=2 3
+UMask=0077
+ExecStart="@BRIDGE_ROOT@/bin/cocodb-residue-scan" --config %h/.config/cocodb-residue-scan/config.json --output %h/.local/state/cocodb-residue-scan/last-scan.json

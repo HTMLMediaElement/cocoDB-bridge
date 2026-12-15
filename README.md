@@ -41,9 +41,28 @@ bin/cocodb-bridge-sa tool-role inspect OPERATION_ID
 - `bin/cocodb-bridge-sa labels plan|apply|inherit`：Issue 标签的只读计划、按映射批量附加和单个子 Issue 的继承修复，见下文「Issue 标签规范」。
 - `bin/cocodb-deploy plan|apply|status|rollback`：受控发布的单一入口。发布、备份、兼容检查、切换与恢复由该工具编排。
 - `bin/cocodb-drift-check`：对当前 release 的文件清单与 SA 构建清单做周期核对；发现差异后写入 SA 全局 hold，并向配置的 Issue 报警。返回码 0 表示一致、2 表示发现漂移、1 表示检查或报警失败。
+- `bin/cocodb-residue-scan`：周期只读巡检 worktree、Git ignored 容量和 VM_dev 构建残留；仅报警，不清理、不 hold。
 - `python3 -m unittest discover -s tests -v`：bridge 本地测试。
 
 Owner 新任务及无持久待处理请求的 replace/migration 新 epoch 使用服务端固定的 `p9-e1`；请求白名单接受 `p9-e1` 和 `p10-v1`，调用方别名不改变新 admission 的身份。实际持久队列、待恢复的 operator/fallback 接管缺口及存活 epoch 重放保留原 revision；历史 mode 行本身不为后续 epoch 继承旧身份。队列 lane 由服务端状态或内部 admission pool 确定；旧记录与指纹不改写，未知 revision 在业务状态变更前拒绝。
+
+### Worktree 残留巡检
+
+在宿主机使用 Python 3.10+、Git 和 GNU `du`。以 [deploy/residue-scan.example.json](deploy/residue-scan.example.json) 为起点，按本机实际路径和预算准备 JSON 配置（默认 `~/.config/cocodb-residue-scan/config.json`），先手动只读运行：
+
+```bash
+bin/cocodb-residue-scan --config deploy/residue-scan.example.json \
+    --output "$HOME/.local/state/cocodb-residue-scan/last-scan.json"
+```
+
+- `roots` 是名称到目录的映射，示例覆盖 VM_dev 三个 worktree/构建根、`baseline_sessions`（L2 会话目录）及三个 cocoDB/AGENTSDB worktree 根；缺失根会记录 `skipped`。路径支持 `~`、环境变量，或相对配置文件的路径。可通过 `registry_repos` 补充主仓，即使某个根里的所有已登记 worktree 都已消失仍能报警。
+- `source_trees` 列出需要调用 `baseline_script` 的源码树。默认脚本为 `~/dev/VM_dev/docker/scripts/baseline_overlay.py`，只调用 `residue --host-root <tree>`。旧版返回计数及最多 15 项样本时，复用其只读 `tree_residue` 枚举完整列表；脚本或源码树缺失标为 `skipped`，调用失败标为错误。
+- `nested_depth`（默认 2）控制每个根的直属子目录下查找嵌套 checkout 的深度，0 关闭。`nested_allowlist` 默认 `dtc`、`meson`、`keycodemapdb`、`openclaw`、`subprojects/*`；无斜杠模式匹配目录名，有斜杠模式匹配根内相对路径或其后缀。仅抑制相应的「nested unregistered」报警，不隐藏该 checkout 或其他告警。
+- `thresholds` 中 `soft_gb` / `hard_gb` 是每根 GiB 预算，`child_gb` / `max_share` 是直属子目录绝对体量与占比阈值（`max_share` 为 0–1，达到即告警）。`ignored_worktree_bytes` / `ignored_root_bytes` 限制单 checkout / 同根累计 ignored 字节，`residue_bytes` 限制单源码树构建残留字节，`session_age_days` 限制 L2 会话年龄（优先 manifest 的创建时间，缺失则按 mtime）；这些超出才报警。示例预算为 70/90 GiB、20 GiB、35%、5/20 GiB ignored、2 GiB residue 和 7 天，可按实际观测调整；0 关闭对应阈值（未配置的阈值默认 0，唯 `max_share` 默认 0.35）。CLI 同名连字符参数可覆盖。
+- 容量按 apparent size 计，根/子目录采用 `du -sbx`，占比阈值只比较同一文件系统的子目录。可发现挂载为独立文件系统的 worktree，但 ignored 和 residue 只统计各自树内同一文件系统的文件及符号链接自身字节，不跟随符号链接；同一 inode 在单树内及 ignored 根累计中只计一次。不可完整计量时报告已知下界及告警。gone、gitdir_missing、dirty、nested 等仅供人工审阅。
+- JSON 含 `readonly: true`、分类告警 `alerts`、`alert_counts` 及可读的 `flags`；可用 `--output` 原子保存到扫描树及 Git admin 目录之外。配置 `notify_cmd` 或 CLI `--notify-cmd '<通知命令>'` 时，每次有告警只调用一次受信通知命令，stdin 每行一条告警；默认为空。退出码 **0** 无告警（缺失项见报告）、**2** soft、**3** 达到 hard 根预算、**1** 扫描/通知/报告写入失败。
+
+`deploy/systemd/cocodb-residue-scan.{service,timer}.tmpl` 为尚未安装的 user 单元模板：将 `@BRIDGE_ROOT@` 替换成绝对 checkout/release 路径并准备上述配置后，运维可按需启用；每天 05:20 加 15 分钟随机延迟，低 CPU/IO 优先级，报告置于 `~/.local/state/cocodb-residue-scan/`。退出 2/3 不视作 systemd 执行失败。巡检不调用清理命令、不修改注册表/refs，也不改动生产 hold 状态。
 
 ### Claude 配额诊断与已核验观测导入
 
