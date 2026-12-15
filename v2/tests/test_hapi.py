@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from v2.hapi_client import HapiClient, Reconciler
 from v2.tests.fakes import Clock, FakeHub
@@ -178,19 +179,77 @@ class HapiContractTests(unittest.TestCase):
         self.assertEqual(self.step(), "invoked")
         self.assertIn("wait", self.run["detail"])
 
-    def test_idle_ended_inactive_turn_implicitly_closes_stale_wait(self):
+    def test_idle_ended_turn_implicitly_closes_stale_wait(self):
         self.fake.invoke("s1", "input")
         wait = {"start": self.clock(), "end": None, "kind": "input", "tool": "request_user_input"}
         self.fake.waits["s1"] = [wait]
-        self.fake.end("s1", active=False)
+        self.fake.end("s1")
+        request = {"tool": "request_user_input", "arguments": {"isBlocking": False},
+                   "createdAt": wait["start"]}
+        self.fake.sessions["s1"]["agentState"] = {"requests": {"old-async": request}, "completedRequests": {}}
         self.assertLess(wait["start"], self.fake.turns["s1"][-1]["end"])
+        for active in (True, False):
+            with self.subTest(active=active):
+                self.fake.sessions["s1"]["active"] = active
+                self.run.update(evidence=None, stable_since=None)
+                self.assertEqual(self.step(), "invoked")
+                self.assertEqual(self.run["detail"], "first stopped-turn snapshot")
+                self.clock.advance(1000)
+                self.assertEqual(self.step(), "settled")
+                self.assertEqual(len(self.run["evidence"]["outputs"]), 1)
+                self.assertEqual(self.run["evidence"]["waits"], [wait])
+                self.assertIsNone(wait["end"])
+                self.assertEqual(self.fake.sessions["s1"]["agentState"]["requests"], {"old-async": request})
+                self.assertEqual(self.run["evidence"]["session"]["pendingRequestIds"], [])
+
+    def test_pending_native_request_blocks_idle_turn_even_with_stale_or_closed_wait(self):
+        self.fake.invoke("s1", "input")
+        self.fake.waits["s1"] = [{"start": self.clock(), "end": None,
+                                   "kind": "input", "tool": "request_user_input"}]
+        self.fake.end("s1")
+        turn_end = self.fake.turns["s1"][-1]["end"]
+        for request in (
+                {"tool": "request_user_input", "arguments": {"isBlocking": True}, "createdAt": turn_end - 1},
+                {"tool": "request_user_input", "arguments": {}, "createdAt": turn_end - 1},
+                {"tool": "Bash", "arguments": {"isBlocking": False}, "createdAt": turn_end - 1},
+                {"tool": "request_user_input", "arguments": {"isBlocking": False}},
+                {"tool": "request_user_input", "arguments": {"isBlocking": False}, "createdAt": None},
+                {"tool": "request_user_input", "arguments": {"isBlocking": False}, "createdAt": turn_end},
+                {"tool": "request_user_input", "arguments": {"isBlocking": False}, "createdAt": turn_end + 1}):
+            for active in (True, False):
+                for wait_end in (None, self.clock()):
+                    with self.subTest(request=request, active=active, wait_end=wait_end):
+                        self.fake.sessions["s1"].update(active=active, agentState={"requests": {"pending": request}})
+                        self.fake.waits["s1"][0]["end"] = wait_end
+                        self.assertEqual(self.step(), "invoked")
+                        self.clock.advance(1000)
+                        self.assertEqual(self.step(), "invoked")
+                        self.assertIn("request is still pending", self.run["detail"])
+                        self.assertIsNone(self.run["stable_since"])
+        self.fake.sessions["s1"]["agentState"] = {"requests": {}, "completedRequests": {
+            "pending": {"tool": "Bash", "arguments": {}, "status": "approved"}}}
         self.assertEqual(self.step(), "invoked")
-        self.assertEqual(self.run["detail"], "first stopped-turn snapshot")
         self.clock.advance(1000)
         self.assertEqual(self.step(), "settled")
-        self.assertEqual(len(self.run["evidence"]["outputs"]), 1)
-        self.assertEqual(self.run["evidence"]["waits"], [wait])
-        self.assertIsNone(wait["end"])
+
+    def test_pending_request_appearing_during_readback_blocks_settlement(self):
+        self.fake.invoke("s1", "input")
+        self.fake.waits["s1"] = [{"start": self.clock(), "end": None,
+                                   "kind": "input", "tool": "request_user_input"}]
+        self.fake.end("s1")
+        self.assertEqual(self.step(), "invoked")
+        self.clock.advance(1000)
+        messages_after = self.client.messages_after
+
+        def pending_during_readback(*args, **kwargs):
+            self.fake.sessions["s1"]["agentState"] = {"requests": {
+                "new": {"tool": "request_user_input", "arguments": {"isBlocking": False},
+                        "createdAt": self.clock()}}}
+            return messages_after(*args, **kwargs)
+
+        with patch.object(self.client, "messages_after", side_effect=pending_during_readback):
+            self.assertEqual(self.step(), "invoked")
+        self.assertEqual(self.run["detail"], "session changed during message readback")
 
     def test_unfinished_turn_with_open_wait_remains_invoked(self):
         self.fake.invoke("s1", "input")
@@ -214,7 +273,6 @@ class HapiContractTests(unittest.TestCase):
         for change in (
                 {"reason": "hub_restart"}, {"reason": "expired"},
                 {"reason": "session_end"}, {"reason": None},
-                {"active": True}, {"active": None},
                 {"thinking": True}, {"thinking": None}, {"background": 1},
                 {"wait_start": turn["end"]}, {"wait_start": turn["end"] + 1}):
             with self.subTest(**change):

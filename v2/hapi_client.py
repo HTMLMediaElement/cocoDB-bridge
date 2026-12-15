@@ -496,6 +496,17 @@ class Reconciler:
     def _observation(state, detail, evidence=None):
         return {"state": state, "detail": detail, "evidence": evidence, "stable_since": None}
 
+    @staticmethod
+    def _pending_request_ids(session, turn):
+        # Native async questions remain in requests until answered, even after
+        # their turn ends. Only explicitly nonblocking, older input is historical.
+        requests = (session.get("agentState") or {}).get("requests") or {}
+        return sorted(key for key, row in requests.items() if not (
+            is_idle(session) and turn and turn["endReason"] == "idle" and turn["end"] is not None
+            and row.get("tool") == "request_user_input"
+            and isinstance(row.get("arguments"), dict) and row["arguments"].get("isBlocking") is False
+            and isinstance(row.get("createdAt"), (int, float)) and row["createdAt"] < turn["end"]))
+
     def observe(self, run, now, *, origin=None, recover_indeterminate=False):
         sid, local_id = run["session_id"], run["dispatch_local_id"]
         attempted_at = run["attempted_at"]
@@ -561,12 +572,16 @@ class Reconciler:
                  if turn["end"] is None or turn["end"] >= invocation]
         turn = max(turns, key=lambda item: item["start"], default=None)
         facts.update(turn=turn, waits=activity["waits"])
+        facts["session"]["pendingRequestIds"] = self._pending_request_ids(session, turn)
         if not is_idle(session) or any(t["end"] is None for t in turns):
             return self._observation("invoked", "native turn or background work still active", facts)
-        # An inactive, idle-ended turn implicitly closes earlier waits. The
-        # active-turn/background-work guard above still applies.
+        if facts["session"]["pendingRequestIds"]:
+            return self._observation("invoked", "native input/permission request is still pending", facts)
+        # An idle-ended turn with no active pending requests implicitly closes earlier
+        # waits, including while the session remains connected. The active-turn
+        # and background-work guard above still applies.
         if any(wait["end"] is None and not (
-                turn and turn["endReason"] == "idle" and session.get("active") is False
+                turn and turn["endReason"] == "idle"
                 and wait["start"] < turn["end"])
                for wait in activity["waits"]):
             return self._observation("invoked", "native input/permission wait is still open", facts)
@@ -596,7 +611,8 @@ class Reconciler:
             problem = problem or f"{recovery} recovery window elapsed without a live readback"
         # Check the native level again so the interval wasn't read across a new turn.
         after = self.hapi.session(sid)
-        if (not is_idle(after) or after.get("active") != session.get("active")
+        if (not is_idle(after) or self._pending_request_ids(after, turn)
+                or after.get("active") != session.get("active")
                 or after.get("thinkingAt") != session.get("thinkingAt")):
             return self._observation("invoked", "session changed during message readback", facts)
         facts["ambiguity"] = problem
