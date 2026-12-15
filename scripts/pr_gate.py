@@ -105,7 +105,17 @@ def api(path, *, method="GET", pages=False, review_token=False, **fields):
             raise RuntimeError("CODEX_REVIEW_TOKEN is required")
         env["GH_TOKEN"] = token
     # Never expose command stderr or exception details that may include API data.
-    return json.loads(subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL))
+    try:
+        return json.loads(subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL))
+    except subprocess.CalledProcessError as error:
+        # Include only a numeric status and our own operation, never response text.
+        try:
+            status = str(json.loads(error.output).get("status", "unknown"))
+        except (ValueError, TypeError, AttributeError):
+            status = "unknown"
+        if not status.isdecimal():
+            status = "unknown"
+        raise RuntimeError(f"GitHub API {method} {path} failed (HTTP {status})") from None
 
 
 def request_review(repo, number, sha, comments):
@@ -230,8 +240,9 @@ def main():
         if eligible(pr, repo, authors):
             try:
                 inspect_pr(repo, pr["number"], authors)
-            except (subprocess.CalledProcessError, KeyError, ValueError, TypeError, RuntimeError):
-                print(f"::error::Gate failed for PR #{pr['number']}", file=sys.stderr)
+            except (subprocess.CalledProcessError, KeyError, ValueError, TypeError, RuntimeError) as error:
+                detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+                print(f"::error::Gate failed for PR #{pr['number']}: {detail}", file=sys.stderr)
                 failed = True
     return int(failed)
 

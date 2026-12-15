@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -82,6 +83,12 @@ class GateTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "test-normal")
         with patch.dict(os.environ, CODEX_REVIEW_TOKEN=""), self.assertRaises(RuntimeError):
             gate.api("user", review_token=True)
+
+    def test_api_error_omits_response_and_credentials(self):
+        error = subprocess.CalledProcessError(1, ["gh"], output=b'{"status":"403","message":"private response"}')
+        with patch("subprocess.check_output", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, r"^GitHub API GET user failed \(HTTP 403\)$"):
+                gate.api("user")
 
     def test_reaction_and_veto(self):
         positive = [{"user": BOT, "content": "+1"}]
