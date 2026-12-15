@@ -37,11 +37,63 @@ class GateTests(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/pr-gate.yml").read_text()
         self.assertIn("    if: github.event_name != 'workflow_dispatch' || "
                       "github.ref_name == github.event.repository.default_branch\n", workflow)
-        self.assertNotRegex(workflow, r"(?m)^\s*(?:ref|environment):")
-        self.assertNotIn("secrets.", workflow)
-        self.assertNotIn("CODEX_", workflow)
+        self.assertIn("ref: ${{ github.event.repository.default_branch }}", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("issue_comment:\n    types: [created]", workflow)
+        self.assertIn("pull_request_review:\n    types: [submitted]", workflow)
+        self.assertIn("CODEX_REVIEW_TOKEN: ${{ secrets.CODEX_REVIEW_TOKEN }}", workflow)
         self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
         self.assertIn("AUTO_MERGE_AUTHOR_IDS: ${{ vars.AUTO_MERGE_AUTHOR_IDS }}", workflow)
+
+    def test_request_identity_dedup_and_edits(self):
+        comment = {"id": 9, "user": {"id": 42}, "created_at": "now", "updated_at": "now",
+                   "body": f"@codex review\n\n<!-- cocodb-review:{SHA} -->"}
+        with patch.dict(os.environ, CODEX_REQUESTER_ID="42"), patch.object(
+                gate, "api", side_effect=[{"id": 42}, comment]) as api:
+            self.assertEqual(gate.request_review(REPO, 3, SHA, []), [comment])
+            self.assertEqual(api.call_args.kwargs, {
+                "method": "POST", "review_token": True, "body": comment["body"]})
+        with patch.dict(os.environ, CODEX_REQUESTER_ID=""), patch.object(
+                gate, "api", return_value={"id": 42}) as api:
+            self.assertEqual(gate.request_review(REPO, 3, SHA, [comment]), [comment])
+            self.assertEqual(api.call_count, 1)
+            with self.assertRaises(RuntimeError):
+                gate.request_review(REPO, 3, SHA, [dict(comment, updated_at="later")])
+        with patch.dict(os.environ, CODEX_REQUESTER_ID="43"), patch.object(
+                gate, "api", return_value={"id": 42}):
+            with self.assertRaises(RuntimeError):
+                gate.request_review(REPO, 3, SHA, [])
+
+    def test_request_other_user_and_old_head_do_not_dedup(self):
+        for body, user in ((f"@codex review <!-- cocodb-review:{OLD} -->", 42),
+                           (f"@codex review <!-- cocodb-review:{SHA} -->", 7)):
+            with patch.dict(os.environ, CODEX_REQUESTER_ID=""), patch.object(
+                    gate, "api", side_effect=[{"id": 42}, {"id": 10}]) as api:
+                gate.request_review(REPO, 3, SHA, [{"user": {"id": user}, "body": body}])
+                self.assertEqual(api.call_args.kwargs["method"], "POST")
+
+    def test_api_token_isolation(self):
+        with patch.dict(os.environ, GH_TOKEN="test-normal", CODEX_REVIEW_TOKEN="test-review"), patch(
+                "subprocess.check_output", return_value=b'{}') as run:
+            gate.api("user", review_token=True)
+            self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "test-review")
+            self.assertNotIn("test-review", run.call_args.args[0])
+            gate.api("user")
+            self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "test-normal")
+        with patch.dict(os.environ, CODEX_REVIEW_TOKEN=""), self.assertRaises(RuntimeError):
+            gate.api("user", review_token=True)
+
+    def test_reaction_and_veto(self):
+        positive = [{"user": BOT, "content": "+1"}]
+        self.assertTrue(gate.review_ok(SHA, [], [], EMPTY, positive))
+        for reaction in ({"user": BOT, "content": "eyes"},
+                         {"user": {"login": "other"}, "content": "+1"}):
+            self.assertFalse(gate.review_ok(SHA, [], [], EMPTY, [reaction]))
+        self.assertFalse(gate.review_ok(SHA, [], [summary(has_any_findings=True)], EMPTY, positive))
+        self.assertFalse(gate.review_ok(SHA, [], [], dict(EMPTY, nodes=[{"isResolved": False}]), positive))
+        for state in ("CHANGES_REQUESTED", "DISMISSED"):
+            self.assertFalse(gate.review_ok(SHA, [], [dict(summary(), state=state,
+                             user={"login": "human"})], EMPTY, positive))
 
     def test_author_ids(self):
         for value in ("", "   "):
@@ -114,9 +166,36 @@ class GateTests(unittest.TestCase):
             self.assertIsNone(gate.latest_ci([dict(RUN, **change)], 3, "main", SHA))
         self.assertFalse(gate.ci_ok(RUN, [{"name": gate.JOB, "conclusion": "skipped"}]))
         self.assertFalse(gate.ci_ok(dict(RUN, conclusion="failure"), []))
+        newer = dict(RUN, id=18, conclusion="failure")
+        self.assertEqual(gate.latest_ci([newer, RUN], 3, "main", SHA), newer)
+
+    def test_inline_priority_findings_and_pagination(self):
+        for sha, next_page, expected in ((SHA, False, False), (OLD, False, True),
+                                         (OLD, True, False)):
+            threads = dict(EMPTY, nodes=[{"isResolved": True, "comments": {
+                "pageInfo": {"hasNextPage": next_page},
+                "nodes": [{"commit": {"oid": sha}, "body": "![P1 Badge](url)"}]}}])
+            self.assertEqual(gate.review_ok(SHA, [], [summary()], threads), expected)
+
+    def test_no_request_without_successful_ci(self):
+        for run in (None, dict(RUN, status="in_progress"), dict(RUN, conclusion="failure")):
+            def api(path, **kwargs):
+                if path.endswith("/pulls/3"):
+                    return pr()
+                if "workflows/pr-ci.yml/runs?" in path:
+                    return [{"workflow_runs": [run] if run else []}]
+                if path.endswith("/issues/3/comments"):
+                    return [[]]
+                if path.endswith("/17/jobs"):
+                    return [{"jobs": []}]
+                self.fail(path)
+            with patch.object(gate, "api", api), patch.object(gate, "request_review") as request:
+                gate.inspect_pr(REPO, 3, {"1"})
+                request.assert_not_called()
 
     def test_atomic_merge(self):
-        comments = [{"user": BOT, "body": summary()["body"]}]
+        comments = [{"id": 9, "user": {"id": 42}, "created_at": "now", "updated_at": "now",
+                     "body": f"@codex review\n\n<!-- cocodb-review:{SHA} -->"}]
         writes = []
         current = pr()
         fresh = pr()
@@ -124,6 +203,11 @@ class GateTests(unittest.TestCase):
         files = [{"filename": "v2/example.py"}]
 
         def api(path, **kwargs):
+            if path == "user":
+                self.assertTrue(kwargs["review_token"])
+                return {"id": 42}
+            if path.endswith("/comments/9/reactions"):
+                return [[{"user": BOT, "content": "+1"}]]
             if path == "graphql":
                 nonlocal checked
                 checked = True
@@ -148,7 +232,7 @@ class GateTests(unittest.TestCase):
                 return {"merged": True}
             self.fail(path)
 
-        with patch.object(gate, "api", api), patch("builtins.print"):
+        with patch.object(gate, "api", api), patch.dict(os.environ, CODEX_REQUESTER_ID=""), patch("builtins.print"):
             for state, status, head in (("dirty", "SUCCESS", SHA),
                                         ("clean", "PENDING", SHA), ("clean", "SUCCESS", "c" * 40),
                                         ("clean", "SUCCESS", SHA)):

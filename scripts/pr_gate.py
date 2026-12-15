@@ -1,4 +1,4 @@
-"""Default-branch Actions gate. Only the merge write uses a PR number."""
+"""Trusted default-branch gate: request review, then merge a verified head."""
 import json
 import os
 import re
@@ -40,18 +40,28 @@ def review_state(body, sha, *, comment=False):
         return False
 
 
-def review_ok(sha, comments, reviews, threads):
+def review_ok(sha, comments, reviews, threads, reactions=()):
     """Only explicit clean review state bound to the current SHA can pass."""
     if threads["pageInfo"]["hasNextPage"] or any(
             t["isResolved"] is not True for t in threads["nodes"]):
         return False
-    passed = False
+    for thread in threads["nodes"]:
+        comments_on_thread = thread["comments"]
+        if comments_on_thread["pageInfo"]["hasNextPage"]:
+            return False
+        if any((c.get("commit") or {}).get("oid") == sha
+               and BLOCKER.search(c.get("body") or "")
+               for c in comments_on_thread["nodes"]):
+            return False
+    passed = any(codex(r) and r.get("content") == "+1" for r in reactions)
     for review in reviews:
-        if not codex(review) or review["commit_id"] != sha:
+        if review["commit_id"] != sha:
             continue
         body = review["body"] or ""
         if review["state"] in {"CHANGES_REQUESTED", "DISMISSED"} or BLOCKER.search(body):
             return False
+        if not codex(review):
+            continue
         state = review_state(body, sha)
         if state is False:
             return False
@@ -82,13 +92,42 @@ def ci_ok(run, jobs):
             and any(j["name"] == JOB and j["conclusion"] == "success" for j in jobs))
 
 
-def api(path, *, method="GET", pages=False, **fields):
+def api(path, *, method="GET", pages=False, review_token=False, **fields):
     args = ["gh", "api", path, "--method", method]
     if pages:
         args.extend(["--paginate", "--slurp"])
     for key, value in fields.items():
         args.extend(["-F" if isinstance(value, int) else "-f", f"{key}={value}"])
-    return json.loads(subprocess.check_output(args))
+    env = os.environ.copy()
+    if review_token:
+        token = env.get("CODEX_REVIEW_TOKEN")
+        if not token:
+            raise RuntimeError("CODEX_REVIEW_TOKEN is required")
+        env["GH_TOKEN"] = token
+    # Never expose command stderr or exception details that may include API data.
+    return json.loads(subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL))
+
+
+def request_review(repo, number, sha, comments):
+    """Bind the request to the token identity, PR and head; edited requests veto."""
+    requester = api("user", review_token=True)["id"]
+    expected = os.environ.get("CODEX_REQUESTER_ID", "").strip()
+    if expected and expected != str(requester):
+        raise RuntimeError("CODEX_REQUESTER_ID does not match token identity")
+    marker = f"<!-- cocodb-review:{sha} -->"
+    requests = [c for c in comments if c.get("user", {}).get("id") == requester
+                and marker in (c.get("body") or "")]
+    for comment in requests:
+        if comment["created_at"] != comment["updated_at"]:
+            raise RuntimeError("Review request was edited")
+        if "@codex review" not in comment["body"]:
+            raise RuntimeError("Invalid review request")
+    if requests:
+        return requests
+    comment = api(f"repos/{repo}/issues/{number}/comments", method="POST",
+                  review_token=True, body=f"@codex review\n\n{marker}")
+    print(f"#{number} requested review for {sha}")
+    return [comment]
 
 
 def rows(path, key=None):
@@ -102,7 +141,16 @@ query($owner:String!, $name:String!, $number:Int!) {
     pullRequest(number:$number) {
       headRefOid
       commits(last:1) { nodes { commit { statusCheckRollup { state } } } }
-      reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
+      reviewThreads(first:100) {
+        pageInfo { hasNextPage }
+        nodes {
+          isResolved
+          comments(first:100) {
+            pageInfo { hasNextPage }
+            nodes { body commit { oid } }
+          }
+        }
+      }
     }
   }
 }
@@ -135,6 +183,9 @@ def inspect_pr(repo, number, authors):
     if not ci_ok(run, rows(f"{root}/actions/runs/{run['id']}/jobs", "jobs")):
         print(f"::notice::PR #{number} CI not successful")
         return
+    requests = request_review(repo, number, sha, comments)
+    reactions = [reaction for request in requests
+                 for reaction in rows(f"{issue}/comments/{request['id']}/reactions")]
     owner, name = repo.split("/")
     data = api("graphql", method="POST", query=QUERY, owner=owner, name=name, number=number)
     current = data["data"]["repository"]["pullRequest"]
@@ -142,7 +193,7 @@ def inspect_pr(repo, number, authors):
     if current["headRefOid"] != sha or not rollup or rollup["state"] != "SUCCESS":
         print(f"::notice::PR #{number} head changed or checks not successful")
         return
-    if not review_ok(sha, comments, rows(f"{pull}/reviews"), current["reviewThreads"]):
+    if not review_ok(sha, comments, rows(f"{pull}/reviews"), current["reviewThreads"], reactions):
         print(f"::notice::PR #{number} review or threads not clear")
         return
     files = list(rows(f"{pull}/files?per_page=100"))
