@@ -69,6 +69,29 @@ class OwnerMcpTests(unittest.TestCase):
         self.assertEqual((self.runs / "child-new/prompt.md").read_text(), "Do it")
 
     @patch("v2.controller.validate_directory")
+    def test_agy_draft_and_neon_advisor_without_injected_catalog(self, validate):
+        def missing(role):
+            return dict(role=role, access="read_only", peer_supported=False, model_key="neon",
+                        reason="agy requires nativeModels or AGY_MODELS_FILE",
+                        resolution=dict(runtime="agy", resolve="probe", execution_target=None,
+                                        effort="high", evidence_level="native_alias_unresolved"))
+
+        draft = call("owner_child_create", dict(parent=self.root, op="draft", kind="external_comms",
+                     title="Draft", body="Scope", run_id="draft", machine="m", directory="/workspace",
+                     prompt="Draft only", delegate_result=missing("external_comms")))
+        advisor = call("owner_advisor", dict(issue="org/repo#2", action="start", run_id="neon",
+                       subject="Topic", question="Q", context="C", machine="m", directory="/workspace",
+                       delegate_result=missing("decide")))
+        self.assertEqual((draft["state"], advisor["state"]), ("pending", "pending"))
+        with Store(self.db) as store:
+            child = store.child_op("draft")["request"]["dispatch"]["spawn"]
+            consult = store.run("neon")["spawn"]
+            self.assertEqual(consult["_advisor"]["backend"], "hapi_agy")
+            for spec in (child, consult):
+                self.assertNotIn("model", spec)
+                self.assertEqual((spec["agent"], spec["permissionMode"], spec["effort"]), ("agy", "plan", "high"))
+
+    @patch("v2.controller.validate_directory")
     def test_advisor(self, validate):
         args = dict(issue="org/repo#2", action="start", run_id="adv", subject="Topic", question="Q",
                     context="C", delegate_result=delegate_result("agy", "exact-agy"), machine="m", directory="/workspace")

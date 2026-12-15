@@ -143,7 +143,7 @@ class DelegateCliTests(unittest.TestCase):
                    json.dumps({"content": [{"type": "text", "text": "bad JSON"}]}),
                    json.dumps({"content": []}), json.dumps(delegate_result("codex")),
                    json.dumps(delegate_result("codex", " ")),
-                   json.dumps(delegate_result("agy")),
+                   json.dumps({**delegate_result("agy", resolve="failed"), "peer_supported": False}),
                    json.dumps({**delegate_result("agy", "x"), "peer_supported": False}),
                    json.dumps(delegate_result("unknown", "exact")),
                    json.dumps(delegate_result("dsh", "exact")),
@@ -177,6 +177,22 @@ class DelegateCliTests(unittest.TestCase):
 
 
 class SpawnModelTests(unittest.TestCase):
+    def test_agy_native_default_omits_model_only_for_absent_or_null_target(self):
+        for omit in (True, False):
+            data = delegate_result("agy", effort="high", resolve="probe")
+            data.update(peer_supported=False, role="external_comms", access="read_only")
+            if omit:
+                del data["resolution"]["execution_target"]
+            spec = resolved_spawn(data, "m1", "/runs/draft", Kinds(), "external_comms")
+            hub = FakeHub(Clock())
+            HapiClient(hub).spawn(spec)
+            self.assertNotIn("model", spec)
+            self.assertEqual(hub.calls[-1][2], dict(agent="agy", directory="/runs/draft", sessionType="simple",
+                                                   effort="high", permissionMode="plan"))
+        for agent in ("cursor", "claude", "codex", "dsh"):
+            with self.subTest(agent=agent), self.assertRaises(ValueError):
+                resolved_spawn({**delegate_result(agent), "peer_supported": False}, "m1", "/runs", Kinds())
+
     def test_managed_read_modes_reach_the_native_request(self):
         for agent, mode in (("cursor", "plan"), ("agy", "plan"), ("claude", "plan"),
                             ("codex", "read-only"), ("dsh", "read-only")):

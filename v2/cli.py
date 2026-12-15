@@ -111,20 +111,24 @@ def resolved_spawn(result, machine, directory, kinds, kind=None):
     if not isinstance(agent, str) or agent not in ("codex", "claude", "cursor", "dsh", "agy"):
         raise ValueError("delegate.resolve requires a native runtime")
     spec = {"machine": machine, "directory": directory, "agent": agent}
-    if result.get("peer_supported") is False:
+    # Without a machine catalog, agy leaves its native model unspecified.
+    # The controller uses REST /spawn, which supports that native default.
+    native_default = agent == "agy" and target is None
+    if result.get("peer_supported") is False and not native_default:
         raise ValueError("delegate.resolve target unsupported; refresh native machine catalog")
     if result.get("access") == "read_only":
         spec["permissionMode"] = read_mode(agent)
     if kind and kinds.get(kind).get("access") == "read_only" and result.get("access") not in (None, "read_only"):
         raise ValueError("managed read-only kind requires a read-only resolution")
-    if not isinstance(target, str) or not target.strip():
+    if not native_default and (not isinstance(target, str) or not target.strip()):
         raise ValueError("delegate.resolve requires a nonempty execution_target")
     if agent == "dsh":
         provider = resolution.get("provider")
         if not isinstance(provider, str) or not provider.strip():
             raise ValueError("delegate.resolve DSH requires a nonempty provider")
         target = json.dumps([provider, target], separators=(",", ":"), ensure_ascii=False)
-    spec["model"] = target
+    if not native_default:
+        spec["model"] = target
     if (effort := resolution.get("effort")) is not None:
         if not isinstance(effort, str) or not effort.strip():
             raise ValueError("delegate.resolve effort must be a nonempty string when supplied")

@@ -241,9 +241,12 @@ The same flags work for `child-create`, `child-attach`, `dispatch`,
 object or its MCP envelope containing one JSON text block. Code reads
 `resolution.runtime`, `execution_target`, `provider`, and `effort` directly;
 do not extract or hand-copy agent/model/effort into another object. DSH gets a
-compact JSON `[provider, execution_target]` model string. All resolver paths
-require a concrete target. Resolve agy against the native machine catalog.
-An explicit `peer_supported=false` is refused. The adapter maps Codex effort,
+compact JSON `[provider, execution_target]` model string. For agy only, a
+missing or null target uses the runner's native default by omitting `model`
+on REST spawn, even when the static resolver lacks a catalog and reports
+`peer_supported=false`. Supply the native catalog to pin a specific agy
+model. Explicit resolution errors and empty strings are rejected.
+Other paths require a concrete supported target. The adapter maps Codex effort,
 drops Cursor spawn effort, and sets DSH effort after spawn. A read-only
 resolution or read-only kind requests `plan` for Cursor, Claude and agy and
 `read-only` for Codex and DSH. These are backend launch modes. The controller
